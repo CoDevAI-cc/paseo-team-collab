@@ -65,7 +65,9 @@ import {
 import { ThreadPickerModal } from "./thread-picker.js";
 import {
   getSidebarPreferences,
+  isWebDocumentHidden,
   makeBotWorkbenchThreadDraftKey,
+  subscribeWebVisibilityChange,
   updateBotWorkbenchDraft,
   updateBotWorkbenchInspectorTab,
   updateBotWorkbenchLastThread,
@@ -980,7 +982,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       return;
     }
     const capturedTargetKey = targetKey;
-    const timer = setInterval(() => {
+    const pollBotSummary = () => {
+      if (isWebDocumentHidden()) {
+        return;
+      }
       const currentGetBot = hostEntryRef.current?.getBot;
       if (!currentGetBot) {
         return;
@@ -1012,8 +1017,13 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
         .catch(() => {
           // Ignore background status poll errors
         });
-    }, 6_000);
-    return () => clearInterval(timer);
+    };
+    const timer = setInterval(pollBotSummary, 10_000);
+    const unsubscribeVisibility = subscribeWebVisibilityChange(pollBotSummary);
+    return () => {
+      clearInterval(timer);
+      unsubscribeVisibility();
+    };
   }, [resolvedHostId, hasBotRpc, botId, effectiveActorMemberId, targetKey]);
 
   const candidateAgentChat = Reflect.get(PaseoUi, "AgentChat");

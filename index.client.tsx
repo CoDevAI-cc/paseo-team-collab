@@ -221,6 +221,7 @@ import {
   getDefaultMemberId,
   getDeviceReaderId,
   getSidebarPreferences,
+  isWebDocumentHidden,
   readLocalHostIds,
   setDefaultMemberId,
   setSoundDndMinutes,
@@ -2539,6 +2540,9 @@ export default function contribute(client: PluginClientContext) {
     if (shouldPoll && tasksHeaderPollTimer === null) {
       refreshTasksHeaderSummaries(false);
       tasksHeaderPollTimer = setInterval(() => {
+        if (isWebDocumentHidden()) {
+          return;
+        }
         refreshTasksHeaderSummaries(false);
       }, TASKS_HEADER_POLL_MS);
     } else if (!shouldPoll) {

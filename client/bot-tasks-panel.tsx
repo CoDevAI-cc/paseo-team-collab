@@ -54,6 +54,7 @@ import {
   type TeamCollabHostEntry,
 } from "./host-registry.js";
 import { translateCount, useTeamCollabTranslation } from "./messages.js";
+import { isWebDocumentHidden, subscribeWebVisibilityChange } from "./web.js";
 
 export type BotTasksFilterKind = "active" | "drift" | "closed";
 export type BotTasksDirection = "received" | "outbound";
@@ -1171,10 +1172,16 @@ export function BotTasksPanel({
   );
 
   useEffect(() => {
-    const timer = setInterval(() => {
+    const pollIfVisible = () => {
+      if (isWebDocumentHidden()) return;
       void loadTasks({ silent: true });
-    }, POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
+    };
+    const timer = setInterval(pollIfVisible, POLL_INTERVAL_MS);
+    const unsubscribeVisibility = subscribeWebVisibilityChange(pollIfVisible);
+    return () => {
+      clearInterval(timer);
+      unsubscribeVisibility();
+    };
   }, [loadTasks]);
 
   const loadTaskDetail = useCallback(

@@ -58,6 +58,12 @@ import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
 import { NamingManager } from "./server/naming-manager.js";
 import { readBotProgressReport } from "./server/progress-report.js";
 import { resolveResultOverflowDir } from "./server/result-overflow-store.js";
+import {
+  buildCanonicalRpcCacheKey,
+  normalizeSortedUniqueStrings,
+  RpcReadCache,
+  type RpcReadCacheBucket,
+} from "./server/rpc-read-cache.js";
 import { SavedViewsStore } from "./server/saved-views-store.js";
 import { SecretStore } from "./server/secret-store.js";
 import { SoundAlertHub } from "./server/sound-alert-hub.js";
@@ -410,10 +416,35 @@ export default function contribute(
   } | null = null;
   let snapshotGeneration = 0;
   let briefsEpoch = 0;
+  const SNAPSHOT_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
+    "sidebar.snapshot",
+    "triage.snapshot",
+  ];
+  const BOT_PROFILE_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
+    "bots.list",
+    "bots.get",
+    "sidebar.snapshot",
+  ];
+  const AGENT_BOTS_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
+    "bots.list",
+    "bots.get",
+    "sidebar.snapshot",
+    "triage.snapshot",
+  ];
+  const ALL_READ_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
+    "bots.list",
+    "bots.get",
+    "bots.tasks_list",
+    "sidebar.snapshot",
+    "triage.snapshot",
+  ];
+  const rpcReadCache = new RpcReadCache();
+  const botTaskCacheAbort = new AbortController();
 
   const invalidateSnapshotCache = () => {
     snapshotGeneration += 1;
     snapshotCache = null;
+    rpcReadCache.invalidateBuckets(SNAPSHOT_CACHE_BUCKETS);
   };
 
   const markSnapshotBriefsDirty = () => {
@@ -422,6 +453,7 @@ export default function contribute(
       snapshotCache.briefsDirty = true;
       snapshotCache.briefsVersion = briefsEpoch;
     }
+    rpcReadCache.invalidateBuckets(SNAPSHOT_CACHE_BUCKETS);
   };
 
   const getPolicies = (): TeamCollabPolicies => ({
@@ -475,6 +507,9 @@ export default function contribute(
     getHostTaskAutoArchiveHours: () => cachedSettings.botThreadTaskAutoArchiveHours,
     excludeDataDir: secretStore.dataDir,
   });
+  botTaskService.addSubscriber(() => {
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+  }, botTaskCacheAbort.signal);
   const daemonStartedAtMs = Date.now();
   let botDelegationRef: BotDelegationCoordinator | null = null;
   let routingEscalationRef: RoutingEscalationService | null = null;
@@ -1544,6 +1579,7 @@ export default function contribute(
       }
     }
     invalidateSnapshotCache();
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
     return synced;
   });
 
@@ -1577,6 +1613,7 @@ export default function contribute(
       // Ignore audit persistence failure
     }
     invalidateSnapshotCache();
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
     return {
       member: updated,
       success: true,
@@ -1604,6 +1641,7 @@ export default function contribute(
       }
     }
     invalidateSnapshotCache();
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
     return {
       memberId: input.memberId,
       removed,
@@ -1678,188 +1716,197 @@ export default function contribute(
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
     const requestedWorkspaceIds = input?.workspaceIds;
-    const isUnfiltered = requestedWorkspaceIds === undefined;
-
-    if (isUnfiltered && snapshotCache && snapshotCache.expiresAt > Date.now()) {
-      const genAtCacheRead = snapshotGeneration;
-      let refreshedValue: TeamCollabSidebarSnapshotOutput | null = null;
-      for (
-        let attempt = 0;
-        attempt < 2 && snapshotCache && snapshotCache.briefsDirty;
-        attempt += 1
-      ) {
-        const versionAtRead = snapshotCache.briefsVersion;
-        const { memberToday, workspaceUsage, workspaceInteractions } =
-          usageLedger.querySidebarBriefs();
-        const budgetStatuses = triageMonitor.computeBudgetStatuses();
-        const handoffs = await triageMonitor.buildWorkspaceHandoffBriefs(
-          snapshotCache.activeWorkspaces,
-        );
-        if (!snapshotCache || snapshotGeneration !== genAtCacheRead) {
-          break;
-        }
-        refreshedValue = {
-          ...snapshotCache.value,
-          memberToday,
-          workspaceUsage,
-          workspaceInteractions,
-          budgetStatuses,
-          handoffs,
-        };
-        if (snapshotCache.briefsVersion === versionAtRead) {
-          snapshotCache.value = refreshedValue;
-          snapshotCache.briefsDirty = false;
-          break;
-        }
-      }
-      if (snapshotCache && snapshotGeneration === genAtCacheRead) {
-        await resolveHostId(servicePaseo);
-        reconcileInitialMemberPrimaryBotsIfReady();
-        const cachedWorkspacesById = new Map(
-          snapshotCache.activeWorkspaces.map((ws) => [ws.id, ws] as const),
-        );
-        let botBriefs: {
-          workspaceBots: NonNullable<TeamCollabSidebarSnapshotOutput["workspaceBots"]>;
-          botCatalog: NonNullable<TeamCollabSidebarSnapshotOutput["botCatalog"]>;
-        } | null = null;
-        try {
-          botBriefs = await botTaskService.buildWorkspaceBotBriefs({
-            workspaceIds: requestedWorkspaceIds,
-            workspacesById: cachedWorkspacesById,
-            actorMemberId: input?.actorMemberId ?? null,
-            paseo: servicePaseo,
-          });
-        } catch {
-          botBriefs = null;
-        }
-        return {
-          ...(refreshedValue ?? snapshotCache.value),
-          ...(botBriefs
-            ? {
-                workspaceBots: botBriefs.workspaceBots,
-                botCatalog: botBriefs.botCatalog,
-              }
-            : {}),
-          labelColors: labelColorsReader.read(),
-          savedViews: savedViewsStore.list(),
-          memberPrefs: memberPrefsStore.list(),
-        };
-      }
-    }
-
-    const genAtStart = snapshotGeneration;
-    await initialSeedReady;
-
-    const effectiveHostId = await resolveHostId(servicePaseo);
-    reconcileInitialMemberPrimaryBotsIfReady();
-
-    const filterSet = requestedWorkspaceIds !== undefined ? new Set(requestedWorkspaceIds) : null;
-    const activeWorkspaces: Array<{
-      id: string;
-      workspaceDirectory?: string | null;
-      projectRootPath?: string | null;
-      workspaceKind?: string | null;
-      branch?: string | null;
-      metadata?: unknown;
-    }> = [];
-
-    try {
-      const entries = await listAllWorkspaces(servicePaseo);
-      if (!legacyWorktreeSweepStarted) {
-        triggerStartupLegacyWorktreeSweepFromList(async () => entries);
-      }
-      for (const ws of entries) {
-        if (!ws || typeof ws.id !== "string") continue;
-        if (ws.archivingAt) continue;
-        const dir = ws.workspaceDirectory ?? ws.projectRootPath;
-        if (
-          isInternalBotWorkspaceRecord({
-            background: (ws as { background?: boolean }).background,
-            metadata: ws.metadata,
-            labels: (ws as { labels?: unknown }).labels,
-            workspaceDirectory: ws.workspaceDirectory,
-            projectRootPath: ws.projectRootPath,
-          })
-        ) {
-          continue;
-        }
-        if (dir) {
-          trackRepoDir(dir);
-        }
-        if (filterSet && !filterSet.has(ws.id)) {
-          continue;
-        }
-        activeWorkspaces.push(ws);
-      }
-    } catch {
-      // Degrade gracefully if workspace listing fails
-    }
-
-    const policies = getPolicies();
-    const members = secretStore.getEffectiveRoster(cachedSettings.members);
-    const briefsEpochAtQuery = briefsEpoch;
-    const { memberToday, workspaceUsage, workspaceInteractions } = usageLedger.querySidebarBriefs({
-      workspaceIds: requestedWorkspaceIds,
+    const cacheKey = buildCanonicalRpcCacheKey({
+      actorMemberId: input?.actorMemberId ?? null,
+      workspaceIds: normalizeSortedUniqueStrings(requestedWorkspaceIds),
     });
-    const workspaceGuards = await Promise.all(
-      activeWorkspaces.map((ws) => attributionGuard.evaluateWorkspaceGuardState(ws, policies)),
-    );
-    const budgetStatuses = triageMonitor.computeBudgetStatuses();
-    const handoffs = await triageMonitor.buildWorkspaceHandoffBriefs(activeWorkspaces);
-    const labelColors = labelColorsReader.read();
-    const savedViews = savedViewsStore.list();
-    const memberPrefs = memberPrefsStore.list();
+    return rpcReadCache.getOrLoad("sidebar.snapshot", cacheKey, async () => {
+      const isUnfiltered = requestedWorkspaceIds === undefined;
 
-    const baseSnapshot: TeamCollabSidebarSnapshotOutput = {
-      hostId: effectiveHostId,
-      members,
-      policies,
-      memberToday,
-      workspaceUsage,
-      workspaceInteractions,
-      workspaceGuards,
-      budgetStatuses,
-      handoffs,
-    };
-
-    if (isUnfiltered && genAtStart === snapshotGeneration) {
-      snapshotCache = {
-        expiresAt: Date.now() + SIDEBAR_SNAPSHOT_CACHE_TTL_MS,
-        briefsDirty: briefsEpoch !== briefsEpochAtQuery,
-        briefsVersion: briefsEpoch,
-        activeWorkspaces,
-        value: baseSnapshot,
-      };
-    }
-
-    return {
-      ...baseSnapshot,
-      ...(await (async () => {
-        try {
-          const workspacesById = new Map(activeWorkspaces.map((ws) => [ws.id, ws] as const));
-          const botBriefs = await botTaskService.buildWorkspaceBotBriefs({
-            workspaceIds: requestedWorkspaceIds,
-            workspacesById,
-            actorMemberId: input?.actorMemberId ?? null,
-            paseo: servicePaseo,
-          });
-          return {
-            workspaceBots: botBriefs.workspaceBots,
-            botCatalog: botBriefs.botCatalog,
+      if (isUnfiltered && snapshotCache && snapshotCache.expiresAt > Date.now()) {
+        const genAtCacheRead = snapshotGeneration;
+        let refreshedValue: TeamCollabSidebarSnapshotOutput | null = null;
+        for (
+          let attempt = 0;
+          attempt < 2 && snapshotCache && snapshotCache.briefsDirty;
+          attempt += 1
+        ) {
+          const versionAtRead = snapshotCache.briefsVersion;
+          const { memberToday, workspaceUsage, workspaceInteractions } =
+            usageLedger.querySidebarBriefs();
+          const budgetStatuses = triageMonitor.computeBudgetStatuses();
+          const handoffs = await triageMonitor.buildWorkspaceHandoffBriefs(
+            snapshotCache.activeWorkspaces,
+          );
+          if (!snapshotCache || snapshotGeneration !== genAtCacheRead) {
+            break;
+          }
+          refreshedValue = {
+            ...snapshotCache.value,
+            memberToday,
+            workspaceUsage,
+            workspaceInteractions,
+            budgetStatuses,
+            handoffs,
           };
-        } catch {
-          return {};
+          if (snapshotCache.briefsVersion === versionAtRead) {
+            snapshotCache.value = refreshedValue;
+            snapshotCache.briefsDirty = false;
+            break;
+          }
         }
-      })()),
-      labelColors,
-      savedViews,
-      memberPrefs,
-    };
+        if (snapshotCache && snapshotGeneration === genAtCacheRead) {
+          await resolveHostId(servicePaseo);
+          reconcileInitialMemberPrimaryBotsIfReady();
+          const cachedWorkspacesById = new Map(
+            snapshotCache.activeWorkspaces.map((ws) => [ws.id, ws] as const),
+          );
+          let botBriefs: {
+            workspaceBots: NonNullable<TeamCollabSidebarSnapshotOutput["workspaceBots"]>;
+            botCatalog: NonNullable<TeamCollabSidebarSnapshotOutput["botCatalog"]>;
+          } | null = null;
+          try {
+            botBriefs = await botTaskService.buildWorkspaceBotBriefs({
+              workspaceIds: requestedWorkspaceIds,
+              workspacesById: cachedWorkspacesById,
+              actorMemberId: input?.actorMemberId ?? null,
+              paseo: servicePaseo,
+            });
+          } catch {
+            botBriefs = null;
+          }
+          return {
+            ...(refreshedValue ?? snapshotCache.value),
+            ...(botBriefs
+              ? {
+                  workspaceBots: botBriefs.workspaceBots,
+                  botCatalog: botBriefs.botCatalog,
+                }
+              : {}),
+            labelColors: labelColorsReader.read(),
+            savedViews: savedViewsStore.list(),
+            memberPrefs: memberPrefsStore.list(),
+          };
+        }
+      }
+
+      const genAtStart = snapshotGeneration;
+      await initialSeedReady;
+
+      const effectiveHostId = await resolveHostId(servicePaseo);
+      reconcileInitialMemberPrimaryBotsIfReady();
+
+      const filterSet = requestedWorkspaceIds !== undefined ? new Set(requestedWorkspaceIds) : null;
+      const activeWorkspaces: Array<{
+        id: string;
+        workspaceDirectory?: string | null;
+        projectRootPath?: string | null;
+        workspaceKind?: string | null;
+        branch?: string | null;
+        metadata?: unknown;
+      }> = [];
+
+      try {
+        const entries = await listAllWorkspaces(servicePaseo);
+        if (!legacyWorktreeSweepStarted) {
+          triggerStartupLegacyWorktreeSweepFromList(async () => entries);
+        }
+        for (const ws of entries) {
+          if (!ws || typeof ws.id !== "string") continue;
+          if (ws.archivingAt) continue;
+          const dir = ws.workspaceDirectory ?? ws.projectRootPath;
+          if (
+            isInternalBotWorkspaceRecord({
+              background: (ws as { background?: boolean }).background,
+              metadata: ws.metadata,
+              labels: (ws as { labels?: unknown }).labels,
+              workspaceDirectory: ws.workspaceDirectory,
+              projectRootPath: ws.projectRootPath,
+            })
+          ) {
+            continue;
+          }
+          if (dir) {
+            trackRepoDir(dir);
+          }
+          if (filterSet && !filterSet.has(ws.id)) {
+            continue;
+          }
+          activeWorkspaces.push(ws);
+        }
+      } catch {
+        // Degrade gracefully if workspace listing fails
+      }
+
+      const policies = getPolicies();
+      const members = secretStore.getEffectiveRoster(cachedSettings.members);
+      const briefsEpochAtQuery = briefsEpoch;
+      const { memberToday, workspaceUsage, workspaceInteractions } = usageLedger.querySidebarBriefs(
+        {
+          workspaceIds: requestedWorkspaceIds,
+        },
+      );
+      const workspaceGuards = await Promise.all(
+        activeWorkspaces.map((ws) => attributionGuard.evaluateWorkspaceGuardState(ws, policies)),
+      );
+      const budgetStatuses = triageMonitor.computeBudgetStatuses();
+      const handoffs = await triageMonitor.buildWorkspaceHandoffBriefs(activeWorkspaces);
+      const labelColors = labelColorsReader.read();
+      const savedViews = savedViewsStore.list();
+      const memberPrefs = memberPrefsStore.list();
+
+      const baseSnapshot: TeamCollabSidebarSnapshotOutput = {
+        hostId: effectiveHostId,
+        members,
+        policies,
+        memberToday,
+        workspaceUsage,
+        workspaceInteractions,
+        workspaceGuards,
+        budgetStatuses,
+        handoffs,
+      };
+
+      if (isUnfiltered && genAtStart === snapshotGeneration) {
+        snapshotCache = {
+          expiresAt: Date.now() + SIDEBAR_SNAPSHOT_CACHE_TTL_MS,
+          briefsDirty: briefsEpoch !== briefsEpochAtQuery,
+          briefsVersion: briefsEpoch,
+          activeWorkspaces,
+          value: baseSnapshot,
+        };
+      }
+
+      return {
+        ...baseSnapshot,
+        ...(await (async () => {
+          try {
+            const workspacesById = new Map(activeWorkspaces.map((ws) => [ws.id, ws] as const));
+            const botBriefs = await botTaskService.buildWorkspaceBotBriefs({
+              workspaceIds: requestedWorkspaceIds,
+              workspacesById,
+              actorMemberId: input?.actorMemberId ?? null,
+              paseo: servicePaseo,
+            });
+            return {
+              workspaceBots: botBriefs.workspaceBots,
+              botCatalog: botBriefs.botCatalog,
+            };
+          } catch {
+            return {};
+          }
+        })()),
+        labelColors,
+        savedViews,
+        memberPrefs,
+      };
+    });
   });
 
   // 4b-ii. Saved Sidebar Views Persistence RPC
   server.handle(teamCollabSidebarSavedViewsSetRpc, async (input) => {
     const savedViews = savedViewsStore.save(input.views);
+    rpcReadCache.invalidateBuckets(["sidebar.snapshot"]);
     return { savedViews };
   });
 
@@ -1876,6 +1923,9 @@ export default function contribute(
         prefs.primaryBotKey,
         prefs.primaryBotUpdatedAt,
       );
+      rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    } else {
+      rpcReadCache.invalidateBuckets(["sidebar.snapshot"]);
     }
     return { prefs };
   });
@@ -1884,15 +1934,27 @@ export default function contribute(
   server.handle(teamCollabTriageSnapshotRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
-    await initialSettingsReady;
-    const effectiveHostId = await resolveHostId(servicePaseo);
-    return triageMonitor.getSnapshot(input, servicePaseo, effectiveHostId);
+    const cacheKey = buildCanonicalRpcCacheKey({
+      readerKey: input?.readerKey ?? null,
+      memberId: input?.memberId ?? null,
+      deviceReaderId: input?.deviceReaderId ?? null,
+      sinceRevision: input?.sinceRevision ?? null,
+      includeIdle: input?.includeIdle ?? false,
+      workspaceIds: normalizeSortedUniqueStrings(input?.workspaceIds),
+    });
+    return rpcReadCache.getOrLoad("triage.snapshot", cacheKey, async () => {
+      await initialSettingsReady;
+      const effectiveHostId = await resolveHostId(servicePaseo);
+      return triageMonitor.getSnapshot(input, servicePaseo, effectiveHostId);
+    });
   });
 
   // 4d. Member-Scoped Read Receipt / Ack / Snooze RPC
   server.handle(teamCollabTriageMarkReadRpc, async (input, { paseo }) => {
     await initialSettingsReady;
-    return triageMonitor.markRead(input, resolveServicePaseo(paseo));
+    const res = await triageMonitor.markRead(input, resolveServicePaseo(paseo));
+    rpcReadCache.invalidateBuckets(["triage.snapshot"]);
+    return res;
   });
 
   // Handoff helpers
@@ -2290,7 +2352,7 @@ export default function contribute(
   server.handle(teamCollabHandoffAnnotateRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     await initialSettingsReady;
-    return runWorkspaceHandoffAnnotation(
+    const res = await runWorkspaceHandoffAnnotation(
       {
         workspaceId: input.workspaceId,
         handoffId: input.handoffId ?? null,
@@ -2305,6 +2367,8 @@ export default function contribute(
       },
       resolveServicePaseo(paseo),
     );
+    rpcReadCache.invalidateBuckets(SNAPSHOT_CACHE_BUCKETS);
+    return res;
   });
 
   // 4i. Handoff Resolve / Reopen Annotation RPC
@@ -2743,10 +2807,14 @@ export default function contribute(
   server.handle(teamCollabBotsListRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
-    await initialSettingsReady;
-    await resolveHostIdentity(servicePaseo);
-    reconcileInitialMemberPrimaryBotsIfReady();
-    return botRuntime.listBots(input?.actorMemberId ?? null, servicePaseo);
+    const actorMemberId = input?.actorMemberId ?? null;
+    const cacheKey = buildCanonicalRpcCacheKey({ actorMemberId });
+    return rpcReadCache.getOrLoad("bots.list", cacheKey, async () => {
+      await initialSettingsReady;
+      await resolveHostIdentity(servicePaseo);
+      reconcileInitialMemberPrimaryBotsIfReady();
+      return botRuntime.listBots(actorMemberId, servicePaseo);
+    });
   });
   server.handle(teamCollabBotsInboxRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -2759,10 +2827,14 @@ export default function contribute(
   server.handle(teamCollabBotsGetRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
-    await initialSettingsReady;
-    await resolveHostIdentity(servicePaseo);
-    reconcileInitialMemberPrimaryBotsIfReady();
-    return botRuntime.getBot(input.botId, input.actorMemberId ?? null, servicePaseo);
+    const actorMemberId = input.actorMemberId ?? null;
+    const cacheKey = buildCanonicalRpcCacheKey({ botId: input.botId, actorMemberId });
+    return rpcReadCache.getOrLoad("bots.get", cacheKey, async () => {
+      await initialSettingsReady;
+      await resolveHostIdentity(servicePaseo);
+      reconcileInitialMemberPrimaryBotsIfReady();
+      return botRuntime.getBot(input.botId, actorMemberId, servicePaseo);
+    });
   });
   server.handle(teamCollabBotsCreateRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -2772,6 +2844,7 @@ export default function contribute(
     reconcileInitialMemberPrimaryBotsIfReady();
     const res = await botRuntime.createBot(input, servicePaseo);
     invalidateSnapshotCache();
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
     triageMonitor.bumpRevision();
     return res;
   });
@@ -2783,6 +2856,7 @@ export default function contribute(
     reconcileInitialMemberPrimaryBotsIfReady();
     const res = await botRuntime.updateBot(input, servicePaseo);
     invalidateSnapshotCache();
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
     triageMonitor.bumpRevision();
     return res;
   });
@@ -2794,6 +2868,7 @@ export default function contribute(
     reconcileInitialMemberPrimaryBotsIfReady();
     const res = await botRuntime.deleteBot(input, servicePaseo);
     invalidateSnapshotCache();
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
     triageMonitor.bumpRevision();
     return res;
   });
@@ -2803,7 +2878,9 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
-    return botRuntime.ensurePrimaryBot(input, servicePaseo);
+    const res = await botRuntime.ensurePrimaryBot(input, servicePaseo);
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsBrainReadRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -2819,11 +2896,15 @@ export default function contribute(
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return botRuntime.markRead(input, servicePaseo);
+    const res = await botRuntime.markRead(input, servicePaseo);
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsBrainSaveRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.saveBrain(input);
+    const res = await botRuntime.saveBrain(input);
+    rpcReadCache.invalidateBuckets(BOT_PROFILE_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsMemorySearchRpc, async (input) => {
     await initialSettingsReady;
@@ -2838,21 +2919,27 @@ export default function contribute(
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return botRuntime.uploadAvatar(input, servicePaseo);
+    const res = await botRuntime.uploadAvatar(input, servicePaseo);
+    rpcReadCache.invalidateBuckets(BOT_PROFILE_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsThreadCreateRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return botRuntime.createThread(input, servicePaseo);
+    const res = await botRuntime.createThread(input, servicePaseo);
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsSendRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return botRuntime.sendMessage(input, servicePaseo);
+    const res = await botRuntime.sendMessage(input, servicePaseo);
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabMcpRegistryListRpc, async () => {
     await initialSettingsReady;
@@ -2872,11 +2959,15 @@ export default function contribute(
   });
   server.handle(teamCollabBotsSkillSaveRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.savePrivateSkill(input);
+    const res = await botRuntime.savePrivateSkill(input);
+    rpcReadCache.invalidateBuckets(BOT_PROFILE_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsSkillDeleteRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.deletePrivateSkill(input);
+    const res = await botRuntime.deletePrivateSkill(input);
+    rpcReadCache.invalidateBuckets(BOT_PROFILE_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsSkillFileReadRpc, async (input) => {
     await initialSettingsReady;
@@ -2896,7 +2987,9 @@ export default function contribute(
   });
   server.handle(teamCollabBotsProfileSaveRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.saveProfile(input);
+    const res = await botRuntime.saveProfile(input);
+    rpcReadCache.invalidateBuckets(BOT_PROFILE_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsKnowledgeListRpc, async (input) => {
     await initialSettingsReady;
@@ -2927,14 +3020,22 @@ export default function contribute(
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return botScheduler.triggerManualRun(input, servicePaseo);
+    const res = await botScheduler.triggerManualRun(input, servicePaseo);
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsGuardrailResetRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return botScheduler.resetGuardrailPause(input.botId, input.actorMemberId, servicePaseo);
+    const res = await botScheduler.resetGuardrailPause(
+      input.botId,
+      input.actorMemberId,
+      servicePaseo,
+    );
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsWebhookTestRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -2948,14 +3049,18 @@ export default function contribute(
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return botRuntime.updateThread(input, servicePaseo);
+    const res = await botRuntime.updateThread(input, servicePaseo);
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsThreadsBatchArchiveRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return botRuntime.batchArchiveThreads(input, servicePaseo);
+    const res = await botRuntime.batchArchiveThreads(input, servicePaseo);
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsEvolutionListPendingRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -2967,11 +3072,15 @@ export default function contribute(
   });
   server.handle(teamCollabBotsEvolutionBatchAcceptRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.batchAcceptEvolutionProposals(input);
+    const res = await botRuntime.batchAcceptEvolutionProposals(input);
+    rpcReadCache.invalidateBuckets(BOT_PROFILE_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsEvolutionBatchDecideRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.batchDecideEvolutionProposals(input);
+    const res = await botRuntime.batchDecideEvolutionProposals(input);
+    rpcReadCache.invalidateBuckets(BOT_PROFILE_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsEvolutionListHistoryRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -2983,11 +3092,15 @@ export default function contribute(
   });
   server.handle(teamCollabBotsEvolutionRollbackRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.rollbackEvolutionProposal(input);
+    const res = await botRuntime.rollbackEvolutionProposal(input);
+    rpcReadCache.invalidateBuckets(BOT_PROFILE_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsEvolutionResolveRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.resolveEvolutionProposal(input);
+    const res = await botRuntime.resolveEvolutionProposal(input);
+    rpcReadCache.invalidateBuckets(BOT_PROFILE_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsHubBlueprintPreviewRpc, async (input) => {
     await initialSettingsReady;
@@ -2995,11 +3108,15 @@ export default function contribute(
   });
   server.handle(teamCollabBotsHubBlueprintApplyRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.applyHubBlueprint(input);
+    const res = await botRuntime.applyHubBlueprint(input);
+    rpcReadCache.invalidateBuckets(BOT_PROFILE_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsHubDetachRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.detachHubBinding(input);
+    const res = await botRuntime.detachHubBinding(input);
+    rpcReadCache.invalidateBuckets(BOT_PROFILE_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsHubPromoteSkillRpc, async (input) => {
     await initialSettingsReady;
@@ -3024,14 +3141,33 @@ export default function contribute(
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return botDelegation.setAgentBots(input, servicePaseo);
+    const res = await botDelegation.setAgentBots(input, servicePaseo);
+    rpcReadCache.invalidateBuckets(AGENT_BOTS_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsTasksListRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
-    await initialSettingsReady;
-    await resolveHostIdentity(servicePaseo);
-    return botTaskService.listTasksForMember({ ...input, paseo: servicePaseo });
+    const cacheKey = buildCanonicalRpcCacheKey({
+      actorMemberId: input?.actorMemberId ?? null,
+      botId: input?.botId ?? null,
+      direction: input?.direction ?? "received",
+      statuses: normalizeSortedUniqueStrings(input?.statuses),
+      onlyDriftAlert: Boolean(input?.onlyDriftAlert),
+      driftStates: normalizeSortedUniqueStrings(input?.driftStates),
+      includeWaitingPermission: Boolean(input?.includeWaitingPermission),
+      rootTaskId: input?.rootTaskId ?? null,
+      sourceThreadId: input?.sourceThreadId ?? null,
+      search: input?.search ?? null,
+      includeClosed: Boolean(input?.includeClosed),
+      limit: input?.limit ?? 50,
+      cursor: input?.cursor ?? null,
+    });
+    return rpcReadCache.getOrLoad("bots.tasks_list", cacheKey, async () => {
+      await initialSettingsReady;
+      await resolveHostIdentity(servicePaseo);
+      return botTaskService.listTasksForMember({ ...input, paseo: servicePaseo });
+    });
   });
   server.handle(teamCollabBotsTaskGetRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -3045,28 +3181,36 @@ export default function contribute(
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return botTaskService.createTaskForMember({ ...input, paseo: servicePaseo });
+    const res = await botTaskService.createTaskForMember({ ...input, paseo: servicePaseo });
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsTaskUpdateRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return botTaskService.updateTaskForMember({ ...input, paseo: servicePaseo });
+    const res = await botTaskService.updateTaskForMember({ ...input, paseo: servicePaseo });
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsTaskLinkRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return botTaskService.linkTaskForMember({ ...input, paseo: servicePaseo });
+    const res = await botTaskService.linkTaskForMember({ ...input, paseo: servicePaseo });
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsTaskDispatchRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return botTaskService.dispatchTaskToBot({ ...input, paseo: servicePaseo });
+    const res = await botTaskService.dispatchTaskToBot({ ...input, paseo: servicePaseo });
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsTaskDecisionsListRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -3080,14 +3224,18 @@ export default function contribute(
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return decisionProxyService.confirmDecision(input);
+    const res = await decisionProxyService.confirmDecision(input);
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsDecisionOverrideRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    return decisionProxyService.overrideDecision(input, servicePaseo);
+    const res = await decisionProxyService.overrideDecision(input, servicePaseo);
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsProgressReportReadRpc, async (input) => {
     await initialSettingsReady;
@@ -3719,9 +3867,11 @@ export default function contribute(
       }
     }
     if (payload.agent.background || isManagedBotMetadata(payload.agent.metadata)) {
+      rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
       return;
     }
     triageMonitor.markAgentLive(payload.agent.id);
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
     await attributionGuard.handleAgentCreateAfter(payload, ctx);
     namingManager.handleAgentCreateAfter(payload, { ...ctx, paseo: servicePaseo });
   });
@@ -3827,6 +3977,7 @@ export default function contribute(
       }
       if (payload.agent?.id) {
         triageMonitor.markAgentLive(payload.agent.id);
+        rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
       }
       if (payload.request?.id && payload.agent?.id) {
         const summary = buildTriagePermissionSummary(payload.request as PermissionRequestLike);
@@ -4379,6 +4530,7 @@ export default function contribute(
       .handleDispatchedAgentClosedOrArchived(agent.id, resolveServicePaseo(ctx?.paseo))
       .catch(() => {});
     botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "closed");
+    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
   });
 
   const removeAgentArchiveAfter = server.addHook(
@@ -4402,11 +4554,14 @@ export default function contribute(
       void botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id).catch(() => {});
       void botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, servicePaseo).catch(() => {});
       botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "archived");
+      rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
     },
   );
 
   return () => {
     serverDisposed = true;
+    botTaskCacheAbort.abort();
+    rpcReadCache.dispose();
     unsubscribeSettings();
     removeWorkspaceCreateBefore();
     removeWorkspaceCreateAfter();

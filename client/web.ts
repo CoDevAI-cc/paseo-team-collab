@@ -2097,6 +2097,8 @@ export function toggleSoundMuted(): DeviceSoundPreferences {
 interface MinimalFocusDocument {
   visibilityState?: string;
   hasFocus?: () => boolean;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
 }
 
 interface MinimalAudioParam {
@@ -2155,6 +2157,51 @@ export function isWebAppFocused(): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** Returns true only on Web when the document tab is currently hidden. */
+export function isWebDocumentHidden(): boolean {
+  if (Platform.OS !== "web") {
+    return false;
+  }
+  try {
+    const doc = (globalThis as { document?: MinimalFocusDocument }).document;
+    return doc?.visibilityState === "hidden";
+  } catch {
+    return false;
+  }
+}
+
+/** Subscribes to Web tab visibility returning to visible. No-op on non-Web platforms. */
+export function subscribeWebVisibilityChange(onVisible: () => void): () => void {
+  if (Platform.OS !== "web") {
+    return () => {};
+  }
+  try {
+    const doc = (globalThis as { document?: MinimalFocusDocument }).document;
+    if (
+      !doc ||
+      typeof doc.addEventListener !== "function" ||
+      typeof doc.removeEventListener !== "function"
+    ) {
+      return () => {};
+    }
+    const handleVisibility = () => {
+      if (doc.visibilityState !== "hidden") {
+        onVisible();
+      }
+    };
+    doc.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      try {
+        doc.removeEventListener?.("visibilitychange", handleVisibility);
+      } catch {
+        // Ignore teardown errors
+      }
+    };
+  } catch {
+    return () => {};
   }
 }
 

@@ -2728,9 +2728,9 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         await vi.advanceTimersByTimeAsync(50);
       });
 
-      // Advance 6_000ms so the background getBot poll (#2) AND initial markBotRead are both in-flight BEFORE setPrimary
+      // Advance 10_000ms so the background getBot poll (#2) AND initial markBotRead are both in-flight BEFORE setPrimary
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(6_000);
+        await vi.advanceTimersByTimeAsync(10_000);
       });
       expect(getBotCallCount).toBe(2);
 
@@ -4739,7 +4739,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       currentSummaryActiveCount = 1;
       currentUnread = true;
       markReadReturnActiveCount = 0;
-      await flushAsync(6_000);
+      await flushAsync(10_000);
       await flushAsync();
       expect(markReadCalls.length).toBeGreaterThanOrEqual(1);
       expect(getToggleText()).toContain("bots.tabTasks");

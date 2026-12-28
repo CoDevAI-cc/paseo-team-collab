@@ -44,7 +44,9 @@ import {
 } from "./host-registry.js";
 import { publishPrimaryBotPreference } from "./member-prefs-sync.js";
 import {
+  isWebDocumentHidden,
   readLocalHostIds,
+  subscribeWebVisibilityChange,
   updateBotDockOrder,
   updateBotWorkbenchShowHiddenBots,
   updateSidebarPreferences,
@@ -542,13 +544,17 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
     };
 
     void loadAll();
-    const timer = setInterval(() => {
+    const pollIfVisible = () => {
+      if (isWebDocumentHidden()) return;
       void loadAll();
-    }, 5_000);
+    };
+    const timer = setInterval(pollIfVisible, 10_000);
+    const unsubscribeVisibility = subscribeWebVisibilityChange(pollIfVisible);
 
     return () => {
       cancelled = true;
       clearInterval(timer);
+      unsubscribeVisibility();
     };
   }, [capableHostIdsKey, actorMemberId, refreshTick]);
 
