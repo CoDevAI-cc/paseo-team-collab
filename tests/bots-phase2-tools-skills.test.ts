@@ -3726,6 +3726,36 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(String(createCalls[0]?.metadata?.["team-collab.mode-guard"] ?? "")).toContain(
       '"to":"full-access"',
     );
+    expect(
+      usageLedger
+        .queryAuditEvents({ category: "policy_guard", limit: 20 })
+        .events.some(
+          (e) => e.agentId === "ag_disp_1" && e.action === "bot.child_mode_guard.coerced",
+        ),
+    ).toBe(true);
+
+    // 1b. Omitting modeId resolves unattended default without emitting false child_mode_guard.coerced audit
+    await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "storefront",
+        prompt: "Run checks with omitted modeId",
+        provider: "antigravity",
+        confirmed: true,
+      },
+      opsToolCtx("ag_disp_caller", paseoStub),
+    );
+    expect(createCalls[1]?.config?.modeId).toBe("full-access");
+    expect(String(createCalls[1]?.metadata?.["team-collab.mode-guard"] ?? "")).toContain(
+      '"action":"default_selected"',
+    );
+    expect(
+      usageLedger
+        .queryAuditEvents({ category: "policy_guard", limit: 20 })
+        .events.some(
+          (e) => e.agentId === "ag_disp_2" && e.action === "bot.child_mode_guard.coerced",
+        ),
+    ).toBe(false);
 
     // 2. pi omits modeId completely
     await dispatchTool.execute(
@@ -3738,7 +3768,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
       },
       opsToolCtx("ag_disp_caller", paseoStub),
     );
-    expect("modeId" in (createCalls[1]?.config ?? {})).toBe(false);
+    expect("modeId" in (createCalls[2]?.config ?? {})).toBe(false);
 
     // 3. block mode returns tool error without calling create
     botStore.upsertBot({
@@ -3758,7 +3788,7 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     )) as { isError?: boolean; text: string };
     expect(blockedRes.isError).toBe(true);
     expect(blockedRes.text).toContain("Blocked interactive mode 'plan'");
-    expect(createCalls).toHaveLength(2);
+    expect(createCalls).toHaveLength(3);
   });
 
   it("times out hanging providers.snapshot() and writes accurate per-attempt metadata and post-create audit on fallback retries", async () => {

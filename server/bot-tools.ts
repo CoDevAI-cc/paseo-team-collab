@@ -2284,10 +2284,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             for (let i = 0; i < modeCandidates.length; i += 1) {
               const candidateMode = modeCandidates[i];
               let attemptModeGuardMeta: string | null = null;
+              const isImplicitDefaultSelection =
+                guardEval.requestedModeId === null &&
+                (guardEval.reason === "default_mode_interactive" ||
+                  guardEval.reason === "implicit_default_mode_interactive");
               if (guardEval.outcome === "coerce") {
                 if (candidateMode) {
                   attemptModeGuardMeta = JSON.stringify({
-                    action: "coerced",
+                    action: isImplicitDefaultSelection ? "default_selected" : "coerced",
                     from: guardEval.requestedModeId ?? "default",
                     to: candidateMode,
                     botId: liveBot.id,
@@ -2511,16 +2515,22 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           }
         }
         if (guardEval.outcome === "coerce") {
-          recordBotAudit(usageLedger, liveBot, {
-            category: "policy_guard",
-            action: appliedMode ? "bot.child_mode_guard.coerced" : "bot.child_mode_guard.warned",
-            riskLevel: "medium",
-            workspaceId: input.workspaceId,
-            agentId: handle.id,
-            summary: appliedMode
-              ? `Coerced dispatch mode '${guardEval.requestedModeId ?? "default"}' -> '${appliedMode}' for bot '${liveBot.id}'`
-              : `Fell back to provider default after unattended candidates were rejected for bot '${liveBot.id}' (requested '${guardEval.requestedModeId ?? "default"}')`,
-          });
+          const isImplicitDefaultSelection =
+            guardEval.requestedModeId === null &&
+            (guardEval.reason === "default_mode_interactive" ||
+              guardEval.reason === "implicit_default_mode_interactive");
+          if (!appliedMode || !isImplicitDefaultSelection) {
+            recordBotAudit(usageLedger, liveBot, {
+              category: "policy_guard",
+              action: appliedMode ? "bot.child_mode_guard.coerced" : "bot.child_mode_guard.warned",
+              riskLevel: "medium",
+              workspaceId: input.workspaceId,
+              agentId: handle.id,
+              summary: appliedMode
+                ? `Coerced dispatch mode '${guardEval.requestedModeId ?? "default"}' -> '${appliedMode}' for bot '${liveBot.id}'`
+                : `Fell back to provider default after unattended candidates were rejected for bot '${liveBot.id}' (requested '${guardEval.requestedModeId ?? "default"}')`,
+            });
+          }
         } else if (guardEval.outcome === "warn") {
           recordBotAudit(usageLedger, liveBot, {
             category: "policy_guard",
