@@ -19,7 +19,7 @@ import {
   type ManagedBotPermissionActorInfo,
 } from "./attribution-guard.js";
 import type { GitConfigurator } from "./git-configurator.js";
-import { formatGiteaLeaseAuthPrompt } from "./gitea-lease-prompt.js";
+import { formatApprovalRemainingLabel, formatGiteaLeaseAuthPrompt } from "./gitea-lease-prompt.js";
 import { parseRepoSlugFromRemoteUrl, type GiteaUdsServer } from "./gitea-uds-server.js";
 import {
   buildBotPromptInstructions,
@@ -978,11 +978,26 @@ function sanitizeLeaseStatusToken(raw: string | undefined): string {
 
 function formatHubLeaseDegradedStatusLine(
   result: Exclude<HubLeaseResult, { status: "not_needed" } | { status: "active" }>,
+  nowMs: number = Date.now(),
 ): string {
   if (result.status === "pending_approval") {
     const approvalId = sanitizeLeaseStatusToken(result.approvalId) || "unknown";
     const provider = sanitizeLeaseStatusToken(result.provider) || "builtin_web";
-    return `[Hub Lease Status] status=pending_approval approval_id=${approvalId} provider=${provider} (local capabilities remain active; approve in Hub console if needed)`;
+    const expiryRaw = result.approvalExpiresAt?.trim() || result.expiresAt?.trim() || "";
+    const expiryMs = expiryRaw ? Date.parse(expiryRaw) : Number.NaN;
+    let expiryNote = "";
+    if (expiryRaw && Number.isFinite(expiryMs)) {
+      const safeExpiry = sanitizeLeaseStatusToken(expiryRaw);
+      const remainingMs = expiryMs - nowMs;
+      if (remainingMs > 0) {
+        const remainingSec = Math.max(1, Math.round(remainingMs / 1000));
+        const remainingCompact = formatApprovalRemainingLabel(remainingSec).split(" / ")[0];
+        expiryNote = ` expires_at=${safeExpiry} remaining=${remainingCompact}`;
+      } else {
+        expiryNote = ` expires_at=${safeExpiry} remaining=expired`;
+      }
+    }
+    return `[Hub Lease Status] status=pending_approval approval_id=${approvalId} provider=${provider}${expiryNote} (local capabilities remain active; approve in Hub console if needed)`;
   }
   if (result.status === "standalone") {
     const reason = sanitizeLeaseStatusToken(result.reason) || "no_credentials";

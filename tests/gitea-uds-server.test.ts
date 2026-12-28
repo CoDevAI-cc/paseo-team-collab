@@ -141,6 +141,37 @@ describe("formatGiteaLeaseAuthPrompt", () => {
       `${HUB_URL}/#/team-bots/approvals?approvalId=eka_ttl_fallback`,
     );
 
+    // Pending approval with 30m and 60m dynamic Hub windows (must not hardcode 5m / 300s)
+    const pending30m = formatGiteaLeaseAuthPrompt({
+      code: "LEASE_PENDING_APPROVAL",
+      memberId: "alice",
+      repoSlug: "acme/web",
+      hubUrl: HUB_URL,
+      approvalId: "eka_win_30m",
+      approvalExpiresAt: "2026-12-25T10:30:00.000Z",
+      expiresAt: "2026-12-25T14:00:00.000Z",
+      ttlSec: 14_400,
+      nowMs: fixedNow,
+    });
+    expect(pending30m.message).toContain("待审批窗口剩余 30m / 1800s");
+    expect(pending30m.message).toContain("2026-12-25T10:30:00.000Z");
+    expect(pending30m.message).not.toContain("5m / 300s");
+
+    const pending60m = formatGiteaLeaseAuthPrompt({
+      code: "LEASE_PENDING_APPROVAL",
+      memberId: "alice",
+      repoSlug: "acme/web",
+      hubUrl: HUB_URL,
+      approvalId: "eka_win_60m",
+      approvalExpiresAt: "2026-12-25T11:00:00.000Z",
+      expiresAt: "2026-12-25T14:00:00.000Z",
+      ttlSec: 14_400,
+      nowMs: fixedNow,
+    });
+    expect(pending60m.message).toContain("待审批窗口剩余 1h / 3600s");
+    expect(pending60m.message).toContain("2026-12-25T11:00:00.000Z");
+    expect(pending60m.message).not.toContain("5m / 300s");
+
     // Pending approval whose window has already expired (remaining <= 0) suppresses dead link
     const pendingExpiredWindow = formatGiteaLeaseAuthPrompt({
       code: "LEASE_PENDING_APPROVAL",
