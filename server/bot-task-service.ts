@@ -2909,6 +2909,17 @@ export class BotTaskService {
       let terminalCount = 0;
       let latestTerminalMs = 0;
 
+      const coveredDispatchAgentIds = new Set<string>();
+      for (const link of visibleRawLinks) {
+        if (link.kind !== "dispatch") continue;
+        if (link.relation !== "executes" && link.relation !== "delegates") continue;
+        const dispatch = dispatchById.get(link.targetId);
+        const targetAgentId = dispatch?.targetAgentId?.trim();
+        if (targetAgentId) {
+          coveredDispatchAgentIds.add(targetAgentId);
+        }
+      }
+
       const hydratedLinks: BotTaskLink[] = visibleRawLinks.map((link) => {
         let runtimeStatus: BotTaskLinkRuntimeStatus = "unknown";
         let pendingPermissions = 0;
@@ -3074,8 +3085,11 @@ export class BotTaskService {
         }
 
         const isExecRelation = link.relation === "executes" || link.relation === "delegates";
+        const isShadowedByDispatch =
+          link.kind === "agent" && coveredDispatchAgentIds.has(link.targetId.trim());
         if (
           isExecRelation &&
+          !isShadowedByDispatch &&
           (link.kind === "agent" || link.kind === "dispatch" || link.kind === "delegation")
         ) {
           if (isBotTaskLinkActiveRuntimeStatus(runtimeStatus)) {
@@ -6744,11 +6758,15 @@ export class BotTaskService {
     const parentLinkedTask = parentLinkedTaskId
       ? this.memoryStore.getTask(parentLinkedTaskId)
       : null;
+    const matchingParentLinkedTask =
+      parentThread?.botId && parentLinkedTask && parentLinkedTask.ownerBotId !== parentThread.botId
+        ? null
+        : parentLinkedTask;
 
     const ownerBotId =
       parentThread?.botId ??
-      parentLinkedTask?.ownerBotId ??
       parentAgentDirectTasks.find((t) => isBotTaskActiveStatus(t.status))?.ownerBotId ??
+      matchingParentLinkedTask?.ownerBotId ??
       parentAgentDirectTasks[0]?.ownerBotId ??
       null;
 
@@ -6914,7 +6932,9 @@ export class BotTaskService {
     }
 
     if (!taskRow && ownerBot) {
-      let autoParentTaskId = parentLinkedTask?.taskId ?? null;
+      const sameBotParentLinkedTask =
+        parentLinkedTask && parentLinkedTask.ownerBotId === ownerBot.id ? parentLinkedTask : null;
+      let autoParentTaskId = sameBotParentLinkedTask?.taskId ?? null;
       if (
         autoParentTaskId &&
         this.memoryStore.getTaskDepth(autoParentTaskId) >= BOT_TASK_MAX_TREE_DEPTH
@@ -6931,7 +6951,7 @@ export class BotTaskService {
         ownerBotId: ownerBot.id,
         requesterKind: "bot",
         requesterId: `bot:${ownerBot.id}`,
-        sourceThreadId: parentThread?.threadId ?? parentLinkedTask?.sourceThreadId ?? null,
+        sourceThreadId: parentThread?.threadId ?? sameBotParentLinkedTask?.sourceThreadId ?? null,
         sourceAgentId: parentAgentId,
         autoCreated: true,
         autoCreateSource: "native_create_agent_hook",

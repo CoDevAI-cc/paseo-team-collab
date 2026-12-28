@@ -7147,6 +7147,153 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
     expect(fallbackRes.taskId).not.toBe(doneParent.taskId);
   });
 
+  it("never cross-links native create_agent fallback tasks to another bot's parent task and deduplicates agent+dispatch execution links", async () => {
+    const now = "2026-12-28T06:00:00.000Z";
+    const botA = makeBot({ id: "bot_a_iso", scope: "team", ownerMemberId: "alice" });
+    const botB = makeBot({ id: "bot_b_iso", scope: "team", ownerMemberId: "alice" });
+    botStore.upsertBot(botA);
+    botStore.upsertBot(botB);
+
+    memoryStore.upsertThread({
+      threadId: "thr_bot_a_parent",
+      botId: botA.id,
+      agentId: "ag_cross_parent",
+      title: "Bot A parent",
+      kind: "human",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: now,
+      lastActivityAt: now,
+    });
+    const botBTask = memoryStore.createTask({
+      title: "Bot B task",
+      status: "done",
+      ownerBotId: botB.id,
+      sourceThreadId: "thr_bot_b_secret",
+      nowIso: now,
+    });
+    memoryStore.addTaskLink({
+      taskId: botBTask.taskId,
+      kind: "agent",
+      targetId: "ag_cross_parent",
+      relation: "executes",
+    });
+
+    const res = await taskService.handleNativeCreateAgentAfter({
+      id: "ag_cross_child",
+      title: "Child under Bot A thread",
+      parentAgentId: "ag_cross_parent",
+      background: true,
+    });
+    expect(res.captured).toBe(true);
+    expect(res.autoCreated).toBe(true);
+    const created = memoryStore.getTask(res.taskId!);
+    expect(created?.ownerBotId).toBe(botA.id);
+    expect(created?.parentTaskId).toBeNull();
+    expect(created?.sourceThreadId).toBe("thr_bot_a_parent");
+
+    // Same-task agent + dispatch links targeting the same agent must count once; standalone agent still counts.
+    const activeTask = memoryStore.createTask({
+      title: "Active dedup task",
+      status: "in_progress",
+      ownerBotId: botA.id,
+      nowIso: now,
+    });
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_dedup_active",
+      sourceBotId: botA.id,
+      sourceThreadId: "thr_bot_a_parent",
+      targetAgentId: "ag_dedup_active",
+      workspaceId: "ws_dedup",
+      action: "create",
+      notifyOnComplete: true,
+      taskId: activeTask.taskId,
+      createdAt: now,
+    });
+    memoryStore.addTaskLink({
+      taskId: activeTask.taskId,
+      kind: "dispatch",
+      targetId: "dsp_dedup_active",
+      relation: "executes",
+    });
+    memoryStore.addTaskLink({
+      taskId: activeTask.taskId,
+      kind: "agent",
+      targetId: "ag_dedup_active",
+      relation: "executes",
+    });
+    memoryStore.addTaskLink({
+      taskId: activeTask.taskId,
+      kind: "agent",
+      targetId: "ag_dedup_standalone",
+      relation: "executes",
+    });
+
+    const failedTask = memoryStore.createTask({
+      title: "Failed dedup task",
+      status: "in_progress",
+      ownerBotId: botA.id,
+      nowIso: now,
+    });
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_dedup_failed",
+      sourceBotId: botA.id,
+      sourceThreadId: "thr_bot_a_parent",
+      targetAgentId: "ag_dedup_failed",
+      workspaceId: "ws_dedup",
+      action: "create",
+      notifyOnComplete: true,
+      taskId: failedTask.taskId,
+      createdAt: now,
+    });
+    memoryStore.updateBotDispatchStatus("dsp_dedup_failed", {
+      status: "failed",
+      completedAt: now,
+      updatedAt: now,
+    });
+    memoryStore.addTaskLink({
+      taskId: failedTask.taskId,
+      kind: "dispatch",
+      targetId: "dsp_dedup_failed",
+      relation: "executes",
+    });
+    memoryStore.addTaskLink({
+      taskId: failedTask.taskId,
+      kind: "agent",
+      targetId: "ag_dedup_failed",
+      relation: "executes",
+    });
+
+    const liveAgents = [
+      { id: "ag_dedup_active", status: "running", pendingPermissions: 0, waitingOn: 0 },
+      { id: "ag_dedup_standalone", status: "running", pendingPermissions: 0, waitingOn: 0 },
+      { id: "ag_dedup_failed", status: "idle", pendingPermissions: 0, waitingOn: 0 },
+    ];
+    const mockPaseo = {
+      agents: {
+        list: async () => ({ entries: liveAgents }),
+      },
+    } as never;
+
+    const activeDetail = await taskService.getTaskForMember({
+      actorMemberId: "alice",
+      taskId: activeTask.taskId,
+      paseo: mockPaseo,
+    });
+    expect(activeDetail.detail!.task.executionSummary.activeCount).toBe(2);
+    expect(activeDetail.detail!.task.progress!.execution.agentActive).toBe(2);
+
+    const failedDetail = await taskService.getTaskForMember({
+      actorMemberId: "alice",
+      taskId: failedTask.taskId,
+      paseo: mockPaseo,
+    });
+    expect(failedDetail.detail!.task.executionSummary.terminalCount).toBe(1);
+    expect(failedDetail.detail!.task.executionSummary.failedCount).toBe(1);
+    expect(failedDetail.detail!.task.progress!.execution.agentTerminal).toBe(1);
+    expect(failedDetail.detail!.task.progress!.execution.agentFailed).toBe(1);
+  });
+
   it("reconciles waiting PR deliverable tasks fail-closed with TOCTOU guards, dedup, budget cap, and zero LLM wakeups", async () => {
     const nowMs = Date.parse("2026-12-21T12:00:00.000Z");
     const nowIso = new Date(nowMs).toISOString();
