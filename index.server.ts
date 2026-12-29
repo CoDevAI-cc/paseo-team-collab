@@ -400,6 +400,12 @@ export default function contribute(
     "sidebar.snapshot",
     "triage.snapshot",
   ];
+  const NON_TASK_READ_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
+    "bots.list",
+    "bots.get",
+    "sidebar.snapshot",
+    "triage.snapshot",
+  ];
   const ALL_READ_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
     "bots.list",
     "bots.get",
@@ -479,6 +485,54 @@ export default function contribute(
     excludeDataDir: secretStore.dataDir,
     hostSnapshotService,
   });
+  const isAgentTaskAssociated = (
+    agent:
+      | {
+          id?: string | null;
+          metadata?: Record<string, unknown> | null;
+          labels?: Record<string, unknown> | null;
+        }
+      | null
+      | undefined,
+  ): boolean => {
+    if (!agent) return false;
+    try {
+      if (agent.metadata?.[TEAM_COLLAB_TASK_ID_META_KEY] != null) return true;
+      const labels = agent.labels;
+      if (labels && typeof labels === "object" && !Array.isArray(labels)) {
+        if (labels[TEAM_COLLAB_TASK_ID_META_KEY] != null) return true;
+        for (const [rawKey, rawVal] of Object.entries(labels)) {
+          const normalizedKey = rawKey
+            .trim()
+            .replace(/^["']+|["']+$/g, "")
+            .trim();
+          if (normalizedKey === TEAM_COLLAB_TASK_ID_META_KEY && rawVal != null) {
+            return true;
+          }
+        }
+      }
+      const agentId = agent.id?.trim();
+      if (!agentId) return false;
+      return botMemoryStore.hasTaskAssociationForAgent(agentId);
+    } catch {
+      // Fail-safe: conservatively treat as task-associated if lookup fails.
+      return true;
+    }
+  };
+
+  const resolveAgentLifecycleCacheBuckets = (
+    isManaged: boolean,
+    isTaskLinked: boolean,
+  ): readonly RpcReadCacheBucket[] => {
+    if (isManaged) {
+      return [...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS];
+    }
+    if (isTaskLinked) {
+      return ALL_READ_CACHE_BUCKETS;
+    }
+    return NON_TASK_READ_CACHE_BUCKETS;
+  };
+
   botTaskService.addSubscriber(() => {
     rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
   }, botTaskCacheAbort.signal);
@@ -2964,7 +3018,7 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botRuntime.markRead(input, servicePaseo);
-    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    rpcReadCache.invalidateBuckets([...NON_TASK_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     return res;
   });
   server.handle(teamCollabBotsBrainSaveRpc, async (input) => {
@@ -3900,6 +3954,7 @@ export default function contribute(
     ) {
       return;
     }
+    let capturedTask = false;
     try {
       const captureRes = await botTaskService.handleNativeCreateAgentAfter(
         payload.agent as unknown as {
@@ -3914,9 +3969,10 @@ export default function contribute(
         servicePaseo,
       );
       if (captureRes.captured && captureRes.taskId) {
-        const capturedTask = botMemoryStore.getTask(captureRes.taskId);
-        if (capturedTask?.ownerBotId) {
-          rememberManagedBotChild(payload.agent.id, capturedTask.ownerBotId);
+        capturedTask = true;
+        const capturedTaskRow = botMemoryStore.getTask(captureRes.taskId);
+        if (capturedTaskRow?.ownerBotId) {
+          rememberManagedBotChild(payload.agent.id, capturedTaskRow.ownerBotId);
         }
       }
     } catch (err) {
@@ -3956,18 +4012,31 @@ export default function contribute(
         );
       }
     }
-    if (payload.agent.background || isManagedBotMetadata(payload.agent.metadata)) {
-      hostSnapshotService.invalidateAgents();
-      rpcReadCache.invalidateBuckets(
-        isManagedBotMetadata(payload.agent.metadata)
-          ? [...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]
-          : ALL_READ_CACHE_BUCKETS,
+    const isTaskLinkedCreate =
+      capturedTask ||
+      isAgentTaskAssociated(
+        payload.agent as {
+          id?: string | null;
+          metadata?: Record<string, unknown> | null;
+          labels?: Record<string, unknown> | null;
+        },
       );
+    const isManagedCreate = isManagedBotMetadata(payload.agent.metadata);
+    const createBuckets = resolveAgentLifecycleCacheBuckets(isManagedCreate, isTaskLinkedCreate);
+    if (payload.agent.background || isManagedCreate) {
+      hostSnapshotService.invalidateAgents();
+      if (isManagedCreate || isTaskLinkedCreate) {
+        botTaskService.invalidateTaskCountsCache();
+      }
+      rpcReadCache.invalidateBuckets(createBuckets);
       return;
     }
     triageMonitor.markAgentLive(payload.agent.id);
     hostSnapshotService.invalidateAgents();
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    if (isTaskLinkedCreate) {
+      botTaskService.invalidateTaskCountsCache();
+    }
+    rpcReadCache.invalidateBuckets(createBuckets);
     await attributionGuard.handleAgentCreateAfter(payload, ctx);
     namingManager.handleAgentCreateAfter(payload, { ...ctx, paseo: servicePaseo });
   });
@@ -4058,7 +4127,19 @@ export default function contribute(
         return;
       }
       if (isManagedBot) {
-        rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
+        const isManagedTaskLinked = isAgentTaskAssociated(
+          payload.agent as {
+            id?: string | null;
+            metadata?: Record<string, unknown> | null;
+            labels?: Record<string, unknown> | null;
+          },
+        );
+        if (isManagedTaskLinked) {
+          botTaskService.invalidateTaskCountsCache();
+          rpcReadCache.invalidateBuckets([...BRAIN_READ_CACHE_BUCKETS, "bots.tasks_list"]);
+        } else {
+          rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
+        }
         const effectivePaseo = resolveServicePaseo(ctx?.paseo) ?? ctx.paseo;
         const guardDecision = await attributionGuard.handleAgentPermissionBefore(
           payload,
@@ -4075,7 +4156,19 @@ export default function contribute(
       }
       if (payload.agent?.id) {
         triageMonitor.markAgentLive(payload.agent.id);
-        rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+        const isTaskLinkedPerm = isAgentTaskAssociated(
+          payload.agent as {
+            id?: string | null;
+            metadata?: Record<string, unknown> | null;
+            labels?: Record<string, unknown> | null;
+          },
+        );
+        if (isTaskLinkedPerm) {
+          botTaskService.invalidateTaskCountsCache();
+          rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+        } else {
+          rpcReadCache.invalidateBuckets(NON_TASK_READ_CACHE_BUCKETS);
+        }
       }
       if (payload.request?.id && payload.agent?.id) {
         const summary = buildTriagePermissionSummary(payload.request as PermissionRequestLike);
@@ -4639,13 +4732,28 @@ export default function contribute(
     clearDispatchToolCallBudget(agent.id);
     botDelegation.releaseAgentRuntimeState(agent.id);
     const isManagedClose = isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
-    const closeBuckets = isManagedClose
-      ? [...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]
-      : ALL_READ_CACHE_BUCKETS;
+    const isTaskLinkedClose =
+      isManagedClose ||
+      isAgentTaskAssociated(
+        agent as {
+          id?: string | null;
+          metadata?: Record<string, unknown> | null;
+          labels?: Record<string, unknown> | null;
+        },
+      );
+    const closeBuckets = resolveAgentLifecycleCacheBuckets(isManagedClose, isTaskLinkedClose);
+    if (isTaskLinkedClose) {
+      botTaskService.invalidateTaskCountsCache();
+    }
     void Promise.allSettled([
       botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, resolveServicePaseo(ctx?.paseo)),
       botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id),
-    ]).finally(() => rpcReadCache.invalidateBuckets(closeBuckets));
+    ]).finally(() => {
+      if (isTaskLinkedClose) {
+        botTaskService.invalidateTaskCountsCache();
+      }
+      rpcReadCache.invalidateBuckets(closeBuckets);
+    });
     botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "closed");
     rpcReadCache.invalidateBuckets(closeBuckets);
   });
@@ -4671,13 +4779,31 @@ export default function contribute(
       botDelegation.handleAgentArchived(agent.id, servicePaseo);
       const isManagedArchive =
         isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
-      const archiveBuckets = isManagedArchive
-        ? [...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]
-        : ALL_READ_CACHE_BUCKETS;
+      const isTaskLinkedArchive =
+        isManagedArchive ||
+        isAgentTaskAssociated(
+          agent as {
+            id?: string | null;
+            metadata?: Record<string, unknown> | null;
+            labels?: Record<string, unknown> | null;
+          },
+        );
+      const archiveBuckets = resolveAgentLifecycleCacheBuckets(
+        isManagedArchive,
+        isTaskLinkedArchive,
+      );
+      if (isTaskLinkedArchive) {
+        botTaskService.invalidateTaskCountsCache();
+      }
       void Promise.allSettled([
         botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, servicePaseo),
         botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id),
-      ]).finally(() => rpcReadCache.invalidateBuckets(archiveBuckets));
+      ]).finally(() => {
+        if (isTaskLinkedArchive) {
+          botTaskService.invalidateTaskCountsCache();
+        }
+        rpcReadCache.invalidateBuckets(archiveBuckets);
+      });
       botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "archived");
       rpcReadCache.invalidateBuckets(archiveBuckets);
     },

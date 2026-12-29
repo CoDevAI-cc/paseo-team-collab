@@ -109,6 +109,7 @@ import {
   type PrMergeProbeResult,
   type PrStateProbeFn,
 } from "./pr-state-prober.js";
+import { buildCanonicalRpcCacheKey } from "./rpc-read-cache.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 export function generateBotTaskId(): string {
@@ -223,6 +224,32 @@ export interface CachedTreeProgressEntry {
   doneCompletedAtByTaskId: Map<string, string>;
   failedByTaskId: Map<string, boolean>;
 }
+
+interface HydratedTaskCacheEntry {
+  direction: BotTaskListDirection;
+  unattachedLegacy: boolean;
+  record: BotTaskRecord;
+}
+
+interface TaskHydrationContext {
+  treeProgressCache: Map<string, CachedTreeProgressEntry>;
+  botById: Map<string, BotDefinition>;
+  botNameById: Map<string, string>;
+  memberNameById: Map<string, string>;
+  threadsByBotId: Map<string, BotThreadSummary[]>;
+  threadById: Map<string, BotThreadSummary | null>;
+  managedAgentIdsByBot: Map<string, Set<string>>;
+  parentRowCache: Map<string, BotTaskDbRow | null>;
+  scheduleNextRunCache: Map<string, string | null>;
+  dispatchById: Map<string, BotDispatchRecord>;
+  delegationById: Map<string, BotDelegationRecord>;
+  missingDispatchIds: Set<string>;
+  missingDelegationIds: Set<string>;
+  hydratedById: Map<string, HydratedTaskCacheEntry>;
+}
+
+const DEFAULT_TASK_COUNTS_CACHE_TTL_MS = 2_000;
+const MAX_TASK_COUNTS_CACHE_ENTRIES = 128;
 
 const DEFAULT_CALLER_THREAD_TITLES = new Set([
   "general",
@@ -748,6 +775,15 @@ export class BotTaskService {
   private threadReopener: TaskThreadReopener | null = null;
 
   private readonly hostSnapshotService: HostSnapshotService;
+  private readonly taskCountsCache = new Map<
+    string,
+    { counts: BotTaskListCounts; expiresAtMs: number }
+  >();
+  private readonly taskCountsInFlight = new Map<
+    string,
+    { invalidationGen: number; writeGen: number; promise: Promise<BotTaskListCounts> }
+  >();
+  private taskCountsInvalidationGen = 0;
   private prReconcileCursor: { updatedAt: string; taskId: string } | null = null;
   private orphanDelegationReconcileCursor: { completedAt: string; taskId: string } | null = null;
   private readonly terminalAtByTargetId = new Map<string, string>();
@@ -921,6 +957,7 @@ export class BotTaskService {
     linksMap: ReadonlyMap<string, readonly BotTaskLink[]>;
     canViewThreadBot: (botId: string) => boolean;
     threadsById?: ReadonlyMap<string, BotThreadSummary>;
+    botById?: ReadonlyMap<string, BotDefinition>;
   }): Map<
     string,
     { sourceThread: BotTaskThreadBrief | null; linkedThreads: BotTaskThreadBrief[] }
@@ -949,7 +986,7 @@ export class BotTaskService {
     const threadIdList = Array.from(allThreadIds);
     const threadsById = params.threadsById ?? this.memoryStore.getThreadsByIds(threadIdList);
     const closures = this.memoryStore.queryThreadTaskClosures(threadIdList);
-    const botById = new Map(this.botStore.listBots().map((b) => [b.id, b]));
+    const botById = params.botById ?? new Map(this.botStore.listBots().map((b) => [b.id, b]));
     const hostDefaultHours = this.getEffectiveHostTaskAutoArchiveHours();
 
     const buildBrief = (
@@ -1016,8 +1053,11 @@ export class BotTaskService {
     return out;
   }
 
-  private makeMemberThreadBotViewer(actorMemberId?: string | null): (botId: string) => boolean {
-    const botById = new Map(this.botStore.listBots().map((b) => [b.id, b]));
+  private makeMemberThreadBotViewer(
+    actorMemberId?: string | null,
+    preloadedBotById?: ReadonlyMap<string, BotDefinition>,
+  ): (botId: string) => boolean {
+    const botById = preloadedBotById ?? new Map(this.botStore.listBots().map((b) => [b.id, b]));
     const tombstones = this.memoryStore.listBotTombstones();
     const actor = actorMemberId ?? null;
     const actorTeams = this.resolveMemberTeams(actor);
@@ -1741,10 +1781,150 @@ export class BotTaskService {
     this.subscribers.clear();
     this.terminalAtByTargetId.clear();
     this.pendingPluginDispatchWorkspaces.clear();
+    this.invalidateTaskCountsCache();
   }
 
   invalidateLiveAgentCache(): void {
     this.hostSnapshotService.invalidateAgents();
+  }
+
+  invalidateTaskCountsCache(): void {
+    this.taskCountsInvalidationGen += 1;
+    this.taskCountsCache.clear();
+    this.taskCountsInFlight.clear();
+  }
+
+  private createTaskHydrationContext(
+    allBots?: readonly BotDefinition[],
+    treeProgressCache?: Map<string, CachedTreeProgressEntry>,
+  ): TaskHydrationContext {
+    const botList = allBots ?? this.botStore.listBots();
+    const botById = new Map<string, BotDefinition>();
+    const botNameById = new Map<string, string>();
+    for (const bot of botList) {
+      botById.set(bot.id, bot);
+      botNameById.set(bot.id, bot.name);
+    }
+    const memberNameById = new Map<string, string>();
+    for (const member of this.getRosterMembers()) {
+      if (member.id) {
+        memberNameById.set(member.id, member.name || member.id);
+      }
+    }
+    return {
+      treeProgressCache: treeProgressCache ?? new Map<string, CachedTreeProgressEntry>(),
+      botById,
+      botNameById,
+      memberNameById,
+      threadsByBotId: new Map<string, BotThreadSummary[]>(),
+      threadById: new Map<string, BotThreadSummary | null>(),
+      managedAgentIdsByBot: new Map<string, Set<string>>(),
+      parentRowCache: new Map<string, BotTaskDbRow | null>(),
+      scheduleNextRunCache: new Map<string, string | null>(),
+      dispatchById: new Map<string, BotDispatchRecord>(),
+      delegationById: new Map<string, BotDelegationRecord>(),
+      missingDispatchIds: new Set<string>(),
+      missingDelegationIds: new Set<string>(),
+      hydratedById: new Map<string, HydratedTaskCacheEntry>(),
+    };
+  }
+
+  private getCachedThreadsForBot(ctx: TaskHydrationContext, botId: string): BotThreadSummary[] {
+    const cached = ctx.threadsByBotId.get(botId);
+    if (cached) return cached;
+    const loaded = this.memoryStore.listThreads(botId);
+    ctx.threadsByBotId.set(botId, loaded);
+    for (const thr of loaded) {
+      ctx.threadById.set(thr.threadId, thr);
+    }
+    return loaded;
+  }
+
+  private getCachedThreadById(
+    ctx: TaskHydrationContext,
+    threadId: string,
+  ): BotThreadSummary | null {
+    const cleanId = threadId.trim();
+    if (!cleanId) return null;
+    if (ctx.threadById.has(cleanId)) {
+      return ctx.threadById.get(cleanId) ?? null;
+    }
+    const loaded = this.memoryStore.getThread(cleanId);
+    ctx.threadById.set(cleanId, loaded);
+    return loaded;
+  }
+
+  private getOrComputeDerivedTaskCounts(
+    cacheKey: string,
+    nowMs: number,
+    loader: () => Promise<BotTaskListCounts> | BotTaskListCounts,
+  ): Promise<BotTaskListCounts> {
+    const cached = this.taskCountsCache.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAtMs > nowMs) {
+        this.taskCountsCache.delete(cacheKey);
+        this.taskCountsCache.set(cacheKey, cached);
+        return Promise.resolve({ ...cached.counts });
+      }
+      this.taskCountsCache.delete(cacheKey);
+    }
+    const activeFlight = this.taskCountsInFlight.get(cacheKey);
+    if (activeFlight) {
+      return activeFlight.promise.then((counts) => ({ ...counts }));
+    }
+    const invalidationGenAtStart = this.taskCountsInvalidationGen;
+    const writeGenAtStart = this.memoryStore.getTaskWriteGeneration();
+    let rawPromise: Promise<BotTaskListCounts>;
+    try {
+      rawPromise = Promise.resolve(loader());
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    let tracked!: {
+      invalidationGen: number;
+      writeGen: number;
+      promise: Promise<BotTaskListCounts>;
+    };
+    const promise = rawPromise.then(
+      (counts) => {
+        if (this.taskCountsInFlight.get(cacheKey) === tracked) {
+          this.taskCountsInFlight.delete(cacheKey);
+        }
+        if (
+          this.taskCountsInvalidationGen === invalidationGenAtStart &&
+          this.memoryStore.getTaskWriteGeneration() === writeGenAtStart
+        ) {
+          if (this.taskCountsCache.has(cacheKey)) {
+            this.taskCountsCache.delete(cacheKey);
+          } else if (this.taskCountsCache.size >= MAX_TASK_COUNTS_CACHE_ENTRIES) {
+            for (const [k, v] of this.taskCountsCache) {
+              if (v.expiresAtMs <= nowMs) {
+                this.taskCountsCache.delete(k);
+              }
+            }
+            while (this.taskCountsCache.size >= MAX_TASK_COUNTS_CACHE_ENTRIES) {
+              const oldest = this.taskCountsCache.keys().next().value;
+              if (oldest === undefined) break;
+              this.taskCountsCache.delete(oldest);
+            }
+          }
+          this.taskCountsCache.set(cacheKey, {
+            counts: { ...counts },
+            expiresAtMs: nowMs + DEFAULT_TASK_COUNTS_CACHE_TTL_MS,
+          });
+        }
+        return { ...counts };
+      },
+      (error) => {
+        if (this.taskCountsInFlight.get(cacheKey) === tracked) {
+          this.taskCountsInFlight.delete(cacheKey);
+        }
+        throw error;
+      },
+    );
+    tracked = { invalidationGen: invalidationGenAtStart, writeGen: writeGenAtStart, promise };
+    this.taskCountsInFlight.set(cacheKey, tracked);
+    return promise;
   }
 
   addSubscriber(
@@ -2009,23 +2189,32 @@ export class BotTaskService {
     }
   }
 
-  private async fetchLiveAgentMetaMap(
+  private async fetchLiveAgentsMetaWithVersion(
     paseo: PaseoApi | null | undefined,
     nowMs = Date.now(),
     options?: { forceRefresh?: boolean },
-  ): Promise<Map<string, LiveAgentMeta> | null> {
+  ): Promise<{ map: Map<string, LiveAgentMeta> | null; version: number }> {
     const activePaseo = paseo ?? this.getPaseo?.();
     const snapshot = await this.hostSnapshotService.getLiveAgentsSnapshot(activePaseo, {
       nowMs,
       forceRefresh: options?.forceRefresh,
     });
     if (!snapshot) {
-      return null;
+      return { map: null, version: 0 };
     }
     const map = new Map<string, LiveAgentMeta>();
     for (const ag of snapshot.entries) {
       map.set(ag.id, toLiveAgentMeta(ag));
     }
+    return { map, version: snapshot.version };
+  }
+
+  private async fetchLiveAgentMetaMap(
+    paseo: PaseoApi | null | undefined,
+    nowMs = Date.now(),
+    options?: { forceRefresh?: boolean },
+  ): Promise<Map<string, LiveAgentMeta> | null> {
+    const { map } = await this.fetchLiveAgentsMetaWithVersion(paseo, nowMs, options);
     return map;
   }
 
@@ -2105,40 +2294,95 @@ export class BotTaskService {
     rootIds: readonly string[];
     liveMap: Map<string, LiveAgentMeta> | null;
     cache: Map<string, CachedTreeProgressEntry>;
+    hydrationCtx?: TaskHydrationContext;
   }): void {
     const missingRootIds = Array.from(
       new Set(params.rootIds.map((id) => id.trim()).filter((id) => id && !params.cache.has(id))),
     );
     if (missingRootIds.length === 0) return;
 
-    const botNameById = new Map<string, string>();
-    for (const b of this.botStore.listBots()) {
-      botNameById.set(b.id, b.name);
-    }
+    const botNameById =
+      params.hydrationCtx?.botNameById ??
+      new Map<string, string>(this.botStore.listBots().map((b) => [b.id, b.name]));
+    const dispatchById = params.hydrationCtx?.dispatchById ?? new Map<string, BotDispatchRecord>();
+    const delegationById =
+      params.hydrationCtx?.delegationById ?? new Map<string, BotDelegationRecord>();
+    const missingDispatchIds = params.hydrationCtx?.missingDispatchIds ?? new Set<string>();
+    const missingDelegationIds = params.hydrationCtx?.missingDelegationIds ?? new Set<string>();
 
+    const preloadedTrees: Array<{
+      rootId: string;
+      rows: BotTaskDbRow[];
+      truncated: boolean;
+      linksMap: Map<string, BotTaskLink[]>;
+    }> = [];
+    const dispatchIdsToFetch = new Set<string>();
+    const delegationIdsToFetch = new Set<string>();
     for (const rootId of missingRootIds) {
       const rows = this.memoryStore.listTasksByRootTaskId(rootId, BOT_TASK_PROGRESS_MAX_TREE_ROWS);
       const truncated = rows.length >= BOT_TASK_PROGRESS_MAX_TREE_ROWS;
-      const rowIds = rows.map((r) => r.taskId);
-      const linksMap = this.memoryStore.listTaskLinksForTasks(rowIds);
+      const linksMap = this.memoryStore.listTaskLinksForTasks(rows.map((r) => r.taskId));
+      preloadedTrees.push({ rootId, rows, truncated, linksMap });
+      for (const links of linksMap.values()) {
+        for (const link of links) {
+          if (
+            link.kind === "dispatch" &&
+            !dispatchById.has(link.targetId) &&
+            !missingDispatchIds.has(link.targetId)
+          ) {
+            dispatchIdsToFetch.add(link.targetId);
+          } else if (
+            link.kind === "delegation" &&
+            !delegationById.has(link.targetId) &&
+            !missingDelegationIds.has(link.targetId)
+          ) {
+            delegationIdsToFetch.add(link.targetId);
+          }
+        }
+      }
+    }
 
+    if (dispatchIdsToFetch.size > 0) {
+      const fetchedDispatches = this.memoryStore.getBotDispatchesByIds(
+        Array.from(dispatchIdsToFetch),
+      );
+      for (const id of dispatchIdsToFetch) {
+        const d = fetchedDispatches.get(id);
+        if (d) {
+          dispatchById.set(id, d);
+        } else {
+          missingDispatchIds.add(id);
+        }
+      }
+    }
+    if (delegationIdsToFetch.size > 0) {
+      const fetchedDelegations = this.memoryStore.getDelegationsByIds(
+        Array.from(delegationIdsToFetch),
+      );
+      for (const id of delegationIdsToFetch) {
+        const del = fetchedDelegations.get(id);
+        if (del) {
+          delegationById.set(id, del);
+        } else {
+          missingDelegationIds.add(id);
+        }
+      }
+    }
+
+    for (const { rootId, rows, truncated, linksMap } of preloadedTrees) {
       const agentTargets: string[] = [];
-      const dispatchById = new Map<string, BotDispatchRecord>();
-      const delegationById = new Map<string, BotDelegationRecord>();
       for (const links of linksMap.values()) {
         for (const link of links) {
           if (link.kind === "agent") {
             agentTargets.push(link.targetId);
-          } else if (link.kind === "dispatch" && !dispatchById.has(link.targetId)) {
-            const d = this.memoryStore.getBotDispatch(link.targetId);
+          } else if (link.kind === "dispatch") {
+            const d = dispatchById.get(link.targetId);
             if (d) {
-              dispatchById.set(d.dispatchId, d);
               agentTargets.push(d.targetAgentId);
             }
-          } else if (link.kind === "delegation" && !delegationById.has(link.targetId)) {
-            const del = this.memoryStore.getDelegation(link.targetId);
+          } else if (link.kind === "delegation") {
+            const del = delegationById.get(link.targetId);
             if (del) {
-              delegationById.set(del.delegationId, del);
               agentTargets.push(del.botAgentId);
             }
           }
@@ -2520,9 +2764,41 @@ export class BotTaskService {
     unattachedLegacyTaskIds?: ReadonlySet<string>;
     forceSubtreeProgress?: boolean;
     treeProgressCache?: Map<string, CachedTreeProgressEntry>;
+    hydrationCtx?: TaskHydrationContext;
   }): BotTaskRecord[] {
-    const { rows, liveMap, nowMs } = params;
-    if (rows.length === 0) return [];
+    const { liveMap, nowMs } = params;
+    if (params.rows.length === 0) return [];
+
+    const effectiveDirection: BotTaskListDirection = params.direction ?? "received";
+    const hydrationCtx =
+      params.hydrationCtx ?? this.createTaskHydrationContext(undefined, params.treeProgressCache);
+    const treeProgressCache = params.treeProgressCache ?? hydrationCtx.treeProgressCache;
+    const canReuseCached = !params.forceSubtreeProgress && Boolean(params.hydrationCtx);
+
+    const rows: BotTaskDbRow[] = [];
+    const seenMissingTaskIds = new Set<string>();
+    if (canReuseCached) {
+      for (const r of params.rows) {
+        const isUnattached = Boolean(params.unattachedLegacyTaskIds?.has(r.taskId));
+        const cached = hydrationCtx.hydratedById.get(r.taskId);
+        if (
+          cached &&
+          cached.direction === effectiveDirection &&
+          cached.unattachedLegacy === isUnattached
+        ) {
+          continue;
+        }
+        if (!seenMissingTaskIds.has(r.taskId)) {
+          seenMissingTaskIds.add(r.taskId);
+          rows.push(r);
+        }
+      }
+      if (rows.length === 0) {
+        return params.rows.map((r) => hydrationCtx.hydratedById.get(r.taskId)!.record);
+      }
+    } else {
+      rows.push(...params.rows);
+    }
 
     const taskIds = rows.map((r) => r.taskId);
     const depsMap = this.memoryStore.listTaskDependenciesForTasks(taskIds);
@@ -2533,12 +2809,11 @@ export class BotTaskService {
       this.memoryStore.listDelegationsByCallerTaskIds(taskIds);
     const lastNotesByTaskId = this.memoryStore.listLatestProgressNotesForTasks(taskIds);
     const autoDecisionSummariesByTaskId = this.memoryStore.getTaskAutoDecisionSummaries(taskIds);
-    const treeProgressCache =
-      params.treeProgressCache ?? new Map<string, CachedTreeProgressEntry>();
     this.hydrateProgressForTree({
       rootIds: rows.map((r) => r.rootTaskId),
       liveMap,
       cache: treeProgressCache,
+      hydrationCtx,
     });
 
     // Collect referenced dependency and root tasks in one query.
@@ -2546,40 +2821,105 @@ export class BotTaskService {
     const depRowsById = new Map<string, BotTaskDbRow>();
     for (const r of rows) {
       depRowsById.set(r.taskId, r);
+      hydrationCtx.parentRowCache.set(r.taskId, r);
     }
     const missingExtraIds = new Set<string>();
     for (const id of allDepIds) {
-      if (!depRowsById.has(id)) missingExtraIds.add(id);
+      if (!depRowsById.has(id)) {
+        const cachedParent = hydrationCtx.parentRowCache.get(id);
+        if (cachedParent) {
+          depRowsById.set(id, cachedParent);
+        } else if (!hydrationCtx.parentRowCache.has(id)) {
+          missingExtraIds.add(id);
+        }
+      }
     }
     for (const r of rows) {
       if (r.rootTaskId && r.rootTaskId !== r.taskId && !depRowsById.has(r.rootTaskId)) {
-        missingExtraIds.add(r.rootTaskId);
+        const cachedRoot = hydrationCtx.parentRowCache.get(r.rootTaskId);
+        if (cachedRoot) {
+          depRowsById.set(r.rootTaskId, cachedRoot);
+        } else if (!hydrationCtx.parentRowCache.has(r.rootTaskId)) {
+          missingExtraIds.add(r.rootTaskId);
+        }
       }
     }
     if (missingExtraIds.size > 0) {
-      for (const extraRow of this.memoryStore.getTasksByIds(Array.from(missingExtraIds))) {
+      const fetchedExtras = this.memoryStore.getTasksByIds(Array.from(missingExtraIds));
+      const fetchedIds = new Set<string>();
+      for (const extraRow of fetchedExtras) {
         depRowsById.set(extraRow.taskId, extraRow);
+        hydrationCtx.parentRowCache.set(extraRow.taskId, extraRow);
+        fetchedIds.add(extraRow.taskId);
+      }
+      for (const id of missingExtraIds) {
+        if (!fetchedIds.has(id)) {
+          hydrationCtx.parentRowCache.set(id, null);
+        }
       }
     }
 
-    // Collect referenced dispatch & delegation targets for runtime mapping.
+    // Collect referenced dispatch & delegation targets via batched IN (...) lookups.
+    const dispatchById = hydrationCtx.dispatchById;
+    const delegationById = hydrationCtx.delegationById;
+    const dispatchIdsToFetch = new Set<string>();
+    const delegationIdsToFetch = new Set<string>();
+    for (const links of linksMap.values()) {
+      for (const link of links) {
+        if (
+          link.kind === "dispatch" &&
+          !dispatchById.has(link.targetId) &&
+          !hydrationCtx.missingDispatchIds.has(link.targetId)
+        ) {
+          dispatchIdsToFetch.add(link.targetId);
+        } else if (
+          link.kind === "delegation" &&
+          !delegationById.has(link.targetId) &&
+          !hydrationCtx.missingDelegationIds.has(link.targetId)
+        ) {
+          delegationIdsToFetch.add(link.targetId);
+        }
+      }
+    }
+    if (dispatchIdsToFetch.size > 0) {
+      const fetchedDispatches = this.memoryStore.getBotDispatchesByIds(
+        Array.from(dispatchIdsToFetch),
+      );
+      for (const id of dispatchIdsToFetch) {
+        const d = fetchedDispatches.get(id);
+        if (d) {
+          dispatchById.set(id, d);
+        } else {
+          hydrationCtx.missingDispatchIds.add(id);
+        }
+      }
+    }
+    if (delegationIdsToFetch.size > 0) {
+      const fetchedDelegations = this.memoryStore.getDelegationsByIds(
+        Array.from(delegationIdsToFetch),
+      );
+      for (const id of delegationIdsToFetch) {
+        const del = fetchedDelegations.get(id);
+        if (del) {
+          delegationById.set(id, del);
+        } else {
+          hydrationCtx.missingDelegationIds.add(id);
+        }
+      }
+    }
     const agentTargets: string[] = [];
-    const dispatchById = new Map<string, BotDispatchRecord>();
-    const delegationById = new Map<string, BotDelegationRecord>();
     for (const links of linksMap.values()) {
       for (const link of links) {
         if (link.kind === "agent") {
           agentTargets.push(link.targetId);
-        } else if (link.kind === "dispatch" && !dispatchById.has(link.targetId)) {
-          const d = this.memoryStore.getBotDispatch(link.targetId);
+        } else if (link.kind === "dispatch") {
+          const d = dispatchById.get(link.targetId);
           if (d) {
-            dispatchById.set(d.dispatchId, d);
             agentTargets.push(d.targetAgentId);
           }
-        } else if (link.kind === "delegation" && !delegationById.has(link.targetId)) {
-          const del = this.memoryStore.getDelegation(link.targetId);
+        } else if (link.kind === "delegation") {
+          const del = delegationById.get(link.targetId);
           if (del) {
-            delegationById.set(del.delegationId, del);
             agentTargets.push(del.botAgentId);
           }
         }
@@ -2590,19 +2930,10 @@ export class BotTaskService {
     const latestDelegationByAgent =
       this.memoryStore.getLatestDelegationsByBotAgentIds(agentTargets);
 
-    const botById = new Map<string, BotDefinition>();
-    const botNameById = new Map<string, string>();
-    for (const b of this.botStore.listBots()) {
-      botById.set(b.id, b);
-      botNameById.set(b.id, b.name);
-    }
-    const memberNameById = new Map<string, string>();
-    for (const member of this.getRosterMembers()) {
-      if (member.id) {
-        memberNameById.set(member.id, member.name || member.id);
-      }
-    }
-    const managedAgentIdsByBot = new Map<string, Set<string>>();
+    const botById = hydrationCtx.botById;
+    const botNameById = hydrationCtx.botNameById;
+    const memberNameById = hydrationCtx.memberNameById;
+    const managedAgentIdsByBot = hydrationCtx.managedAgentIdsByBot;
     const getOwnerManagedAgentIds = (botId: string): Set<string> => {
       let cached = managedAgentIdsByBot.get(botId);
       if (cached) return cached;
@@ -2611,7 +2942,7 @@ export class BotTaskService {
       if (botDef?.primaryAgentId?.trim()) {
         cached.add(botDef.primaryAgentId.trim());
       }
-      for (const thr of this.memoryStore.listThreads(botId)) {
+      for (const thr of this.getCachedThreadsForBot(hydrationCtx, botId)) {
         if (thr.agentId?.trim()) {
           cached.add(thr.agentId.trim());
         }
@@ -2620,7 +2951,7 @@ export class BotTaskService {
       return cached;
     };
 
-    const parentRowCache = new Map<string, BotTaskDbRow | null>();
+    const parentRowCache = hydrationCtx.parentRowCache;
     const getParentRowCached = (taskId: string): BotTaskDbRow | null => {
       const inDepMap = depRowsById.get(taskId);
       if (inDepMap) return inDepMap;
@@ -2632,6 +2963,7 @@ export class BotTaskService {
     let threadsById: Map<string, BotThreadSummary> | null = null;
     if (params.canViewThreadBot) {
       const allThreadIds = new Set<string>();
+      const resolvedThreads = new Map<string, BotThreadSummary>();
       for (const r of rows) {
         const srcId = r.sourceThreadId?.trim();
         if (srcId) allThreadIds.add(srcId);
@@ -2643,10 +2975,24 @@ export class BotTaskService {
           }
         }
       }
-      threadsById =
-        allThreadIds.size > 0
-          ? this.memoryStore.getThreadsByIds(Array.from(allThreadIds))
-          : new Map();
+      const uncachedThreadIds: string[] = [];
+      for (const tid of allThreadIds) {
+        if (hydrationCtx.threadById.has(tid)) {
+          const hit = hydrationCtx.threadById.get(tid);
+          if (hit) resolvedThreads.set(tid, hit);
+        } else {
+          uncachedThreadIds.push(tid);
+        }
+      }
+      if (uncachedThreadIds.length > 0) {
+        const fetchedThreads = this.memoryStore.getThreadsByIds(uncachedThreadIds);
+        for (const tid of uncachedThreadIds) {
+          const thr = fetchedThreads.get(tid) ?? null;
+          hydrationCtx.threadById.set(tid, thr);
+          if (thr) resolvedThreads.set(tid, thr);
+        }
+      }
+      threadsById = resolvedThreads;
     }
     const threadBriefsByTaskId = params.canViewThreadBot
       ? this.resolveThreadBriefsForTasks({
@@ -2654,14 +3000,11 @@ export class BotTaskService {
           linksMap,
           canViewThreadBot: params.canViewThreadBot,
           threadsById: threadsById ?? undefined,
+          botById: hydrationCtx.botById,
         })
       : null;
 
-    const scheduleNextRunCache = new Map<string, string | null>();
-    const botByIdMap = new Map<string, BotDefinition>();
-    for (const bot of this.botStore.listBots()) {
-      botByIdMap.set(bot.id, bot);
-    }
+    const scheduleNextRunCache = hydrationCtx.scheduleNextRunCache;
     const resolveScheduleNextRunAtForRow = (row: BotTaskDbRow): string | null => {
       const scheduleId = row.sourceScheduleId?.trim();
       if (!scheduleId) return null;
@@ -2669,7 +3012,7 @@ export class BotTaskService {
       if (scheduleNextRunCache.has(cacheKey)) {
         return scheduleNextRunCache.get(cacheKey) ?? null;
       }
-      const bot = botByIdMap.get(row.ownerBotId);
+      const bot = botById.get(row.ownerBotId);
       const schedule = bot?.schedules.find((s) => s.id === scheduleId) ?? null;
       let nextRunAt: string | null = null;
       if (schedule && schedule.enabled) {
@@ -2683,7 +3026,7 @@ export class BotTaskService {
       return nextRunAt;
     };
 
-    return rows.map((row) => {
+    const hydratedRecords: BotTaskRecord[] = rows.map((row) => {
       const dependsOn = depsMap.get(row.taskId) ?? [];
       const unmetDependencies: BotTaskUnmetDependency[] = [];
       for (const depId of dependsOn) {
@@ -2879,7 +3222,7 @@ export class BotTaskService {
         } else if (link.kind === "thread") {
           const thr = threadsById
             ? threadsById.get(link.targetId.trim())
-            : this.memoryStore.getThread(link.targetId);
+            : this.getCachedThreadById(hydrationCtx, link.targetId);
           const live = thr ? liveMap?.get(thr.agentId) : undefined;
           if (live) {
             runtimeStatus = this.mapLiveAgentToRuntimeStatus(live);
@@ -2973,11 +3316,11 @@ export class BotTaskService {
         terminalCount > 0
       ) {
         const sourceThread = row.sourceThreadId
-          ? this.memoryStore.getThread(row.sourceThreadId)
+          ? this.getCachedThreadById(hydrationCtx, row.sourceThreadId)
           : null;
         const botThreads = sourceThread
           ? [sourceThread]
-          : this.memoryStore.listThreads(row.ownerBotId);
+          : this.getCachedThreadsForBot(hydrationCtx, row.ownerBotId);
         const primaryBotThread = botThreads.find((t) => t.isPrimary) ?? botThreads[0] ?? null;
         const botLive = primaryBotThread ? liveMap?.get(primaryBotThread.agentId) : undefined;
         const isBotThreadRunning = Boolean(
@@ -3215,11 +3558,11 @@ export class BotTaskService {
         treeEntry
       ) {
         const sourceThread = row.sourceThreadId
-          ? this.memoryStore.getThread(row.sourceThreadId)
+          ? this.getCachedThreadById(hydrationCtx, row.sourceThreadId)
           : null;
         const botThreads = sourceThread
           ? [sourceThread]
-          : this.memoryStore.listThreads(row.ownerBotId);
+          : this.getCachedThreadsForBot(hydrationCtx, row.ownerBotId);
         const primaryBotThread = botThreads.find((t) => t.isPrimary) ?? botThreads[0] ?? null;
         const botLive = primaryBotThread ? liveMap?.get(primaryBotThread.agentId) : undefined;
         const isBotThreadRunning = Boolean(
@@ -3312,6 +3655,18 @@ export class BotTaskService {
           : {}),
       };
     });
+
+    if (!canReuseCached) {
+      return hydratedRecords;
+    }
+    for (const record of hydratedRecords) {
+      hydrationCtx.hydratedById.set(record.taskId, {
+        direction: effectiveDirection,
+        unattachedLegacy: Boolean(params.unattachedLegacyTaskIds?.has(record.taskId)),
+        record,
+      });
+    }
+    return params.rows.map((r) => hydrationCtx.hydratedById.get(r.taskId)!.record);
   }
 
   private async appendTimelineCardSafe(params: {
@@ -3952,6 +4307,7 @@ export class BotTaskService {
   private listAllTasksMatching(filters: {
     ownerBotIds?: readonly string[];
     requesterId?: string;
+    requesterIds?: readonly string[];
     statuses?: readonly BotTaskStatus[];
     rootTaskId?: string;
     sourceThreadId?: string;
@@ -4023,9 +4379,11 @@ export class BotTaskService {
       }
     }
 
-    for (const botId of params.visibleBotIds) {
+    const requesterIds = params.visibleBotIds.map((botId) => `bot:${botId}`);
+    for (let offset = 0; offset < requesterIds.length; offset += 400) {
+      const chunk = requesterIds.slice(offset, offset + 400);
       const requestedRows = this.listAllTasksMatching({
-        requesterId: `bot:${botId}`,
+        requesterIds: chunk,
         statuses: params.statuses,
         rootTaskId: params.rootTaskId,
         sourceThreadId: params.sourceThreadId,
@@ -4033,34 +4391,29 @@ export class BotTaskService {
         includeClosed: params.includeClosed,
       });
       for (const row of requestedRows) {
-        if (row.parentTaskId === null && row.ownerBotId !== botId && matchesRowFilters(row)) {
+        const reqBotId = row.requesterId?.startsWith("bot:") ? row.requesterId.slice(4) : null;
+        if (
+          row.parentTaskId === null &&
+          reqBotId &&
+          params.visibleBotIdSet.has(reqBotId) &&
+          row.ownerBotId !== reqBotId &&
+          matchesRowFilters(row)
+        ) {
           byId.set(row.taskId, row);
           unattachedLegacyTaskIds.add(row.taskId);
         }
       }
     }
 
-    const recentDelegations = this.memoryStore.listRecentDelegationsForGraph(
+    const callerBotsByTaskId = this.memoryStore.listCrossBotDelegationTaskIds(
       params.visibleBotIds,
-      "1970-01-01T00:00:00.000Z",
-      500,
+      {
+        activeOnly: !params.includeClosed && !statusFilter,
+        limit: 500,
+      },
     );
-    const crossBotDelTaskIds = new Set<string>();
-    const callerBotsByTaskId = new Map<string, Set<string>>();
-    for (const del of recentDelegations) {
-      if (!del.callerBotId || !params.visibleBotIdSet.has(del.callerBotId) || !del.taskId) {
-        continue;
-      }
-      crossBotDelTaskIds.add(del.taskId);
-      let callers = callerBotsByTaskId.get(del.taskId);
-      if (!callers) {
-        callers = new Set<string>();
-        callerBotsByTaskId.set(del.taskId, callers);
-      }
-      callers.add(del.callerBotId);
-    }
-    if (crossBotDelTaskIds.size > 0) {
-      for (const row of this.memoryStore.getTasksByIds(Array.from(crossBotDelTaskIds))) {
+    if (callerBotsByTaskId.size > 0) {
+      for (const row of this.memoryStore.getTasksByIds(Array.from(callerBotsByTaskId.keys()))) {
         if (row.parentTaskId !== null) continue;
         const callers = callerBotsByTaskId.get(row.taskId);
         if (!callers) continue;
@@ -4116,7 +4469,8 @@ export class BotTaskService {
     const nowMs = params.nowMs ?? Date.now();
     const direction: BotTaskListDirection = params.direction ?? "received";
     const allBots = this.botStore.listBots();
-    const botsById = new Map(allBots.map((b) => [b.id, b]));
+    const hydrationCtx = this.createTaskHydrationContext(allBots);
+    const botsById = hydrationCtx.botById;
     const visibleBotIds: string[] = [];
 
     if (params.botId) {
@@ -4136,83 +4490,134 @@ export class BotTaskService {
       }
     }
     const visibleBotIdSet = new Set(visibleBotIds);
+    const sortedVisibleBotIds = Array.from(visibleBotIdSet).sort();
 
     const offset = params.cursor ? Math.max(0, Number.parseInt(params.cursor, 10) || 0) : 0;
     const limit = Math.max(1, Math.min(200, Math.floor(params.limit ?? 50)));
-    const liveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs);
+    const { map: liveMap, version: liveSnapshotVersion } =
+      await this.fetchLiveAgentsMetaWithVersion(params.paseo, nowMs);
 
     const canViewMemberTask = (row: BotTaskDbRow) =>
       this.isTaskVisibleToMember(row, params.actorMemberId);
-    const canViewThreadBot = this.makeMemberThreadBotViewer(params.actorMemberId);
-    const baseCounts = this.memoryStore.getTaskCountsForBots(visibleBotIds);
-    // Compute exact driftAlert, pendingConfirm, and waitingPermission counts over active linked tasks + in_progress parents (zero-exec-link subtree rollup).
-    const activeCandidateMap = new Map<string, BotTaskDbRow>();
-    if (baseCounts.active > 0) {
-      for (const r of this.listAllActiveTasksWithExecLinksForBots(visibleBotIds)) {
-        activeCandidateMap.set(r.taskId, r);
-      }
-      for (const r of this.listAllInProgressTasksForBots(visibleBotIds)) {
-        if (!activeCandidateMap.has(r.taskId)) {
+    const canViewThreadBot = this.makeMemberThreadBotViewer(
+      params.actorMemberId,
+      hydrationCtx.botById,
+    );
+    const loadActiveLinked = (knownActiveCount?: number) => {
+      const baseCounts =
+        knownActiveCount === undefined
+          ? this.memoryStore.getTaskCountsForBots(visibleBotIds)
+          : null;
+      const activeCount = knownActiveCount ?? baseCounts!.active;
+      const activeCandidateMap = new Map<string, BotTaskDbRow>();
+      if (activeCount > 0) {
+        for (const r of this.listAllActiveTasksWithExecLinksForBots(visibleBotIds)) {
           activeCandidateMap.set(r.taskId, r);
         }
+        for (const r of this.listAllInProgressTasksForBots(visibleBotIds)) {
+          if (!activeCandidateMap.has(r.taskId)) {
+            activeCandidateMap.set(r.taskId, r);
+          }
+        }
       }
-    }
-    const activeLinkedRows = Array.from(activeCandidateMap.values());
-    const hydratedActiveLinked = this.hydrateTaskRecords({
-      rows: activeLinkedRows,
-      liveMap,
-      nowMs,
-      canViewTask: canViewMemberTask,
-      canViewThreadBot,
-      direction,
-    });
-    const driftTaskIds = new Set<string>();
-    const pendingConfirmTaskIds = new Set<string>();
-    const waitingPermissionTaskIds = new Set<string>();
-    for (const t of hydratedActiveLinked) {
-      if (t.driftState === "needs_review") {
-        driftTaskIds.add(t.taskId);
-      } else if (t.driftState === "pending_confirm") {
-        pendingConfirmTaskIds.add(t.taskId);
-      }
-      if (hasBotTaskPendingPermission(t)) {
-        waitingPermissionTaskIds.add(t.taskId);
-      }
-    }
-
-    const activeOutboundCandidates = this.collectOutboundCandidates({
-      visibleBotIds,
-      visibleBotIdSet,
-      includeClosed: false,
-      canViewMemberTask,
-    });
-    const hydratedActiveOutboundAll = this.hydrateTaskRecords({
-      rows: activeOutboundCandidates.candidateRows,
-      liveMap,
-      nowMs,
-      canViewTask: canViewMemberTask,
-      canViewThreadBot,
-      direction: "outbound",
-      unattachedLegacyTaskIds: activeOutboundCandidates.unattachedLegacyTaskIds,
-    });
-    const activeOutboundTaskIds = new Set<string>();
-    for (const t of hydratedActiveOutboundAll) {
-      if (
-        (visibleBotIdSet.has(t.ownerBotId) && t.executorKind !== "self") ||
-        activeOutboundCandidates.unattachedLegacyTaskIds.has(t.taskId)
-      ) {
-        activeOutboundTaskIds.add(t.taskId);
-      }
-    }
-
-    const counts: BotTaskListCounts = {
-      ...baseCounts,
-      driftAlert: driftTaskIds.size,
-      pendingConfirm: pendingConfirmTaskIds.size,
-      waitingPermission: waitingPermissionTaskIds.size,
-      receivedActive: baseCounts.active,
-      outboundActive: activeOutboundTaskIds.size,
+      const activeLinkedRows = Array.from(activeCandidateMap.values());
+      const hydrated = this.hydrateTaskRecords({
+        rows: activeLinkedRows,
+        liveMap,
+        nowMs,
+        canViewTask: canViewMemberTask,
+        canViewThreadBot,
+        direction,
+        hydrationCtx,
+      });
+      return { baseCounts, hydrated };
     };
+
+    let hydratedActiveLinked: BotTaskRecord[] | null = null;
+    let activeOutboundCandidates: {
+      candidateRows: BotTaskDbRow[];
+      unattachedLegacyTaskIds: Set<string>;
+    } | null = null;
+
+    const countsCacheKey = buildCanonicalRpcCacheKey({
+      actorMemberId: params.actorMemberId?.trim().toLowerCase() ?? null,
+      visibleBotIds: sortedVisibleBotIds,
+      liveVersion: liveSnapshotVersion,
+      writeGen: this.memoryStore.getTaskWriteGeneration(),
+      invalidationGen: this.taskCountsInvalidationGen,
+    });
+    const counts = await this.getOrComputeDerivedTaskCounts(countsCacheKey, nowMs, () => {
+      const { baseCounts, hydrated } = loadActiveLinked();
+      hydratedActiveLinked = hydrated;
+
+      const driftTaskIds = new Set<string>();
+      const pendingConfirmTaskIds = new Set<string>();
+      const waitingPermissionTaskIds = new Set<string>();
+      for (const t of hydrated) {
+        if (t.driftState === "needs_review") {
+          driftTaskIds.add(t.taskId);
+        } else if (t.driftState === "pending_confirm") {
+          pendingConfirmTaskIds.add(t.taskId);
+        }
+        if (hasBotTaskPendingPermission(t)) {
+          waitingPermissionTaskIds.add(t.taskId);
+        }
+      }
+
+      const outboundCandidates = this.collectOutboundCandidates({
+        visibleBotIds,
+        visibleBotIdSet,
+        includeClosed: false,
+        canViewMemberTask,
+      });
+      activeOutboundCandidates = outboundCandidates;
+
+      const activeOutboundTaskIds = new Set<string>();
+      const ownedNeedingHydration: BotTaskDbRow[] = [];
+      for (const row of outboundCandidates.candidateRows) {
+        if (outboundCandidates.unattachedLegacyTaskIds.has(row.taskId)) {
+          activeOutboundTaskIds.add(row.taskId);
+          continue;
+        }
+        const alreadyHydrated = hydrationCtx.hydratedById.get(row.taskId);
+        if (alreadyHydrated && !alreadyHydrated.unattachedLegacy) {
+          if (
+            visibleBotIdSet.has(alreadyHydrated.record.ownerBotId) &&
+            alreadyHydrated.record.executorKind !== "self"
+          ) {
+            activeOutboundTaskIds.add(row.taskId);
+          }
+          continue;
+        }
+        ownedNeedingHydration.push(row);
+      }
+      if (ownedNeedingHydration.length > 0) {
+        const hydratedOwned = this.hydrateTaskRecords({
+          rows: ownedNeedingHydration,
+          liveMap,
+          nowMs,
+          canViewTask: canViewMemberTask,
+          canViewThreadBot,
+          direction: direction === "all" ? "all" : "outbound",
+          unattachedLegacyTaskIds: outboundCandidates.unattachedLegacyTaskIds,
+          hydrationCtx,
+        });
+        for (const t of hydratedOwned) {
+          if (visibleBotIdSet.has(t.ownerBotId) && t.executorKind !== "self") {
+            activeOutboundTaskIds.add(t.taskId);
+          }
+        }
+      }
+
+      return {
+        ...baseCounts!,
+        driftAlert: driftTaskIds.size,
+        pendingConfirm: pendingConfirmTaskIds.size,
+        waitingPermission: waitingPermissionTaskIds.size,
+        receivedActive: baseCounts!.active,
+        outboundActive: activeOutboundTaskIds.size,
+      };
+    });
 
     const legacyUnlinkedDelegations: BotTaskDelegationRun[] = [];
     if (direction === "outbound" || direction === "all") {
@@ -4248,16 +4653,25 @@ export class BotTaskService {
     };
 
     if (direction === "outbound" || direction === "all") {
-      const collected = this.collectOutboundCandidates({
-        visibleBotIds,
-        visibleBotIdSet,
-        statuses: params.statuses,
-        rootTaskId: params.rootTaskId,
-        sourceThreadId: params.sourceThreadId,
-        search: params.search,
-        includeClosed: params.includeClosed,
-        canViewMemberTask,
-      });
+      const hasOutboundFilters =
+        Boolean(params.includeClosed) ||
+        Boolean(params.statuses && params.statuses.length > 0) ||
+        Boolean(params.rootTaskId) ||
+        Boolean(params.sourceThreadId) ||
+        Boolean(params.search?.trim());
+      const collected =
+        !hasOutboundFilters && activeOutboundCandidates
+          ? activeOutboundCandidates
+          : this.collectOutboundCandidates({
+              visibleBotIds,
+              visibleBotIdSet,
+              statuses: params.statuses,
+              rootTaskId: params.rootTaskId,
+              sourceThreadId: params.sourceThreadId,
+              search: params.search,
+              includeClosed: params.includeClosed,
+              canViewMemberTask,
+            });
       const hydratedAll = this.hydrateTaskRecords({
         rows: collected.candidateRows,
         liveMap,
@@ -4266,6 +4680,7 @@ export class BotTaskService {
         canViewThreadBot,
         direction,
         unattachedLegacyTaskIds: collected.unattachedLegacyTaskIds,
+        hydrationCtx,
       });
       let filtered = hydratedAll.filter((t) => {
         if (direction === "outbound") {
@@ -4305,7 +4720,9 @@ export class BotTaskService {
         if (t.driftState === "pending_confirm") return 2;
         return 3;
       };
-      const filtered = hydratedActiveLinked
+      const activeLinkedForFilter =
+        hydratedActiveLinked ?? loadActiveLinked(counts.active).hydrated;
+      const filtered = activeLinkedForFilter
         .filter((t) => {
           if (!matchesDriftAndPerm(t)) return false;
           if (params.rootTaskId && t.rootTaskId !== params.rootTaskId) return false;
@@ -4363,6 +4780,7 @@ export class BotTaskService {
       canViewTask: canViewMemberTask,
       canViewThreadBot,
       direction,
+      hydrationCtx,
     });
 
     return {
@@ -7310,6 +7728,7 @@ export class BotTaskService {
     this.invalidateLiveAgentCache();
     const taskIds = this.memoryStore.findTaskIdsByLink("agent", agentId);
     if (taskIds.length === 0) return;
+    this.invalidateTaskCountsCache();
     this.terminalAtByTargetId.set(agentId, nowIso);
     this.memoryStore.markTaskLinksTerminalAt("agent", agentId, nowIso);
     const affectedBots: string[] = [];
