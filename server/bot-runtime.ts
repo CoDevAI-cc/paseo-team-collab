@@ -7603,6 +7603,7 @@ export class BotRuntime {
       allowArchivedFallback?: boolean;
       fallbackThreadTitle?: string;
       strictThreadId?: boolean;
+      reopenSoftArchived?: boolean;
     },
     paseo: PaseoApi | null | undefined,
   ): Promise<{ ok: boolean; threadId: string; agentId: string }> {
@@ -7620,7 +7621,7 @@ export class BotRuntime {
       requestedThreadId: input.threadId,
       actorMemberId: input.actorMemberId,
       paseo,
-      reopenSoftArchived: true,
+      reopenSoftArchived: input.reopenSoftArchived ?? true,
       allowArchivedFallback: input.allowArchivedFallback,
       fallbackThreadTitle: input.fallbackThreadTitle,
       strictThreadId: input.strictThreadId,

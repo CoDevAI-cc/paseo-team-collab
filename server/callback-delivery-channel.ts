@@ -901,7 +901,7 @@ export class CallbackDeliveryChannel {
       if (this.retryTimer !== null) {
         this.scheduleNextRetry(paseo);
       }
-      if (latest.callerBotId && this.onPermanentOrExhaustedFailure) {
+      if (this.onPermanentOrExhaustedFailure) {
         try {
           await this.onPermanentOrExhaustedFailure({
             delegation: latest,

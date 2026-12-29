@@ -214,6 +214,107 @@ describe("P1a: bot_dispatches callback column mapping into BotTaskDetail", () =>
       relation: "executes",
     });
 
+    // 5. notifyOnComplete: false dispatch must NOT expose callback columns
+    env.memoryStore.createBotDispatch({
+      dispatchId: "dsp_no_notify",
+      sourceBotId: bot.id,
+      sourceThreadId: "thr_src",
+      targetAgentId: "ag_dsp_no_notify",
+      action: "send",
+      notifyOnComplete: false,
+      taskId: task.taskId,
+      createdAt: BASE_ISO,
+    });
+    env.memoryStore.updateBotDispatchStatus("dsp_no_notify", {
+      status: "completed",
+      completedAt: BASE_ISO,
+      updatedAt: BASE_ISO,
+    });
+    env.memoryStore.addTaskLink({
+      taskId: task.taskId,
+      kind: "dispatch",
+      targetId: "dsp_no_notify",
+      relation: "executes",
+    });
+
+    // 6. Reused agent dispatched by another task must NOT leak its callback error
+    const otherTask = env.memoryStore.createTask({
+      title: "Other task",
+      status: "in_progress",
+      ownerBotId: bot.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      autoCreated: false,
+    });
+    env.memoryStore.createBotDispatch({
+      dispatchId: "dsp_other_task",
+      sourceBotId: bot.id,
+      sourceThreadId: "thr_src",
+      targetAgentId: "ag_shared_other_task",
+      action: "send",
+      notifyOnComplete: true,
+      taskId: otherTask.taskId,
+      createdAt: BASE_ISO,
+    });
+    env.memoryStore.updateBotDispatchStatus("dsp_other_task", {
+      status: "failed",
+      completedAt: BASE_ISO,
+      updatedAt: BASE_ISO,
+    });
+    env.memoryStore.deliveryGate.claimBotDispatchDelivery("dsp_other_task", BASE_ISO);
+    env.memoryStore.deliveryGate.releaseBotDispatchDeliveryForRetry("dsp_other_task", {
+      attempts: 2,
+      lastError: "Other task secret callback error",
+      retryability: "retryable",
+      nextRetryAt: "2026-12-20T10:05:00.000Z",
+      updatedAt: BASE_ISO,
+    });
+    env.memoryStore.addTaskLink({
+      taskId: task.taskId,
+      kind: "agent",
+      targetId: "ag_shared_other_task",
+      relation: "executes",
+    });
+
+    // 7. Reused agent dispatched by an invisible private bot owned by bob must NOT leak
+    const bobBot = makeBotDefinition({
+      id: "bob-private-bot",
+      name: "Bob Private",
+      scope: "personal",
+      ownerMemberId: "bob",
+      primaryAgentId: "ag_bob_pri",
+    });
+    env.botStore.upsertBot(bobBot);
+    env.memoryStore.createBotDispatch({
+      dispatchId: "dsp_bob_private",
+      sourceBotId: bobBot.id,
+      sourceThreadId: "thr_bob",
+      targetAgentId: "ag_shared_bob_private",
+      action: "send",
+      notifyOnComplete: true,
+      taskId: null,
+      createdAt: BASE_ISO,
+    });
+    env.memoryStore.updateBotDispatchStatus("dsp_bob_private", {
+      status: "failed",
+      completedAt: BASE_ISO,
+      updatedAt: BASE_ISO,
+    });
+    env.memoryStore.deliveryGate.claimBotDispatchDelivery("dsp_bob_private", BASE_ISO);
+    env.memoryStore.deliveryGate.releaseBotDispatchDeliveryForRetry("dsp_bob_private", {
+      attempts: 3,
+      lastError: "Bob private callback error",
+      retryability: "permanent",
+      nextRetryAt: null,
+      updatedAt: BASE_ISO,
+    });
+    env.memoryStore.addTaskLink({
+      taskId: task.taskId,
+      kind: "agent",
+      targetId: "ag_shared_bob_private",
+      relation: "executes",
+    });
+
     // Delegation linked to task also retains callback fields via BotDelegationRecordSchema
     env.memoryStore.createDelegation({
       delegationId: "del_with_cb",
@@ -307,6 +408,29 @@ describe("P1a: bot_dispatches callback column mapping into BotTaskDetail", () =>
     expect(legacyLink?.callbackRetryability).toBeUndefined();
     expect(legacyLink?.callbackNextRetryAt).toBeUndefined();
     expect(legacyLink?.callbackDeliveredAt).toBeUndefined();
+
+    // notifyOnComplete: false link omits callback fields
+    const noNotifyLink = links.find((l) => l.kind === "dispatch" && l.targetId === "dsp_no_notify");
+    expect(noNotifyLink).toBeTruthy();
+    expect(noNotifyLink?.callbackDelivered).toBeUndefined();
+    expect(noNotifyLink?.callbackAttempts).toBeUndefined();
+    expect(noNotifyLink?.callbackLastError).toBeUndefined();
+
+    // Reused agent from another task does not leak callback error
+    const otherTaskLink = links.find(
+      (l) => l.kind === "agent" && l.targetId === "ag_shared_other_task",
+    );
+    expect(otherTaskLink).toBeTruthy();
+    expect(otherTaskLink?.callbackDelivered).toBeUndefined();
+    expect(otherTaskLink?.callbackLastError).toBeUndefined();
+
+    // Reused agent from invisible bot does not leak callback error
+    const bobPrivateLink = links.find(
+      (l) => l.kind === "agent" && l.targetId === "ag_shared_bob_private",
+    );
+    expect(bobPrivateLink).toBeTruthy();
+    expect(bobPrivateLink?.callbackDelivered).toBeUndefined();
+    expect(bobPrivateLink?.callbackLastError).toBeUndefined();
 
     // Existing outboundDelegations already carries callback fields
     const outDel = res.detail?.outboundDelegations?.find((d) => d.delegationId === "del_with_cb");
@@ -596,6 +720,119 @@ describe("P1a: permanent callback failure notifications, dedupe, and TTL storm g
     });
     expect(seenReasons).toEqual(["Target archived"]);
     ch.dispose();
+    coordinator.dispose();
+  });
+
+  it("human-initiated delegation (callerBotId: null) notifies on permanent failure and suppresses TTL expiry storm", async () => {
+    const workerBot = makeBotDefinition({
+      id: "worker-human-cb",
+      name: "Worker Human CB",
+      scope: "personal",
+      ownerMemberId: "alice",
+      primaryAgentId: "ag_worker_human",
+    });
+    env.botStore.upsertBot(workerBot);
+    env.memoryStore.upsertThread({
+      threadId: "thr_worker_human",
+      botId: workerBot.id,
+      agentId: "ag_worker_human",
+      title: "Work",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      createdAt: BASE_ISO,
+      lastActivityAt: BASE_ISO,
+    });
+
+    const { notifier, calls } = makeFakeNotifier();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const coordinator = new BotDelegationCoordinator({
+      botStore: env.botStore,
+      memoryStore: env.memoryStore,
+      botRuntime: { sendMessage: vi.fn() } as unknown as BotRuntime,
+      getScheduler: () => null,
+      botNotifier: notifier,
+      getHostId: () => "host-1",
+      getRosterMembers: () => env.members,
+    });
+
+    const humanPerm = env.memoryStore.createDelegation({
+      delegationId: "del_human_perm",
+      callerAgentId: "ag_human_ws",
+      callerWorkspaceId: "ws-1",
+      callerTitle: "Human Session",
+      callerBotId: null,
+      botId: workerBot.id,
+      botName: workerBot.name,
+      botThreadId: "thr_worker_human",
+      botAgentId: "ag_worker_human",
+      actorMemberId: "alice",
+      taskSummary: "Human delegated work",
+      mode: "async",
+      status: "running",
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: BASE_ISO,
+      updatedAt: BASE_ISO,
+      completedAt: null,
+    });
+    env.memoryStore.updateDelegationStatus(humanPerm.delegationId, {
+      status: "completed",
+      completedAt: BASE_ISO,
+      updatedAt: BASE_ISO,
+    });
+
+    const oldIso = new Date(BASE_MS - CALLBACK_DELIVERY_TTL_MS - 10_000).toISOString();
+    const humanTtl = env.memoryStore.createDelegation({
+      delegationId: "del_human_ttl",
+      callerAgentId: "ag_human_ws",
+      callerWorkspaceId: "ws-1",
+      callerTitle: "Human Session",
+      callerBotId: null,
+      botId: workerBot.id,
+      botName: workerBot.name,
+      botThreadId: "thr_worker_human",
+      botAgentId: "ag_worker_human",
+      actorMemberId: "alice",
+      taskSummary: "Expired human delegation",
+      mode: "async",
+      status: "running",
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: oldIso,
+      updatedAt: oldIso,
+      completedAt: null,
+    });
+    env.memoryStore.updateDelegationStatus(humanTtl.delegationId, {
+      status: "completed",
+      completedAt: oldIso,
+      updatedAt: oldIso,
+    });
+
+    const paseoStub = {
+      agents: {
+        ref: () => ({
+          send: async () => {
+            const err = new Error("Human caller agent archived") as Error & { code?: string };
+            err.code = "AGENT_NOT_FOUND";
+            throw err;
+          },
+          refresh: async () => null,
+        }),
+      },
+    } as never;
+
+    await coordinator.retryPendingCallbacks(paseoStub, BASE_MS);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.title).toContain("del_human_perm");
+    expect(calls[0]?.targetMemberIds).toEqual(["alice"]);
+    expect(env.memoryStore.getDelegation("del_human_ttl")?.callbackLastError).toBe(
+      CALLBACK_EXPIRED_TTL_ERROR,
+    );
+    const ttlSuppressLogs = warnSpy.mock.calls.filter((args) =>
+      String(args[0] ?? "").includes("Suppressing per-row delegation callback TTL expiry"),
+    );
+    expect(ttlSuppressLogs).toHaveLength(1);
     coordinator.dispose();
   });
 
@@ -949,29 +1186,69 @@ describe("P1a: delegation_fetch / delegation_cancel / delegation_nudge RPCs", ()
     expect(cooledNudge.action).toBe("cooldown");
     expect(cooledNudge.retryAfterMs).toBeGreaterThan(0);
 
-    // After cooldown expires, nudge works again
-    const afterCooldown = await coordinator.nudgeDelegationForMember(
-      { delegationId: "del_rpc_1", actorMemberId: "alice" },
-      undefined,
-      BASE_MS + 35_000,
+    // After cooldown expires, concurrent nudges admit exactly 1 and pass reopenSoftArchived: false
+    let releaseSend!: () => void;
+    sendMessageSpy.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseSend = () =>
+            resolve({ ok: true, threadId: "thr_team_worker", agentId: "ag_team_worker" });
+        }),
     );
-    expect(afterCooldown).toMatchObject({
-      ok: true,
-      found: true,
-      action: "nudged",
-      delivered: true,
-    });
-
-    // Cancel active delegation
-    const firstCancel = coordinator.cancelDelegationForMember(
-      { delegationId: "del_rpc_1", actorMemberId: "alice", reason: "No longer needed" },
+    const concurrentP = Promise.all([
+      coordinator.nudgeDelegationForMember(
+        { delegationId: "del_rpc_1", actorMemberId: "alice" },
+        undefined,
+        BASE_MS + 35_000,
+      ),
+      coordinator.nudgeDelegationForMember(
+        { delegationId: "del_rpc_1", actorMemberId: "alice" },
+        undefined,
+        BASE_MS + 35_000,
+      ),
+    ]);
+    await Promise.resolve();
+    releaseSend();
+    const [nudgeA, nudgeB] = await concurrentP;
+    const actions = [nudgeA.action, nudgeB.action].sort();
+    expect(actions).toEqual(["cooldown", "nudged"]);
+    expect(sendMessageSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reopenSoftArchived: false }),
       undefined,
+    );
+
+    // Cancel active delegation: secret in reason is redacted, and returned snapshot
+    // does not expose transient callback claim placeholder (callbackDelivered: true, deliveredAt: null)
+    let holdCallbackSend!: () => void;
+    const slowPaseoStub = {
+      agents: {
+        ref: () => ({
+          send: () =>
+            new Promise<void>((resolve) => {
+              holdCallbackSend = resolve;
+            }),
+          refresh: async () => null,
+        }),
+      },
+    } as never;
+    const firstCancel = coordinator.cancelDelegationForMember(
+      {
+        delegationId: "del_rpc_1",
+        actorMemberId: "alice",
+        reason: "No longer needed sk-secret-cancel-reason-123456",
+      },
+      slowPaseoStub,
     );
     expect(firstCancel.ok).toBe(true);
     expect(firstCancel.canceled).toBe(true);
     expect(firstCancel.alreadyTerminal).toBe(false);
     expect(firstCancel.delegation?.status).toBe("canceled");
     expect(firstCancel.delegation?.resultSummary).toContain("No longer needed");
+    expect(firstCancel.delegation?.resultSummary).not.toContain("sk-secret-cancel-reason-123456");
+    expect(firstCancel.delegation?.callbackDelivered).toBe(false);
+    expect(firstCancel.delegation?.callbackDeliveredAt).toBeNull();
+    holdCallbackSend?.();
+    await Promise.resolve();
 
     // Repeat cancel is idempotent
     const secondCancel = coordinator.cancelDelegationForMember(

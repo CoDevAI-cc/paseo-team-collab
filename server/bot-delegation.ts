@@ -265,6 +265,7 @@ export class BotDelegationCoordinator {
   private readonly hostSnapshotService: HostSnapshotService;
   private readonly failureAlertDeduper = new BoundedNotificationDeduper(512);
   private readonly nudgeCooldownByDelegationId = new Map<string, number>();
+  private readonly nudgeInFlightIds = new Set<string>();
   private delegationSweepInFlight = false;
 
   constructor(options: BotDelegationCoordinatorOptions) {
@@ -3865,7 +3866,7 @@ export class BotDelegationCoordinator {
     paseo?: PaseoApi | null,
     suppressCallback = false,
     visited: Set<string> = new Set(),
-  ): void {
+  ): BotDelegationRecord | null {
     visited.add(record.delegationId);
     this.cascadeCancelChildDelegations(
       record.botAgentId,
@@ -3881,6 +3882,7 @@ export class BotDelegationCoordinator {
       completedAt: nowIso,
       updatedAt: nowIso,
     });
+    const terminalSnapshot = this.memoryStore.getDelegation(record.delegationId);
     this.clearTurnOwnershipForDelegation(record.botAgentId, record.delegationId);
     this.botTaskService?.notifyDelegationUpdated({ ...record, status: "canceled" }, nowIso);
     this.markThreadSettledIfIdle(record.botThreadId, record.botAgentId, nowIso);
@@ -3898,7 +3900,7 @@ export class BotDelegationCoordinator {
           resultSummary: cancelSummary,
         });
       }
-      return;
+      return terminalSnapshot;
     }
     const waiter = this.consumeSyncWaiterForTerminal(record.delegationId, nowIso);
     if (waiter) {
@@ -3908,7 +3910,7 @@ export class BotDelegationCoordinator {
         verdict: null,
         resultSummary: cancelSummary,
       });
-      return;
+      return terminalSnapshot;
     }
     if (paseo) {
       void this.deliverTerminalDelegationCallback(
@@ -3920,6 +3922,7 @@ export class BotDelegationCoordinator {
         paseo,
       ).catch(() => {});
     }
+    return terminalSnapshot;
   }
 
   cancelDelegationsForBot(botId: string, paseo?: PaseoApi | null): void {
@@ -4641,6 +4644,7 @@ export class BotDelegationCoordinator {
     this.activeTurnMutatedTaskIdsByAgent.clear();
     this.failureAlertDeduper.clear();
     this.nudgeCooldownByDelegationId.clear();
+    this.nudgeInFlightIds.clear();
   }
 
   private async notifyPermanentDelegationCallbackFailure(
@@ -4826,10 +4830,11 @@ export class BotDelegationCoordinator {
       };
     }
     const reasonText = input.reason?.trim();
-    const cancelSummary = reasonText
-      ? `Canceled by ${input.actorMemberId}: ${reasonText}`
+    const safeReason = reasonText ? redactSecrets(reasonText) : "";
+    const cancelSummary = safeReason
+      ? `Canceled by ${input.actorMemberId}: ${safeReason}`
       : `Canceled by ${input.actorMemberId}.`;
-    this.cancelDelegationRecord(del, cancelSummary, paseo);
+    const terminalSnapshot = this.cancelDelegationRecord(del, cancelSummary, paseo);
     const auditBot = access.targetBot ?? access.callerBot;
     if (auditBot) {
       this.recordDelegationAudit({
@@ -4840,10 +4845,10 @@ export class BotDelegationCoordinator {
         action: "bot.delegation.canceled",
         riskLevel: "medium",
         summary: `Canceled delegation ${del.delegationId}`,
-        detail: reasonText ? redactSecrets(reasonText).slice(0, 500) : null,
+        detail: safeReason ? safeReason.slice(0, 500) : null,
       });
     }
-    const updated = this.memoryStore.getDelegation(del.delegationId) ?? del;
+    const updated = terminalSnapshot ?? this.memoryStore.getDelegation(del.delegationId) ?? del;
     return {
       ok: true,
       found: true,
@@ -4891,11 +4896,21 @@ export class BotDelegationCoordinator {
         retryAfterMs: Math.max(0, DELEGATION_NUDGE_COOLDOWN_MS - elapsedMs),
       };
     }
+    if (this.nudgeInFlightIds.has(del.delegationId)) {
+      return {
+        ok: false,
+        found: true,
+        delegation: this.sanitizeDelegationForRpc(del),
+        action: "cooldown",
+        retryAfterMs: DELEGATION_NUDGE_COOLDOWN_MS,
+      };
+    }
     const customMessage = input.message?.trim();
     const header = `[Delegation Nudge · delegationId=${del.delegationId}${del.taskId ? ` · taskId=${del.taskId}` : ""}]`;
     const body =
       customMessage ||
       "Please share a brief status update on this delegation and proceed toward completion.";
+    this.nudgeInFlightIds.add(del.delegationId);
     try {
       await this.botRuntime.sendMessage(
         {
@@ -4905,6 +4920,7 @@ export class BotDelegationCoordinator {
           text: `${header}\n${body}`,
           strictThreadId: true,
           allowArchivedFallback: false,
+          reopenSoftArchived: false,
         },
         paseo,
       );
@@ -4941,6 +4957,8 @@ export class BotDelegationCoordinator {
         delivered: false,
         error: redactSecrets(errMsg).slice(0, 300),
       };
+    } finally {
+      this.nudgeInFlightIds.delete(del.delegationId);
     }
   }
 

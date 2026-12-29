@@ -3081,11 +3081,22 @@ export class BotTaskService {
         let linkTargetBotId: string | null = link.targetBotId ?? null;
         let rawFailureReason: string | null = null;
         let execDispatch: BotDispatchRecord | null = null;
+        const canExposeDispatchCallback = (
+          d: BotDispatchRecord | null | undefined,
+        ): d is BotDispatchRecord => {
+          if (!d) return false;
+          if (params.canViewThreadBot && !params.canViewThreadBot(d.sourceBotId)) {
+            return false;
+          }
+          return !d.taskId || d.taskId === row.taskId;
+        };
 
         if (link.kind === "agent") {
           const live = liveMap?.get(link.targetId) ?? null;
           const dispatch = latestDispatchByAgent.get(link.targetId) ?? null;
-          execDispatch = dispatch;
+          if (canExposeDispatchCallback(dispatch)) {
+            execDispatch = dispatch;
+          }
           const delegation = latestDelegationByAgent.get(link.targetId) ?? null;
           const cachedTermAt = this.terminalAtByTargetId.get(link.targetId) ?? null;
           if (!linkTargetBotId && delegation?.botId) linkTargetBotId = delegation.botId;
@@ -3150,7 +3161,9 @@ export class BotTaskService {
               : null);
         } else if (link.kind === "dispatch") {
           const dispatch = dispatchById.get(link.targetId);
-          execDispatch = dispatch ?? null;
+          if (canExposeDispatchCallback(dispatch)) {
+            execDispatch = dispatch;
+          }
           if (dispatch) {
             startedAtIso = dispatch.createdAt;
             lastActivityIso = dispatch.updatedAt;
@@ -3276,7 +3289,7 @@ export class BotTaskService {
               : {}),
             ...(terminalAtIso ? { lastTerminalAt: terminalAtIso } : {}),
             ...(failureReason ? { failureReason } : {}),
-            ...(execDispatch
+            ...(execDispatch?.notifyOnComplete
               ? {
                   callbackDelivered: execDispatch.callbackDelivered,
                   callbackDeliveredAt: execDispatch.callbackDeliveredAt ?? null,
