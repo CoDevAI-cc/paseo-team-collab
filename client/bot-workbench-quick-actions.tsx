@@ -85,6 +85,7 @@ export function BotWorkbenchQuickActions({
   activeBotKeyRef.current = botKey;
   const skillReadSeqRef = useRef(0);
   const botsLoadSeqRef = useRef(0);
+  const confirmSeqRef = useRef(0);
   const confirmInFlightRef = useRef(false);
 
   const [skillsOpen, setSkillsOpen] = useState(false);
@@ -115,6 +116,7 @@ export function BotWorkbenchQuickActions({
   useEffect(() => {
     skillReadSeqRef.current += 1;
     botsLoadSeqRef.current += 1;
+    confirmSeqRef.current += 1;
     confirmInFlightRef.current = false;
     setSkillsOpen(false);
     setSkillQuery("");
@@ -163,12 +165,8 @@ export function BotWorkbenchQuickActions({
       }
       setSkillPreviewLoading(true);
       try {
-        let preferSource: "private" | "builtin" | undefined;
-        if (skill.source === "builtin") {
-          preferSource = "builtin";
-        } else if (skill.source === "private") {
-          preferSource = "private";
-        }
+        const preferSource =
+          skill.source === "builtin" || skill.source === "private" ? skill.source : undefined;
         const res = await hostEntry.readBotSkillFile({
           botId: bot.id,
           skillId: skill.id,
@@ -355,12 +353,17 @@ export function BotWorkbenchQuickActions({
       return;
     }
     const capturedBotKey = activeBotKeyRef.current;
+    const seq = ++confirmSeqRef.current;
     confirmInFlightRef.current = true;
     setConfirmBusy(true);
     setConfirmError(null);
     try {
       const ok = await onConfirmSend(text);
-      if (!mountedRef.current || activeBotKeyRef.current !== capturedBotKey) {
+      if (
+        !mountedRef.current ||
+        activeBotKeyRef.current !== capturedBotKey ||
+        confirmSeqRef.current !== seq
+      ) {
         return;
       }
       if (ok) {
@@ -372,14 +375,20 @@ export function BotWorkbenchQuickActions({
         setConfirmError(t("bots.quickActionsConfirmSendFailed"));
       }
     } catch (error) {
-      if (!mountedRef.current || activeBotKeyRef.current !== capturedBotKey) {
+      if (
+        !mountedRef.current ||
+        activeBotKeyRef.current !== capturedBotKey ||
+        confirmSeqRef.current !== seq
+      ) {
         return;
       }
       setConfirmError(error instanceof Error ? error.message : String(error));
     } finally {
-      confirmInFlightRef.current = false;
-      if (mountedRef.current) {
-        setConfirmBusy(false);
+      if (activeBotKeyRef.current === capturedBotKey && confirmSeqRef.current === seq) {
+        confirmInFlightRef.current = false;
+        if (mountedRef.current) {
+          setConfirmBusy(false);
+        }
       }
     }
   }, [confirmDraft, hostEntry?.sendBotMessage, onConfirmSend, sending, t]);
@@ -617,19 +626,21 @@ export function BotWorkbenchQuickActions({
                       {
                         backgroundColor: theme.colors.surface1,
                         borderColor: theme.colors.border,
-                        opacity: isDisabled ? 0.68 : 1,
+                        opacity: isDisabled ? 0.6 : 1,
                       },
                     ]}
                   >
                     <View style={styles.listRowMeta}>
                       <Text
                         numberOfLines={1}
+                        ellipsizeMode="tail"
                         style={[styles.rowTitle, { color: theme.colors.foreground }]}
                       >
                         {skill.name}
                       </Text>
                       <Text
                         numberOfLines={1}
+                        ellipsizeMode="tail"
                         style={[styles.metaText, { color: theme.colors.foregroundMuted }]}
                       >
                         {getSkillSourceLabel(skill.source)}

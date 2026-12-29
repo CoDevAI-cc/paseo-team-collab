@@ -691,6 +691,100 @@ describe("BotWorkbenchQuickActions", () => {
     renderer.unmount();
   });
 
+  it("renders disabled skill rows with 0.6 opacity and tail truncation, and keeps new-bot confirm guard isolated", async () => {
+    const botASend = createDeferred<boolean>();
+    const botBSend = createDeferred<boolean>();
+    const onConfirmSendA = vi.fn(() => botASend.promise);
+    const onConfirmSendB = vi.fn(() => botBSend.promise);
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <BotWorkbenchQuickActions
+          theme={TEST_BOT_THEME}
+          bot={makeBot("personal", "bot-a")}
+          hostId="m4"
+          hostEntry={makeHostEntry()}
+          actorMemberId="alice"
+          skills={SAMPLE_SKILLS}
+          sending={false}
+          onPrefillDraft={vi.fn()}
+          onConfirmSend={onConfirmSendA}
+          onSwitchBot={vi.fn(() => true)}
+        />,
+      );
+    });
+
+    // Disabled skill row styling check
+    await act(async () => {
+      findByTestId(renderer.root, "bot-quick-action-skills").props.onPress();
+    });
+    const disabledRow = findByTestId(renderer.root, "bot-quick-skill-row-builtin-tasks");
+    const flatRowStyle = Object.assign(
+      {},
+      ...(Array.isArray(disabledRow.props.style)
+        ? disabledRow.props.style
+        : [disabledRow.props.style]),
+    );
+    expect(flatRowStyle.opacity).toBe(0.6);
+    const truncatedTexts = disabledRow.findAll(
+      (node) => node.props?.numberOfLines === 1 && node.props?.ellipsizeMode === "tail",
+    );
+    expect(truncatedTexts.length).toBeGreaterThanOrEqual(2);
+
+    // Cross-bot confirm guard isolation: bot A in-flight resolves AFTER bot B starts sending
+    await act(async () => {
+      findByTestId(renderer.root, "bot-quick-action-template-progress").props.onPress();
+    });
+    await act(async () => {
+      findByTestId(renderer.root, "bot-quick-confirm-submit").props.onPress();
+    });
+    expect(onConfirmSendA).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      renderer.update(
+        <BotWorkbenchQuickActions
+          theme={TEST_BOT_THEME}
+          bot={makeBot("personal", "bot-b")}
+          hostId="m4"
+          hostEntry={makeHostEntry()}
+          actorMemberId="alice"
+          skills={SAMPLE_SKILLS}
+          sending={false}
+          onPrefillDraft={vi.fn()}
+          onConfirmSend={onConfirmSendB}
+          onSwitchBot={vi.fn(() => true)}
+        />,
+      );
+    });
+    await act(async () => {
+      findByTestId(renderer.root, "bot-quick-action-template-plan_review").props.onPress();
+    });
+    await act(async () => {
+      findByTestId(renderer.root, "bot-quick-confirm-submit").props.onPress();
+    });
+    expect(onConfirmSendB).toHaveBeenCalledTimes(1);
+
+    // Late bot A settlement must NOT release bot B's in-flight guard
+    await act(async () => {
+      botASend.resolve(true);
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    await act(async () => {
+      findByTestId(renderer.root, "bot-quick-confirm-submit").props.onPress();
+    });
+    expect(onConfirmSendB).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      botBSend.resolve(true);
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(hasTestId(renderer.root, "bot-quick-confirm-modal")).toBe(false);
+    renderer.unmount();
+  });
+
   it("mounts quick actions in BotWorkbenchScreen for active personal/team threads and hides on archived read-only threads", async () => {
     const activeThread: BotThreadSummary = {
       ...SAMPLE_BOT_SUMMARY.threads[0]!,
