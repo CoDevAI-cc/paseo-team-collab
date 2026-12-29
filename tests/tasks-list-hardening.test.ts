@@ -1020,12 +1020,12 @@ describe("BotTaskService PR-3 deduplicated hydration, counts cache, and burst be
   });
 });
 
-describe("index.server.ts bots.tasks_list narrow invalidation isolation", () => {
+describe("index.server.ts direct tasks_list read path and narrow taskCountsCache invalidation", () => {
   let tmpDir: string;
   let cleanup: (() => void) | undefined;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-tasks-rpc-pr3-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-tasks-rpc-pr4-"));
   });
 
   afterEach(() => {
@@ -1035,7 +1035,7 @@ describe("index.server.ts bots.tasks_list narrow invalidation isolation", () => 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("keeps bots.tasks_list warm on bots.mark_read and unlinked agent hooks, invalidates on task-linked/managed/task-write events", async () => {
+  it("bypasses outer RpcReadCache for tasks_list while keeping inner taskCountsCache isolation and closing permission.after lag", async () => {
     const { server, handlers, hooks } = createTestPluginServer();
     const res = contribute(server, { dataDir: tmpDir });
     cleanup = typeof res === "function" ? res : undefined;
@@ -1049,6 +1049,11 @@ describe("index.server.ts bots.tasks_list narrow invalidation isolation", () => 
       const handler = handlers.get(contract.name);
       if (!handler) throw new Error(`Missing handler for ${contract.name}`);
       return handler(input, ctx);
+    };
+    const fireHook = async (name: string, payload: unknown) => {
+      for (const h of hooks.get(name) ?? []) {
+        await h(payload, ctx);
+      }
     };
 
     const botStore = new BotStore({ dataDir: tmpDir });
@@ -1092,6 +1097,12 @@ describe("index.server.ts bots.tasks_list narrow invalidation isolation", () => 
       memoryStore.close();
     }
 
+    const listSpy = vi.spyOn(BotTaskService.prototype, "listTasksForMember");
+    const invalidateCountsSpy = vi.spyOn(BotTaskService.prototype, "invalidateTaskCountsCache");
+    const dbCountsSpy = vi.spyOn(BotMemoryStore.prototype, "getTaskCountsForBots");
+
+    // Outer RpcReadCache bucket is gone: repeated RPC calls penetrate to listTasksForMember,
+    // while inner taskCountsCache + HostSnapshotService serve warm hits without extra DB/IPC work.
     const warmRef = await callRpc(teamCollabBotsTasksListRpc, {
       actorMemberId: "jerry",
       direction: "received",
@@ -1100,25 +1111,23 @@ describe("index.server.ts bots.tasks_list narrow invalidation isolation", () => 
       actorMemberId: "jerry",
       direction: "received",
     });
-    expect(hitRef).toBe(warmRef);
+    expect(hitRef).not.toBe(warmRef);
+    expect(listSpy).toHaveBeenCalledTimes(2);
+    expect(dbCountsSpy).toHaveBeenCalledTimes(1);
     expect(agentListCalls).toBe(1);
+    expect(invalidateCountsSpy).toHaveBeenCalledTimes(0);
 
-    // 1. bots.mark_read MUST NOT invalidate bots.tasks_list
+    // 1. bots.mark_read MUST NOT invalidate taskCountsCache
     await callRpc(teamCollabBotsMarkReadRpc, { botId: "bot-1", actorMemberId: "jerry" });
-    expect(
-      await callRpc(teamCollabBotsTasksListRpc, {
-        actorMemberId: "jerry",
-        direction: "received",
-      }),
-    ).toBe(warmRef);
+    await callRpc(teamCollabBotsTasksListRpc, {
+      actorMemberId: "jerry",
+      direction: "received",
+    });
+    expect(invalidateCountsSpy).toHaveBeenCalledTimes(0);
+    expect(dbCountsSpy).toHaveBeenCalledTimes(1);
     expect(agentListCalls).toBe(1);
 
-    // 2. Unlinked ordinary agent lifecycle hooks MUST NOT invalidate bots.tasks_list
-    const fireHook = async (name: string, payload: unknown) => {
-      for (const h of hooks.get(name) ?? []) {
-        await h(payload, ctx);
-      }
-    };
+    // 2. Unlinked ordinary agent lifecycle hooks MUST NOT invalidate taskCountsCache
     await fireHook("agent.create.after", { agent: { id: "human-1", metadata: {}, labels: {} } });
     await fireHook("agent.permission.before", {
       agent: { id: "human-1", metadata: {}, labels: {} },
@@ -1129,69 +1138,54 @@ describe("index.server.ts bots.tasks_list narrow invalidation isolation", () => 
       agent: { id: "human-1", metadata: {}, labels: {} },
       archivedAt: new Date().toISOString(),
     });
-    expect(
-      await callRpc(teamCollabBotsTasksListRpc, {
-        actorMemberId: "jerry",
-        direction: "received",
-      }),
-    ).toBe(warmRef);
+    expect(invalidateCountsSpy).toHaveBeenCalledTimes(0);
 
-    // 3. Metadata task-id agent create MUST invalidate bots.tasks_list
+    // 3. Metadata task-id agent create MUST invalidate taskCountsCache
+    let prevInvalidations = invalidateCountsSpy.mock.calls.length;
     await fireHook("agent.create.after", {
       agent: { id: "ag-meta-task", metadata: { [TEAM_COLLAB_TASK_ID_META_KEY]: taskId } },
     });
-    const afterMetaCreate = await callRpc(teamCollabBotsTasksListRpc, {
-      actorMemberId: "jerry",
-      direction: "received",
-    });
-    expect(afterMetaCreate).not.toBe(warmRef);
+    expect(invalidateCountsSpy.mock.calls.length).toBeGreaterThan(prevInvalidations);
 
-    // 4. DB-linked agent permission.before MUST invalidate bots.tasks_list
+    // 4. DB-linked agent permission.before MUST invalidate taskCountsCache
+    prevInvalidations = invalidateCountsSpy.mock.calls.length;
     await fireHook("agent.permission.before", {
       agent: { id: "ag-linked-db", metadata: {}, labels: {} },
       request: { id: "p-2", name: "Bash", actions: [] },
     });
-    const afterLinkedPerm = await callRpc(teamCollabBotsTasksListRpc, {
-      actorMemberId: "jerry",
-      direction: "received",
-    });
-    expect(afterLinkedPerm).not.toBe(afterMetaCreate);
+    expect(invalidateCountsSpy.mock.calls.length).toBeGreaterThan(prevInvalidations);
 
-    // 5. DB-linked agent close.after MUST invalidate bots.tasks_list
+    // 5. DB-linked agent close.after MUST invalidate taskCountsCache
+    prevInvalidations = invalidateCountsSpy.mock.calls.length;
     await fireHook("agent.close.after", {
       agent: { id: "ag-linked-db", metadata: {}, labels: {} },
     });
-    const afterLinkedClose = await callRpc(teamCollabBotsTasksListRpc, {
-      actorMemberId: "jerry",
-      direction: "received",
-    });
-    expect(afterLinkedClose).not.toBe(afterLinkedPerm);
+    expect(invalidateCountsSpy.mock.calls.length).toBeGreaterThan(prevInvalidations);
 
-    // 6. Managed bot archive.after MUST invalidate bots.tasks_list
+    // 6. Managed bot archive.after MUST invalidate taskCountsCache
+    prevInvalidations = invalidateCountsSpy.mock.calls.length;
     await fireHook("agent.archive.after", {
       agent: { id: "bot1_ag_0", metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot-1" } },
       archivedAt: new Date().toISOString(),
     });
-    const afterManagedArchive = await callRpc(teamCollabBotsTasksListRpc, {
-      actorMemberId: "jerry",
-      direction: "received",
-    });
-    expect(afterManagedArchive).not.toBe(afterLinkedClose);
+    expect(invalidateCountsSpy.mock.calls.length).toBeGreaterThan(prevInvalidations);
 
-    // 7. Task update RPC MUST invalidate bots.tasks_list and reflect updated status/title
+    // 7. Task update RPC MUST invalidate taskCountsCache and immediately reflect updated title
+    prevInvalidations = invalidateCountsSpy.mock.calls.length;
     await callRpc(teamCollabBotsTaskUpdateRpc, {
       taskId,
       title: "Updated task title",
       actorMemberId: "jerry",
     });
+    expect(invalidateCountsSpy.mock.calls.length).toBeGreaterThan(prevInvalidations);
     const afterUpdate = (await callRpc(teamCollabBotsTasksListRpc, {
       actorMemberId: "jerry",
       direction: "received",
     })) as { tasks: Array<{ title: string }> };
-    expect(afterUpdate).not.toBe(afterManagedArchive);
     expect(afterUpdate.tasks[0]?.title).toBe("Updated task title");
 
     // 8. Fail-safe: if BotMemoryStore.hasTaskAssociationForAgent throws, conservatively invalidate
+    prevInvalidations = invalidateCountsSpy.mock.calls.length;
     const assocSpy = vi
       .spyOn(BotMemoryStore.prototype, "hasTaskAssociationForAgent")
       .mockImplementationOnce(() => {
@@ -1202,24 +1196,32 @@ describe("index.server.ts bots.tasks_list narrow invalidation isolation", () => 
       request: { id: "p-3", name: "Bash", actions: [] },
     });
     assocSpy.mockRestore();
-    const afterFailSafe = await callRpc(teamCollabBotsTasksListRpc, {
-      actorMemberId: "jerry",
-      direction: "received",
-    });
-    expect(afterFailSafe).not.toBe(afterUpdate);
+    expect(invalidateCountsSpy.mock.calls.length).toBeGreaterThan(prevInvalidations);
 
-    // 9. Managed bot agent.permission.before MUST invalidate bots.tasks_list even without task link/meta
+    // 9. Managed bot agent.permission.before MUST invalidate taskCountsCache even without task link/meta
+    prevInvalidations = invalidateCountsSpy.mock.calls.length;
     await fireHook("agent.permission.before", {
       agent: { id: "unlinked-managed-ag", metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot-1" } },
       request: { id: "p-4", name: "Bash", actions: [] },
     });
-    const afterManagedPerm = await callRpc(teamCollabBotsTasksListRpc, {
+    expect(invalidateCountsSpy.mock.calls.length).toBeGreaterThan(prevInvalidations);
+
+    // 10. Managed bot agent.permission.after MUST invalidate taskCountsCache immediately even with no active delegation
+    prevInvalidations = invalidateCountsSpy.mock.calls.length;
+    const prevDbCounts = dbCountsSpy.mock.calls.length;
+    await fireHook("agent.permission.after", {
+      agent: { id: "unlinked-managed-ag", metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot-1" } },
+      requestId: "p-4",
+      resolution: { behavior: "allow", selectedActionId: "allow" },
+    });
+    expect(invalidateCountsSpy.mock.calls.length).toBeGreaterThan(prevInvalidations);
+    await callRpc(teamCollabBotsTasksListRpc, {
       actorMemberId: "jerry",
       direction: "received",
     });
-    expect(afterManagedPerm).not.toBe(afterFailSafe);
+    expect(dbCountsSpy.mock.calls.length).toBeGreaterThan(prevDbCounts);
 
-    // 10. Non-managed agent linked ONLY via bot_threads.agent_id -> bot_tasks.source_thread_id MUST invalidate
+    // 11. Non-managed agent linked ONLY via bot_threads.agent_id -> bot_tasks.source_thread_id MUST invalidate
     const memThread = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
     try {
       memThread.upsertThread({
@@ -1243,30 +1245,154 @@ describe("index.server.ts bots.tasks_list narrow invalidation isolation", () => 
     } finally {
       memThread.close();
     }
-    const beforeThreadPerm = await callRpc(teamCollabBotsTasksListRpc, {
-      actorMemberId: "jerry",
-      direction: "received",
-    });
+    prevInvalidations = invalidateCountsSpy.mock.calls.length;
     await fireHook("agent.permission.before", {
       agent: { id: "ag-src-thread-only", metadata: {}, labels: {} },
       request: { id: "p-5", name: "Bash", actions: [] },
     });
-    const afterThreadPerm = await callRpc(teamCollabBotsTasksListRpc, {
-      actorMemberId: "jerry",
-      direction: "received",
-    });
-    expect(afterThreadPerm).not.toBe(beforeThreadPerm);
+    expect(invalidateCountsSpy.mock.calls.length).toBeGreaterThan(prevInvalidations);
 
-    // 11. Bot profile update RPC routes through invalidateRpcReadCache and invalidates bots.tasks_list
+    // 12. Bot profile update RPC MUST invalidate taskCountsCache
+    prevInvalidations = invalidateCountsSpy.mock.calls.length;
     await callRpc(teamCollabBotsUpdateRpc, {
       botId: "bot-1",
       name: "Bot 1 Renamed",
       actorMemberId: "jerry",
     });
-    const afterBotUpdate = await callRpc(teamCollabBotsTasksListRpc, {
+    expect(invalidateCountsSpy.mock.calls.length).toBeGreaterThan(prevInvalidations);
+  });
+
+  it("clears waiting_permission immediately after managed bot agent.permission.after with zero 2s cache lag", async () => {
+    const { server, handlers, hooks } = createTestPluginServer();
+    const res = contribute(server, { dataDir: tmpDir });
+    cleanup = typeof res === "function" ? res : undefined;
+
+    const agents: Array<{
+      id: string;
+      status?: string;
+      title?: string;
+      pendingPermissions?: unknown[];
+    }> = [{ id: "bot1_ag_perm", status: "idle", pendingPermissions: [] }];
+    const paseo = makeFakePaseo(agents);
+    const ctx = { paseo };
+    const callRpc = (contract: PluginRpcContract, input: unknown) => {
+      const handler = handlers.get(contract.name);
+      if (!handler) throw new Error(`Missing handler for ${contract.name}`);
+      return handler(input, ctx);
+    };
+    const fireHook = async (name: string, payload: unknown) => {
+      for (const h of hooks.get(name) ?? []) {
+        await h(payload, ctx);
+      }
+    };
+
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    let taskId = "";
+    try {
+      botStore.upsertBot(
+        makeBotDefinition({
+          id: "bot-1",
+          name: "Bot 1",
+          scope: "personal",
+          ownerMemberId: "jerry",
+          primaryAgentId: "bot1_ag_perm",
+        }),
+      );
+      memoryStore.upsertThread({
+        threadId: "thr_perm",
+        botId: "bot-1",
+        agentId: "bot1_ag_perm",
+        title: "Perm thread",
+        titleSource: "user",
+        isPrimary: true,
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        lastActivityAt: "2026-12-20T00:00:00.000Z",
+      });
+      const created = (await callRpc(teamCollabBotsTaskCreateRpc, {
+        title: "Perm gated task",
+        ownerBotId: "bot-1",
+        actorMemberId: "jerry",
+      })) as { task: { taskId: string } };
+      taskId = created.task.taskId;
+      memoryStore.createDelegation(
+        makeDelegation({
+          delegationId: "del_perm_1",
+          callerAgentId: "human-caller",
+          botId: "bot-1",
+          botName: "Bot 1",
+          botThreadId: "thr_perm",
+          botAgentId: "bot1_ag_perm",
+          taskId,
+          taskSummary: "Run command",
+          status: "running",
+          mode: "async",
+          createdAt: "2026-12-20T00:00:00.000Z",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+        }),
+      );
+      memoryStore.addTaskLink({
+        taskId,
+        kind: "delegation",
+        targetId: "del_perm_1",
+        targetBotId: "bot-1",
+        relation: "executes",
+      });
+    } finally {
+      memoryStore.close();
+    }
+
+    agents[0]!.pendingPermissions = [{ id: "req_perm_1", name: "Bash", actions: [] }];
+    await fireHook("agent.permission.before", {
+      agent: { id: "bot1_ag_perm", metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot-1" } },
+      request: { id: "req_perm_1", name: "Bash", actions: [] },
+    });
+    const beforeAfter = (await callRpc(teamCollabBotsTasksListRpc, {
       actorMemberId: "jerry",
       direction: "received",
+    })) as {
+      counts: { waitingPermission: number };
+      tasks: Array<{
+        taskId: string;
+        executionSummary: {
+          links: Array<{ kind: string; targetId: string; runtimeStatus?: string }>;
+        };
+      }>;
+    };
+    expect(beforeAfter.counts.waitingPermission).toBe(1);
+    expect(
+      beforeAfter.tasks
+        .find((t) => t.taskId === taskId)
+        ?.executionSummary.links.find((l) => l.kind === "delegation" && l.targetId === "del_perm_1")
+        ?.runtimeStatus,
+    ).toBe("waiting_permission");
+
+    // Resolve permission: must immediately flip delegation back to running with no 2s outer/inner lag.
+    agents[0]!.pendingPermissions = [];
+    await fireHook("agent.permission.after", {
+      agent: { id: "bot1_ag_perm", metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot-1" } },
+      requestId: "req_perm_1",
+      resolution: { behavior: "allow", selectedActionId: "allow" },
     });
-    expect(afterBotUpdate).not.toBe(afterThreadPerm);
+    const afterResolve = (await callRpc(teamCollabBotsTasksListRpc, {
+      actorMemberId: "jerry",
+      direction: "received",
+    })) as {
+      counts: { waitingPermission: number };
+      tasks: Array<{
+        taskId: string;
+        executionSummary: {
+          links: Array<{ kind: string; targetId: string; runtimeStatus?: string }>;
+        };
+      }>;
+    };
+    expect(afterResolve.counts.waitingPermission).toBe(0);
+    expect(
+      afterResolve.tasks
+        .find((t) => t.taskId === taskId)
+        ?.executionSummary.links.find((l) => l.kind === "delegation" && l.targetId === "del_perm_1")
+        ?.runtimeStatus,
+    ).toBe("running");
   });
 });

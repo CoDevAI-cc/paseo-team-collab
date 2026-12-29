@@ -394,31 +394,21 @@ export default function contribute(
     "bots.brain_read",
     "sidebar.snapshot",
   ];
-  const AGENT_BOTS_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
+  const BOT_AND_SNAPSHOT_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
     "bots.list",
     "bots.get",
     "sidebar.snapshot",
     "triage.snapshot",
   ];
-  const NON_TASK_READ_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
+  const PROFILE_AND_SNAPSHOT_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
     "bots.list",
     "bots.get",
-    "sidebar.snapshot",
-    "triage.snapshot",
-  ];
-  const ALL_READ_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
-    "bots.list",
-    "bots.get",
-    "bots.tasks_list",
+    "bots.brain_read",
     "sidebar.snapshot",
     "triage.snapshot",
   ];
   const rpcReadCache = new RpcReadCache();
-  let onTasksListBucketInvalidated: (() => void) | null = null;
   const invalidateRpcReadCache = (buckets: readonly RpcReadCacheBucket[]) => {
-    if (buckets.includes("bots.tasks_list")) {
-      onTasksListBucketInvalidated?.();
-    }
     rpcReadCache.invalidateBuckets(buckets);
   };
   const hostSnapshotService = new HostSnapshotService();
@@ -492,9 +482,6 @@ export default function contribute(
     excludeDataDir: secretStore.dataDir,
     hostSnapshotService,
   });
-  onTasksListBucketInvalidated = () => {
-    botTaskService.invalidateTaskCountsCache();
-  };
   const isAgentTaskAssociated = (
     agent:
       | {
@@ -530,21 +517,18 @@ export default function contribute(
     }
   };
 
-  const resolveAgentLifecycleCacheBuckets = (
-    isManaged: boolean,
-    isTaskLinked: boolean,
-  ): readonly RpcReadCacheBucket[] => {
-    if (isManaged) {
-      return [...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS];
+  const invalidateAgentLifecycleCaches = (isManaged: boolean, isTaskLinked: boolean): void => {
+    if (isManaged || isTaskLinked) {
+      botTaskService.invalidateTaskCountsCache();
     }
-    if (isTaskLinked) {
-      return ALL_READ_CACHE_BUCKETS;
-    }
-    return NON_TASK_READ_CACHE_BUCKETS;
+    invalidateRpcReadCache(
+      isManaged ? PROFILE_AND_SNAPSHOT_CACHE_BUCKETS : BOT_AND_SNAPSHOT_CACHE_BUCKETS,
+    );
   };
 
   botTaskService.addSubscriber(() => {
-    invalidateRpcReadCache(ALL_READ_CACHE_BUCKETS);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
   }, botTaskCacheAbort.signal);
   const daemonStartedAtMs = Date.now();
   let botDelegationRef: BotDelegationCoordinator | null = null;
@@ -1683,7 +1667,8 @@ export default function contribute(
       }
     }
     invalidateSnapshotCache();
-    invalidateRpcReadCache([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return synced;
   });
 
@@ -1717,7 +1702,8 @@ export default function contribute(
       // Ignore audit persistence failure
     }
     invalidateSnapshotCache();
-    invalidateRpcReadCache([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return {
       member: updated,
       success: true,
@@ -1745,7 +1731,8 @@ export default function contribute(
       }
     }
     invalidateSnapshotCache();
-    invalidateRpcReadCache([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return {
       memberId: input.memberId,
       removed,
@@ -2028,7 +2015,8 @@ export default function contribute(
         prefs.primaryBotKey,
         prefs.primaryBotUpdatedAt,
       );
-      invalidateRpcReadCache(ALL_READ_CACHE_BUCKETS);
+      botTaskService.invalidateTaskCountsCache();
+      invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
     } else {
       invalidateRpcReadCache(["sidebar.snapshot"]);
     }
@@ -2958,7 +2946,8 @@ export default function contribute(
     reconcileInitialMemberPrimaryBotsIfReady();
     const res = await botRuntime.createBot(input, servicePaseo);
     invalidateSnapshotCache();
-    invalidateRpcReadCache([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     triageMonitor.bumpRevision();
     return res;
   });
@@ -2977,7 +2966,8 @@ export default function contribute(
       giteaUdsServer.invalidateScopedSessionsForBot(input.botId);
     }
     invalidateSnapshotCache();
-    invalidateRpcReadCache([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     triageMonitor.bumpRevision();
     return res;
   });
@@ -2990,7 +2980,8 @@ export default function contribute(
     const res = await botRuntime.deleteBot(input, servicePaseo);
     giteaUdsServer.invalidateScopedSessionsForBot(input.botId);
     invalidateSnapshotCache();
-    invalidateRpcReadCache([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     triageMonitor.bumpRevision();
     return res;
   });
@@ -3001,7 +2992,8 @@ export default function contribute(
     await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
     const res = await botRuntime.ensurePrimaryBot(input, servicePaseo);
-    invalidateRpcReadCache([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsBrainReadRpc, async (input, { paseo }) => {
@@ -3028,7 +3020,7 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botRuntime.markRead(input, servicePaseo);
-    invalidateRpcReadCache([...NON_TASK_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsBrainSaveRpc, async (input) => {
@@ -3062,7 +3054,8 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botRuntime.createThread(input, servicePaseo);
-    invalidateRpcReadCache([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsSendRpc, async (input, { paseo }) => {
@@ -3071,7 +3064,8 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botRuntime.sendMessage(input, servicePaseo);
-    invalidateRpcReadCache([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabMcpRegistryListRpc, async () => {
@@ -3129,7 +3123,8 @@ export default function contribute(
   server.handle(teamCollabBotsProfileSaveRpc, async (input) => {
     await initialSettingsReady;
     const res = await botRuntime.saveProfile(input);
-    invalidateRpcReadCache([...BOT_PROFILE_CACHE_BUCKETS, "bots.tasks_list"]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(BOT_PROFILE_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsKnowledgeListRpc, async (input) => {
@@ -3170,7 +3165,8 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botScheduler.triggerManualRun(input, servicePaseo);
-    invalidateRpcReadCache([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsGuardrailResetRpc, async (input, { paseo }) => {
@@ -3183,7 +3179,8 @@ export default function contribute(
       input.actorMemberId,
       servicePaseo,
     );
-    invalidateRpcReadCache([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsWebhookTestRpc, async (input, { paseo }) => {
@@ -3199,7 +3196,8 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botRuntime.updateThread(input, servicePaseo);
-    invalidateRpcReadCache([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsThreadsBatchArchiveRpc, async (input, { paseo }) => {
@@ -3208,7 +3206,8 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botRuntime.batchArchiveThreads(input, servicePaseo);
-    invalidateRpcReadCache([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsEvolutionListPendingRpc, async (input, { paseo }) => {
@@ -3292,32 +3291,15 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botDelegation.setAgentBots(input, servicePaseo);
-    invalidateRpcReadCache(AGENT_BOTS_CACHE_BUCKETS);
+    invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsTasksListRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
-    const cacheKey = buildCanonicalRpcCacheKey({
-      actorMemberId: input?.actorMemberId ?? null,
-      botId: input?.botId ?? null,
-      direction: input?.direction ?? "received",
-      statuses: normalizeSortedUniqueStrings(input?.statuses),
-      onlyDriftAlert: Boolean(input?.onlyDriftAlert),
-      driftStates: normalizeSortedUniqueStrings(input?.driftStates),
-      includeWaitingPermission: Boolean(input?.includeWaitingPermission),
-      rootTaskId: input?.rootTaskId ?? null,
-      sourceThreadId: input?.sourceThreadId ?? null,
-      search: input?.search ?? null,
-      includeClosed: Boolean(input?.includeClosed),
-      limit: input?.limit ?? 50,
-      cursor: input?.cursor ?? null,
-    });
-    return rpcReadCache.getOrLoad("bots.tasks_list", cacheKey, async () => {
-      await initialSettingsReady;
-      await resolveHostIdentity(servicePaseo);
-      return botTaskService.listTasksForMember({ ...input, paseo: servicePaseo });
-    });
+    await initialSettingsReady;
+    await resolveHostIdentity(servicePaseo);
+    return botTaskService.listTasksForMember({ ...input, paseo: servicePaseo });
   });
   server.handle(teamCollabBotsTaskGetRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -3332,7 +3314,8 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botTaskService.createTaskForMember({ ...input, paseo: servicePaseo });
-    invalidateRpcReadCache(ALL_READ_CACHE_BUCKETS);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsTaskUpdateRpc, async (input, { paseo }) => {
@@ -3341,7 +3324,8 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botTaskService.updateTaskForMember({ ...input, paseo: servicePaseo });
-    invalidateRpcReadCache(ALL_READ_CACHE_BUCKETS);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsTaskLinkRpc, async (input, { paseo }) => {
@@ -3350,7 +3334,8 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botTaskService.linkTaskForMember({ ...input, paseo: servicePaseo });
-    invalidateRpcReadCache(ALL_READ_CACHE_BUCKETS);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsTaskDispatchRpc, async (input, { paseo }) => {
@@ -3359,7 +3344,8 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botTaskService.dispatchTaskToBot({ ...input, paseo: servicePaseo });
-    invalidateRpcReadCache(ALL_READ_CACHE_BUCKETS);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsTaskDecisionsListRpc, async (input, { paseo }) => {
@@ -3375,7 +3361,8 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await decisionProxyService.confirmDecision(input);
-    invalidateRpcReadCache(ALL_READ_CACHE_BUCKETS);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsDecisionOverrideRpc, async (input, { paseo }) => {
@@ -3384,7 +3371,8 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await decisionProxyService.overrideDecision(input, servicePaseo);
-    invalidateRpcReadCache(ALL_READ_CACHE_BUCKETS);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
   server.handle(teamCollabBotsProgressReportReadRpc, async (input) => {
@@ -4032,15 +4020,14 @@ export default function contribute(
         },
       );
     const isManagedCreate = isManagedBotMetadata(payload.agent.metadata);
-    const createBuckets = resolveAgentLifecycleCacheBuckets(isManagedCreate, isTaskLinkedCreate);
     if (payload.agent.background || isManagedCreate) {
       hostSnapshotService.invalidateAgents();
-      invalidateRpcReadCache(createBuckets);
+      invalidateAgentLifecycleCaches(isManagedCreate, isTaskLinkedCreate);
       return;
     }
     triageMonitor.markAgentLive(payload.agent.id);
     hostSnapshotService.invalidateAgents();
-    invalidateRpcReadCache(createBuckets);
+    invalidateAgentLifecycleCaches(isManagedCreate, isTaskLinkedCreate);
     await attributionGuard.handleAgentCreateAfter(payload, ctx);
     namingManager.handleAgentCreateAfter(payload, { ...ctx, paseo: servicePaseo });
   });
@@ -4131,7 +4118,8 @@ export default function contribute(
         return;
       }
       if (isManagedBot) {
-        invalidateRpcReadCache([...BRAIN_READ_CACHE_BUCKETS, "bots.tasks_list"]);
+        botTaskService.invalidateTaskCountsCache();
+        invalidateRpcReadCache(BRAIN_READ_CACHE_BUCKETS);
         const effectivePaseo = resolveServicePaseo(ctx?.paseo) ?? ctx.paseo;
         const guardDecision = await attributionGuard.handleAgentPermissionBefore(
           payload,
@@ -4155,9 +4143,10 @@ export default function contribute(
             labels?: Record<string, unknown> | null;
           },
         );
-        invalidateRpcReadCache(
-          isTaskLinkedPerm ? ALL_READ_CACHE_BUCKETS : NON_TASK_READ_CACHE_BUCKETS,
-        );
+        if (isTaskLinkedPerm) {
+          botTaskService.invalidateTaskCountsCache();
+        }
+        invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
       }
       if (payload.request?.id && payload.agent?.id) {
         const summary = buildTriagePermissionSummary(payload.request as PermissionRequestLike);
@@ -4404,6 +4393,7 @@ export default function contribute(
         isManagedBotDirectory(payload.agent.cwd)
       ) {
         botDelegation.handleBotPermissionResolved(payload.agent.id);
+        botTaskService.invalidateTaskCountsCache();
         invalidateRpcReadCache(BRAIN_READ_CACHE_BUCKETS);
         return;
       }
@@ -4730,13 +4720,12 @@ export default function contribute(
           labels?: Record<string, unknown> | null;
         },
       );
-    const closeBuckets = resolveAgentLifecycleCacheBuckets(isManagedClose, isTaskLinkedClose);
     void Promise.allSettled([
       botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, resolveServicePaseo(ctx?.paseo)),
       botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id),
-    ]).finally(() => invalidateRpcReadCache(closeBuckets));
+    ]).finally(() => invalidateAgentLifecycleCaches(isManagedClose, isTaskLinkedClose));
     botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "closed");
-    invalidateRpcReadCache(closeBuckets);
+    invalidateAgentLifecycleCaches(isManagedClose, isTaskLinkedClose);
   });
 
   const removeAgentArchiveAfter = server.addHook(
@@ -4769,16 +4758,12 @@ export default function contribute(
             labels?: Record<string, unknown> | null;
           },
         );
-      const archiveBuckets = resolveAgentLifecycleCacheBuckets(
-        isManagedArchive,
-        isTaskLinkedArchive,
-      );
       void Promise.allSettled([
         botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, servicePaseo),
         botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id),
-      ]).finally(() => invalidateRpcReadCache(archiveBuckets));
+      ]).finally(() => invalidateAgentLifecycleCaches(isManagedArchive, isTaskLinkedArchive));
       botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "archived");
-      invalidateRpcReadCache(archiveBuckets);
+      invalidateAgentLifecycleCaches(isManagedArchive, isTaskLinkedArchive);
     },
   );
 

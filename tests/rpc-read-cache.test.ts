@@ -106,11 +106,11 @@ describe("RpcReadCache", () => {
     let calls = 0;
     const cache = new RpcReadCache({ defaultTtlMs: 2_000 });
 
-    const p1 = cache.getOrLoad("bots.tasks_list", "k1", () => {
+    const p1 = cache.getOrLoad("triage.snapshot", "k1", () => {
       calls += 1;
       return deferred.promise;
     });
-    const p2 = cache.getOrLoad("bots.tasks_list", "k1", () => {
+    const p2 = cache.getOrLoad("triage.snapshot", "k1", () => {
       calls += 1;
       return Promise.resolve("should-not-run");
     });
@@ -122,7 +122,7 @@ describe("RpcReadCache", () => {
     expect(cache.size()).toBe(0);
     expect(cache.inFlightSize()).toBe(0);
 
-    const retry = await cache.getOrLoad("bots.tasks_list", "k1", async () => {
+    const retry = await cache.getOrLoad("triage.snapshot", "k1", async () => {
       calls += 1;
       return "recovered";
     });
@@ -253,10 +253,12 @@ describe("RpcReadCache", () => {
     expect(calls).toBe(2);
 
     // Other buckets stay unaffected when bots.brain_read is invalidated
-    await cache.getOrLoad("bots.tasks_list", "t1", async () => "tasks-v1");
+    await cache.getOrLoad("triage.snapshot", "t1", async () => "triage-v1");
     await cache.getOrLoad("bots.list", "l1", async () => "list-v1");
     cache.invalidateBuckets(["bots.brain_read"]);
-    expect(await cache.getOrLoad("bots.tasks_list", "t1", async () => "tasks-v2")).toBe("tasks-v1");
+    expect(await cache.getOrLoad("triage.snapshot", "t1", async () => "triage-v2")).toBe(
+      "triage-v1",
+    );
     expect(await cache.getOrLoad("bots.list", "l1", async () => "list-v2")).toBe("list-v1");
 
     // Invalidating unrelated buckets must NOT wipe bots.brain_read
@@ -265,7 +267,7 @@ describe("RpcReadCache", () => {
       return { rev: 4 };
     });
     expect(calls).toBe(3);
-    cache.invalidateBuckets(["bots.list", "bots.get", "bots.tasks_list", "sidebar.snapshot"]);
+    cache.invalidateBuckets(["bots.list", "bots.get", "triage.snapshot", "sidebar.snapshot"]);
     expect(
       await cache.getOrLoad("bots.brain_read", keyNull, async () => {
         calls += 1;
@@ -310,6 +312,35 @@ describe("RpcReadCache", () => {
       return calls;
     });
     expect(v2).toBe(2);
+    expect(cache.size()).toBe(0);
+  });
+
+  it("retains the 5 active buckets in invalidateAll and rejects removed tasks_list bucket at type level", async () => {
+    const cache = new RpcReadCache({ defaultTtlMs: 5_000 });
+    const activeBuckets = [
+      "bots.list",
+      "bots.get",
+      "bots.brain_read",
+      "sidebar.snapshot",
+      "triage.snapshot",
+    ] as const;
+
+    const flights = activeBuckets.map((bucket) => {
+      const deferred = createDeferred<string>();
+      const promise = cache.getOrLoad(bucket, "k", () => deferred.promise);
+      return { bucket, deferred, promise };
+    });
+
+    // @ts-expect-error "bots.tasks_list" bucket was removed in Wave 1 G1-PR4
+    const removedBucket: Parameters<RpcReadCache["getOrLoad"]>[0] = "bots.tasks_list";
+    expect(removedBucket).toBeDefined();
+
+    cache.invalidateAll();
+    expect(cache.inFlightSize()).toBe(0);
+    for (const flight of flights) {
+      flight.deferred.resolve("stale");
+      expect(await flight.promise).toBe("stale");
+    }
     expect(cache.size()).toBe(0);
   });
 });

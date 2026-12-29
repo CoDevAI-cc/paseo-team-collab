@@ -2,7 +2,6 @@ export type RpcReadCacheBucket =
   | "bots.list"
   | "bots.get"
   | "bots.brain_read"
-  | "bots.tasks_list"
   | "sidebar.snapshot"
   | "triage.snapshot";
 
@@ -10,7 +9,6 @@ const ALL_RPC_READ_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
   "bots.list",
   "bots.get",
   "bots.brain_read",
-  "bots.tasks_list",
   "sidebar.snapshot",
   "triage.snapshot",
 ];
