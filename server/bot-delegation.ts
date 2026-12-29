@@ -3089,13 +3089,18 @@ export class BotDelegationCoordinator {
             }
           }
           if (!liveTarget || liveTarget.archivedAt || liveTarget.status === "closed") {
-            recoveredDispatches += 1;
+            const sweepReason =
+              !liveTarget || liveTarget.archivedAt ? "sweep_missing" : "sweep_closed";
             await this.botRuntime.handleDispatchedAgentClosedOrArchived(
               dsp.targetAgentId,
               paseo,
               nowMs,
-              { dispatchId: dsp.dispatchId },
+              { dispatchId: dsp.dispatchId, reason: sweepReason },
             );
+            const after = this.memoryStore.getBotDispatch(dsp.dispatchId);
+            if (after && after.status !== "running") {
+              recoveredDispatches += 1;
+            }
           } else if (
             liveTarget.status === "idle" &&
             !isLiveAgentActive(liveTarget) &&
