@@ -43,6 +43,8 @@ import {
   teamCollabBotsCreateRpc,
   teamCollabBotsDelegationCancelRpc,
   teamCollabBotsDelegationFetchRpc,
+  teamCollabBotsDelegationFooterEventsSubscription,
+  teamCollabBotsDelegationFooterStateRpc,
   teamCollabBotsDelegationNudgeRpc,
   teamCollabBotsDeleteRpc,
   teamCollabBotsEnsurePrimaryRpc,
@@ -163,6 +165,11 @@ import { BotTaskTimelineCard } from "./client/bot-task-timeline-card.js";
 import { ProgressReportCard } from "./client/progress-report-card.js";
 import { BotGraphScreen } from "./client/bot-graph-screen.js";
 import { BotDelegationTimelineCard } from "./client/bot-delegation-timeline-card.js";
+import {
+  adoptLocalDelegationFooterState,
+  createDelegationFooterSyncSession,
+  getDelegationFooterRegistrySnapshot,
+} from "./client/delegation-footer-registry.js";
 import { BotLearningTab } from "./client/bot-learning-tab.js";
 import { BotTasksScreen } from "./client/bot-tasks-screen.js";
 import { BotWorkbenchScreen } from "./client/bot-workbench-screen.js";
@@ -1008,22 +1015,93 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  // Reserved for PR-B: wire server-provided `delegationFooterCutoffAt` here once the
-  // daemon starts appending live footer cards so historical pre-cutoff items stay visible.
-  const getDelegationFooterCutoffAtMs = (): number | null => null;
+  let removeDelegationTransformer: (() => void) | null = null;
+  let delegationFooterDisposed = false;
+  const getDelegationFooterCutoffAtMs = (): number | null =>
+    getDelegationFooterRegistrySnapshot(resolvedHostId).footerCutoffAtMs;
 
-  if (typeof client.addTimelineTransformer === "function") {
-    cleanups.push(
-      client.addTimelineTransformer({
-        id: TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
-        query: { itemType: "tool_call" },
-        transform: ({ item }) =>
-          transformDelegationToolCallItem(item, {
-            footerCutoffAtMs: getDelegationFooterCutoffAtMs(),
-          }),
-      }),
-    );
-  }
+  const registerDelegationTransformer = (): (() => void) | null => {
+    if (delegationFooterDisposed || typeof client.addTimelineTransformer !== "function") {
+      return null;
+    }
+    return client.addTimelineTransformer({
+      id: TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
+      query: { itemType: "tool_call" },
+      transform: ({ item }) => {
+        const footerSnap = getDelegationFooterRegistrySnapshot(resolvedHostId);
+        return transformDelegationToolCallItem(item, {
+          footerCutoffAtMs: getDelegationFooterCutoffAtMs(),
+          footerDelegationIds: footerSnap.footerDelegationIds,
+          footerCallIds: footerSnap.footerCallIds,
+        });
+      },
+    });
+  };
+
+  const reregisterDelegationTransformer = (): void => {
+    const prevCleanup = removeDelegationTransformer;
+    removeDelegationTransformer = null;
+    prevCleanup?.();
+    if (delegationFooterDisposed || typeof client.addTimelineTransformer !== "function") {
+      return;
+    }
+    removeDelegationTransformer = registerDelegationTransformer();
+  };
+
+  // Register before starting sync session so synchronous initial subscription callbacks
+  // cleanly replace the initial handle without leaking or colliding on duplicate IDs.
+  reregisterDelegationTransformer();
+
+  const delegationFooterSync = createDelegationFooterSyncSession({
+    getHostId: () => resolvedHostId,
+    fetchFooterState:
+      typeof client.rpc === "function"
+        ? () => client.rpc(teamCollabBotsDelegationFooterStateRpc, {})
+        : undefined,
+    subscribeFooterEvents:
+      typeof client.subscribe === "function"
+        ? (onEvent, subOptions) =>
+            client.subscribe(
+              teamCollabBotsDelegationFooterEventsSubscription,
+              {},
+              onEvent,
+              subOptions,
+            )
+        : undefined,
+    onStateChanged: () => {
+      reregisterDelegationTransformer();
+    },
+  });
+
+  const unsubscribeFooterHostChange = (() => {
+    let lastFooterHostId: string | null = resolvedHostId;
+    const listener = () => {
+      if (!delegationFooterDisposed && resolvedHostId && resolvedHostId !== lastFooterHostId) {
+        const previousHostId = lastFooterHostId;
+        lastFooterHostId = resolvedHostId;
+        if (previousHostId === null) {
+          if (adoptLocalDelegationFooterState(resolvedHostId)) {
+            reregisterDelegationTransformer();
+          }
+        } else {
+          void delegationFooterSync.refresh();
+        }
+      }
+    };
+    hostIdListeners.add(listener);
+    return () => {
+      hostIdListeners.delete(listener);
+    };
+  })();
+
+  cleanups.push(() => {
+    delegationFooterDisposed = true;
+    unsubscribeFooterHostChange();
+    delegationFooterSync.dispose();
+    const prevCleanup = removeDelegationTransformer;
+    removeDelegationTransformer = null;
+    prevCleanup?.();
+  });
 
   if (typeof client.addTimelineRenderer === "function") {
     cleanups.push(

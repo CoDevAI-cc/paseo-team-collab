@@ -61,7 +61,13 @@ import {
   BotDelegationTimelineCard,
   type DelegationTaskEventListener,
 } from "../client/bot-delegation-timeline-card.js";
-import { resetTeamCollabHostRegistry } from "../client/host-registry.js";
+import {
+  applyDelegationFooterServerState,
+  createDelegationFooterSyncSession,
+  getDelegationFooterRegistrySnapshot,
+  resetDelegationFooterRegistryForTests,
+} from "../client/delegation-footer-registry.js";
+import { resetTeamCollabHostRegistry, setActiveTeamCollabBot } from "../client/host-registry.js";
 import type { BotTaskChangeEvent, BotTaskDetail } from "../shared/bot-tasks.js";
 import {
   buildDelegationCardViewModel,
@@ -69,10 +75,12 @@ import {
   DELEGATION_CARD_TIMELINE_MAX_BYTES,
   DELEGATION_STALL_THRESHOLD_MS,
   DelegationCardTimelineDataSchema,
+  fitRawCallJsonToTimelineBudget,
   formatDelegationElapsed,
   isDelegationCardTerminalStatus,
   isDelegationLiveDetailAtLeastAsFresh,
   measureJsonUtf8Bytes,
+  normalizeFooterCutoffAtMs,
   parseDelegationToolCall,
   sanitizeSafeHttpUrl,
   TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
@@ -255,9 +263,26 @@ describe("shared/delegation-card-model", () => {
       },
     });
     expect(terminal?.taskId).toBe("tsk_term_1");
+    expect(terminal?.delegationId).toBeNull();
     expect(terminal?.initialStatus).toBe("completed");
     expect(terminal?.verdict).toBe("approve");
     expect(terminal?.resultSummary).toContain("All checks passed");
+
+    const terminalWithDelId = parseDelegationToolCall({
+      type: "tool_call",
+      callId: "call_term_del",
+      name: "mcp__paseo__team_bot_delegate",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "plain_text",
+        text: "[Bot Result · Code Reviewer (code-reviewer) · Delegation ID: del_sync_77 · Task ID: tsk_term_77 · status=completed · verdict=approve]\nACP plain_text sync result",
+      },
+    });
+    expect(terminalWithDelId?.delegationId).toBe("del_sync_77");
+    expect(terminalWithDelId?.taskId).toBe("tsk_term_77");
+    expect(terminalWithDelId?.initialStatus).toBe("completed");
+    expect(terminalWithDelId?.verdict).toBe("approve");
 
     const paused = parseDelegationToolCall({
       type: "tool_call",
@@ -681,7 +706,7 @@ describe("shared/delegation-card-model", () => {
     );
   });
 
-  it("hides tool_call rows strictly newer than footerCutoffAtMs and preserves history", () => {
+  it("retains unconfirmed inline tool_call rows even when itemTimestampMs > footerCutoffAtMs and hides only confirmed IDs (HIGH-2)", () => {
     const cutoffMs = Date.parse("2026-12-29T10:00:00.000Z");
     const makeItem = (extra?: Record<string, unknown>) => ({
       type: "tool_call",
@@ -704,27 +729,42 @@ describe("shared/delegation-card-model", () => {
       ...extra,
     });
 
-    // Strictly newer (ISO, ms epoch, seconds epoch, metadata.createdAt) => hidden
+    // Unconfirmed (not in footerDelegationIds / footerCallIds) => retained in place even if timestamp > cutoffMs
+    // so mid-turn streaming or append fallback never loses the card (0-card regression guard).
     expect(
       transformDelegationToolCallItem(makeItem({ timestamp: "2026-12-29T10:00:00.001Z" }), {
         footerCutoffAtMs: cutoffMs,
-      }),
-    ).toEqual({ items: [] });
+      })?.items,
+    ).toHaveLength(1);
     expect(
       transformDelegationToolCallItem(makeItem({ createdAt: cutoffMs + 5_000 }), {
         footerCutoffAtMs: cutoffMs,
-      }),
-    ).toEqual({ items: [] });
+      })?.items,
+    ).toHaveLength(1);
     expect(
       transformDelegationToolCallItem(makeItem({ startedAt: Math.floor(cutoffMs / 1000) + 10 }), {
         footerCutoffAtMs: cutoffMs,
-      }),
-    ).toEqual({ items: [] });
+      })?.items,
+    ).toHaveLength(1);
     expect(
       transformDelegationToolCallItem(
         makeItem({ metadata: { createdAt: "2026-12-29T10:05:00.000Z" } }),
         { footerCutoffAtMs: cutoffMs },
-      ),
+      )?.items,
+    ).toHaveLength(1);
+
+    // Confirmed via footerDelegationIds or footerCallIds => hidden ({ items: [] })
+    expect(
+      transformDelegationToolCallItem(makeItem({ timestamp: "2026-12-29T10:00:00.001Z" }), {
+        footerCutoffAtMs: cutoffMs,
+        footerDelegationIds: ["del_cut_1"],
+      }),
+    ).toEqual({ items: [] });
+    expect(
+      transformDelegationToolCallItem(makeItem({ timestamp: "2026-12-29T10:00:00.001Z" }), {
+        footerCutoffAtMs: cutoffMs,
+        footerCallIds: ["call_cut_1"],
+      }),
     ).toEqual({ items: [] });
 
     // Older, equal, missing/invalid timestamp, or disabled cutoff => rendered in place
@@ -841,6 +881,176 @@ describe("shared/delegation-card-model", () => {
     expect(truncEmoji.endsWith("…")).toBe(true);
   });
 
+  it("hides tool_call rows matching footerDelegationIds or footerCallIds while preserving timestamp-less historical items", () => {
+    const makeTimestampLessItem = (callId: string, delegationId: string) => ({
+      type: "tool_call",
+      callId,
+      name: "team_bot_delegate",
+      status: "completed",
+      detail: {
+        type: "unknown",
+        input: { botId: "cto", task: "Implement footer dedup" },
+        output: {
+          structuredContent: {
+            delegationId,
+            taskId: "tsk_dedup_1",
+            botId: "cto",
+            botName: "CTO",
+            status: "running",
+          },
+        },
+      },
+    });
+
+    // Hit via footerDelegationIds (Set and Array) => hidden ({ items: [] })
+    expect(
+      transformDelegationToolCallItem(makeTimestampLessItem("call_new_1", "del_new_1"), {
+        footerDelegationIds: new Set(["del_new_1"]),
+      }),
+    ).toEqual({ items: [] });
+    expect(
+      transformDelegationToolCallItem(makeTimestampLessItem("call_new_1", "del_new_1"), {
+        footerDelegationIds: ["del_new_1"],
+      }),
+    ).toEqual({ items: [] });
+
+    // Hit via footerCallIds (Set and Array) => hidden ({ items: [] })
+    expect(
+      transformDelegationToolCallItem(makeTimestampLessItem("call_new_2", "del_new_2"), {
+        footerCallIds: new Set(["call_new_2"]),
+      }),
+    ).toEqual({ items: [] });
+    expect(
+      transformDelegationToolCallItem(makeTimestampLessItem("call_new_2", "del_new_2"), {
+        footerCallIds: ["call_new_2"],
+      }),
+    ).toEqual({ items: [] });
+
+    // Historical item (neither in footerDelegationIds nor footerCallIds, and no timestamp) => kept!
+    const historical = transformDelegationToolCallItem(
+      makeTimestampLessItem("call_hist_0", "del_hist_0"),
+      {
+        footerCutoffAtMs: 1_700_000_000,
+        footerDelegationIds: new Set(["del_new_1"]),
+        footerCallIds: new Set(["call_new_2"]),
+      },
+    );
+    expect(historical?.items).toHaveLength(1);
+    expect(historical?.items[0]?.data.delegationId).toBe("del_hist_0");
+    expect(historical?.items[0]?.data.placement).toBe("inline");
+  });
+
+  it("normalizes seconds vs milliseconds footerCutoffAtMs (LOW-2)", () => {
+    expect(normalizeFooterCutoffAtMs(1_700_000_000)).toBe(1_700_000_000_000);
+    expect(normalizeFooterCutoffAtMs(1_700_000_000.5)).toBe(1_700_000_000_500);
+    expect(normalizeFooterCutoffAtMs(1_700_000_000_000)).toBe(1_700_000_000_000);
+    expect(normalizeFooterCutoffAtMs(0)).toBeNull();
+    expect(normalizeFooterCutoffAtMs(-1)).toBeNull();
+    expect(normalizeFooterCutoffAtMs(Number.NaN)).toBeNull();
+    expect(normalizeFooterCutoffAtMs(Number.POSITIVE_INFINITY)).toBeNull();
+    expect(normalizeFooterCutoffAtMs(null)).toBeNull();
+    expect(normalizeFooterCutoffAtMs(undefined)).toBeNull();
+    expect(normalizeFooterCutoffAtMs("1700000000")).toBeNull();
+
+    const makeTimedItem = (timestampMs: number) => ({
+      type: "tool_call",
+      callId: "call_timed",
+      name: "team_bot_delegate",
+      status: "completed",
+      timestamp: timestampMs,
+      detail: {
+        type: "unknown",
+        input: { botId: "cto", task: "Check cutoff normalization" },
+        output: { structuredContent: { delegationId: "del_timed", botId: "cto" } },
+      },
+    });
+
+    // Seconds-level footerCutoffAtMs (1_700_000_000) normalizes cleanly without hiding unconfirmed items (HIGH-2)
+    expect(
+      transformDelegationToolCallItem(makeTimedItem(1_700_000_001_000), {
+        footerCutoffAtMs: 1_700_000_000,
+      })?.items,
+    ).toHaveLength(1);
+    expect(
+      transformDelegationToolCallItem(makeTimedItem(1_700_000_001_000), {
+        footerCutoffAtMs: 1_700_000_000,
+        footerDelegationIds: ["del_timed"],
+      }),
+    ).toEqual({ items: [] });
+    expect(
+      transformDelegationToolCallItem(makeTimedItem(1_699_999_999_000), {
+        footerCutoffAtMs: 1_700_000_000,
+      })?.items,
+    ).toHaveLength(1);
+  });
+
+  it("enforces UTF-8 JSON byte budget across all metadata/ID fields under CJK/emoji/control-char escaping (MEDIUM-1)", () => {
+    // 1. Normal UUIDs and IDs are preserved 100% intact.
+    const normalUuid = "550e8400-e29b-41d4-a716-446655440000";
+    const normalFitted = fitRawCallJsonToTimelineBudget({
+      callId: `call_${normalUuid}`,
+      toolName: "mcp__paseo__team_bot_delegate",
+      delegationId: `del_${normalUuid}`,
+      taskId: `tsk_${normalUuid}`,
+      botId: "cto-91cc85",
+      botName: "CTO",
+      threadId: `thr_${normalUuid}`,
+      threadTitle: "架构审查",
+      intent: "review_changes",
+      mode: "async",
+      title: "检查底部委派卡片",
+      toolStatus: "running",
+      initialStatus: "waiting_permission",
+      verdict: "escalate_to_user",
+      resultSummary: "正常长度摘要",
+      isError: false,
+      placement: "footer",
+      rawCallJson: '{"ok":true}',
+    });
+    expect(normalFitted.callId).toBe(`call_${normalUuid}`);
+    expect(normalFitted.delegationId).toBe(`del_${normalUuid}`);
+    expect(normalFitted.taskId).toBe(`tsk_${normalUuid}`);
+    expect(normalFitted.threadId).toBe(`thr_${normalUuid}`);
+    expect(normalFitted.botId).toBe("cto-91cc85");
+    expect(normalFitted.intent).toBe("review_changes");
+    expect(normalFitted.mode).toBe("async");
+    expect(normalFitted.verdict).toBe("escalate_to_user");
+    expect(normalFitted.initialStatus).toBe("waiting_permission");
+
+    // 2. Pathological oversized values across EVERY field with 6x JSON control-char expansion + CJK + emoji.
+    const adversarial = `${'中🚀"\\\n\x00\x1f'.repeat(3_500)}`;
+    const adversarialInput: DelegationCardTimelineData = {
+      callId: `call_${adversarial}`,
+      toolName: `tool_${adversarial}`,
+      delegationId: `del_${adversarial}`,
+      taskId: `tsk_${adversarial}`,
+      botId: `bot_${adversarial}`,
+      botName: `name_${adversarial}`,
+      threadId: `thr_${adversarial}`,
+      threadTitle: `thrt_${adversarial}`,
+      intent: `intent_${adversarial}`,
+      mode: `mode_${adversarial}`,
+      title: `title_${adversarial}`,
+      toolStatus: "failed",
+      initialStatus: `status_${adversarial}`,
+      verdict: `verdict_${adversarial}`,
+      resultSummary: `sum_${adversarial}`,
+      isError: true,
+      placement: "footer",
+      rawCallJson: `{"huge":"${adversarial}"}`,
+    };
+
+    for (const budget of [DELEGATION_CARD_TIMELINE_MAX_BYTES, 4096, 1500, 600, 320]) {
+      const fitted = fitRawCallJsonToTimelineBudget(adversarialInput, budget);
+      const serialized = JSON.stringify(fitted);
+      const utf8Bytes = Buffer.byteLength(serialized, "utf8");
+      expect(measureJsonUtf8Bytes(fitted)).toBe(utf8Bytes);
+      expect(utf8Bytes).toBeLessThanOrEqual(budget);
+      expect(utf8Bytes).toBeLessThanOrEqual(DELEGATION_CARD_TIMELINE_MAX_BYTES);
+      expect(DelegationCardTimelineDataSchema.safeParse(fitted).success).toBe(true);
+    }
+  });
+
   it("aligns card title derivation with deriveConciseDelegationTitle and avoids CTO · 目标", () => {
     const rawTask = "## 目标\n修复登录态过期问题\n\n## 背景\n token 刷新后未重置定时器。";
     const expected = deriveConciseDelegationTitle(rawTask, 120);
@@ -897,11 +1107,13 @@ describe("BotDelegationTimelineCard", () => {
     mocks.toastError.mockClear();
     mocks.getPaseoClient.mockReturnValue(null);
     resetTeamCollabHostRegistry();
+    resetDelegationFooterRegistryForTests();
   });
 
   afterEach(() => {
     vi.useRealTimers();
     (globalThis as { document?: unknown }).document = originalDocument;
+    resetDelegationFooterRegistryForTests();
   });
 
   it("renders running state with child steps, lastNote, safe PR link, and raw call toggle", async () => {
@@ -1979,6 +2191,337 @@ describe("BotDelegationTimelineCard", () => {
       renderer.unmount();
     });
   });
+
+  it("syncs client footer registry on initial pull, live events, reconnect, and auto-suppresses inline cards when footer placement mounts", async () => {
+    vi.useFakeTimers();
+    let rpcSeq = 0;
+    const fetchSnapshots = [
+      {
+        cutoffAtMs: 1_700_000_000, // seconds -> normalized to ms
+        delegationIds: ["del_init_1"],
+        callIds: ["call_init_1"],
+      },
+      {
+        cutoffAtMs: 1_700_000_000_000,
+        delegationIds: ["del_init_1", "del_live_2", "del_reconn_3"],
+        callIds: ["call_init_1", "call_live_2", "call_reconn_3"],
+      },
+    ];
+    const fetchFooterState = vi.fn(async () => {
+      const next = fetchSnapshots[Math.min(rpcSeq, fetchSnapshots.length - 1)]!;
+      rpcSeq += 1;
+      return next;
+    });
+
+    const callbacks: {
+      onEvent?: (ev: unknown) => void;
+      onClosed?: () => void;
+    } = {};
+    let unsubscribed = false;
+    let stateChangeCount = 0;
+
+    const session = createDelegationFooterSyncSession({
+      getHostId: () => "m4",
+      fetchFooterState,
+      subscribeFooterEvents: (onEvent, opts) => {
+        callbacks.onEvent = onEvent;
+        callbacks.onClosed = opts.onClosed;
+        return Object.assign(
+          () => {
+            unsubscribed = true;
+          },
+          {
+            ready: Promise.resolve(),
+            release: async () => {
+              unsubscribed = true;
+            },
+          },
+        );
+      },
+      onStateChanged: () => {
+        stateChangeCount += 1;
+      },
+      reconnectRefetchDelayMs: 50,
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchFooterState).toHaveBeenCalledTimes(1);
+    const snap1 = getDelegationFooterRegistrySnapshot("m4");
+    expect(snap1.footerCutoffAtMs).toBe(1_700_000_000_000);
+    expect(snap1.footerDelegationIds.has("del_init_1")).toBe(true);
+    expect(snap1.footerCallIds.has("call_init_1")).toBe(true);
+
+    // Layer 2 Renderer Fuse: mounting a footer card immediately suppresses a co-mounted inline card
+    // (even before any RPC/subscription arrives!)
+    const inlineData: DelegationCardTimelineData = {
+      callId: "call_live_2",
+      toolName: "team_bot_delegate",
+      delegationId: "del_live_2",
+      taskId: null,
+      botId: "cto",
+      botName: "CTO",
+      threadId: "thr_2",
+      threadTitle: "Live Turn",
+      intent: "task",
+      mode: "async",
+      title: "实时防双卡测试",
+      toolStatus: "completed",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
+      placement: "inline",
+      rawCallJson: "{}",
+    };
+    const footerData = buildDelegationFooterCardItem({
+      delegationId: "del_live_2",
+      callId: "call_live_2",
+      botId: "cto",
+      botName: "CTO",
+      title: "实时防双卡测试",
+      initialStatus: "running",
+    }).data;
+    expect(footerData.placement).toBe("footer");
+
+    let inlineRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      inlineRenderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          hostId="m4"
+          agentId="ag-caller"
+          timestamp={new Date()}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: inlineData,
+          }}
+        />,
+      );
+    });
+    expect(
+      inlineRenderer.root.findAllByProps({ testID: "bot-delegation-card-del_live_2" }),
+    ).toHaveLength(1);
+
+    let footerRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      footerRenderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          hostId="m4"
+          agentId="ag-caller"
+          timestamp={new Date()}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: footerData,
+          }}
+        />,
+      );
+    });
+    expect(inlineRenderer.toJSON()).toBeNull();
+    expect(
+      footerRenderer.root.findAllByProps({ testID: "bot-delegation-card-del_live_2" }),
+    ).toHaveLength(1);
+
+    // Fallback agentId:taskId fuse when neither delegationId nor callId is present
+    const fallbackInline: DelegationCardTimelineData = {
+      ...inlineData,
+      callId: "",
+      delegationId: null,
+      taskId: "tsk_fallback_9",
+      placement: "inline",
+    };
+    const fallbackFooter = buildDelegationFooterCardItem({
+      delegationId: null,
+      callId: "",
+      taskId: "tsk_fallback_9",
+      botId: "cto",
+      botName: "CTO",
+      title: "无ID兜底防双卡",
+    }).data;
+
+    let fbInlineRenderer!: TestRenderer.ReactTestRenderer;
+    let fbFooterRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      fbInlineRenderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          hostId="m4"
+          agentId="ag-caller"
+          timestamp={new Date()}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: fallbackInline,
+          }}
+        />,
+      );
+      fbFooterRenderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          hostId="m4"
+          agentId="ag-caller"
+          timestamp={new Date()}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: fallbackFooter,
+          }}
+        />,
+      );
+    });
+    expect(fbInlineRenderer.toJSON()).toBeNull();
+    expect(
+      fbFooterRenderer.root.findAllByProps({ testID: "bot-delegation-card-tsk_fallback_9" }),
+    ).toHaveLength(1);
+
+    // Host isolation: different hostId is unaffected
+    expect(applyDelegationFooterServerState("other-host", { delegationIds: ["del_other_h"] })).toBe(
+      true,
+    );
+    expect(getDelegationFooterRegistrySnapshot("m4").footerDelegationIds.has("del_other_h")).toBe(
+      false,
+    );
+
+    // Simulate stream disconnect -> onClosed schedules reconnect refetch -> del_reconn_3 synced
+    await act(async () => {
+      callbacks.onClosed?.();
+      await vi.advanceTimersByTimeAsync(60);
+    });
+    expect(fetchFooterState).toHaveBeenCalledTimes(2);
+    expect(getDelegationFooterRegistrySnapshot("m4").footerDelegationIds.has("del_reconn_3")).toBe(
+      true,
+    );
+    expect(stateChangeCount).toBeGreaterThanOrEqual(2);
+
+    await act(async () => {
+      inlineRenderer.unmount();
+      footerRenderer.unmount();
+      fbInlineRenderer.unmount();
+      fbFooterRenderer.unmount();
+    });
+    callbacks.onClosed?.();
+    session.dispose();
+    expect(unsubscribed).toBe(true);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(fetchFooterState).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+
+  it("isolates first-frame hostId=null cards into the 'local' footer registry bucket even when another active host exists (MEDIUM-2)", async () => {
+    setActiveTeamCollabBot({ hostId: "remote-host-2", botId: "cto", threadId: null });
+    applyDelegationFooterServerState("remote-host-2", {
+      delegationIds: ["del_shared_collision"],
+      callIds: ["call_shared_collision"],
+    });
+
+    const inlineOnUnresolvedHost: DelegationCardTimelineData = {
+      callId: "call_shared_collision",
+      toolName: "team_bot_delegate",
+      delegationId: "del_shared_collision",
+      taskId: null,
+      botId: "cto",
+      botName: "CTO",
+      threadId: "thr_local_1",
+      threadTitle: "Local First Frame",
+      intent: "task",
+      mode: "async",
+      title: "多 Host 首帧隔离测试",
+      toolStatus: "completed",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
+      placement: "inline",
+      rawCallJson: "{}",
+    };
+
+    let inlineRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      inlineRenderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          hostId={null}
+          agentId="ag-local-first-frame"
+          timestamp={new Date()}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: inlineOnUnresolvedHost,
+          }}
+        />,
+      );
+    });
+
+    // Must NOT read "remote-host-2" bucket when hostId is null
+    expect(
+      inlineRenderer.root.findAllByProps({ testID: "bot-delegation-card-del_shared_collision" }),
+    ).toHaveLength(1);
+
+    // Mounting a footer card with hostId=null writes to "local" bucket, not "remote-host-2"
+    const localFooter = buildDelegationFooterCardItem({
+      delegationId: "del_local_only_1",
+      callId: "call_local_only_1",
+      botId: "cto",
+      botName: "CTO",
+      title: "本地首帧底部卡",
+    }).data;
+    let footerRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      footerRenderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          hostId={null}
+          agentId="ag-local-first-frame"
+          timestamp={new Date()}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: localFooter,
+          }}
+        />,
+      );
+    });
+
+    expect(
+      getDelegationFooterRegistrySnapshot("local").footerDelegationIds.has("del_local_only_1"),
+    ).toBe(true);
+    expect(
+      getDelegationFooterRegistrySnapshot("remote-host-2").footerDelegationIds.has(
+        "del_local_only_1",
+      ),
+    ).toBe(false);
+
+    await act(async () => {
+      inlineRenderer.unmount();
+      footerRenderer.unmount();
+    });
+  });
 });
 
 describe("Hermes safety static guard", () => {
@@ -1987,10 +2530,19 @@ describe("Hermes safety static guard", () => {
       "shared/delegation-card-model.ts",
       "client/use-delegation-task-live-state.ts",
       "client/bot-delegation-timeline-card.tsx",
+      "client/delegation-footer-registry.ts",
     ];
     for (const rel of files) {
       const source = readFileSync(path.join(repoRoot, rel), "utf8");
       expect(source, rel).not.toMatch(/\bfor\s*\(/);
     }
+
+    const clientEntry = readFileSync(path.join(repoRoot, "index.client.tsx"), "utf8");
+    const startIdx = clientEntry.indexOf("createDelegationFooterSyncSession(");
+    const endIdx = clientEntry.indexOf("TEAM_COLLAB_BOT_TASK_TIMELINE_KIND", startIdx);
+    expect(startIdx).toBeGreaterThan(0);
+    expect(endIdx).toBeGreaterThan(startIdx);
+    const footerSlice = clientEntry.slice(startIdx, endIdx);
+    expect(footerSlice).not.toMatch(/\bfor\s*\(/);
   });
 });

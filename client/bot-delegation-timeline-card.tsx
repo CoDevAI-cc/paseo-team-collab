@@ -1,4 +1,12 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
@@ -28,6 +36,12 @@ import {
 } from "../shared/delegation-card-model.js";
 import type { TriagePermissionSummary } from "../shared/permission-view.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
+import {
+  getDelegationFooterRegistrySnapshot,
+  isInlineDelegationCardSuperseded,
+  registerMountedDelegationFooterCard,
+  subscribeDelegationFooterRegistry,
+} from "./delegation-footer-registry.js";
 import {
   getActiveTeamCollabBot,
   getPreferredSnapshotActorMemberId,
@@ -168,7 +182,7 @@ function buildOwnerMetadata(
   };
 }
 
-export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard(
+const BotDelegationTimelineCardInner = memo(function BotDelegationTimelineCardInner(
   props: BotDelegationTimelineCardProps,
 ) {
   const {
@@ -1357,4 +1371,56 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
       ) : null}
     </View>
   );
+});
+
+export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard(
+  props: BotDelegationTimelineCardProps,
+) {
+  // Strictly match index.client.tsx's normalizeHostKey(resolvedHostId) ("local" when null)
+  // so first-frame renders never leak or read across sibling hosts in multi-host windows.
+  const footerRegistryHostId = props.hostId?.trim() || "local";
+
+  const payload = props.item.data;
+  const isFooterPlacement = payload.placement === "footer";
+
+  const getHostSnap = useCallback(
+    () => getDelegationFooterRegistrySnapshot(footerRegistryHostId),
+    [footerRegistryHostId],
+  );
+  useSyncExternalStore(subscribeDelegationFooterRegistry, getHostSnap, getHostSnap);
+
+  useEffect(() => {
+    if (!isFooterPlacement) {
+      return;
+    }
+    registerMountedDelegationFooterCard({
+      hostId: footerRegistryHostId,
+      agentId: props.agentId,
+      delegationId: payload.delegationId,
+      callId: payload.callId,
+      taskId: payload.taskId,
+    });
+  }, [
+    footerRegistryHostId,
+    isFooterPlacement,
+    payload.callId,
+    payload.delegationId,
+    payload.taskId,
+    props.agentId,
+  ]);
+
+  if (
+    !isFooterPlacement &&
+    isInlineDelegationCardSuperseded({
+      hostId: footerRegistryHostId,
+      agentId: props.agentId,
+      delegationId: payload.delegationId,
+      callId: payload.callId,
+      taskId: payload.taskId,
+    })
+  ) {
+    return null;
+  }
+
+  return <BotDelegationTimelineCardInner {...props} />;
 });
