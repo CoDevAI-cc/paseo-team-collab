@@ -51,7 +51,7 @@ import {
   getActiveTeamCollabBot,
   getLatestBotWorkbenchNavigation,
   getTeamCollabHostEntry,
-  getTeamCollabHosts,
+  isNavHistoryEntryDispatchable,
   navigateToNavHistoryEntry,
   notifyTeamBotsChanged,
   openAgentWithHistory,
@@ -927,6 +927,14 @@ export function BotWorkbenchScreen({
   }, [threads, summary?.threads, selectedThreadId]);
 
   const activeThreadId = activeThread?.threadId ?? null;
+  const viewingArchivedThread: BotThreadSummary | null = useMemo(() => {
+    if (!viewingArchivedThreadId) return null;
+    return archivedThreads.find((thr) => thr.threadId === viewingArchivedThreadId) ?? null;
+  }, [archivedThreads, viewingArchivedThreadId]);
+  const displayedThread = viewingArchivedThread ?? activeThread;
+  const displayedThreadId = displayedThread?.threadId ?? activeThreadId;
+  const isViewingArchived = Boolean(viewingArchivedThread);
+
   useEffect(() => {
     if (
       loadedTargetKeyRef.current !== targetKey ||
@@ -940,12 +948,23 @@ export function BotWorkbenchScreen({
     setActiveTeamCollabBot({
       hostId: targetHostId,
       botId,
-      threadId: activeThreadId,
+      threadId: displayedThreadId,
+      archived: isViewingArchived,
     });
     if (activeThreadId) {
       updateBotWorkbenchLastThread(workbenchBotKey, activeThreadId);
     }
-  }, [activeThreadId, botId, loadError, loading, targetHostId, targetKey, workbenchBotKey]);
+  }, [
+    activeThreadId,
+    botId,
+    displayedThreadId,
+    isViewingArchived,
+    loadError,
+    loading,
+    targetHostId,
+    targetKey,
+    workbenchBotKey,
+  ]);
 
   const activeDraftKey = activeThreadId
     ? makeBotWorkbenchThreadDraftKey(targetHostId, botId, activeThreadId)
@@ -978,35 +997,15 @@ export function BotWorkbenchScreen({
     };
   }, [botId, targetHostId]);
 
-  const viewingArchivedThread: BotThreadSummary | null = useMemo(() => {
-    if (!viewingArchivedThreadId) return null;
-    return archivedThreads.find((thr) => thr.threadId === viewingArchivedThreadId) ?? null;
-  }, [archivedThreads, viewingArchivedThreadId]);
-  const displayedThread = viewingArchivedThread ?? activeThread;
-
   const isNavEntryAvailable = useCallback(
-    (entry: NavHistoryEntry) => {
-      if (entry.kind === "bot-thread") {
-        if (!entry.botId) return false;
-        if (entry.botId === botId && (!entry.hostId || entry.hostId === targetHostId)) {
-          return true;
-        }
-        const entryHost = entry.hostId ? getTeamCollabHostEntry(entry.hostId) : null;
-        if (entryHost?.openBotWorkbench) return true;
-        return getTeamCollabHosts().some((h) => typeof h.openBotWorkbench === "function");
-      }
-      if (entry.kind === "agent") {
-        return Boolean(entry.agentId && typeof navigation?.openAgent === "function");
-      }
-      if (entry.kind === "workspace") {
-        return Boolean(entry.workspaceId && typeof navigation?.openWorkspace === "function");
-      }
-      if (entry.kind === "screen") {
-        return Boolean(entry.screenId);
-      }
-      return false;
-    },
-    [botId, navigation?.openAgent, navigation?.openWorkspace, targetHostId],
+    (entry: NavHistoryEntry) =>
+      isNavHistoryEntryDispatchable(entry, {
+        navigation,
+        openScreen: effectiveOpenScreen,
+        canNavigateBotThread: (target) =>
+          Boolean(target.botId === botId && (!target.hostId || target.hostId === targetHostId)),
+      }),
+    [botId, effectiveOpenScreen, navigation, targetHostId],
   );
 
   const navHistory = useNavHistory({ isAvailable: isNavEntryAvailable });
@@ -1825,12 +1824,72 @@ export function BotWorkbenchScreen({
         </View>
       );
     }
+    let notFoundHeader: React.ReactNode = null;
+    if (layout.compact) {
+      if (navHistory.canGoBack || navHistory.canGoForward) {
+        notFoundHeader = (
+          <View
+            testID="bot-workbench-compact-control-bar"
+            style={[
+              styles.compactControlBar,
+              { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+            ]}
+          >
+            <NavHistoryControls
+              canGoBack={navHistory.canGoBack}
+              canGoForward={navHistory.canGoForward}
+              backEntry={navHistory.peekBack}
+              forwardEntry={navHistory.peekForward}
+              isEntryAvailable={isNavEntryAvailable}
+              theme={theme}
+              compact
+              useBracketShortcuts
+              testIDPrefix="bot-workbench-compact-nav"
+              onBack={handleNavBack}
+              onForward={handleNavForward}
+            />
+          </View>
+        );
+      }
+    } else {
+      notFoundHeader = (
+        <View
+          testID="bot-workbench-not-found-header"
+          style={[
+            styles.headerBar,
+            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+          ]}
+        >
+          <NavHistoryControls
+            canGoBack={navHistory.canGoBack}
+            canGoForward={navHistory.canGoForward}
+            backEntry={navHistory.peekBack}
+            forwardEntry={navHistory.peekForward}
+            entries={navHistory.snapshot.entries}
+            currentIndex={navHistory.snapshot.index}
+            isEntryAvailable={isNavEntryAvailable}
+            theme={theme}
+            compact={false}
+            showSourcePill
+            showHistoryMenu
+            useBracketShortcuts
+            testIDPrefix="bot-workbench-nav"
+            onBack={handleNavBack}
+            onForward={handleNavForward}
+            onGoTo={handleNavGoTo}
+          />
+        </View>
+      );
+    }
     return (
-      <View style={[styles.emptyScreen, { backgroundColor: theme.colors.surface0 }]}>
-        <Icon name="Bot" size={28} color={theme.colors.foregroundMuted} />
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>
-          {t("bots.workbenchNotFound")}
-        </Text>
+      <View style={[styles.screen, { backgroundColor: theme.colors.surface0 }]}>
+        {notFoundHeader}
+        <View style={[styles.emptyScreen, { backgroundColor: theme.colors.surface0 }]}>
+          <Icon name="Bot" size={28} color={theme.colors.foregroundMuted} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>
+            {t("bots.workbenchNotFound")}
+          </Text>
+        </View>
       </View>
     );
   }
@@ -3221,6 +3280,7 @@ export function BotWorkbenchScreen({
             forwardEntry={navHistory.peekForward}
             entries={navHistory.snapshot.entries}
             currentIndex={navHistory.snapshot.index}
+            isEntryAvailable={isNavEntryAvailable}
             theme={theme}
             compact={false}
             showSourcePill

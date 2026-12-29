@@ -679,6 +679,7 @@
     "navHistoryListLabel": "导航历史",
     "navHistoryTitle": "最近访问",
     "navHistoryCurrent": "当前",
+    "navHistoryArchived": "已归档",
     "navHistoryEmpty": "暂无导航历史",
     "navScreenBotGraph": "Bot 协作图",
     "navScreenTaskFlow": "任务流",

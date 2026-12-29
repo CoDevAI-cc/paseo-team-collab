@@ -879,6 +879,7 @@ export interface ActiveTeamCollabBot {
   readonly hostId: string;
   readonly botId: string;
   readonly threadId: string | null;
+  readonly archived?: boolean;
 }
 
 export interface NamingCommandFeedbackEvent {
@@ -2840,6 +2841,7 @@ export function ensureNavSourceRecorded(source?: NavHistoryEntryInput | null): v
       botId: activeBot.botId,
       ...(botName ? { botName } : {}),
       ...(activeBot.threadId ? { threadId: activeBot.threadId } : {}),
+      ...(activeBot.archived !== undefined ? { archived: activeBot.archived } : {}),
     });
     return;
   }
@@ -2996,6 +2998,77 @@ export function openScreenWithHistory(
   });
 }
 
+export function isNavHistoryEntryDispatchable(
+  entry: NavHistoryEntry,
+  options?: {
+    navigation?: {
+      openWorkspace?: unknown;
+      openAgent?: unknown;
+    } | null;
+    openScreen?: unknown;
+    canNavigateBotThread?(entry: NavHistoryEntry): boolean;
+    canNavigateWorkspace?(entry: NavHistoryEntry): boolean;
+  },
+): boolean {
+  switch (entry.kind) {
+    case "bot-thread": {
+      if (!entry.botId) return false;
+      if (options?.canNavigateBotThread?.(entry)) {
+        return true;
+      }
+      const entryHost = entry.hostId ? getTeamCollabHostEntry(entry.hostId) : null;
+      if (entryHost?.openBotWorkbench) return true;
+      return getTeamCollabHosts().some((h) => typeof h.openBotWorkbench === "function");
+    }
+    case "agent": {
+      return Boolean(entry.agentId && typeof options?.navigation?.openAgent === "function");
+    }
+    case "workspace": {
+      if (options?.canNavigateWorkspace) {
+        return options.canNavigateWorkspace(entry);
+      }
+      return Boolean(entry.workspaceId && typeof options?.navigation?.openWorkspace === "function");
+    }
+    case "screen": {
+      if (!entry.screenId) return false;
+      if (entry.screenId === NAV_BOT_GRAPH_SCREEN_ID) {
+        const entryHost = entry.hostId
+          ? getTeamCollabHostEntry(entry.hostId)
+          : (getTeamCollabHosts()[0] ?? null);
+        if (entryHost?.openBotGraph) return true;
+        return getTeamCollabHosts().some((h) => typeof h.openBotGraph === "function");
+      }
+      if (entry.screenId === NAV_BOT_LEARNING_SCREEN_ID) {
+        const entryHost = entry.hostId
+          ? getTeamCollabHostEntry(entry.hostId)
+          : (getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function") ?? null);
+        if (entryHost?.openBotLearning) return true;
+        return getTeamCollabHosts().some((h) => typeof h.openBotLearning === "function");
+      }
+      if (entry.screenId === NAV_BOT_TASKS_SCREEN_ID) {
+        const entryHost = entry.hostId
+          ? getTeamCollabHostEntry(entry.hostId)
+          : (getTeamCollabHosts().find((h) => typeof h.openBotTasks === "function") ?? null);
+        if (entryHost?.openBotTasks) return true;
+        return getTeamCollabHosts().some((h) => typeof h.openBotTasks === "function");
+      }
+      if (typeof options?.openScreen === "function") {
+        return true;
+      }
+      if (entry.screenId === NAV_USAGE_SCREEN_ID) {
+        const hostEntry =
+          (entry.hostId ? getTeamCollabHostEntry(entry.hostId) : null) ??
+          getTeamCollabHosts()[0] ??
+          null;
+        return Boolean(hostEntry?.openUsageScreen);
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
 export function navigateToNavHistoryEntry(
   entry: NavHistoryEntry,
   options?: {
@@ -3119,6 +3192,13 @@ export function openHostBotWorkbench(params: {
   source?: NavHistoryEntryInput | null;
   skipHistory?: boolean;
 }): boolean {
+  const entry = getTeamCollabHostEntry(params.hostId);
+  const opener =
+    entry?.openBotWorkbench ??
+    getTeamCollabHosts().find((h) => typeof h.openBotWorkbench === "function")?.openBotWorkbench;
+  if (!opener) {
+    return false;
+  }
   const resolvedBotName =
     params.botName?.trim() || getCachedBotName(params.hostId, params.botId) || undefined;
   if (resolvedBotName) {
@@ -3137,28 +3217,16 @@ export function openHostBotWorkbench(params: {
     { source: params.source, skipHistory: params.skipHistory },
   );
   notifyBotWorkbenchNavigation(params);
-  const entry = getTeamCollabHostEntry(params.hostId);
-  const bridgeFocusTask = () => {
-    const cleanTaskId = params.focusTaskId?.trim();
-    if (!cleanTaskId) return;
+  const cleanTaskId = params.focusTaskId?.trim();
+  if (cleanTaskId) {
     requestFocusBotTask({
       hostId: params.hostId,
       botId: params.botId,
       taskId: cleanTaskId,
       ...(params.tasksDirection ? { direction: params.tasksDirection } : {}),
     });
-  };
-  if (entry?.openBotWorkbench) {
-    bridgeFocusTask();
-    entry.openBotWorkbench(params);
-    return true;
   }
-  const fallback = getTeamCollabHosts().find((h) => typeof h.openBotWorkbench === "function");
-  if (!fallback?.openBotWorkbench) {
-    return false;
-  }
-  bridgeFocusTask();
-  fallback.openBotWorkbench(params);
+  opener(params);
   return true;
 }
 
@@ -3174,6 +3242,15 @@ export function openHostBotGraph(params: {
   source?: NavHistoryEntryInput | null;
   skipHistory?: boolean;
 }): boolean {
+  const entry = params.hostId
+    ? getTeamCollabHostEntry(params.hostId)
+    : (getTeamCollabHosts()[0] ?? null);
+  const opener =
+    entry?.openBotGraph ??
+    getTeamCollabHosts().find((h) => typeof h.openBotGraph === "function")?.openBotGraph;
+  if (!opener) {
+    return false;
+  }
   const screenParams: Record<string, string> = {
     ...(params.hostId ? { hostId: params.hostId } : {}),
     ...(params.tab ? { tab: params.tab } : {}),
@@ -3192,18 +3269,7 @@ export function openHostBotGraph(params: {
     },
     { source: params.source, skipHistory: params.skipHistory },
   );
-  const entry = params.hostId
-    ? getTeamCollabHostEntry(params.hostId)
-    : (getTeamCollabHosts()[0] ?? null);
-  if (entry?.openBotGraph) {
-    entry.openBotGraph(params);
-    return true;
-  }
-  const fallback = getTeamCollabHosts().find((h) => typeof h.openBotGraph === "function");
-  if (!fallback?.openBotGraph) {
-    return false;
-  }
-  fallback.openBotGraph(params);
+  opener(params);
   return true;
 }
 
@@ -3218,6 +3284,15 @@ export function openHostBotLearning(params?: {
   source?: NavHistoryEntryInput | null;
   skipHistory?: boolean;
 }): boolean {
+  const entry = params?.hostId
+    ? getTeamCollabHostEntry(params.hostId)
+    : (getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function") ?? null);
+  const opener =
+    entry?.openBotLearning ??
+    getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function")?.openBotLearning;
+  if (!opener) {
+    return false;
+  }
   const screenParams: Record<string, string> = {
     ...(params?.hostId ? { hostId: params.hostId } : {}),
     ...(params?.botId ? { botId: params.botId } : {}),
@@ -3237,18 +3312,7 @@ export function openHostBotLearning(params?: {
     { source: params?.source, skipHistory: params?.skipHistory },
   );
   notifyBotLearningNavigation(params);
-  const entry = params?.hostId
-    ? getTeamCollabHostEntry(params.hostId)
-    : (getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function") ?? null);
-  if (entry?.openBotLearning) {
-    entry.openBotLearning(params);
-    return true;
-  }
-  const fallback = getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function");
-  if (!fallback?.openBotLearning) {
-    return false;
-  }
-  fallback.openBotLearning(params);
+  opener(params);
   return true;
 }
 
@@ -3262,6 +3326,15 @@ export function openHostBotTasks(params?: {
   source?: NavHistoryEntryInput | null;
   skipHistory?: boolean;
 }): boolean {
+  const entry = params?.hostId
+    ? getTeamCollabHostEntry(params.hostId)
+    : (getTeamCollabHosts().find((h) => typeof h.openBotTasks === "function") ?? null);
+  const opener =
+    entry?.openBotTasks ??
+    getTeamCollabHosts().find((h) => typeof h.openBotTasks === "function")?.openBotTasks;
+  if (!opener) {
+    return false;
+  }
   const screenParams: Record<string, string> = {
     ...(params?.hostId ? { hostId: params.hostId } : {}),
     ...(params?.botId ? { botId: params.botId } : {}),
@@ -3279,18 +3352,7 @@ export function openHostBotTasks(params?: {
     },
     { source: params?.source, skipHistory: params?.skipHistory },
   );
-  const entry = params?.hostId
-    ? getTeamCollabHostEntry(params.hostId)
-    : (getTeamCollabHosts().find((h) => typeof h.openBotTasks === "function") ?? null);
-  if (entry?.openBotTasks) {
-    entry.openBotTasks(params);
-    return true;
-  }
-  const fallback = getTeamCollabHosts().find((h) => typeof h.openBotTasks === "function");
-  if (!fallback?.openBotTasks) {
-    return false;
-  }
-  fallback.openBotTasks(params);
+  opener(params);
   return true;
 }
 
@@ -3573,6 +3635,7 @@ export function setActiveTeamCollabBot(target: ActiveTeamCollabBot | null): void
             typeof target.threadId === "string" && target.threadId.trim()
               ? target.threadId.trim()
               : null,
+          ...(target.archived ? { archived: true } : {}),
         })
       : null;
 
@@ -3580,7 +3643,8 @@ export function setActiveTeamCollabBot(target: ActiveTeamCollabBot | null): void
   if (
     prev?.hostId === next?.hostId &&
     prev?.botId === next?.botId &&
-    prev?.threadId === next?.threadId
+    prev?.threadId === next?.threadId &&
+    Boolean(prev?.archived) === Boolean(next?.archived)
   ) {
     return;
   }

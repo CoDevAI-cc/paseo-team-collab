@@ -679,6 +679,7 @@
     "navHistoryListLabel": "Navigation history",
     "navHistoryTitle": "Recent navigation",
     "navHistoryCurrent": "Current",
+    "navHistoryArchived": "Archived",
     "navHistoryEmpty": "No navigation history yet",
     "navScreenBotGraph": "Bot graph",
     "navScreenTaskFlow": "Task flow",

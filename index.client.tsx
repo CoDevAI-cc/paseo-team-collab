@@ -955,7 +955,7 @@ export default function contribute(client: PluginClientContext) {
             id: "team-collab-workspaces",
             title: messages.message("sidebarView.title"),
             description: messages.message("sidebarView.description"),
-            Component: (props) => <TeamCollabSidebar {...props} />,
+            Component: (props) => <TeamCollabSidebar {...props} onOpenScreen={client.openScreen} />,
           }),
       }),
     );

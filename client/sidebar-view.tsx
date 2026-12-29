@@ -118,7 +118,7 @@ import { useGroups } from "./groups.js";
 import {
   cacheBotName,
   getTeamCollabHostEntry,
-  getTeamCollabHosts,
+  isNavHistoryEntryDispatchable,
   navigateToNavHistoryEntry,
   openHostHandoffPanel,
   openWorkspaceWithHistory,
@@ -317,7 +317,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   active,
   navigation,
   dismiss,
-}: PluginSidebarViewProps) {
+  onOpenScreen,
+}: PluginSidebarViewProps & {
+  onOpenScreen?(target: { screenId: string; params?: Record<string, string> }): void;
+}) {
   const { t } = useTeamCollabTranslation();
   const toast = useToast();
 
@@ -728,37 +731,27 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
   itemsByKeyRef.current = itemsByKey;
 
   const isNavEntryAvailable = useCallback(
-    (entry: NavHistoryEntry) => {
-      if (entry.kind === "workspace") {
-        if (entry.hostId && entry.workspaceId) {
-          const tupleKey = makeWorkspaceKey(entry.hostId, entry.workspaceId);
-          if (workspaceRefsByKey.has(tupleKey)) {
+    (entry: NavHistoryEntry) =>
+      isNavHistoryEntryDispatchable(entry, {
+        navigation,
+        openScreen: onOpenScreen,
+        canNavigateWorkspace: (target) => {
+          if (target.hostId && target.workspaceId) {
+            const tupleKey = makeWorkspaceKey(target.hostId, target.workspaceId);
+            if (workspaceRefsByKey.has(tupleKey)) {
+              return true;
+            }
+          }
+          if (workspaceRefsByKey.has(target.key)) {
             return true;
           }
-        }
-        if (workspaceRefsByKey.has(entry.key)) {
-          return true;
-        }
-        if (entry.workspaceId && workspaceRefsByKey.has(entry.workspaceId)) {
-          return true;
-        }
-        return false;
-      }
-      if (entry.kind === "bot-thread") {
-        if (!entry.botId) return false;
-        const hostEntry = entry.hostId ? getTeamCollabHostEntry(entry.hostId) : null;
-        if (hostEntry?.openBotWorkbench) return true;
-        return getTeamCollabHosts().some((h) => typeof h.openBotWorkbench === "function");
-      }
-      if (entry.kind === "agent") {
-        return Boolean(entry.agentId && typeof navigation.openAgent === "function");
-      }
-      if (entry.kind === "screen") {
-        return Boolean(entry.screenId);
-      }
-      return false;
-    },
-    [navigation.openAgent, workspaceRefsByKey],
+          if (target.workspaceId && workspaceRefsByKey.has(target.workspaceId)) {
+            return true;
+          }
+          return false;
+        },
+      }),
+    [navigation, onOpenScreen, workspaceRefsByKey],
   );
 
   const history = useNavHistory({
@@ -807,6 +800,7 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             });
           },
         },
+        openScreen: onOpenScreen,
         resolveWorkspaceRef: (target) => {
           if (target.hostId && target.workspaceId) {
             const tupleRef = workspaceRefsByKey.get(
@@ -825,7 +819,14 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         dismiss();
       }
     },
-    [dismiss, layout.compact, navigation, primaryHostEntry?.hostId, workspaceRefsByKey],
+    [
+      dismiss,
+      layout.compact,
+      navigation,
+      onOpenScreen,
+      primaryHostEntry?.hostId,
+      workspaceRefsByKey,
+    ],
   );
 
   const handleHistoryBack = useCallback(() => {

@@ -471,17 +471,26 @@ export function createNavHistory(options?: CreateNavHistoryOptions): NavHistory 
         return cleanEntry;
       }
       const prev = entries[index];
-      // If replacing current slot produces the same key as the preceding entry, collapse duplicate while preserving forward entries.
-      if (index > 0 && entries[index - 1].key === cleanEntry.key) {
-        const merged = mergeEntryMeta(entries[index - 1], cleanEntry);
-        const nextIndex = index - 1;
-        const collapsed = [
-          ...entries.slice(0, nextIndex),
-          stripUndefinedFields(merged ?? cleanEntry),
-          ...entries.slice(index + 1),
-        ];
-        commit(collapsed, nextIndex);
-        return collapsed[nextIndex];
+      const matchesLeft = index > 0 && entries[index - 1].key === cleanEntry.key;
+      const matchesRight = index + 1 < entries.length && entries[index + 1].key === cleanEntry.key;
+      // Collapse adjacent duplicates on either (or both) sides while keeping remaining back/forward entries intact.
+      if (matchesLeft || matchesRight) {
+        let merged = cleanEntry;
+        let headEnd = index;
+        let tailStart = index + 1;
+        if (matchesLeft) {
+          const left = entries[index - 1];
+          merged = stripUndefinedFields(mergeEntryMeta(left, merged) ?? left);
+          headEnd = index - 1;
+        }
+        if (matchesRight) {
+          const right = entries[index + 1];
+          merged = stripUndefinedFields(mergeEntryMeta(right, merged) ?? right);
+          tailStart = index + 2;
+        }
+        const collapsed = [...entries.slice(0, headEnd), merged, ...entries.slice(tailStart)];
+        commit(collapsed, headEnd);
+        return collapsed[headEnd];
       }
       if (prev.key === cleanEntry.key) {
         const merged = mergeEntryMeta(prev, cleanEntry);

@@ -11,7 +11,7 @@ import {
   useTeamCollabTranslation,
 } from "./messages.js";
 import { getNavHistoryEntryLabel, useNavHistory, type NavHistoryEntry } from "./sidebar-history.js";
-import { navigateToNavHistoryEntry } from "./host-registry.js";
+import { isNavHistoryEntryDispatchable, navigateToNavHistoryEntry } from "./host-registry.js";
 import { getHistoryShortcutLabels, subscribeNavHistoryShortcuts } from "./web.js";
 
 function getWebNoOutlineStyle(): ViewStyle | undefined {
@@ -23,6 +23,7 @@ type TranslateFn = ReturnType<typeof useTeamCollabTranslation>["t"];
 export function formatNavHistoryEntryLabel(
   entry: NavHistoryEntry | null,
   t: TranslateFn,
+  options?: { includeArchivedSuffix?: boolean },
 ): string | null {
   if (!entry) return null;
   let base: string | null = null;
@@ -53,7 +54,7 @@ export function formatNavHistoryEntryLabel(
     base = getNavHistoryEntryLabel(entry);
   }
   if (!base) return null;
-  if (entry.kind === "bot-thread" && entry.archived) {
+  if (options?.includeArchivedSuffix !== false && entry.kind === "bot-thread" && entry.archived) {
     return `${base}${t("sidebarView.navArchivedSuffix")}`;
   }
   return base;
@@ -183,7 +184,9 @@ const NavHistoryMenuRow = memo(function NavHistoryMenuRow({
   entry,
   entryIndex,
   isCurrent,
+  disabled = false,
   label,
+  archivedTag,
   currentTag,
   webNoOutlineStyle,
   theme,
@@ -192,7 +195,9 @@ const NavHistoryMenuRow = memo(function NavHistoryMenuRow({
   entry: NavHistoryEntry;
   entryIndex: number;
   isCurrent: boolean;
+  disabled?: boolean;
   label: string;
+  archivedTag?: string | null;
   currentTag: string;
   webNoOutlineStyle: ViewStyle | undefined;
   theme: PluginTheme;
@@ -202,25 +207,33 @@ const NavHistoryMenuRow = memo(function NavHistoryMenuRow({
 
   let bg = "transparent";
   if (isCurrent) bg = theme.colors.surface2;
-  else if (hovered) bg = theme.colors.surface1;
+  else if (hovered && !disabled) bg = theme.colors.surface1;
+
+  const hasMetaRow = Boolean(entry.hostId || archivedTag);
 
   return (
     <Pressable
       testID={`nav-history-item-${entryIndex}`}
       accessibilityRole="button"
-      accessibilityState={{ selected: isCurrent }}
+      accessibilityState={{ selected: isCurrent, disabled }}
+      disabled={disabled}
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       onPress={() => onSelect(entryIndex)}
-      style={({ pressed }) => [
-        styles.menuRow,
-        webNoOutlineStyle,
-        {
-          backgroundColor: bg,
-          borderColor: isCurrent ? theme.colors.border : "transparent",
-          opacity: pressed ? 0.78 : 1,
-        },
-      ]}
+      style={({ pressed }) => {
+        let opacity = 1;
+        if (disabled) opacity = 0.45;
+        else if (pressed) opacity = 0.78;
+        return [
+          styles.menuRow,
+          webNoOutlineStyle,
+          {
+            backgroundColor: bg,
+            borderColor: isCurrent ? theme.colors.border : "transparent",
+            opacity,
+          },
+        ];
+      }}
     >
       <Icon
         name={getEntryKindIcon(entry.kind)}
@@ -233,20 +246,42 @@ const NavHistoryMenuRow = memo(function NavHistoryMenuRow({
           style={[
             styles.menuRowLabel,
             {
-              color: theme.colors.foreground,
+              color: disabled ? theme.colors.foregroundMuted : theme.colors.foreground,
               fontWeight: isCurrent ? "600" : "400",
             },
           ]}
         >
           {label}
         </Text>
-        {entry.hostId ? (
-          <Text
-            numberOfLines={1}
-            style={[styles.menuRowMeta, { color: theme.colors.foregroundMuted }]}
-          >
-            {entry.hostId}
-          </Text>
+        {hasMetaRow ? (
+          <View style={styles.menuRowMetaLine}>
+            {entry.hostId ? (
+              <Text
+                numberOfLines={1}
+                style={[styles.menuRowMeta, { color: theme.colors.foregroundMuted }]}
+              >
+                {entry.hostId}
+              </Text>
+            ) : null}
+            {archivedTag ? (
+              <View
+                testID={`nav-history-archived-badge-${entryIndex}`}
+                style={[
+                  styles.menuArchivedBadge,
+                  {
+                    backgroundColor: isCurrent ? theme.colors.surface1 : theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Text
+                  style={[styles.menuArchivedBadgeText, { color: theme.colors.foregroundMuted }]}
+                >
+                  {archivedTag}
+                </Text>
+              </View>
+            ) : null}
+          </View>
         ) : null}
       </View>
       {isCurrent ? (
@@ -265,6 +300,7 @@ export interface NavHistoryControlsProps {
   forwardEntry: NavHistoryEntry | null;
   entries?: readonly NavHistoryEntry[];
   currentIndex?: number;
+  isEntryAvailable?: (entry: NavHistoryEntry) => boolean;
   theme: PluginTheme;
   compact?: boolean;
   showSourcePill?: boolean;
@@ -283,6 +319,7 @@ export const NavHistoryControls = memo(function NavHistoryControls({
   forwardEntry,
   entries,
   currentIndex = -1,
+  isEntryAvailable,
   theme,
   compact = false,
   showSourcePill = false,
@@ -408,22 +445,37 @@ export const NavHistoryControls = memo(function NavHistoryControls({
                 {t("sidebarView.navHistoryEmpty")}
               </Text>
             ) : (
-              orderedEntries.map(({ entry, idx }) => (
-                <NavHistoryMenuRow
-                  key={`${entry.key}:${idx}`}
-                  entry={entry}
-                  entryIndex={idx}
-                  isCurrent={idx === currentIndex}
-                  label={formatNavHistoryEntryLabel(entry, t) ?? entry.key}
-                  currentTag={t("sidebarView.navHistoryCurrent")}
-                  webNoOutlineStyle={webNoOutlineStyle}
-                  theme={theme}
-                  onSelect={(targetIdx) => {
-                    setMenuOpen(false);
-                    onGoTo?.(targetIdx);
-                  }}
-                />
-              ))
+              orderedEntries.map(({ entry, idx }) => {
+                const isCurrent = idx === currentIndex;
+                const rowDisabled = Boolean(
+                  !isCurrent && isEntryAvailable && !isEntryAvailable(entry),
+                );
+                const archivedTag =
+                  entry.kind === "bot-thread" && entry.archived
+                    ? t("sidebarView.navHistoryArchived")
+                    : null;
+                return (
+                  <NavHistoryMenuRow
+                    key={`${entry.key}:${idx}`}
+                    entry={entry}
+                    entryIndex={idx}
+                    isCurrent={isCurrent}
+                    disabled={rowDisabled}
+                    label={
+                      formatNavHistoryEntryLabel(entry, t, { includeArchivedSuffix: false }) ??
+                      entry.key
+                    }
+                    archivedTag={archivedTag}
+                    currentTag={t("sidebarView.navHistoryCurrent")}
+                    webNoOutlineStyle={webNoOutlineStyle}
+                    theme={theme}
+                    onSelect={(targetIdx) => {
+                      setMenuOpen(false);
+                      onGoTo?.(targetIdx);
+                    }}
+                  />
+                );
+              })
             )}
           </ScrollView>
         </Modal>
@@ -443,6 +495,7 @@ export interface BoundNavHistoryControlsProps {
     openAgent?(params: { agentId: string; serverId?: string }): void;
   } | null;
   openScreen?(target: { screenId: string; params?: Record<string, string> }): void;
+  isAvailable?(entry: NavHistoryEntry): boolean;
   shortcutPriority?: number;
 }
 
@@ -454,9 +507,20 @@ export const BoundNavHistoryControls = memo(function BoundNavHistoryControls({
   testIDPrefix = "nav-history",
   navigation,
   openScreen,
+  isAvailable,
   shortcutPriority = 15,
 }: BoundNavHistoryControlsProps) {
-  const navHistory = useNavHistory();
+  const effectiveIsAvailable = useCallback(
+    (entry: NavHistoryEntry) => {
+      if (!isNavHistoryEntryDispatchable(entry, { navigation, openScreen })) {
+        return false;
+      }
+      return isAvailable ? isAvailable(entry) : true;
+    },
+    [isAvailable, navigation, openScreen],
+  );
+
+  const navHistory = useNavHistory({ isAvailable: effectiveIsAvailable });
 
   const applyEntry = useCallback(
     (entry: NavHistoryEntry | null) => {
@@ -506,6 +570,7 @@ export const BoundNavHistoryControls = memo(function BoundNavHistoryControls({
       forwardEntry={navHistory.peekForward}
       entries={navHistory.snapshot.entries}
       currentIndex={navHistory.snapshot.index}
+      isEntryAvailable={effectiveIsAvailable}
       theme={theme}
       compact={compact}
       showSourcePill={showSourcePill}
@@ -574,8 +639,26 @@ const styles = StyleSheet.create({
   menuRowLabel: {
     fontSize: 12,
   },
+  menuRowMetaLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minWidth: 0,
+  },
   menuRowMeta: {
     fontSize: 10,
+    flexShrink: 1,
+  },
+  menuArchivedBadge: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 4,
+    borderWidth: 1,
+    flexShrink: 0,
+  },
+  menuArchivedBadgeText: {
+    fontSize: 10,
+    fontWeight: "400",
   },
   menuCurrentBadge: {
     fontSize: 10,
