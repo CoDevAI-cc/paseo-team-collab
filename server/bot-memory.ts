@@ -4978,6 +4978,10 @@ export class BotMemoryStore {
       : "";
     const chunkSize = 400;
     for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const remaining = bounded - out.size;
+      if (remaining <= 0) {
+        break;
+      }
       const chunk = unique.slice(offset, offset + chunkSize);
       const placeholders = chunk.map(() => "?").join(", ");
       const rows = this.db
@@ -4993,11 +4997,14 @@ export class BotMemoryStore {
            ORDER BY t.updated_at DESC, d.task_id ASC
            LIMIT ?`,
         )
-        .all(...chunk, bounded) as Array<{ task_id: string; caller_bot_id: string }>;
+        .all(...chunk, remaining) as Array<{ task_id: string; caller_bot_id: string }>;
       for (const row of rows) {
         if (!row.task_id || !row.caller_bot_id) continue;
         let callers = out.get(row.task_id);
         if (!callers) {
+          if (out.size >= bounded) {
+            break;
+          }
           callers = new Set<string>();
           out.set(row.task_id, callers);
         }
@@ -7296,7 +7303,23 @@ export class BotMemoryStore {
         `SELECT 1 AS hit FROM bot_delegations WHERE bot_agent_id = ? AND task_id IS NOT NULL LIMIT 1`,
       )
       .get(cleanAgentId) as { hit?: number } | undefined;
-    return Boolean(delegationRow?.hit);
+    if (delegationRow?.hit) return true;
+    const threadTaskRow = this.db
+      .prepare(
+        `SELECT 1 AS hit
+         FROM bot_threads th
+         WHERE th.agent_id = ?
+           AND (
+             EXISTS (SELECT 1 FROM bot_tasks t WHERE t.source_thread_id = th.thread_id)
+             OR EXISTS (
+               SELECT 1 FROM bot_task_links l
+               WHERE l.kind = 'thread' AND l.target_id = th.thread_id
+             )
+           )
+         LIMIT 1`,
+      )
+      .get(cleanAgentId) as { hit?: number } | undefined;
+    return Boolean(threadTaskRow?.hit);
   }
 
   markTaskLinksTerminalAt(kind: BotTaskLinkKind, targetId: string, terminalAtIso: string): number {

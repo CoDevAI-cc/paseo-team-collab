@@ -777,7 +777,7 @@ export class BotTaskService {
   private readonly hostSnapshotService: HostSnapshotService;
   private readonly taskCountsCache = new Map<
     string,
-    { counts: BotTaskListCounts; expiresAtMs: number }
+    { counts: BotTaskListCounts; cachedAtMs: number; expiresAtMs: number }
   >();
   private readonly taskCountsInFlight = new Map<
     string,
@@ -1634,6 +1634,7 @@ export class BotTaskService {
     nowIso: string = new Date().toISOString(),
   ): void {
     this.invalidateLiveAgentCache();
+    this.invalidateTaskCountsCache();
     if (
       delegation.status === "completed" ||
       delegation.status === "failed" ||
@@ -1861,7 +1862,7 @@ export class BotTaskService {
   ): Promise<BotTaskListCounts> {
     const cached = this.taskCountsCache.get(cacheKey);
     if (cached) {
-      if (cached.expiresAtMs > nowMs) {
+      if (nowMs >= cached.cachedAtMs && cached.expiresAtMs > nowMs) {
         this.taskCountsCache.delete(cacheKey);
         this.taskCountsCache.set(cacheKey, cached);
         return Promise.resolve({ ...cached.counts });
@@ -1898,7 +1899,7 @@ export class BotTaskService {
             this.taskCountsCache.delete(cacheKey);
           } else if (this.taskCountsCache.size >= MAX_TASK_COUNTS_CACHE_ENTRIES) {
             for (const [k, v] of this.taskCountsCache) {
-              if (v.expiresAtMs <= nowMs) {
+              if (v.expiresAtMs <= nowMs || nowMs < v.cachedAtMs) {
                 this.taskCountsCache.delete(k);
               }
             }
@@ -1910,6 +1911,7 @@ export class BotTaskService {
           }
           this.taskCountsCache.set(cacheKey, {
             counts: { ...counts },
+            cachedAtMs: nowMs,
             expiresAtMs: nowMs + DEFAULT_TASK_COUNTS_CACHE_TTL_MS,
           });
         }
@@ -1950,6 +1952,7 @@ export class BotTaskService {
     eventKind?: BotTaskEventKind | "sync";
     updatedAt?: string;
   }): void {
+    this.invalidateTaskCountsCache();
     this.revision += 1;
     const event: BotTaskChangeEvent = {
       revision: this.revision,
@@ -2125,12 +2128,12 @@ export class BotTaskService {
   private isTaskVisibleToMember(
     row: BotTaskDbRow,
     actorMemberId: string | null | undefined,
+    preloadedBotById?: ReadonlyMap<string, BotDefinition>,
   ): boolean {
-    return this.assertMemberCanViewBot(
-      this.botStore.getBot(row.ownerBotId),
-      actorMemberId,
-      row.requesterId,
-    );
+    const ownerBot = preloadedBotById
+      ? (preloadedBotById.get(row.ownerBotId) ?? null)
+      : this.botStore.getBot(row.ownerBotId);
+    return this.assertMemberCanViewBot(ownerBot, actorMemberId, row.requesterId);
   }
 
   private assertMemberCanReferenceTasks(
@@ -4498,7 +4501,7 @@ export class BotTaskService {
       await this.fetchLiveAgentsMetaWithVersion(params.paseo, nowMs);
 
     const canViewMemberTask = (row: BotTaskDbRow) =>
-      this.isTaskVisibleToMember(row, params.actorMemberId);
+      this.isTaskVisibleToMember(row, params.actorMemberId, hydrationCtx.botById);
     const canViewThreadBot = this.makeMemberThreadBotViewer(
       params.actorMemberId,
       hydrationCtx.botById,
@@ -7684,6 +7687,7 @@ export class BotTaskService {
     this.invalidateLiveAgentCache();
     const taskIds = this.memoryStore.findTaskIdsByLink("agent", params.agentId);
     if (taskIds.length === 0) return;
+    this.invalidateTaskCountsCache();
 
     const nowIso = params.nowIso ?? new Date().toISOString();
     this.terminalAtByTargetId.set(params.agentId, nowIso);

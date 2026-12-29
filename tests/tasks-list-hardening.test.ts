@@ -19,6 +19,7 @@ import {
   teamCollabBotsTaskCreateRpc,
   teamCollabBotsTasksListRpc,
   teamCollabBotsTaskUpdateRpc,
+  teamCollabBotsUpdateRpc,
 } from "../shared/contracts.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
@@ -268,11 +269,57 @@ describe("BotMemoryStore PR-3 partial indexes and batched lookups", () => {
         ).map((c) => c.name),
       ).toEqual(colsBefore.delegations);
 
-      // Verify SQLite query planner can use both partial indexes.
-      // Note: On empty tables with UNIQUE(task_id, kind, target_id), SQLite may compare
-      // sqlite_autoindex_bot_task_links_2 against idx_bot_task_links_exec_task; INDEXED BY
-      // verifies the partial index predicate strictly covers the EXISTS query.
-      const execPlan = rawPost
+      // Seed multi-bot, multi-status rows + mixed link kinds + ANALYZE for realistic selectivity.
+      const insTask = rawPost.prepare(
+        `INSERT INTO bot_tasks (task_id, root_task_id, title, summary, status, priority, owner_bot_id, created_at, updated_at)
+         VALUES (?, ?, 't', 's', ?, 'normal', ?, '2026-12-29T00:00:00.000Z', '2026-12-29T00:00:00.000Z')`,
+      );
+      const insLink = rawPost.prepare(
+        `INSERT INTO bot_task_links (link_id, task_id, kind, target_id, relation, created_at)
+         VALUES (?, ?, ?, ?, ?, '2026-12-29T00:00:00.000Z')`,
+      );
+      const insEvent = rawPost.prepare(
+        `INSERT INTO bot_task_events (event_id, task_id, event_kind, actor_kind, summary, created_at)
+         VALUES (?, ?, ?, 'bot', 'ev', '2026-12-29T00:00:00.000Z')`,
+      );
+      const bots = ["bot-a", "bot-b", "bot-c", "bot-d", "bot-e"];
+      for (let i = 0; i < 60; i += 1) {
+        const tid = `tsk_eqp_${i}`;
+        const owner = bots[i % bots.length]!;
+        const status = i % 3 === 0 ? "in_progress" : "done";
+        insTask.run(tid, tid, status, owner);
+        insLink.run(`lnk_exec_${i}`, tid, "dispatch", `disp_${i}`, "executes");
+        insLink.run(`lnk_thr_${i}`, tid, "thread", `thr_${i}`, "origin");
+        insLink.run(`lnk_ws_${i}`, tid, "workspace", `ws_${i}`, "reference");
+        insEvent.run(`ev_note_${i}`, tid, "progress_note");
+        insEvent.run(`ev_other_${i}`, tid, "updated");
+      }
+      rawPost.exec(`ANALYZE;`);
+
+      // Verify EXPLAIN QUERY PLAN without INDEXED BY has no full-table SCAN.
+      const execPlanNatural = rawPost
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT t.task_id FROM bot_tasks t
+           WHERE t.owner_bot_id IN ('bot-a')
+             AND t.status IN ('pending', 'in_progress', 'waiting', 'blocked')
+             AND EXISTS (
+               SELECT 1 FROM bot_task_links l
+               WHERE l.task_id = t.task_id
+                 AND l.relation IN ('executes', 'delegates')
+                 AND l.kind IN ('agent', 'dispatch', 'delegation')
+             )`,
+        )
+        .all() as Array<{ detail: string }>;
+      const execPlanNaturalText = execPlanNatural.map((r) => r.detail).join(" | ");
+      console.info(`[PR-3 EQP natural EXISTS] ${execPlanNaturalText}`);
+      expect(execPlanNaturalText).not.toMatch(/\bSCAN\s+[lt]\b/);
+      expect(execPlanNaturalText).toMatch(
+        /idx_bot_task_links_exec_task|sqlite_autoindex_bot_task_links_2/,
+      );
+
+      // Verify partial index predicate strictly covers the EXISTS query.
+      const execPlanForced = rawPost
         .prepare(
           `EXPLAIN QUERY PLAN
            SELECT t.task_id FROM bot_tasks t
@@ -286,13 +333,15 @@ describe("BotMemoryStore PR-3 partial indexes and batched lookups", () => {
              )`,
         )
         .all() as Array<{ detail: string }>;
-      expect(execPlan.map((r) => r.detail).join(" | ")).toContain("idx_bot_task_links_exec_task");
+      expect(execPlanForced.map((r) => r.detail).join(" | ")).toContain(
+        "idx_bot_task_links_exec_task",
+      );
 
       const notePlan = rawPost
         .prepare(
           `EXPLAIN QUERY PLAN
            SELECT task_id, summary FROM bot_task_events
-           WHERE task_id IN ('tsk_1', 'tsk_2') AND event_kind = 'progress_note'
+           WHERE task_id IN ('tsk_eqp_1', 'tsk_eqp_2') AND event_kind = 'progress_note'
            ORDER BY created_at DESC`,
         )
         .all() as Array<{ detail: string }>;
@@ -439,6 +488,45 @@ describe("BotMemoryStore PR-3 partial indexes and batched lookups", () => {
     });
     expect(reqMatches.rows.map((r) => r.taskId).sort()).toEqual([tActive.taskId, tDone.taskId]);
     expect(memoryStore.listTasks({ requesterIds: ["  "] }).rows).toEqual([]);
+
+    // Cross-chunk (> 400 callerBotIds) limit boundary check
+    const manyCallers: string[] = [];
+    for (let i = 0; i < 420; i += 1) {
+      const callerId = `caller-${String(i).padStart(3, "0")}`;
+      manyCallers.push(callerId);
+      const taskId = `tsk_mc_${i}`;
+      memoryStore.createTask({
+        taskId,
+        title: `Multi caller ${i}`,
+        ownerBotId: "owner-z",
+        status: "in_progress",
+      });
+      memoryStore.createDelegation(
+        makeDelegation({
+          delegationId: `del_mc_${i}`,
+          callerAgentId: `ag-mc-c-${i}`,
+          callerBotId: callerId,
+          botId: "owner-z",
+          botName: "Owner Z",
+          botThreadId: `thr-mc-${i}`,
+          botAgentId: `ag-mc-${i}`,
+          taskId,
+          taskSummary: `mc ${i}`,
+          mode: "sync",
+          status: "completed",
+        }),
+      );
+    }
+    const crossLimit5 = memoryStore.listCrossBotDelegationTaskIds(manyCallers, {
+      activeOnly: true,
+      limit: 5,
+    });
+    expect(crossLimit5.size).toBe(5);
+    const crossLimit405 = memoryStore.listCrossBotDelegationTaskIds(manyCallers, {
+      activeOnly: true,
+      limit: 405,
+    });
+    expect(crossLimit405.size).toBe(405);
   });
 });
 
@@ -582,6 +670,7 @@ describe("BotTaskService PR-3 deduplicated hydration, counts cache, and burst be
     const getDispatchesBatchSpy = vi.spyOn(memoryStore, "getBotDispatchesByIds");
     const getDelegationsBatchSpy = vi.spyOn(memoryStore, "getDelegationsByIds");
     const listBotsSpy = vi.spyOn(botStore, "listBots");
+    const getBotSpy = vi.spyOn(botStore, "getBot");
     const recentDelGraphSpy = vi.spyOn(memoryStore, "listRecentDelegationsForGraph");
     const listTasksSpy = vi.spyOn(memoryStore, "listTasks");
     const depsBatchSpy = vi.spyOn(memoryStore, "listTaskDependenciesForTasks");
@@ -601,6 +690,7 @@ describe("BotTaskService PR-3 deduplicated hydration, counts cache, and burst be
     expect(getDispatchesBatchSpy.mock.calls.length).toBeLessThanOrEqual(2);
     expect(getDelegationsBatchSpy.mock.calls.length).toBeLessThanOrEqual(2);
     expect(listBotsSpy).toHaveBeenCalledTimes(1);
+    expect(getBotSpy).toHaveBeenCalledTimes(0);
     expect(recentDelGraphSpy).toHaveBeenCalledTimes(0);
 
     // requesterIds batched once instead of N per-bot loops
@@ -745,6 +835,90 @@ describe("BotTaskService PR-3 deduplicated hydration, counts cache, and burst be
       active: 42,
     }));
     expect(freshVal).toEqual({ total: 52, active: 42 });
+
+    // Clock rollback must bypass and refresh cached entry instead of keeping it indefinitely
+    const rbHit = await svcAny.getOrComputeDerivedTaskCounts("rb-key", baseNow + 10_000, () => ({
+      total: 10,
+      active: 10,
+    }));
+    expect(rbHit).toEqual({ total: 10, active: 10 });
+    const rbSame = await svcAny.getOrComputeDerivedTaskCounts("rb-key", baseNow + 10_500, () => ({
+      total: 99,
+      active: 99,
+    }));
+    expect(rbSame).toEqual({ total: 10, active: 10 });
+    const rbRolledBack = await svcAny.getOrComputeDerivedTaskCounts(
+      "rb-key",
+      baseNow + 9_999,
+      () => ({
+        total: 20,
+        active: 20,
+      }),
+    );
+    expect(rbRolledBack).toEqual({ total: 20, active: 20 });
+
+    // notifyDelegationUpdated, handleLinkedAgentTurnAfter, and emitTaskChange invalidate taskCountsCache
+    memoryStore.addTaskLink({
+      taskId: "tsk_seed_00",
+      kind: "agent",
+      targetId: "ag-turn-link",
+      targetBotId: "bot-a",
+      relation: "executes",
+    });
+    const hookCountsSpy = vi.spyOn(memoryStore, "getTaskCountsForBots");
+    const warm1 = await taskService.listTasksForMember({
+      actorMemberId: "jerry",
+      direction: "received",
+      limit: 10,
+      paseo,
+      nowMs: baseNow + 20_000,
+    });
+    expect(warm1.counts.total).toBe(52);
+    expect(hookCountsSpy).toHaveBeenCalledTimes(1);
+
+    taskService.notifyDelegationUpdated({
+      delegationId: "del_missing_hook",
+      botId: "bot-a",
+      botAgentId: "ag-del-hook",
+      status: "completed",
+    });
+    await taskService.listTasksForMember({
+      actorMemberId: "jerry",
+      direction: "received",
+      limit: 10,
+      paseo,
+      nowMs: baseNow + 20_100,
+    });
+    expect(hookCountsSpy).toHaveBeenCalledTimes(2);
+
+    await taskService.handleLinkedAgentTurnAfter({
+      agentId: "ag-turn-link",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      paseo,
+    });
+    await taskService.listTasksForMember({
+      actorMemberId: "jerry",
+      direction: "received",
+      limit: 10,
+      paseo,
+      nowMs: baseNow + 20_200,
+    });
+    expect(hookCountsSpy).toHaveBeenCalledTimes(3);
+
+    (
+      taskService as unknown as {
+        emitTaskChange: (p: { botIds: string[]; taskId?: string }) => void;
+      }
+    ).emitTaskChange({ botIds: ["bot-a"], taskId: "tsk_seed_00" });
+    await taskService.listTasksForMember({
+      actorMemberId: "jerry",
+      direction: "received",
+      limit: 10,
+      paseo,
+      nowMs: baseNow + 20_300,
+    });
+    expect(hookCountsSpy).toHaveBeenCalledTimes(4);
   });
 
   it("handles 24 concurrent mixed-filter tasks_list requests without storming agents.list or counts", async () => {
@@ -842,7 +1016,7 @@ describe("BotTaskService PR-3 deduplicated hydration, counts cache, and burst be
     }
     // 24 concurrent requests across 2 actors -> at most 2 counts recomputations!
     expect(countsSpy.mock.calls.length).toBeLessThanOrEqual(2);
-    expect(p95).toBeLessThan(1_000);
+    expect(p95).toBeLessThan(500);
   });
 });
 
@@ -1033,5 +1207,66 @@ describe("index.server.ts bots.tasks_list narrow invalidation isolation", () => 
       direction: "received",
     });
     expect(afterFailSafe).not.toBe(afterUpdate);
+
+    // 9. Managed bot agent.permission.before MUST invalidate bots.tasks_list even without task link/meta
+    await fireHook("agent.permission.before", {
+      agent: { id: "unlinked-managed-ag", metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot-1" } },
+      request: { id: "p-4", name: "Bash", actions: [] },
+    });
+    const afterManagedPerm = await callRpc(teamCollabBotsTasksListRpc, {
+      actorMemberId: "jerry",
+      direction: "received",
+    });
+    expect(afterManagedPerm).not.toBe(afterFailSafe);
+
+    // 10. Non-managed agent linked ONLY via bot_threads.agent_id -> bot_tasks.source_thread_id MUST invalidate
+    const memThread = new BotMemoryStore(new BotStore({ dataDir: tmpDir }));
+    try {
+      memThread.upsertThread({
+        threadId: "thr_src_only",
+        botId: "bot-1",
+        agentId: "ag-src-thread-only",
+        title: "Source thread",
+        titleSource: "user",
+        isPrimary: false,
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        lastActivityAt: "2026-12-20T00:00:00.000Z",
+      });
+      memThread.createTask({
+        taskId: "tsk_src_thread_only",
+        title: "Src thread task",
+        ownerBotId: "bot-1",
+        status: "in_progress",
+        sourceThreadId: "thr_src_only",
+      });
+    } finally {
+      memThread.close();
+    }
+    const beforeThreadPerm = await callRpc(teamCollabBotsTasksListRpc, {
+      actorMemberId: "jerry",
+      direction: "received",
+    });
+    await fireHook("agent.permission.before", {
+      agent: { id: "ag-src-thread-only", metadata: {}, labels: {} },
+      request: { id: "p-5", name: "Bash", actions: [] },
+    });
+    const afterThreadPerm = await callRpc(teamCollabBotsTasksListRpc, {
+      actorMemberId: "jerry",
+      direction: "received",
+    });
+    expect(afterThreadPerm).not.toBe(beforeThreadPerm);
+
+    // 11. Bot profile update RPC routes through invalidateRpcReadCache and invalidates bots.tasks_list
+    await callRpc(teamCollabBotsUpdateRpc, {
+      botId: "bot-1",
+      name: "Bot 1 Renamed",
+      actorMemberId: "jerry",
+    });
+    const afterBotUpdate = await callRpc(teamCollabBotsTasksListRpc, {
+      actorMemberId: "jerry",
+      direction: "received",
+    });
+    expect(afterBotUpdate).not.toBe(afterThreadPerm);
   });
 });
