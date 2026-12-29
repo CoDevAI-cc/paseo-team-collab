@@ -16,6 +16,8 @@ import {
   getBuiltinSkillsStatus,
   installBuiltinSkills,
 } from "../server/builtin-skills/installer.js";
+import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotRuntime } from "../server/bot-runtime.js";
 import {
   discoverHostSkills,
   invalidateHostSkillsCache,
@@ -24,6 +26,7 @@ import {
 } from "../server/bot-skills.js";
 import { BotStore } from "../server/bot-store.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
+import { SecretStore } from "../server/secret-store.js";
 import { BotDefinitionSchema } from "../shared/bots.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
@@ -366,5 +369,246 @@ describe("builtin skills baseline & installer", () => {
     expect(parsed.targetDir).toBe(path.resolve(cliTarget));
     expect(parsed.skills).toHaveLength(4);
     expect(parsed.skills.every((s) => s.installStatus === "not_installed")).toBe(true);
+  });
+
+  it("rejects nested subdirectories, symlinked target/skillDir/sidecar/SKILL.md in RPC mode", () => {
+    const outsideDir = path.join(tmpDir, "outside-secret");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const outsideFile = path.join(outsideDir, "SKILL.md");
+    fs.writeFileSync(outsideFile, "SECRET OUTSIDE\n", "utf8");
+
+    // Nested subdirectory inside allowed root rejected when allowCustomTarget is false
+    expect(() =>
+      installBuiltinSkills({
+        homeDir: tmpDir,
+        targetDir: path.join(hostRoot, "nested"),
+        allowedRoots: [hostRoot],
+      }),
+    ).toThrow(/exactly match/i);
+
+    // Symlinked targetDir rejected
+    const symlinkRoot = path.join(tmpDir, ".agents", "symlink-skills");
+    fs.mkdirSync(path.dirname(symlinkRoot), { recursive: true });
+    fs.symlinkSync(outsideDir, symlinkRoot);
+    expect(() =>
+      getBuiltinSkillsStatus({
+        homeDir: tmpDir,
+        targetDir: symlinkRoot,
+        allowedRoots: [symlinkRoot],
+      }),
+    ).toThrow(/symlink/i);
+
+    // Symlinked skillDir -> overridden in status, skipped safely, rejected on force
+    fs.mkdirSync(hostRoot, { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(hostRoot, "team-collab-tasks"));
+    const s1 = getBuiltinSkillsStatus({
+      homeDir: tmpDir,
+      targetDir: hostRoot,
+      allowedRoots: [hostRoot],
+    });
+    expect(s1.skills.find((s) => s.id === "team-collab-tasks")?.installStatus).toBe("overridden");
+    const rSafe = installBuiltinSkills({
+      homeDir: tmpDir,
+      targetDir: hostRoot,
+      allowedRoots: [hostRoot],
+      skillIds: ["team-collab-tasks"],
+    });
+    expect(rSafe.skipped).toContainEqual({
+      id: "team-collab-tasks",
+      reason: "overridden_by_custom_skill",
+    });
+    expect(rSafe.skipped.filter((s) => s.reason === "filtered_out")).toHaveLength(3);
+    expect(() =>
+      installBuiltinSkills({
+        homeDir: tmpDir,
+        targetDir: hostRoot,
+        allowedRoots: [hostRoot],
+        skillIds: ["team-collab-tasks"],
+        force: true,
+      }),
+    ).toThrow(/symlink/i);
+    expect(fs.readFileSync(outsideFile, "utf8")).toBe("SECRET OUTSIDE\n");
+    fs.unlinkSync(path.join(hostRoot, "team-collab-tasks"));
+
+    // Symlinked SKILL.md -> overridden in status, rejected on force (does not overwrite target)
+    const delegDir = path.join(hostRoot, "team-collab-delegation");
+    fs.mkdirSync(delegDir, { recursive: true });
+    fs.symlinkSync(outsideFile, path.join(delegDir, "SKILL.md"));
+    const s2 = getBuiltinSkillsStatus({
+      homeDir: tmpDir,
+      targetDir: hostRoot,
+      allowedRoots: [hostRoot],
+    });
+    expect(s2.skills.find((s) => s.id === "team-collab-delegation")?.installStatus).toBe(
+      "overridden",
+    );
+    expect(() =>
+      installBuiltinSkills({
+        homeDir: tmpDir,
+        targetDir: hostRoot,
+        allowedRoots: [hostRoot],
+        skillIds: ["team-collab-delegation"],
+        force: true,
+      }),
+    ).toThrow(/symlink/i);
+    expect(fs.readFileSync(outsideFile, "utf8")).toBe("SECRET OUTSIDE\n");
+
+    // Symlinked sidecar -> ignored on read, rejected on write
+    const outsideSidecar = path.join(outsideDir, "sidecar.json");
+    fs.writeFileSync(outsideSidecar, "{}", "utf8");
+    fs.symlinkSync(outsideSidecar, path.join(hostRoot, BUILTIN_SKILLS_SIDECAR_FILENAME));
+    expect(() =>
+      installBuiltinSkills({
+        homeDir: tmpDir,
+        targetDir: hostRoot,
+        allowedRoots: [hostRoot],
+        skillIds: ["team-collab-setup"],
+      }),
+    ).toThrow(/symlink/i);
+    expect(fs.readFileSync(outsideSidecar, "utf8")).toBe("{}");
+  });
+
+  it("ignores __proto__/unknown sidecar keys and merges concurrent sidecar entries", () => {
+    fs.mkdirSync(hostRoot, { recursive: true });
+    const sidecarPath = path.join(hostRoot, BUILTIN_SKILLS_SIDECAR_FILENAME);
+    fs.writeFileSync(
+      sidecarPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        managedSkills: {
+          __proto__: { version: "9.9.9", sha256: "bad", previousSha256s: [], updatedAt: "" },
+          constructor: { version: "9.9.9", sha256: "bad", previousSha256s: [], updatedAt: "" },
+          "unknown-skill": { version: "1.0.0", sha256: "abc", previousSha256s: [], updatedAt: "" },
+          "team-collab-setup": {
+            version: "0.9.0",
+            sha256: "old-setup-sha",
+            previousSha256s: ["older-setup-sha"],
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    const res = installBuiltinSkills({
+      homeDir: tmpDir,
+      targetDir: hostRoot,
+      allowedRoots: [hostRoot],
+      skillIds: ["team-collab-tasks"],
+    });
+    expect(res.installed).toEqual(["team-collab-tasks"]);
+
+    const written = JSON.parse(fs.readFileSync(sidecarPath, "utf8")) as {
+      managedSkills: Record<string, { version: string; previousSha256s: string[] }>;
+    };
+    expect(Object.keys(written.managedSkills).sort()).toEqual([
+      "team-collab-setup",
+      "team-collab-tasks",
+    ]);
+    expect(written.managedSkills["team-collab-setup"]?.previousSha256s).toEqual([
+      "older-setup-sha",
+    ]);
+  });
+
+  it("enforces roster auth and canInstall on status RPC, preferSource=builtin preview, and preserves isHostAdmin on private skill writes", () => {
+    const dataDir = path.join(tmpDir, "rt-data");
+    const rtBotStore = new BotStore({ dataDir });
+    const memoryStore = new BotMemoryStore(rtBotStore);
+    const secretStore = new SecretStore({ dataDir });
+    const runtime = new BotRuntime({
+      botStore: rtBotStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "srv_local",
+      getRosterMembers: () => [
+        { id: "admin", name: "Admin", email: "admin@acme.example", teams: ["core"], enabled: true },
+        { id: "dev", name: "Dev", email: "dev@acme.example", teams: ["core"], enabled: true },
+      ],
+      getPolicies: () => ({ enforceWorktreeOnCreate: false, hostAdminMemberIds: ["admin"] }),
+      hostSkillRoots: [hostRoot],
+    });
+
+    const bot = rtBotStore.upsertBot(
+      makeBotDefinition({
+        id: "ops-bot",
+        scope: "team",
+        teamSlug: "core",
+        ownerMemberId: "admin",
+        maintainerMemberIds: ["admin"],
+        enabledBuiltinToolGroups: ["orchestration"],
+        disabledBuiltinSkillIds: ["team-collab-setup"],
+      }),
+    );
+    rtBotStore.ensureBotDir(bot.id, "# Soul", "", "# Agents");
+
+    // Non-roster member rejected when botId is omitted
+    expect(() =>
+      runtime.getBuiltinSkillsStatus({
+        actorMemberId: "stranger",
+        targetDir: hostRoot,
+      }),
+    ).toThrow(/Permission denied/i);
+
+    // canInstall reflects hostAdminMemberIds accurately
+    const adminStatus = runtime.getBuiltinSkillsStatus({
+      actorMemberId: "admin",
+      targetDir: hostRoot,
+    });
+    expect(adminStatus.canInstall).toBe(true);
+
+    const devStatus = runtime.getBuiltinSkillsStatus({
+      actorMemberId: "dev",
+      targetDir: hostRoot,
+    });
+    expect(devStatus.canInstall).toBe(false);
+
+    // Override a built-in skill with a private skill and keep setup disabled
+    rtBotStore.writePrivateSkill(
+      bot.id,
+      "team-collab-tasks",
+      "---\nname: Private Tasks\ndescription: Custom\n---\n# Private Override\n",
+    );
+
+    const preferredOverride = runtime.readPrivateSkillFile({
+      botId: bot.id,
+      skillId: "team-collab-tasks",
+      relPath: "SKILL.md",
+      actorMemberId: "admin",
+      preferSource: "builtin",
+    });
+    expect(preferredOverride.found).toBe(true);
+    expect(preferredOverride.source).toBe("builtin");
+    expect(preferredOverride.content).toContain("任务台账与双端汇报规程");
+
+    const preferredDisabled = runtime.readPrivateSkillFile({
+      botId: bot.id,
+      skillId: "team-collab-setup",
+      relPath: "SKILL.md",
+      actorMemberId: "admin",
+      preferSource: "builtin",
+    });
+    expect(preferredDisabled.found).toBe(true);
+    expect(preferredDisabled.source).toBe("builtin");
+    expect(preferredDisabled.disabled).toBe(true);
+    expect(preferredDisabled.content).toContain("Team Collab 配置与排障指南");
+
+    // Re-enable setup and verify savePrivateSkill preserves isHostAdmin for team-collab-setup
+    rtBotStore.upsertBot({
+      ...bot,
+      disabledBuiltinSkillIds: [],
+    });
+    const saved = runtime.savePrivateSkill({
+      botId: bot.id,
+      skillId: "helper-note",
+      markdown: "---\nname: Helper\ndescription: Note\n---\n# Helper\n",
+      actorMemberId: "admin",
+    });
+    const setupAfterSave = saved.skills.find(
+      (s) => s.id === "team-collab-setup" && s.source === "builtin",
+    );
+    expect(setupAfterSave?.enabled).toBe(true);
+
+    memoryStore.close();
   });
 });

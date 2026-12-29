@@ -93,6 +93,65 @@ function hasParentTraversalSegment(rawPath: string): boolean {
   return rawPath.split(/[\\/]+/).some((seg) => seg === "..");
 }
 
+function tryLstat(targetPath: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function tryRealpath(targetPath: string): string | null {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the canonical path of `targetPath` even when trailing directories do not exist yet,
+ * so symlinks anywhere along the existing prefix are caught before comparing against allowed roots.
+ */
+function resolveRealPathBestEffort(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const directReal = tryRealpath(abs);
+  if (directReal) {
+    return directReal;
+  }
+  const missingSegments: string[] = [];
+  let cursor = abs;
+  while (true) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return abs;
+    }
+    missingSegments.unshift(path.basename(cursor));
+    cursor = parent;
+    const realParent = tryRealpath(cursor);
+    if (realParent) {
+      return path.join(realParent, ...missingSegments);
+    }
+  }
+}
+
+function assertNotSymlinkPath(targetPath: string, label: string): void {
+  const st = tryLstat(targetPath);
+  if (st?.isSymbolicLink()) {
+    throw new Error(`Refusing to follow symlink for ${label}: ${targetPath}`);
+  }
+}
+
+function isDangerousRecordKey(key: string): boolean {
+  return key === "__proto__" || key === "prototype" || key === "constructor";
+}
+
+const KNOWN_BUILTIN_SKILL_IDS = new Set(BUILTIN_SKILLS.map((s) => s.id));
+
+function createEmptyManagedSkillsMap(): Record<string, BuiltinSkillManagedRecord> {
+  return Object.create(null) as Record<string, BuiltinSkillManagedRecord>;
+}
+
 export function resolveValidatedTargetDir(options?: BuiltinSkillInstallerOptions): {
   targetDir: string;
   defaultTargetDir: string;
@@ -102,6 +161,7 @@ export function resolveValidatedTargetDir(options?: BuiltinSkillInstallerOptions
   const rawTarget = options?.targetDir?.trim();
 
   if (!rawTarget) {
+    assertNotSymlinkPath(defaultTargetDir, "target directory");
     return { targetDir: defaultTargetDir, defaultTargetDir };
   }
   if (rawTarget.includes("\0")) {
@@ -127,33 +187,51 @@ export function resolveValidatedTargetDir(options?: BuiltinSkillInstallerOptions
             path.join(homeDir, ".codex", "skills"),
             path.join(homeDir, ".paseo", "skills"),
           ];
-    const allowed = allowedRoots.some((root) => isPathInsideOrEqual(root, resolvedTarget));
-    if (!allowed) {
+    assertNotSymlinkPath(resolvedTarget, "target directory");
+    const realTarget = resolveRealPathBestEffort(resolvedTarget);
+    const exactMatch = allowedRoots.some((root) => {
+      const realRoot = resolveRealPathBestEffort(root);
+      return resolvedTarget === root && realTarget === realRoot;
+    });
+    if (!exactMatch) {
       throw new Error(
-        `Target directory is not inside an allowed host skills root: ${resolvedTarget}`,
+        `Target directory must exactly match an allowed host skills root: ${resolvedTarget}`,
       );
     }
+  } else {
+    assertNotSymlinkPath(resolvedTarget, "target directory");
   }
 
   return { targetDir: resolvedTarget, defaultTargetDir };
 }
 
 function readSidecar(targetDir: string): BuiltinSkillSidecar {
+  const targetStat = tryLstat(targetDir);
+  if (targetStat?.isSymbolicLink()) {
+    return { schemaVersion: 1, managedSkills: createEmptyManagedSkillsMap() };
+  }
   const sidecarPath = path.join(targetDir, BUILTIN_SKILLS_SIDECAR_FILENAME);
+  const sidecarStat = tryLstat(sidecarPath);
+  if (!sidecarStat || sidecarStat.isSymbolicLink() || !sidecarStat.isFile()) {
+    return { schemaVersion: 1, managedSkills: createEmptyManagedSkillsMap() };
+  }
   try {
     const raw = fs.readFileSync(sidecarPath, "utf8");
     const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object") {
-      return { schemaVersion: 1, managedSkills: {} };
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { schemaVersion: 1, managedSkills: createEmptyManagedSkillsMap() };
     }
     const rec = parsed as Record<string, unknown>;
     const rawManaged = rec.managedSkills;
-    if (!rawManaged || typeof rawManaged !== "object") {
-      return { schemaVersion: 1, managedSkills: {} };
+    if (!rawManaged || typeof rawManaged !== "object" || Array.isArray(rawManaged)) {
+      return { schemaVersion: 1, managedSkills: createEmptyManagedSkillsMap() };
     }
-    const managedSkills: Record<string, BuiltinSkillManagedRecord> = {};
+    const managedSkills = createEmptyManagedSkillsMap();
     for (const [skillId, entry] of Object.entries(rawManaged as Record<string, unknown>)) {
-      if (!entry || typeof entry !== "object") continue;
+      if (isDangerousRecordKey(skillId) || !KNOWN_BUILTIN_SKILL_IDS.has(skillId)) {
+        continue;
+      }
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
       const e = entry as Record<string, unknown>;
       if (typeof e.sha256 !== "string" || typeof e.version !== "string") continue;
       const previousSha256s = Array.isArray(e.previousSha256s)
@@ -168,19 +246,30 @@ function readSidecar(targetDir: string): BuiltinSkillSidecar {
     }
     return { schemaVersion: 1, managedSkills };
   } catch {
-    return { schemaVersion: 1, managedSkills: {} };
+    return { schemaVersion: 1, managedSkills: createEmptyManagedSkillsMap() };
   }
 }
 
-function writeFileAtomic(filePath: string, content: string): void {
+function writeFileAtomic(filePath: string, content: string, targetRootDir?: string): void {
   const dir = path.dirname(filePath);
+  if (targetRootDir) {
+    assertNotSymlinkPath(targetRootDir, "target directory");
+  }
+  assertNotSymlinkPath(dir, "skill directory");
+  assertNotSymlinkPath(filePath, "target file");
+
   fs.mkdirSync(dir, { recursive: true });
+  assertNotSymlinkPath(dir, "skill directory");
+  assertNotSymlinkPath(filePath, "target file");
+
   const tempPath = path.join(
     dir,
     `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
   );
   try {
     fs.writeFileSync(tempPath, content, { encoding: "utf8", mode: 0o644 });
+    // Re-check right before rename so symlink swaps cannot redirect the write.
+    assertNotSymlinkPath(filePath, "target file");
     fs.renameSync(tempPath, filePath);
     try {
       fs.chmodSync(filePath, 0o644);
@@ -203,16 +292,64 @@ function inspectSkillStatus(
   sidecar: BuiltinSkillSidecar,
   bot?: { disabledBuiltinSkillIds?: readonly string[] } | null,
 ): BuiltinSkillStatusItem {
-  const targetFilePath = path.join(targetDir, skill.id, "SKILL.md");
+  const skillDir = path.join(targetDir, skill.id);
+  const targetFilePath = path.join(skillDir, "SKILL.md");
   const managed = sidecar.managedSkills[skill.id];
   const disabled = bot ? isBuiltinSkillDisabledForBot(bot, skill.id) : undefined;
 
+  const skillDirStat = tryLstat(skillDir);
+  if (skillDirStat?.isSymbolicLink()) {
+    return {
+      id: skill.id,
+      name: skill.name,
+      description: skill.description,
+      version: skill.version,
+      sha256: skill.sha256,
+      toolGroup: skill.toolGroup,
+      installStatus: "overridden",
+      targetFilePath,
+      installedSha256: null,
+      installedVersion: null,
+      ...(disabled !== undefined ? { disabled } : {}),
+    };
+  }
+
+  const fileStat = tryLstat(targetFilePath);
+  if (!fileStat) {
+    return {
+      id: skill.id,
+      name: skill.name,
+      description: skill.description,
+      version: skill.version,
+      sha256: skill.sha256,
+      toolGroup: skill.toolGroup,
+      installStatus: "not_installed",
+      targetFilePath,
+      installedSha256: null,
+      installedVersion: null,
+      ...(disabled !== undefined ? { disabled } : {}),
+    };
+  }
+
+  if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+    return {
+      id: skill.id,
+      name: skill.name,
+      description: skill.description,
+      version: skill.version,
+      sha256: skill.sha256,
+      toolGroup: skill.toolGroup,
+      installStatus: "overridden",
+      targetFilePath,
+      installedSha256: null,
+      installedVersion: null,
+      ...(disabled !== undefined ? { disabled } : {}),
+    };
+  }
+
   let existingContent: string | null = null;
   try {
-    const st = fs.statSync(targetFilePath);
-    if (st.isFile()) {
-      existingContent = fs.readFileSync(targetFilePath, "utf8");
-    }
+    existingContent = fs.readFileSync(targetFilePath, "utf8");
   } catch {
     existingContent = null;
   }
@@ -225,7 +362,7 @@ function inspectSkillStatus(
       version: skill.version,
       sha256: skill.sha256,
       toolGroup: skill.toolGroup,
-      installStatus: "not_installed",
+      installStatus: "overridden",
       targetFilePath,
       installedSha256: null,
       installedVersion: null,
@@ -327,12 +464,12 @@ export function installBuiltinSkills(
   const skipSet = new Set((options?.skipIds ?? []).map((id) => id.trim()).filter(Boolean));
 
   const sidecar = readSidecar(targetDir);
+  const sidecarUpdates = new Map<string, BuiltinSkillManagedRecord>();
   const installed: string[] = [];
   const updated: string[] = [];
   const unchanged: string[] = [];
   const skipped: BuiltinSkillSkippedItem[] = [];
   let wroteAnyFile = false;
-  let sidecarDirty = false;
 
   for (const skill of BUILTIN_SKILLS) {
     if (filterOnly && !filterOnly.has(skill.id)) {
@@ -354,7 +491,7 @@ export function installBuiltinSkills(
       unchanged.push(skill.id);
       if (sidecar.managedSkills[skill.id]?.sha256 !== skill.sha256) {
         recordManagedVersion(sidecar, skill, null, nowIso);
-        sidecarDirty = true;
+        sidecarUpdates.set(skill.id, sidecar.managedSkills[skill.id]!);
       }
       continue;
     }
@@ -367,7 +504,7 @@ export function installBuiltinSkills(
       continue;
     }
 
-    writeFileAtomic(status.targetFilePath, skill.markdown);
+    writeFileAtomic(status.targetFilePath, skill.markdown, targetDir);
     wroteAnyFile = true;
 
     if (status.installStatus === "not_installed") {
@@ -382,14 +519,31 @@ export function installBuiltinSkills(
         nowIso,
       );
     }
-    sidecarDirty = true;
+    sidecarUpdates.set(skill.id, sidecar.managedSkills[skill.id]!);
   }
 
-  if (sidecarDirty) {
-    writeFileAtomic(
-      path.join(targetDir, BUILTIN_SKILLS_SIDECAR_FILENAME),
-      `${JSON.stringify(sidecar, null, 2)}\n`,
-    );
+  let finalSidecar = sidecar;
+  if (sidecarUpdates.size > 0) {
+    const sidecarPath = path.join(targetDir, BUILTIN_SKILLS_SIDECAR_FILENAME);
+    assertNotSymlinkPath(sidecarPath, "builtin skills sidecar");
+    // Re-read latest sidecar from disk and merge only this run's entries to avoid clobbering concurrent writes.
+    const latestSidecar = readSidecar(targetDir);
+    for (const [id, record] of sidecarUpdates) {
+      const existing = latestSidecar.managedSkills[id];
+      const mergedPrev = new Set<string>([
+        ...(existing?.previousSha256s ?? []),
+        ...record.previousSha256s,
+      ]);
+      if (existing?.sha256 && existing.sha256 !== record.sha256) {
+        mergedPrev.add(existing.sha256);
+      }
+      latestSidecar.managedSkills[id] = {
+        ...record,
+        previousSha256s: Array.from(mergedPrev).slice(-16),
+      };
+    }
+    writeFileAtomic(sidecarPath, `${JSON.stringify(latestSidecar, null, 2)}\n`, targetDir);
+    finalSidecar = latestSidecar;
   }
 
   if (wroteAnyFile) {
@@ -397,7 +551,7 @@ export function installBuiltinSkills(
   }
 
   const skills = BUILTIN_SKILLS.map((skill) =>
-    inspectSkillStatus(skill, targetDir, sidecar, options?.bot),
+    inspectSkillStatus(skill, targetDir, finalSidecar, options?.bot),
   );
 
   return {

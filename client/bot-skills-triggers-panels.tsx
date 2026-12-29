@@ -199,6 +199,7 @@ export function BotSkillsTriggersPanels({
   const builtinStatusSeqRef = useRef(0);
   const builtinReadSeqRef = useRef(0);
   const [builtinStatusTargetDir, setBuiltinStatusTargetDir] = useState<string | null>(null);
+  const [builtinCanInstall, setBuiltinCanInstall] = useState(false);
   const [builtinStatusItems, setBuiltinStatusItems] = useState<BuiltinSkillStatusItem[]>([]);
   const [builtinStatusError, setBuiltinStatusError] = useState<string | null>(null);
   const [builtinInstalling, setBuiltinInstalling] = useState(false);
@@ -214,26 +215,31 @@ export function BotSkillsTriggersPanels({
   }, []);
 
   useEffect(() => {
+    const statusSeq = ++builtinStatusSeqRef.current;
+    builtinReadSeqRef.current += 1;
     setExpandedBuiltinSkillId(null);
     setBuiltinPreviewContent("");
+    setBuiltinPreviewLoading(false);
     setBuiltinStatusError(null);
+    setBuiltinCanInstall(false);
     if (activeTab !== "skills" || !hostEntry.getBuiltinSkillsStatus) {
       return;
     }
-    const seq = ++builtinStatusSeqRef.current;
     void hostEntry
       .getBuiltinSkillsStatus({
         actorMemberId: actorMemberId ?? undefined,
         botId: bot.id,
       })
       .then((res) => {
-        if (!mountedRef.current || builtinStatusSeqRef.current !== seq) return;
+        if (!mountedRef.current || builtinStatusSeqRef.current !== statusSeq) return;
         setBuiltinStatusTargetDir(res.targetDir);
+        setBuiltinCanInstall(res.canInstall === true);
         setBuiltinStatusItems(res.skills);
         setBuiltinStatusError(null);
       })
       .catch((error) => {
-        if (!mountedRef.current || builtinStatusSeqRef.current !== seq) return;
+        if (!mountedRef.current || builtinStatusSeqRef.current !== statusSeq) return;
+        setBuiltinCanInstall(false);
         setBuiltinStatusError(error instanceof Error ? error.message : String(error));
       });
   }, [activeTab, actorMemberId, bot.id, hostEntry]);
@@ -398,7 +404,7 @@ export function BotSkillsTriggersPanels({
   };
 
   const handleInstallBuiltinSkills = async () => {
-    if (!canEdit || !actorMemberId || !hostEntry.installBuiltinSkills) return;
+    if (!builtinCanInstall || !actorMemberId || !hostEntry.installBuiltinSkills) return;
     const seq = ++builtinStatusSeqRef.current;
     setBuiltinInstalling(true);
     try {
@@ -457,6 +463,7 @@ export function BotSkillsTriggersPanels({
         skillId,
         relPath: "SKILL.md",
         actorMemberId: actorMemberId ?? undefined,
+        preferSource: "builtin",
       });
       if (!mountedRef.current || builtinReadSeqRef.current !== seq) return;
       if (res.found) {
@@ -1303,7 +1310,7 @@ export function BotSkillsTriggersPanels({
                   </Text>
                 ) : null}
               </View>
-              {canEdit && hostEntry.installBuiltinSkills ? (
+              {builtinCanInstall && hostEntry.installBuiltinSkills ? (
                 <Pressable
                   testID="builtin-skills-install-btn"
                   accessibilityRole="button"

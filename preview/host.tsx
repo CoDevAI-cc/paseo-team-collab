@@ -1555,6 +1555,7 @@ export function initShowcaseHostRegistry(): void {
       getBuiltinSkillsStatus: async () => ({
         targetDir: "~/.agents/skills",
         defaultTargetDir: "~/.agents/skills",
+        canInstall: true,
         skills: SHOWCASE_BUILTIN_SKILLS_STATUS,
       }),
       installBuiltinSkills: async () => ({

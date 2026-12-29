@@ -8,26 +8,54 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const builtinSkillsDir = path.join(repoRoot, "server", "builtin-skills");
 
-// Bridge TS ESM ".js" relative specifiers to ".ts" for Node 24 native type stripping.
-if (typeof module.registerHooks === "function") {
-  module.registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (
-        specifier.endsWith(".js") &&
-        context.parentURL &&
-        context.parentURL.startsWith(pathToFileURL(builtinSkillsDir).href)
-      ) {
-        const tsCandidate = fileURLToPath(
-          new URL(specifier.replace(/\.js$/, ".ts"), context.parentURL),
-        );
-        if (fs.existsSync(tsCandidate)) {
-          return nextResolve(pathToFileURL(tsCandidate).href, context);
-        }
-      }
-      return nextResolve(specifier, context);
-    },
-  });
+function isSupportedNodeForDirectTsImport(versionString) {
+  const match = /^v?(\d+)\.(\d+)/.exec(String(versionString ?? ""));
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (major > 22) return true;
+  if (major === 22 && minor >= 18) return true;
+  return false;
 }
+
+function failUnsupportedNode(detail) {
+  console.error(
+    [
+      `Error: scripts/install-builtin-skills.mjs requires Node >= 22.18 with module.registerHooks and native TypeScript type stripping (current: ${process.version}).`,
+      detail ? `Detail: ${detail}` : null,
+      "Upgrade Node to >= 22.18 (or Node 24+), or install built-in skills via the Team Collab Workbench UI / RPC.",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
+  process.exit(1);
+}
+
+// Bridge TS ESM ".js" relative specifiers to ".ts" for Node >= 22.18 native type stripping.
+if (
+  !isSupportedNodeForDirectTsImport(process.version) ||
+  typeof module.registerHooks !== "function"
+) {
+  failUnsupportedNode("module.registerHooks or native TypeScript stripping unavailable.");
+}
+
+module.registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      specifier.endsWith(".js") &&
+      context.parentURL &&
+      context.parentURL.startsWith(pathToFileURL(builtinSkillsDir).href)
+    ) {
+      const tsCandidate = fileURLToPath(
+        new URL(specifier.replace(/\.js$/, ".ts"), context.parentURL),
+      );
+      if (fs.existsSync(tsCandidate)) {
+        return nextResolve(pathToFileURL(tsCandidate).href, context);
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
 
 function parseListArg(raw) {
   return String(raw ?? "")
@@ -108,7 +136,16 @@ async function main() {
     return;
   }
 
-  const installer = await import(pathToFileURL(path.join(builtinSkillsDir, "installer.ts")).href);
+  let installer;
+  try {
+    installer = await import(pathToFileURL(path.join(builtinSkillsDir, "installer.ts")).href);
+  } catch (error) {
+    const code = error && typeof error === "object" ? error.code : undefined;
+    if (code === "ERR_UNKNOWN_FILE_EXTENSION" || code === "ERR_MODULE_NOT_FOUND") {
+      failUnsupportedNode(error instanceof Error ? error.message : String(error));
+    }
+    throw error;
+  }
   const baseOptions = {
     targetDir: opts.targetDir,
     allowCustomTarget: Boolean(opts.targetDir),

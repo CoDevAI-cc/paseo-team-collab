@@ -1069,6 +1069,7 @@ export const teamCollabBotsSkillFileReadRpc = definePermittedRpc({
     skillId: BotIdSchema,
     relPath: z.string().trim().min(1).max(200).default("SKILL.md"),
     actorMemberId: ActorMemberIdInput,
+    preferSource: z.enum(["private", "builtin"]).optional(),
   }),
   output: z.object({
     found: z.boolean(),
@@ -1114,6 +1115,7 @@ export const teamCollabBotsBuiltinSkillsStatusRpc = definePermittedRpc({
   output: z.object({
     targetDir: z.string(),
     defaultTargetDir: z.string(),
+    canInstall: z.boolean(),
     skills: z.array(BuiltinSkillStatusItemSchema),
   }),
 });

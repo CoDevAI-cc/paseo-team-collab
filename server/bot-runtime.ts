@@ -48,7 +48,11 @@ import {
   invalidateHostSkillsCache,
   resolveBotSkills,
 } from "./bot-skills.js";
-import { resolveBuiltinSkillReadResult } from "./builtin-skills/index.js";
+import {
+  getBuiltinSkillById,
+  isBuiltinSkillDisabledForBot,
+  resolveBuiltinSkillReadResult,
+} from "./builtin-skills/index.js";
 import {
   getBuiltinSkillsStatus as readBuiltinSkillsStatus,
   installBuiltinSkills as runInstallBuiltinSkills,
@@ -1266,6 +1270,18 @@ export class BotRuntime {
 
   private getHostAdminMemberIds(): readonly string[] {
     return this.getPolicies?.()?.hostAdminMemberIds ?? [];
+  }
+
+  /**
+   * Conservative check used when auto-mounting the `setup` built-in skill in prompts/summaries:
+   * when `hostAdminMemberIds` is empty we intentionally do NOT auto-grant `setup` to every member
+   * (whereas `installBuiltinSkills` delegates to `resolveKnowledgeActor`, which allows active
+   * members when no explicit admin list is configured).
+   */
+  private isExplicitHostAdmin(actorMemberId: string | null | undefined): boolean {
+    const actorLower = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
+    if (!actorLower) return false;
+    return this.getHostAdminMemberIds().some((id) => id.trim().toLowerCase() === actorLower);
   }
 
   private assertCanView(bot: BotDefinition, actorMemberId: string | null | undefined): void {
@@ -3575,14 +3591,8 @@ export class BotRuntime {
           conflictState: computeEvolutionConflictState(proposal, disk),
         };
       });
-    const hostAdminMemberIds = this.getHostAdminMemberIds();
-    const actorLower =
-      typeof input.actorMemberId === "string" ? input.actorMemberId.trim().toLowerCase() : "";
-    const isHostAdmin =
-      Boolean(actorLower) &&
-      hostAdminMemberIds.some((id) => id.trim().toLowerCase() === actorLower);
     const { summaries: skills } = resolveBotSkills(alignedBot, this.botStore, this.hostSkillRoots, {
-      isHostAdmin,
+      isHostAdmin: this.isExplicitHostAdmin(input.actorMemberId),
     });
     const scheduler = this.getScheduler?.() ?? null;
     const guardrailStatus = scheduler ? scheduler.getGuardrailStatus(alignedBot) : undefined;
@@ -9598,7 +9608,9 @@ export class BotRuntime {
     }
     this.assertCanEdit(bot, input.actorMemberId);
     this.botStore.writePrivateSkill(bot.id, input.skillId, input.markdown);
-    const { summaries } = resolveBotSkills(bot, this.botStore, this.hostSkillRoots);
+    const { summaries } = resolveBotSkills(bot, this.botStore, this.hostSkillRoots, {
+      isHostAdmin: this.isExplicitHostAdmin(input.actorMemberId),
+    });
     return { ok: true, skills: summaries };
   }
 
@@ -9609,7 +9621,9 @@ export class BotRuntime {
     }
     this.assertCanEdit(bot, input.actorMemberId);
     const deleted = this.botStore.deletePrivateSkill(bot.id, input.skillId);
-    const { summaries } = resolveBotSkills(bot, this.botStore, this.hostSkillRoots);
+    const { summaries } = resolveBotSkills(bot, this.botStore, this.hostSkillRoots, {
+      isHostAdmin: this.isExplicitHostAdmin(input.actorMemberId),
+    });
     return { ok: true, deleted, skills: summaries };
   }
 
@@ -9621,6 +9635,31 @@ export class BotRuntime {
     this.assertCanView(bot, input.actorMemberId);
     const bundle = this.botStore.listPrivateSkillBundleFiles(bot.id, input.skillId);
     const rel = input.relPath?.trim() || "SKILL.md";
+    if (rel === "SKILL.md" && input.preferSource === "builtin") {
+      const builtin = getBuiltinSkillById(input.skillId);
+      if (!builtin) {
+        return {
+          found: false,
+          skillId: input.skillId,
+          relPath: "SKILL.md",
+          content: "",
+          source: "builtin" as const,
+          disabled: false,
+          referenceFiles: [],
+          scriptFiles: [],
+        };
+      }
+      return {
+        found: true,
+        skillId: input.skillId,
+        relPath: "SKILL.md",
+        content: builtin.markdown,
+        source: "builtin" as const,
+        disabled: isBuiltinSkillDisabledForBot(bot, builtin.id),
+        referenceFiles: [],
+        scriptFiles: [],
+      };
+    }
     if (rel === "SKILL.md") {
       const content = this.botStore.readPrivateSkill(bot.id, input.skillId);
       if (content !== null) {
@@ -9678,6 +9717,8 @@ export class BotRuntime {
   }
 
   getBuiltinSkillsStatus(input?: TeamCollabBotsBuiltinSkillsStatusInput) {
+    const roster = this.getRosterMembers();
+    const hostAdminMemberIds = this.getHostAdminMemberIds();
     let bot: BotDefinition | null = null;
     if (input?.botId) {
       bot = this.botStore.getBot(input.botId);
@@ -9685,15 +9726,38 @@ export class BotRuntime {
         throw new Error(`Bot '${input.botId}' not found`);
       }
       this.assertCanView(bot, input.actorMemberId);
+    } else if (roster.length > 0) {
+      resolveKnowledgeActor({
+        roster,
+        hostAdminMemberIds,
+        actorMemberId: input?.actorMemberId,
+        requireEnabledWhenRosterNonEmpty: true,
+      });
+    }
+    let canInstall = false;
+    try {
+      const actor = resolveKnowledgeActor({
+        roster,
+        hostAdminMemberIds,
+        actorMemberId: input?.actorMemberId,
+        requireEnabledWhenRosterNonEmpty: true,
+        requireNonEmptyActor: true,
+      });
+      canInstall = actor.isHostAdmin;
+    } catch {
+      canInstall = false;
     }
     const allowedRoots = Array.from(
       new Set([...getDefaultHostSkillRoots(), ...(this.hostSkillRoots ?? [])]),
     );
-    return readBuiltinSkillsStatus({
-      targetDir: input?.targetDir,
-      allowedRoots,
-      bot,
-    });
+    return {
+      ...readBuiltinSkillsStatus({
+        targetDir: input?.targetDir,
+        allowedRoots,
+        bot,
+      }),
+      canInstall,
+    };
   }
 
   installBuiltinSkills(input: TeamCollabBotsBuiltinSkillsInstallInput) {
@@ -9734,7 +9798,9 @@ export class BotRuntime {
     } else {
       this.botStore.writePrivateSkillReference(bot.id, input.skillId, rel, input.content);
     }
-    const { summaries } = resolveBotSkills(bot, this.botStore, this.hostSkillRoots);
+    const { summaries } = resolveBotSkills(bot, this.botStore, this.hostSkillRoots, {
+      isHostAdmin: this.isExplicitHostAdmin(input.actorMemberId),
+    });
     return { ok: true, skills: summaries };
   }
 
@@ -9749,7 +9815,9 @@ export class BotRuntime {
       throw new Error("Use skill_delete to delete the entire skill package");
     }
     const deleted = this.botStore.deletePrivateSkillReference(bot.id, input.skillId, rel);
-    const { summaries } = resolveBotSkills(bot, this.botStore, this.hostSkillRoots);
+    const { summaries } = resolveBotSkills(bot, this.botStore, this.hostSkillRoots, {
+      isHostAdmin: this.isExplicitHostAdmin(input.actorMemberId),
+    });
     return { ok: true, deleted, skills: summaries };
   }
 
@@ -10552,17 +10620,10 @@ export class BotRuntime {
     ) {
       enabledToolNames.add("team_bot_delegate");
     }
-    const hostAdminIds = this.getHostAdminMemberIds();
-    const triggerActorLower =
-      typeof triggeredByMemberId === "string" ? triggeredByMemberId.trim().toLowerCase() : "";
-    const isHostAdminSession =
-      Boolean(triggerActorLower) &&
-      hostAdminIds.some((id) => id.trim().toLowerCase() === triggerActorLower);
-
     const { promptBlock: skillsPromptBlock } = allowPrompt
       ? resolveBotSkills(bot, this.botStore, this.hostSkillRoots, {
           enabledToolNames,
-          isHostAdmin: isHostAdminSession,
+          isHostAdmin: this.isExplicitHostAdmin(triggeredByMemberId),
         })
       : { promptBlock: null };
 
