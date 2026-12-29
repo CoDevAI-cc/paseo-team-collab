@@ -11,6 +11,7 @@ import {
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { openWorkspaceWithHistory } from "./host-registry.js";
 import { SYSTEM_BOT_MEMBER_ID } from "../shared/contracts.js";
 import {
   isDarkSurface,
@@ -139,9 +140,10 @@ export const PrLinksScreen = memo(function PrLinksScreen({
 
   const handleOpenWorkspace = useCallback(
     (item: SidebarWorkspaceItem) => {
-      navigation?.openWorkspace({
+      openWorkspaceWithHistory(navigation, {
         workspaceId: item.workspaceId,
         serverId: item.hostId,
+        label: item.title,
       });
     },
     [navigation],

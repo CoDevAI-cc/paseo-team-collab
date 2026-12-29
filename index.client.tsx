@@ -192,7 +192,11 @@ import {
   notifyBotTasksChanged,
   notifyBotWorkbenchNavigation,
   notifyTeamBotsChanged,
+  openAgentWithHistory,
+  openScreenWithHistory,
+  openWorkspaceWithHistory,
   placeTeamCollabSidebar,
+  recordNavHistoryEntry,
   refreshSharedBotSummaries,
   registerTeamCollabHost,
   requestFocusBotTask,
@@ -287,7 +291,7 @@ export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
 
   const openUsageScreenWithParams = (params?: Record<string, string>) => {
-    client.openScreen?.({
+    openScreenWithHistory(client.openScreen, {
       screenId: TEAM_USAGE_SCREEN_ID,
       ...(params ? { params } : {}),
     });
@@ -312,7 +316,7 @@ export default function contribute(client: PluginClientContext) {
       tasksDirection?: string;
       focusTaskId?: string;
     },
-    options?: { skipNavSignal?: boolean },
+    options?: { skipNavSignal?: boolean; skipHistory?: boolean },
   ) => {
     if (!options?.skipNavSignal) {
       notifyBotWorkbenchNavigation({
@@ -330,6 +334,16 @@ export default function contribute(client: PluginClientContext) {
     if (resolvedBotName) {
       cacheBotName(cacheHostId, params.botId, resolvedBotName);
     }
+    recordNavHistoryEntry(
+      {
+        kind: "bot-thread",
+        ...(cacheHostId ? { hostId: cacheHostId } : {}),
+        botId: params.botId,
+        ...(resolvedBotName ? { botName: resolvedBotName } : {}),
+        ...(params.threadId ? { threadId: params.threadId } : {}),
+      },
+      { skipHistory: options?.skipHistory },
+    );
     client.openScreen?.({
       screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
       params: {
@@ -345,35 +359,47 @@ export default function contribute(client: PluginClientContext) {
     });
   };
 
-  const openBotGraph = (params: {
-    hostId?: string | null;
-    tab?: string;
-    rootTaskId?: string;
-    taskId?: string;
-    focusBotId?: string;
-    actorMemberId?: string;
-  }) => {
-    client.openScreen?.({
-      screenId: TEAM_BOT_GRAPH_SCREEN_ID,
-      params: {
+  const openBotGraph = (
+    params: {
+      hostId?: string | null;
+      tab?: string;
+      rootTaskId?: string;
+      taskId?: string;
+      focusBotId?: string;
+      actorMemberId?: string;
+    },
+    options?: { skipHistory?: boolean },
+  ) => {
+    const screenParams: Record<string, string> = {
+      ...(params.hostId ? { hostId: params.hostId } : {}),
+      ...(params.tab ? { tab: params.tab } : {}),
+      ...(params.rootTaskId ? { rootTaskId: params.rootTaskId } : {}),
+      ...(params.taskId ? { taskId: params.taskId } : {}),
+      ...(params.focusBotId ? { focusBotId: params.focusBotId } : {}),
+      ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
+    };
+    openScreenWithHistory(
+      client.openScreen,
+      {
+        screenId: TEAM_BOT_GRAPH_SCREEN_ID,
         ...(params.hostId ? { hostId: params.hostId } : {}),
-        ...(params.tab ? { tab: params.tab } : {}),
-        ...(params.rootTaskId ? { rootTaskId: params.rootTaskId } : {}),
-        ...(params.taskId ? { taskId: params.taskId } : {}),
-        ...(params.focusBotId ? { focusBotId: params.focusBotId } : {}),
-        ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
+        ...(Object.keys(screenParams).length > 0 ? { params: screenParams } : {}),
       },
-    });
+      { skipHistory: options?.skipHistory },
+    );
   };
 
-  const openBotLearning = (params?: {
-    hostId?: string | null;
-    botId?: string | null;
-    actorMemberId?: string | null;
-    target?: string;
-    proposalId?: string | null;
-    mode?: "pending" | "history";
-  }) => {
+  const openBotLearning = (
+    params?: {
+      hostId?: string | null;
+      botId?: string | null;
+      actorMemberId?: string | null;
+      target?: string;
+      proposalId?: string | null;
+      mode?: "pending" | "history";
+    },
+    options?: { skipHistory?: boolean },
+  ) => {
     const cleanHostId = typeof params?.hostId === "string" ? params.hostId.trim() : "";
     const cleanBotId = typeof params?.botId === "string" ? params.botId.trim() : "";
     const cleanActorMemberId =
@@ -389,19 +415,27 @@ export default function contribute(client: PluginClientContext) {
       ...(cleanProposalId ? { proposalId: cleanProposalId } : {}),
       ...(cleanMode ? { mode: cleanMode } : {}),
     };
-    client.openScreen?.({
-      screenId: TEAM_BOT_LEARNING_SCREEN_ID,
-      ...(Object.keys(nextParams).length > 0 ? { params: nextParams } : {}),
-    });
+    openScreenWithHistory(
+      client.openScreen,
+      {
+        screenId: TEAM_BOT_LEARNING_SCREEN_ID,
+        ...(cleanHostId ? { hostId: cleanHostId } : {}),
+        ...(Object.keys(nextParams).length > 0 ? { params: nextParams } : {}),
+      },
+      { skipHistory: options?.skipHistory },
+    );
   };
 
-  const openBotTasks = (params?: {
-    hostId?: string | null;
-    botId?: string | null;
-    direction?: string;
-    focusTaskId?: string | null;
-    actorMemberId?: string | null;
-  }) => {
+  const openBotTasks = (
+    params?: {
+      hostId?: string | null;
+      botId?: string | null;
+      direction?: string;
+      focusTaskId?: string | null;
+      actorMemberId?: string | null;
+    },
+    options?: { skipHistory?: boolean },
+  ) => {
     const cleanHostId = typeof params?.hostId === "string" ? params.hostId.trim() : "";
     const cleanBotId = typeof params?.botId === "string" ? params.botId.trim() : "";
     const cleanDirection = typeof params?.direction === "string" ? params.direction.trim() : "";
@@ -416,10 +450,15 @@ export default function contribute(client: PluginClientContext) {
       ...(cleanFocusTaskId ? { focusTaskId: cleanFocusTaskId } : {}),
       ...(cleanActorMemberId ? { actorMemberId: cleanActorMemberId } : {}),
     };
-    client.openScreen?.({
-      screenId: TEAM_BOT_TASKS_SCREEN_ID,
-      ...(Object.keys(nextParams).length > 0 ? { params: nextParams } : {}),
-    });
+    openScreenWithHistory(
+      client.openScreen,
+      {
+        screenId: TEAM_BOT_TASKS_SCREEN_ID,
+        ...(cleanHostId ? { hostId: cleanHostId } : {}),
+        ...(Object.keys(nextParams).length > 0 ? { params: nextParams } : {}),
+      },
+      { skipHistory: options?.skipHistory },
+    );
   };
 
   // 0. Cross-Host Coordinator Registration & Single-Instance Sidebar Election
@@ -840,9 +879,9 @@ export default function contribute(client: PluginClientContext) {
     dispatchBotTask: (input) => client.rpc(teamCollabBotsTaskDispatchRpc, input),
     getBotTopology: (input) => client.rpc(teamCollabBotsTopologyRpc, input ?? {}),
     getBotTaskFlow: (input) => client.rpc(teamCollabBotsTaskFlowRpc, input),
-    openBotGraph,
-    openBotLearning,
-    openBotTasks,
+    openBotGraph: (p) => openBotGraph(p, { skipHistory: true }),
+    openBotLearning: (p) => openBotLearning(p, { skipHistory: true }),
+    openBotTasks: (p) => openBotTasks(p, { skipHistory: true }),
     listProviders: () =>
       readProviderCatalogFromApi(
         client.paseo?.providers as Parameters<typeof readProviderCatalogFromApi>[0],
@@ -891,7 +930,7 @@ export default function contribute(client: PluginClientContext) {
       });
       return normalized;
     },
-    openBotWorkbench: (p) => openBotWorkbench(p, { skipNavSignal: true }),
+    openBotWorkbench: (p) => openBotWorkbench(p, { skipNavSignal: true, skipHistory: true }),
   });
   cleanups.push(() => {
     soundRuntime.dispose();
@@ -1292,7 +1331,7 @@ export default function contribute(client: PluginClientContext) {
         context: "global",
         keywords: ["team", "usage", "tokens", "ledger", "commits", "audit"],
         onSelect({ openScreen }) {
-          openScreen({ screenId: TEAM_USAGE_SCREEN_ID });
+          openScreenWithHistory(openScreen, { screenId: TEAM_USAGE_SCREEN_ID });
         },
       }),
     );
@@ -1304,7 +1343,10 @@ export default function contribute(client: PluginClientContext) {
         context: "global",
         keywords: ["team", "board", "flow", "handoff", "kanban", "review"],
         onSelect({ openScreen }) {
-          openScreen({ screenId: TEAM_USAGE_SCREEN_ID, params: { tab: "board" } });
+          openScreenWithHistory(openScreen, {
+            screenId: TEAM_USAGE_SCREEN_ID,
+            params: { tab: "board" },
+          });
         },
       }),
     );
@@ -1316,7 +1358,10 @@ export default function contribute(client: PluginClientContext) {
         context: "global",
         keywords: ["team", "audit", "security", "permission", "log", "guard"],
         onSelect({ openScreen }) {
-          openScreen({ screenId: TEAM_USAGE_SCREEN_ID, params: { tab: "audit" } });
+          openScreenWithHistory(openScreen, {
+            screenId: TEAM_USAGE_SCREEN_ID,
+            params: { tab: "audit" },
+          });
         },
       }),
     );
@@ -1340,7 +1385,7 @@ export default function contribute(client: PluginClientContext) {
         context: "global",
         keywords: ["pr", "mr", "issue", "pull", "merge", "port", "link", "workspace"],
         onSelect({ openScreen }) {
-          openScreen({ screenId: TEAM_LINKS_SCREEN_ID });
+          openScreenWithHistory(openScreen, { screenId: TEAM_LINKS_SCREEN_ID });
         },
       }),
     );
@@ -1540,6 +1585,12 @@ export default function contribute(client: PluginClientContext) {
                   hostId: firstVisible.hostId,
                   botId: firstVisible.bot.id,
                 });
+                recordNavHistoryEntry({
+                  kind: "bot-thread",
+                  hostId: firstVisible.hostId,
+                  botId: firstVisible.bot.id,
+                  ...(firstName ? { botName: firstName } : {}),
+                });
                 openScreen({
                   screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
                   params: {
@@ -1566,6 +1617,12 @@ export default function contribute(client: PluginClientContext) {
             notifyBotWorkbenchNavigation({
               hostId: fallbackFirst.hostId,
               botId: fallbackFirst.bot.id,
+            });
+            recordNavHistoryEntry({
+              kind: "bot-thread",
+              hostId: fallbackFirst.hostId,
+              botId: fallbackFirst.bot.id,
+              ...(fallbackName ? { botName: fallbackName } : {}),
             });
             openScreen({
               screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
@@ -1594,6 +1651,12 @@ export default function contribute(client: PluginClientContext) {
                 hostId: firstLocal.hostId,
                 botId: firstLocal.bot.id,
               });
+              recordNavHistoryEntry({
+                kind: "bot-thread",
+                hostId: firstLocal.hostId,
+                botId: firstLocal.bot.id,
+                ...(localName ? { botName: localName } : {}),
+              });
               openScreen({
                 screenId: TEAM_BOT_WORKBENCH_SCREEN_ID,
                 params: {
@@ -1608,7 +1671,7 @@ export default function contribute(client: PluginClientContext) {
           } catch {
             // Fall through to usage screen if no bots configured
           }
-          openScreen({ screenId: TEAM_USAGE_SCREEN_ID });
+          openScreenWithHistory(openScreen, { screenId: TEAM_USAGE_SCREEN_ID });
         },
       }),
     );
@@ -1622,8 +1685,9 @@ export default function contribute(client: PluginClientContext) {
         onSelect({ openScreen }) {
           const actorMemberId = getDefaultMemberId();
           const firstHost = getTeamCollabHosts().find((h) => h.hostId);
-          openScreen({
+          openScreenWithHistory(openScreen, {
             screenId: TEAM_BOT_GRAPH_SCREEN_ID,
+            ...(firstHost?.hostId ? { hostId: firstHost.hostId } : {}),
             params: {
               ...(firstHost?.hostId ? { hostId: firstHost.hostId } : {}),
               tab: "topology",
@@ -1650,8 +1714,9 @@ export default function contribute(client: PluginClientContext) {
             ...(targetHost?.hostId ? { hostId: targetHost.hostId } : {}),
             ...(actorMemberId ? { actorMemberId } : {}),
           };
-          openScreen({
+          openScreenWithHistory(openScreen, {
             screenId: TEAM_BOT_TASKS_SCREEN_ID,
+            ...(targetHost?.hostId ? { hostId: targetHost.hostId } : {}),
             ...(Object.keys(nextParams).length > 0 ? { params: nextParams } : {}),
           });
         },
@@ -1677,7 +1742,7 @@ export default function contribute(client: PluginClientContext) {
         ],
         onSelect({ openScreen }) {
           const actorMemberId = getDefaultMemberId();
-          openScreen({
+          openScreenWithHistory(openScreen, {
             screenId: TEAM_BOT_LEARNING_SCREEN_ID,
             ...(actorMemberId ? { params: { actorMemberId } } : {}),
           });
@@ -2265,14 +2330,14 @@ export default function contribute(client: PluginClientContext) {
         const agentId = typeof data.agentId === "string" ? data.agentId.trim() : "";
         const workspaceId = typeof data.workspaceId === "string" ? data.workspaceId.trim() : "";
         if (agentId && typeof navigation?.openAgent === "function") {
-          navigation.openAgent({
+          openAgentWithHistory(navigation, {
             agentId,
             ...(hostId ? { serverId: hostId } : {}),
           });
           return;
         }
         if (workspaceId && typeof navigation?.openWorkspace === "function") {
-          navigation.openWorkspace({
+          openWorkspaceWithHistory(navigation, {
             workspaceId,
             ...(hostId ? { serverId: hostId } : {}),
           });
@@ -2289,6 +2354,13 @@ export default function contribute(client: PluginClientContext) {
         notifyBotWorkbenchNavigation({
           ...(hostId || resolvedHostId ? { hostId: hostId || resolvedHostId || undefined } : {}),
           botId,
+          ...(threadId ? { threadId } : {}),
+        });
+        recordNavHistoryEntry({
+          kind: "bot-thread",
+          ...(hostId || resolvedHostId ? { hostId: hostId || resolvedHostId || undefined } : {}),
+          botId,
+          ...(botName ? { botName } : {}),
           ...(threadId ? { threadId } : {}),
         });
         openScreen({

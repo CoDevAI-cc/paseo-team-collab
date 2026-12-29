@@ -44,7 +44,9 @@ import type { FederatedTriageItem } from "./federated-observability.js";
 import {
   callHostHandoffClaim,
   callHostHandoffCreate,
+  openAgentWithHistory,
   openHostHandoffPanel,
+  openWorkspaceWithHistory,
   refreshHostSnapshot,
 } from "./host-registry.js";
 import { formatHandoffConflictMessage, useTeamCollabTranslation } from "./messages.js";
@@ -418,7 +420,11 @@ const FlowBoardContent = memo(function FlowBoardContent({
         return;
       }
       if (navigation?.openWorkspace) {
-        navigation.openWorkspace({ workspaceId: card.workspaceId, serverId: card.hostId });
+        openWorkspaceWithHistory(navigation, {
+          workspaceId: card.workspaceId,
+          serverId: card.hostId,
+          label: card.title,
+        });
       }
       openHostHandoffPanel(card.hostId, card.workspaceId);
     },
@@ -629,7 +635,7 @@ const FlowBoardContent = memo(function FlowBoardContent({
         onOpenMigratedTarget={
           migratedTarget && navigation?.openWorkspace
             ? () =>
-                navigation.openWorkspace({
+                openWorkspaceWithHistory(navigation, {
                   workspaceId: migratedTarget.targetWorkspaceId,
                   serverId: migratedTarget.targetHostId,
                   focusHost: true,
@@ -653,18 +659,20 @@ const FlowBoardContent = memo(function FlowBoardContent({
         onOpenAgent={
           card.primaryAgentId && navigation?.openAgent
             ? () =>
-                navigation.openAgent({
+                openAgentWithHistory(navigation, {
                   agentId: card.primaryAgentId!,
                   serverId: card.hostId,
+                  label: card.title,
                 })
             : undefined
         }
         onOpenWorkspace={
           navigation?.openWorkspace
             ? () =>
-                navigation.openWorkspace({
+                openWorkspaceWithHistory(navigation, {
                   workspaceId: card.workspaceId,
                   serverId: card.hostId,
+                  label: card.title,
                 })
             : undefined
         }

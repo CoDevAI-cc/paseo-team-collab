@@ -29,7 +29,7 @@ import {
   type FederatedAuditResult,
   type FederatedHostStatus,
 } from "./federated-observability.js";
-import type { TeamCollabHostEntry } from "./host-registry.js";
+import { openWorkspaceWithHistory, type TeamCollabHostEntry } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
 import {
   ActionButton,
@@ -1002,7 +1002,7 @@ export const AuditView = memo(function AuditView({
             onOpenWorkspace={
               ev.workspaceId && navigation?.openWorkspace
                 ? () =>
-                    navigation.openWorkspace({
+                    openWorkspaceWithHistory(navigation, {
                       workspaceId: ev.workspaceId!,
                       serverId: ev.hostId,
                     })

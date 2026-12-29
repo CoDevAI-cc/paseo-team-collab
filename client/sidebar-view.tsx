@@ -118,7 +118,10 @@ import { useGroups } from "./groups.js";
 import {
   cacheBotName,
   getTeamCollabHostEntry,
+  getTeamCollabHosts,
+  navigateToNavHistoryEntry,
   openHostHandoffPanel,
+  openWorkspaceWithHistory,
   setActiveTeamCollabWorkspace,
   subscribeNamingCommandFeedback,
 } from "./host-registry.js";
@@ -136,7 +139,12 @@ import {
   SavedViewsQuickBar,
   SidebarFilterSheet,
 } from "./sidebar-filter-sheet.js";
-import { useWorkspaceHistory } from "./sidebar-history.js";
+import {
+  getNavHistoryEntryLabel,
+  isNavHistorySuppressed,
+  useNavHistory,
+  type NavHistoryEntry,
+} from "./sidebar-history.js";
 import { JumpPill, JumpPills, useJumpToRow, type ScrollableNode } from "./sidebar-jump.js";
 import {
   createRowMenuPortalStore,
@@ -719,41 +727,93 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
     };
   }, [activeWsHostId, activeWsId]);
 
-  const isWorkspaceAvailable = useCallback(
-    (key: string) => workspaceRefsByKey.has(key),
-    [workspaceRefsByKey],
+  const itemsByKey = useMemo(() => new Map(items.map((item) => [item.key, item])), [items]);
+  const itemsByKeyRef = useRef(itemsByKey);
+  itemsByKeyRef.current = itemsByKey;
+
+  const isNavEntryAvailable = useCallback(
+    (entry: NavHistoryEntry) => {
+      if (entry.kind === "workspace") {
+        if (workspaceRefsByKey.has(entry.key)) {
+          return true;
+        }
+        if (entry.workspaceId && workspaceRefsByKey.has(entry.workspaceId)) {
+          return true;
+        }
+        return false;
+      }
+      if (entry.kind === "bot-thread") {
+        if (!entry.botId) return false;
+        const hostEntry = entry.hostId ? getTeamCollabHostEntry(entry.hostId) : null;
+        if (hostEntry?.openBotWorkbench) return true;
+        return getTeamCollabHosts().some((h) => typeof h.openBotWorkbench === "function");
+      }
+      if (entry.kind === "agent") {
+        return Boolean(entry.agentId && typeof navigation.openAgent === "function");
+      }
+      if (entry.kind === "screen") {
+        return Boolean(entry.screenId);
+      }
+      return false;
+    },
+    [navigation.openAgent, workspaceRefsByKey],
   );
 
-  const history = useWorkspaceHistory({
-    activeWorkspaceKey,
-    isAvailable: isWorkspaceAvailable,
-    maxEntries: 50,
+  const history = useNavHistory({
+    isAvailable: isNavEntryAvailable,
   });
 
-  const navigateWorkspaceByKey = useCallback(
-    (key: string | null) => {
-      if (!key) return;
-      const ref = workspaceRefsByKey.get(key);
-      if (!ref) return;
-      navigation.openWorkspace(ref);
+  useEffect(() => {
+    if (!activeWorkspaceKey || !activeWsHostId || !activeWsId || isNavHistorySuppressed()) {
+      return;
+    }
+    const matched = itemsByKeyRef.current.get(activeWorkspaceKey);
+    history.visit({
+      kind: "workspace",
+      key: activeWorkspaceKey,
+      hostId: activeWsHostId,
+      workspaceId: activeWsId,
+      ...(matched?.title ? { label: matched.title } : {}),
+    });
+  }, [activeWorkspaceKey, activeWsHostId, activeWsId, history]);
+
+  const navigateHistoryEntry = useCallback(
+    (entry: NavHistoryEntry | null) => {
+      if (!entry) return;
+      navigateToNavHistoryEntry(entry, {
+        navigation: {
+          openWorkspace: (ref) => navigation.openWorkspace(ref as never),
+          openAgent: (ref) => {
+            const agentHostId = ref.serverId ?? primaryHostEntry?.hostId ?? "";
+            navigation.openAgent({
+              kind: "agent",
+              key: agentHostId ? `${agentHostId}:${ref.agentId}` : ref.agentId,
+              hostId: agentHostId,
+              id: ref.agentId,
+            });
+          },
+        },
+        resolveWorkspaceRef: (target) =>
+          workspaceRefsByKey.get(target.key) ??
+          (target.workspaceId ? workspaceRefsByKey.get(target.workspaceId) : undefined) ??
+          null,
+      });
       if (layout.compact) {
         dismiss();
       }
     },
-    [dismiss, layout.compact, navigation, workspaceRefsByKey],
+    [dismiss, layout.compact, navigation, primaryHostEntry?.hostId, workspaceRefsByKey],
   );
 
   const handleHistoryBack = useCallback(() => {
-    const targetKey = history.back();
-    navigateWorkspaceByKey(targetKey);
-  }, [history, navigateWorkspaceByKey]);
+    const targetEntry = history.back();
+    navigateHistoryEntry(targetEntry);
+  }, [history, navigateHistoryEntry]);
 
   const handleHistoryForward = useCallback(() => {
-    const targetKey = history.forward();
-    navigateWorkspaceByKey(targetKey);
-  }, [history, navigateWorkspaceByKey]);
-
-  const itemsByKey = useMemo(() => new Map(items.map((item) => [item.key, item])), [items]);
+    const targetEntry = history.forward();
+    navigateHistoryEntry(targetEntry);
+  }, [history, navigateHistoryEntry]);
 
   // Prune batch selection if any selected workspace was archived externally
   useEffect(() => {
@@ -1302,7 +1362,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         hostId: item.hostId,
         id: item.workspaceId,
       };
-      navigation.openWorkspace(ref);
+      openWorkspaceWithHistory(navigation, {
+        ...ref,
+        label: item.title,
+      });
       if (layout.compact) {
         dismiss();
       }
@@ -2044,7 +2107,10 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
       closeAllMenus();
       const ref = workspaceRefsByKey.get(item.key);
       if (ref) {
-        navigation.openWorkspace(ref);
+        openWorkspaceWithHistory(navigation, {
+          ...ref,
+          label: item.title,
+        });
       }
       openHostHandoffPanel(item.hostId, item.workspaceId);
       if (layout.compact) {
@@ -4170,6 +4236,8 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             <SidebarHistoryNavControls
               canGoBack={history.canGoBack}
               canGoForward={history.canGoForward}
+              backEntry={history.peekBack}
+              forwardEntry={history.peekForward}
               isCompactOrTouch={isCompactOrTouch}
               theme={theme}
               onToolbarBack={handleToolbarBack}
@@ -5481,6 +5549,7 @@ const ToolbarIconButton = memo(function ToolbarIconButton({
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       onPress={onPress}
+      {...(Platform.OS === "web" ? ({ title: label } as Record<string, string>) : {})}
       style={({ pressed }) => [
         styles.toolbarIconBtn,
         {
@@ -5782,6 +5851,8 @@ const ActiveSecondaryFilterPill = memo(function ActiveSecondaryFilterPill({
 const SidebarHistoryNavControls = memo(function SidebarHistoryNavControls({
   canGoBack,
   canGoForward,
+  backEntry,
+  forwardEntry,
   isCompactOrTouch,
   theme,
   onToolbarBack,
@@ -5792,6 +5863,8 @@ const SidebarHistoryNavControls = memo(function SidebarHistoryNavControls({
 }: {
   canGoBack: boolean;
   canGoForward: boolean;
+  backEntry: NavHistoryEntry | null;
+  forwardEntry: NavHistoryEntry | null;
   isCompactOrTouch: boolean;
   theme: PluginTheme;
   onToolbarBack(): void;
@@ -5808,6 +5881,21 @@ const SidebarHistoryNavControls = memo(function SidebarHistoryNavControls({
     () => getHistoryShortcutLabels(useBracketHistoryShortcuts),
     [useBracketHistoryShortcuts],
   );
+  const archivedSuffix = t("sidebarView.navArchivedSuffix");
+  const backTargetLabel = useMemo(() => {
+    const base = getNavHistoryEntryLabel(backEntry);
+    if (!base) return null;
+    return backEntry?.kind === "bot-thread" && backEntry.archived
+      ? `${base}${archivedSuffix}`
+      : base;
+  }, [archivedSuffix, backEntry]);
+  const forwardTargetLabel = useMemo(() => {
+    const base = getNavHistoryEntryLabel(forwardEntry);
+    if (!base) return null;
+    return forwardEntry?.kind === "bot-thread" && forwardEntry.archived
+      ? `${base}${archivedSuffix}`
+      : base;
+  }, [archivedSuffix, forwardEntry]);
 
   const latestKeyboardHandlersRef = useRef({
     back: onShortcutBack,
@@ -5836,15 +5924,39 @@ const SidebarHistoryNavControls = memo(function SidebarHistoryNavControls({
     });
   }, [useBracketHistoryShortcuts]);
 
+  let backLabel: string;
+  if (backTargetLabel && shortcutLabels) {
+    backLabel = t("sidebarView.navBackTo", {
+      target: backTargetLabel,
+      shortcut: shortcutLabels.back,
+    });
+  } else if (backTargetLabel) {
+    backLabel = t("sidebarView.navBackToPlain", { target: backTargetLabel });
+  } else if (shortcutLabels) {
+    backLabel = t("sidebarView.navBack", { shortcut: shortcutLabels.back });
+  } else {
+    backLabel = t("sidebarView.navBackPlain");
+  }
+
+  let forwardLabel: string;
+  if (forwardTargetLabel && shortcutLabels) {
+    forwardLabel = t("sidebarView.navForwardTo", {
+      target: forwardTargetLabel,
+      shortcut: shortcutLabels.forward,
+    });
+  } else if (forwardTargetLabel) {
+    forwardLabel = t("sidebarView.navForwardToPlain", { target: forwardTargetLabel });
+  } else if (shortcutLabels) {
+    forwardLabel = t("sidebarView.navForward", { shortcut: shortcutLabels.forward });
+  } else {
+    forwardLabel = t("sidebarView.navForwardPlain");
+  }
+
   return (
     <>
       <ToolbarIconButton
         icon="ArrowLeft"
-        label={
-          shortcutLabels
-            ? t("sidebarView.navBack", { shortcut: shortcutLabels.back })
-            : t("sidebarView.navBackPlain")
-        }
+        label={backLabel}
         disabled={!canGoBack}
         isCompactOrTouch={isCompactOrTouch}
         theme={theme}
@@ -5852,13 +5964,7 @@ const SidebarHistoryNavControls = memo(function SidebarHistoryNavControls({
       />
       <ToolbarIconButton
         icon="ArrowRight"
-        label={
-          shortcutLabels
-            ? t("sidebarView.navForward", {
-                shortcut: shortcutLabels.forward,
-              })
-            : t("sidebarView.navForwardPlain")
-        }
+        label={forwardLabel}
         disabled={!canGoForward}
         isCompactOrTouch={isCompactOrTouch}
         theme={theme}

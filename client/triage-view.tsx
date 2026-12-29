@@ -25,7 +25,9 @@ import {
 import { formatHandoffBriefText } from "./handoff-card.js";
 import {
   callHostHandoffClaim,
+  openAgentWithHistory,
   openHostHandoffPanel,
+  openWorkspaceWithHistory,
   refreshHostSnapshot,
 } from "./host-registry.js";
 import { InPlacePermissionPanel, InPlaceQuickReplyPanel } from "./in-place-actions.js";
@@ -356,7 +358,11 @@ export const TriageView = memo(function TriageView({
         return;
       }
       if (navigation?.openWorkspace) {
-        navigation.openWorkspace({ workspaceId: item.workspaceId, serverId: item.hostId });
+        openWorkspaceWithHistory(navigation, {
+          workspaceId: item.workspaceId,
+          serverId: item.hostId,
+          label: item.title ?? undefined,
+        });
       }
       openHostHandoffPanel(item.hostId, item.workspaceId);
     },
@@ -469,9 +475,10 @@ export const TriageView = memo(function TriageView({
               theme={theme}
               compactLayout={layout.compact}
               onPress={() =>
-                navigation.openAgent({
+                openAgentWithHistory(navigation, {
                   agentId: item.agentId,
                   serverId: item.hostId,
+                  label: item.title ?? undefined,
                 })
               }
             />
@@ -485,9 +492,10 @@ export const TriageView = memo(function TriageView({
               theme={theme}
               compactLayout={layout.compact}
               onPress={() =>
-                navigation.openWorkspace({
+                openWorkspaceWithHistory(navigation, {
                   workspaceId: item.workspaceId!,
                   serverId: item.hostId,
+                  label: item.title ?? undefined,
                 })
               }
             />

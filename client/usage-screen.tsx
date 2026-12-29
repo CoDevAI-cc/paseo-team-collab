@@ -66,6 +66,8 @@ import { FlowBoardView } from "./flow-board-view.js";
 import {
   openHostBotGraph,
   openHostHandoffPanel,
+  openScreenWithHistory,
+  openWorkspaceWithHistory,
   refreshHostSnapshot,
   useTeamCollabHosts,
 } from "./host-registry.js";
@@ -174,7 +176,7 @@ export const TeamSidebarFooterItem = memo(function TeamSidebarFooterItem({
       icon="Users"
       label={label}
       active={currentScreen?.screenId === TEAM_USAGE_SCREEN_ID}
-      onPress={() => openScreen({ screenId: TEAM_USAGE_SCREEN_ID })}
+      onPress={() => openScreenWithHistory(openScreen, { screenId: TEAM_USAGE_SCREEN_ID })}
     />
   );
 });
@@ -1278,7 +1280,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
   const handleOpenHandoff = useCallback(
     (targetHostId: string, workspaceId: string) => {
       if (navigation?.openWorkspace) {
-        navigation.openWorkspace({ workspaceId, serverId: targetHostId });
+        openWorkspaceWithHistory(navigation, { workspaceId, serverId: targetHostId });
       }
       openHostHandoffPanel(targetHostId, workspaceId);
     },
@@ -2986,7 +2988,7 @@ export const TeamUsageScreen = memo(function TeamUsageScreen({
                       onOpenWorkspace={
                         turn.workspaceId && navigation?.openWorkspace
                           ? () =>
-                              navigation.openWorkspace({
+                              openWorkspaceWithHistory(navigation, {
                                 workspaceId: turn.workspaceId!,
                                 serverId: turn.hostId,
                               })

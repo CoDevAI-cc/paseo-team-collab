@@ -30,7 +30,11 @@ import {
   type PermissionResponsePayload,
 } from "../shared/permission-view.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
-import { getTeamCollabHostEntry, refreshHostSnapshot } from "./host-registry.js";
+import {
+  getTeamCollabHostEntry,
+  openAgentWithHistory,
+  refreshHostSnapshot,
+} from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
 import { assignCrossHostWorkspace } from "./remote-workspaces.js";
 import { ActionButton, monoFontFamily, StatusTag } from "./ui-primitives.js";
@@ -463,7 +467,7 @@ export const InPlacePermissionPanel = memo(function InPlacePermissionPanel({
   );
 
   const handleOpenAgent = useCallback(() => {
-    navigation?.openAgent({ agentId, serverId: hostId });
+    openAgentWithHistory(navigation, { agentId, serverId: hostId });
   }, [agentId, hostId, navigation]);
 
   const runAction = useCallback(

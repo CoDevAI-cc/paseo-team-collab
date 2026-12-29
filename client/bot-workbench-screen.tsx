@@ -51,7 +51,10 @@ import {
   getActiveTeamCollabBot,
   getLatestBotWorkbenchNavigation,
   getTeamCollabHostEntry,
+  getTeamCollabHosts,
+  navigateToNavHistoryEntry,
   notifyTeamBotsChanged,
+  openAgentWithHistory,
   openHostBotLearning,
   openHostBotTasks,
   setActiveTeamCollabBot,
@@ -62,11 +65,20 @@ import {
   useTeamCollabHosts,
   type HostProviderOption,
 } from "./host-registry.js";
+import { NavHistoryControls } from "./nav-history-controls.js";
+import {
+  getSharedNavHistory,
+  isNavHistorySuppressed,
+  makeNavHistoryKey,
+  useNavHistory,
+  type NavHistoryEntry,
+} from "./sidebar-history.js";
 import { ThreadPickerModal } from "./thread-picker.js";
 import {
   getSidebarPreferences,
   isWebDocumentHidden,
   makeBotWorkbenchThreadDraftKey,
+  subscribeNavHistoryShortcuts,
   subscribeWebVisibilityChange,
   updateBotWorkbenchDraft,
   updateBotWorkbenchInspectorTab,
@@ -801,9 +813,39 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     (threadId: string) => {
       const clean = threadId.trim();
       if (!clean) return;
-      pendingSwitchThreadIdRef.current = clean;
       const inActive = threads.some((thr) => thr.threadId === clean);
       const inArchived = !inActive && archivedThreads.some((thr) => thr.threadId === clean);
+      const targetThreadObj = inActive
+        ? threads.find((thr) => thr.threadId === clean)
+        : archivedThreads.find((thr) => thr.threadId === clean);
+      const outgoingThread = viewingArchivedThreadIdRef.current
+        ? archivedThreads.find((thr) => thr.threadId === viewingArchivedThreadIdRef.current)
+        : threads.find((thr) => thr.threadId === selectedThreadId);
+      const botDisplayName = summary?.bot?.name?.trim() || params.botName?.trim() || undefined;
+      if (!isNavHistorySuppressed() && targetHostId && botId) {
+        const navHistory = getSharedNavHistory();
+        if (outgoingThread?.threadId && outgoingThread.threadId !== clean) {
+          navHistory.visit({
+            kind: "bot-thread",
+            hostId: targetHostId,
+            botId,
+            ...(botDisplayName ? { botName: botDisplayName } : {}),
+            threadId: outgoingThread.threadId,
+            ...(outgoingThread.title ? { title: outgoingThread.title } : {}),
+            archived: Boolean(viewingArchivedThreadIdRef.current),
+          });
+        }
+        navHistory.visit({
+          kind: "bot-thread",
+          hostId: targetHostId,
+          botId,
+          ...(botDisplayName ? { botName: botDisplayName } : {}),
+          threadId: clean,
+          ...(targetThreadObj?.title ? { title: targetThreadObj.title } : {}),
+          archived: inArchived,
+        });
+      }
+      pendingSwitchThreadIdRef.current = clean;
       if (inArchived) {
         setViewingArchivedThreadId(clean);
       } else {
@@ -815,7 +857,17 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
       }
       void loadData();
     },
-    [archivedThreads, layout.compact, loadData, threads],
+    [
+      archivedThreads,
+      botId,
+      layout.compact,
+      loadData,
+      params.botName,
+      selectedThreadId,
+      summary?.bot?.name,
+      targetHostId,
+      threads,
+    ],
   );
 
   useEffect(() => {
@@ -912,6 +964,171 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     return archivedThreads.find((thr) => thr.threadId === viewingArchivedThreadId) ?? null;
   }, [archivedThreads, viewingArchivedThreadId]);
   const displayedThread = viewingArchivedThread ?? activeThread;
+
+  const isNavEntryAvailable = useCallback(
+    (entry: NavHistoryEntry) => {
+      if (entry.kind === "bot-thread") {
+        if (!entry.botId) return false;
+        if (entry.botId === botId && (!entry.hostId || entry.hostId === targetHostId)) {
+          return true;
+        }
+        const entryHost = entry.hostId ? getTeamCollabHostEntry(entry.hostId) : null;
+        if (entryHost?.openBotWorkbench) return true;
+        return getTeamCollabHosts().some((h) => typeof h.openBotWorkbench === "function");
+      }
+      if (entry.kind === "agent") {
+        return Boolean(entry.agentId && typeof navigation?.openAgent === "function");
+      }
+      if (entry.kind === "workspace") {
+        return Boolean(entry.workspaceId && typeof navigation?.openWorkspace === "function");
+      }
+      if (entry.kind === "screen") {
+        return Boolean(entry.screenId);
+      }
+      return false;
+    },
+    [botId, navigation?.openAgent, navigation?.openWorkspace, targetHostId],
+  );
+
+  const navHistory = useNavHistory({ isAvailable: isNavEntryAvailable });
+
+  useEffect(() => {
+    if (
+      loadedTargetKeyRef.current !== targetKey ||
+      loading ||
+      loadError ||
+      !targetHostId ||
+      !botId ||
+      !displayedThread?.threadId
+    ) {
+      return;
+    }
+    const botDisplayName = summary?.bot?.name?.trim() || params.botName?.trim() || undefined;
+    const isArchived = Boolean(viewingArchivedThread);
+    const entryInput = {
+      kind: "bot-thread" as const,
+      hostId: targetHostId,
+      botId,
+      ...(botDisplayName ? { botName: botDisplayName } : {}),
+      threadId: displayedThread.threadId,
+      ...(displayedThread.title ? { title: displayedThread.title } : {}),
+      archived: isArchived,
+    };
+    const key = makeNavHistoryKey(entryInput);
+    const current = navHistory.history.getCurrent();
+    if (current?.key === key) {
+      navHistory.history.updateEntryMeta(key, {
+        ...(botDisplayName ? { botName: botDisplayName } : {}),
+        ...(displayedThread.title ? { title: displayedThread.title } : {}),
+        archived: isArchived,
+      });
+      return;
+    }
+    if (
+      current?.kind === "bot-thread" &&
+      current.hostId === targetHostId &&
+      current.botId === botId &&
+      !current.threadId
+    ) {
+      // Initial bot navigation without threadId: enrich current slot instead of pushing a duplicate.
+      navHistory.history.visit({
+        ...entryInput,
+        key: current.key,
+      });
+      return;
+    }
+    if (!isNavHistorySuppressed()) {
+      navHistory.visit(entryInput);
+    }
+  }, [
+    botId,
+    displayedThread?.threadId,
+    displayedThread?.title,
+    loadError,
+    loading,
+    navHistory.history,
+    navHistory.visit,
+    params.botName,
+    summary?.bot?.name,
+    targetHostId,
+    targetKey,
+    viewingArchivedThread,
+  ]);
+
+  const applyNavHistoryEntry = useCallback(
+    (entry: NavHistoryEntry | null) => {
+      if (!entry) return;
+      navigateToNavHistoryEntry(entry, {
+        navigation: navigation
+          ? {
+              openWorkspace: (ref) => navigation.openWorkspace(ref as never),
+              openAgent: (ref) => navigation.openAgent(ref),
+            }
+          : null,
+        onNavigateBotThread: (target) => {
+          if (
+            target.botId === botId &&
+            (!target.hostId ||
+              target.hostId === targetHostId ||
+              (resolvedHostId && target.hostId === resolvedHostId))
+          ) {
+            if (!target.threadId) return true;
+            const clean = target.threadId.trim();
+            const inActive = threads.some((thr) => thr.threadId === clean);
+            const inArchived =
+              !inActive &&
+              (Boolean(target.archived) || archivedThreads.some((thr) => thr.threadId === clean));
+            pendingSwitchThreadIdRef.current = clean;
+            if (inArchived) {
+              setViewingArchivedThreadId(clean);
+            } else {
+              setViewingArchivedThreadId(null);
+              setSelectedThreadId(clean);
+            }
+            if (layout.compact) {
+              setMobileTab("chat");
+            }
+            return true;
+          }
+          return false;
+        },
+      });
+    },
+    [archivedThreads, botId, layout.compact, navigation, resolvedHostId, targetHostId, threads],
+  );
+
+  const handleNavBack = useCallback(() => {
+    const target = navHistory.back();
+    applyNavHistoryEntry(target);
+  }, [applyNavHistoryEntry, navHistory]);
+
+  const handleNavForward = useCallback(() => {
+    const target = navHistory.forward();
+    applyNavHistoryEntry(target);
+  }, [applyNavHistoryEntry, navHistory]);
+
+  const latestNavHandlersRef = useRef({
+    back: handleNavBack,
+    forward: handleNavForward,
+  });
+  latestNavHandlersRef.current = {
+    back: handleNavBack,
+    forward: handleNavForward,
+  };
+
+  useEffect(() => {
+    return subscribeNavHistoryShortcuts({
+      useBracketShortcuts: true,
+      priority: 20,
+      onNavigateHistory: (dir) => {
+        if (dir < 0) {
+          latestNavHandlersRef.current.back();
+        } else {
+          latestNavHandlersRef.current.forward();
+        }
+      },
+    });
+  }, []);
 
   const shouldTickAutoArchiveCountdown = Boolean(
     !viewingArchivedThread &&
@@ -2492,9 +2709,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
               <Pressable
                 accessibilityRole="button"
                 onPress={() =>
-                  navigation.openAgent({
+                  openAgentWithHistory(navigation, {
                     agentId: displayedThread.agentId,
                     serverId: targetHostId,
+                    label: displayedThread.title || bot.name,
                   })
                 }
                 style={[
@@ -2838,6 +3056,18 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
             { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
           ]}
         >
+          <NavHistoryControls
+            canGoBack={navHistory.canGoBack}
+            canGoForward={navHistory.canGoForward}
+            backEntry={navHistory.peekBack}
+            forwardEntry={navHistory.peekForward}
+            theme={theme}
+            compact
+            useBracketShortcuts
+            testIDPrefix="bot-workbench-compact-nav"
+            onBack={handleNavBack}
+            onForward={handleNavForward}
+          />
           <Pressable
             testID="bot-workbench-compact-avatar-btn"
             accessibilityRole="button"
@@ -2928,7 +3158,30 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
           { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
         ]}
       >
-        {renderHeaderIdentity(false)}
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 10,
+            minWidth: 0,
+            flexShrink: 1,
+          }}
+        >
+          <NavHistoryControls
+            canGoBack={navHistory.canGoBack}
+            canGoForward={navHistory.canGoForward}
+            backEntry={navHistory.peekBack}
+            forwardEntry={navHistory.peekForward}
+            theme={theme}
+            compact={false}
+            showSourcePill
+            useBracketShortcuts
+            testIDPrefix="bot-workbench-nav"
+            onBack={handleNavBack}
+            onForward={handleNavForward}
+          />
+          {renderHeaderIdentity(false)}
+        </View>
         <View style={styles.headerRight}>
           {renderThreadPickerTrigger(false)}
           <View testID="bot-workbench-topbar-bot-actions" style={styles.headerRightActions}>
@@ -3870,9 +4123,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                   accessibilityRole="button"
                   onPress={() => {
                     setBotOverviewOpen(false);
-                    navigation.openAgent({
+                    openAgentWithHistory(navigation, {
                       agentId: displayedThread.agentId,
                       serverId: targetHostId,
+                      label: displayedThread.title || bot.name,
                     });
                   }}
                   style={[
@@ -4162,9 +4416,10 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
                 accessibilityRole="button"
                 onPress={() => {
                   setThreadActionsOpen(false);
-                  navigation.openAgent({
+                  openAgentWithHistory(navigation, {
                     agentId: displayedThread.agentId,
                     serverId: targetHostId,
+                    label: displayedThread.title || bot.name,
                   });
                 }}
                 style={[
