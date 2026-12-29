@@ -14,6 +14,15 @@ const OVERFLOW_POINTER_RE =
 
 const DEFAULT_TRUNCATED_SUFFIX = "\n...[truncated]";
 const DEGRADED_TRUNCATED_SUFFIX = "\n...[truncated; overflow unavailable]";
+const TRUNCATED_MARKER_END_RE =
+  /\.\.\.\[truncated(?:;\s*overflow unavailable|\s+\(\d+\s+chars\)\s*·\s*full output:\s*result-overflow\/[^\]\s]+)?\]\s*$/;
+
+export function hasTruncatedResultMarker(text: string | null | undefined): boolean {
+  if (typeof text !== "string" || !text) {
+    return false;
+  }
+  return TRUNCATED_MARKER_END_RE.test(text);
+}
 
 export const RESULT_SURFACE_LIMITS = {
   turnPreview: TURN_PREVIEW_LIMIT,

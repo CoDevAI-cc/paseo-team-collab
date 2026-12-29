@@ -1,6 +1,7 @@
 import type { PluginHookContext, PluginHookPayload } from "@getpaseo/plugin/server";
 import { resolveResultText } from "../shared/result-settlement.js";
 import {
+  extractAgentPauseSignals,
   extractDurablePreferenceCandidate,
   isInternalDecisionProxyAgentRecord,
   isInternalOptimizerAgentRecord,
@@ -181,6 +182,8 @@ interface AgentTurnAfterSnapshot {
   snapMetadata: Readonly<Record<string, unknown>> | null;
   snapTitle: string | null;
   snapSystemPrompt: string | null;
+  attentionReason: string | null;
+  pendingPermissions: number;
 }
 
 interface AgentTurnAfterOwnership {
@@ -272,6 +275,8 @@ async function inspectAgentSnapshotAndTimeline(
     snapMetadata: agent.metadata,
     snapTitle: agent.title,
     snapSystemPrompt: null,
+    attentionReason: null,
+    pendingPermissions: 0,
   };
 
   if (!contextPaseo?.agents?.ref) {
@@ -305,6 +310,9 @@ async function inspectAgentSnapshotAndTimeline(
     if (typeof rawSysPrompt === "string" && rawSysPrompt.trim().length > 0) {
       snapshot.snapSystemPrompt = rawSysPrompt.trim();
     }
+    const pauseSignals = extractAgentPauseSignals(snap);
+    snapshot.attentionReason = pauseSignals.attentionReason;
+    snapshot.pendingPermissions = pauseSignals.pendingPermissions;
     snapshot.timelinePage = fetchedTimeline;
   } catch {
     // Ignore snapshot/timeline inspection errors
@@ -858,6 +866,9 @@ async function settleHumanOrDispatchedTurnAfter(params: {
       outcomeKind,
       stopKind: classification.stopKind,
       asksUser: classification.asksUser,
+      asksUserSource: "heuristic",
+      attentionReason: snapshot.attentionReason,
+      pendingPermissions: snapshot.pendingPermissions,
       resultSummary: hardBreakerAbortReason ?? resolveResultText(artifacts),
       errorMessage: outcomeErrorMessage,
       prUrl: artifacts.prUrl,

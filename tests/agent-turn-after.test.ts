@@ -1909,4 +1909,26 @@ describe("server/agent-turn-after.ts", () => {
       warnSpy.mockRestore();
     }
   });
+
+  it("forwards asksUserSource='heuristic', attentionReason, and pendingPermissions count to handleDispatchedAgentTurnAfter", async () => {
+    const h = createDepsHarness();
+    vi.spyOn(h.contextPaseo.agents, "ref").mockReturnValue({
+      refresh: vi.fn(async () => ({
+        agent: {
+          attentionReason: "asks_user",
+          pendingPermissions: [{ id: "perm_1" }, { id: "perm_2" }],
+        },
+      })),
+      current: vi.fn(() => null),
+      timeline: { refetch: vi.fn(async () => ({ entries: [] })) },
+    } as never);
+    await handleAgentTurnAfter(makePayload({ turnId: "t_pause_meta" }), h.context, h.deps);
+    expect(h.deps.botRuntime.handleDispatchedAgentTurnAfter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        asksUserSource: "heuristic",
+        attentionReason: "asks_user",
+        pendingPermissions: 2,
+      }),
+    );
+  });
 });
