@@ -41,6 +41,9 @@ import {
   teamCollabBotsBrainReadRpc,
   teamCollabBotsBrainSaveRpc,
   teamCollabBotsCreateRpc,
+  teamCollabBotsDelegationCancelRpc,
+  teamCollabBotsDelegationFetchRpc,
+  teamCollabBotsDelegationNudgeRpc,
   teamCollabBotsDeleteRpc,
   teamCollabBotsEnsurePrimaryRpc,
   teamCollabBotsEvolutionBatchAcceptRpc,
@@ -807,6 +810,9 @@ export default function contribute(client: PluginClientContext) {
     optimizeText: (input) => client.rpc(teamCollabTextOptimizeRpc, input),
     listBotTasks: (input) => client.rpc(teamCollabBotsTasksListRpc, input ?? {}),
     getBotTask: (input) => client.rpc(teamCollabBotsTaskGetRpc, input),
+    fetchBotDelegation: (input) => client.rpc(teamCollabBotsDelegationFetchRpc, input),
+    nudgeBotDelegation: (input) => client.rpc(teamCollabBotsDelegationNudgeRpc, input),
+    cancelBotDelegation: (input) => client.rpc(teamCollabBotsDelegationCancelRpc, input),
     listBotTaskDecisions: (input) =>
       client.rpc(teamCollabBotsTaskDecisionsListRpc, {
         limit: DECISION_PROXY_LIMITS.DETAIL_DECISIONS_DEFAULT_LIMIT,
@@ -1028,6 +1034,9 @@ export default function contribute(client: PluginClientContext) {
             {...props}
             hostId={resolvedHostId}
             getBotTask={(input) => client.rpc(teamCollabBotsTaskGetRpc, input)}
+            fetchDelegation={(input) => client.rpc(teamCollabBotsDelegationFetchRpc, input)}
+            nudgeDelegation={(input) => client.rpc(teamCollabBotsDelegationNudgeRpc, input)}
+            cancelDelegation={(input) => client.rpc(teamCollabBotsDelegationCancelRpc, input)}
             subscribeTaskEvents={
               typeof client.subscribe === "function"
                 ? (listener) => {

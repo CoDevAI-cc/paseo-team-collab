@@ -1,5 +1,11 @@
 import { z } from "zod";
-import type { BotTaskDelegationRun, BotTaskDetail, BotTaskStatus } from "./bot-tasks.js";
+import type { BotDelegationCallbackRetryability, BotDelegationRecord } from "./bots.js";
+import type {
+  BotTaskDelegationRun,
+  BotTaskDetail,
+  BotTaskExecutionLinkSummary,
+  BotTaskStatus,
+} from "./bot-tasks.js";
 import { sanitizeProgressPrUrl } from "./progress-report.js";
 import { redactSecrets } from "./turn-classifier.js";
 
@@ -11,6 +17,8 @@ export const TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION = 1 as const;
 export const DELEGATION_CARD_RAW_JSON_MAX_CHARS = 8000 as const;
 export const DELEGATION_CARD_LAST_NOTE_MAX_CHARS = 180 as const;
 export const DELEGATION_CARD_TITLE_MAX_CHARS = 120 as const;
+export const DELEGATION_STALL_THRESHOLD_MS = 5 * 60_000;
+export const DELEGATION_CALLBACK_FAILURE_THRESHOLD = 3;
 
 export const DelegationToolStatusSchema = z.enum(["running", "completed", "failed", "canceled"]);
 export type DelegationToolStatus = z.infer<typeof DelegationToolStatusSchema>;
@@ -57,8 +65,22 @@ export interface DelegationCardPrLink {
   label: string;
 }
 
+export type DelegationCardHealthState =
+  | "normal"
+  | "stalled"
+  | "waiting"
+  | "callback_failed"
+  | "terminal";
+
 export interface DelegationCardViewModel {
   status: DelegationCardStatus;
+  healthState: DelegationCardHealthState;
+  stalledMinutes: number | null;
+  callbackDelivered: boolean;
+  callbackAttempts: number;
+  callbackRetryability: BotDelegationCallbackRetryability | null;
+  callbackError: string | null;
+  callbackNextRetryAtMs: number | null;
   isTerminal: boolean;
   isDegraded: boolean;
   degradedReason: "missing_task_id" | "task_not_found" | "fetch_error" | null;
@@ -84,8 +106,6 @@ export interface DelegationCardViewModel {
   childStepDoneCount: number;
   lastNote: string | null;
   prLink: DelegationCardPrLink | null;
-  pendingPermissionCount: number;
-  canApproveInPlace: boolean;
   hasTargetThread: boolean;
   hasTaskDetail: boolean;
 }
@@ -94,6 +114,7 @@ export interface ToolCallItemLike {
   type?: string;
   callId?: unknown;
   name?: unknown;
+  mcp?: unknown;
   status?: unknown;
   error?: unknown;
   detail?: unknown;
@@ -217,6 +238,16 @@ function extractTextBlocks(output: unknown): string[] {
   if (typeof output === "string") {
     const trimmed = output.trim();
     return trimmed ? [trimmed] : [];
+  }
+  if (Array.isArray(output)) {
+    const fromArray: string[] = [];
+    output.forEach((entry) => {
+      const item = asRecord(entry);
+      if (item && typeof item.text === "string" && item.text.trim()) {
+        fromArray.push(item.text.trim());
+      }
+    });
+    return fromArray;
   }
   const record = asRecord(output);
   if (!record) {
@@ -403,29 +434,46 @@ export function parseDelegationToolCall(
       return null;
     }
     const rawName = readNonEmptyString(rawItem.name);
-    if (!rawName) {
+    const mcpRec = asRecord(rawItem.mcp);
+    const mcpToolName = readNonEmptyString(mcpRec?.tool);
+    const detailRec = asRecord(rawItem.detail);
+    const metaRec = asRecord(rawItem.metadata);
+    const metaTitle = readNonEmptyString(metaRec?.title);
+
+    // Paseo ACP (including Antigravity) sets `name` to `snapshot.kind` (e.g. "other") while
+    // placing the MCP tool identity in `rawItem.mcp` or `metadata.title`.
+    const candidateName =
+      (mcpToolName && (isTeamBotDelegateName(mcpToolName) || isCallMcpToolName(mcpToolName))
+        ? mcpToolName
+        : null) ??
+      (rawName && (isTeamBotDelegateName(rawName) || isCallMcpToolName(rawName))
+        ? rawName
+        : null) ??
+      (metaTitle && (isTeamBotDelegateName(metaTitle) || isCallMcpToolName(metaTitle))
+        ? metaTitle
+        : null);
+    if (!candidateName) {
       return null;
     }
 
-    const detailRec = asRecord(rawItem.detail);
-    const metaRec = asRecord(rawItem.metadata);
+    const detailInput =
+      detailRec && detailRec.type === "unknown" ? detailRec.input : detailRec?.input;
+    let detailOutput: unknown = detailRec?.output;
+    if (detailRec && detailRec.type === "unknown") {
+      detailOutput = detailRec.output;
+    } else if (detailRec && detailRec.type === "plain_text") {
+      detailOutput = detailRec.text;
+    }
 
-    const rawInput =
-      (detailRec && detailRec.type === "unknown" ? detailRec.input : undefined) ??
-      rawItem.input ??
-      metaRec?.input;
-    const rawOutput =
-      (detailRec && detailRec.type === "unknown" ? detailRec.output : undefined) ??
-      rawItem.output ??
-      rawItem.result ??
-      metaRec?.output;
+    const rawInput = detailInput ?? rawItem.input ?? metaRec?.input;
+    const rawOutput = detailOutput ?? rawItem.output ?? rawItem.result ?? metaRec?.output;
 
     const inputObj = tryParseJsonObject(rawInput);
-    let effectiveToolName = rawName;
+    let effectiveToolName = candidateName;
     let effectiveInput = inputObj;
 
-    if (!isTeamBotDelegateName(rawName)) {
-      if (!isCallMcpToolName(rawName) || !inputObj) {
+    if (!isTeamBotDelegateName(candidateName)) {
+      if (!isCallMcpToolName(candidateName) || !inputObj) {
         return null;
       }
       const wrappedToolName =
@@ -522,7 +570,7 @@ export function parseDelegationToolCall(
     const rawCallPayload = {
       callId,
       name: effectiveToolName,
-      wrapper: effectiveToolName !== rawName ? rawName : undefined,
+      wrapper: effectiveToolName !== candidateName ? candidateName : undefined,
       status: toolStatus,
       input: effectiveInput ?? rawInput ?? null,
       output: rawOutput ?? null,
@@ -855,11 +903,113 @@ function resolveLastActiveAtMs(
   return Math.max(...candidates);
 }
 
+function findMatchedExecutionLink(
+  delegationId: string | null,
+  detail: BotTaskDetail | null,
+): BotTaskExecutionLinkSummary | null {
+  if (!detail) {
+    return null;
+  }
+  const links = detail.task.executionSummary.links ?? [];
+  if (links.length === 0) {
+    return null;
+  }
+  if (delegationId) {
+    const byTarget = links.find((link) => link.targetId === delegationId);
+    if (byTarget) {
+      return byTarget;
+    }
+  }
+  const delegationLinks = links.filter(
+    (link) => link.kind === "delegation" || link.kind === "dispatch",
+  );
+  if (delegationLinks.length === 0) {
+    return null;
+  }
+  const sorted = [...delegationLinks].sort(
+    (a, b) => (parseIsoMs(b.lastActivityAt) ?? 0) - (parseIsoMs(a.lastActivityAt) ?? 0),
+  );
+  return sorted[0] ?? null;
+}
+
+interface ResolvedCallbackState {
+  callbackDelivered: boolean;
+  callbackAttempts: number;
+  callbackRetryability: BotDelegationCallbackRetryability | null;
+  callbackError: string | null;
+  callbackNextRetryAtMs: number | null;
+  callbackFailed: boolean;
+}
+
+function resolveCallbackState(
+  matchedLink: BotTaskExecutionLinkSummary | null,
+  matchedDelegation: BotTaskDelegationRun | null,
+  delegationOverride: BotDelegationRecord | null,
+): ResolvedCallbackState {
+  const linkHasCallback = Boolean(
+    matchedLink &&
+    (matchedLink.callbackDelivered !== undefined ||
+      matchedLink.callbackDeliveredAt !== undefined ||
+      matchedLink.callbackAttempts !== undefined ||
+      matchedLink.callbackLastError !== undefined ||
+      matchedLink.callbackRetryability !== undefined ||
+      matchedLink.callbackNextRetryAt !== undefined),
+  );
+  const source: {
+    callbackDelivered?: boolean;
+    callbackDeliveredAt?: string | null;
+    callbackAttempts?: number;
+    callbackLastError?: string | null;
+    callbackRetryability?: BotDelegationCallbackRetryability | null;
+    callbackNextRetryAt?: string | null;
+  } | null = delegationOverride ?? (linkHasCallback ? matchedLink : matchedDelegation);
+
+  if (!source) {
+    return {
+      callbackDelivered: false,
+      callbackAttempts: 0,
+      callbackRetryability: null,
+      callbackError: null,
+      callbackNextRetryAtMs: null,
+      callbackFailed: false,
+    };
+  }
+
+  const delivered = Boolean(source.callbackDelivered || source.callbackDeliveredAt);
+  const attempts =
+    typeof source.callbackAttempts === "number" && Number.isFinite(source.callbackAttempts)
+      ? Math.max(0, Math.floor(source.callbackAttempts))
+      : 0;
+  const retryability =
+    source.callbackRetryability === "permanent" || source.callbackRetryability === "retryable"
+      ? source.callbackRetryability
+      : null;
+  const rawError = readNonEmptyString(source.callbackLastError);
+  const callbackError = truncateSingleLine(rawError, DELEGATION_CARD_LAST_NOTE_MAX_CHARS);
+  const callbackNextRetryAtMs = parseIsoMs(source.callbackNextRetryAt);
+
+  const callbackFailed =
+    !delivered &&
+    (retryability === "permanent" ||
+      attempts >= DELEGATION_CALLBACK_FAILURE_THRESHOLD ||
+      Boolean(callbackError && callbackNextRetryAtMs === null));
+
+  return {
+    callbackDelivered: delivered,
+    callbackAttempts: attempts,
+    callbackRetryability: retryability,
+    callbackError,
+    callbackNextRetryAtMs,
+    callbackFailed,
+  };
+}
+
 export interface BuildDelegationCardViewModelOptions {
   nowMs: number;
   fetchError?: boolean;
   taskMissing?: boolean;
   hasLivePendingPermission?: boolean;
+  delegationOverride?: BotDelegationRecord | null;
 }
 
 export function buildDelegationCardViewModel(
@@ -868,14 +1018,25 @@ export function buildDelegationCardViewModel(
   options: BuildDelegationCardViewModelOptions,
 ): DelegationCardViewModel {
   const matchedDelegation = findMatchedDelegation(data, detail);
+  const override = options.delegationOverride ?? null;
+  const effectiveDelegationId =
+    override?.delegationId || matchedDelegation?.delegationId || data.delegationId || null;
+  const matchedLink = findMatchedExecutionLink(effectiveDelegationId, detail);
   const pendingPermissionCount = Math.max(
     resolvePendingPermissionCount(detail),
     options.hasLivePendingPermission ? 1 : 0,
   );
 
   let status: DelegationCardStatus;
-  if (detail) {
-    const runStatus = mapRawDelegationStatus(matchedDelegation?.status);
+  const overrideStatus = mapRawDelegationStatus(override?.status);
+  if (
+    overrideStatus === "completed" ||
+    overrideStatus === "failed" ||
+    overrideStatus === "cancelled"
+  ) {
+    status = overrideStatus;
+  } else if (detail) {
+    const runStatus = overrideStatus ?? mapRawDelegationStatus(matchedDelegation?.status);
     const hasWaitingPermLink = (detail.task.executionSummary.links ?? []).some(
       (link) => link.runtimeStatus === "waiting_permission",
     );
@@ -892,7 +1053,7 @@ export function buildDelegationCardViewModel(
       status = mapTaskStatus(detail.task.status);
     }
   } else {
-    const fromInitial = mapRawDelegationStatus(data.initialStatus);
+    const fromInitial = overrideStatus ?? mapRawDelegationStatus(data.initialStatus);
     if (pendingPermissionCount > 0) {
       status = "waiting_approval";
     } else if (fromInitial) {
@@ -910,7 +1071,7 @@ export function buildDelegationCardViewModel(
 
   const isTerminal = isDelegationCardTerminalStatus(status);
   let degradedReason: DelegationCardViewModel["degradedReason"] = null;
-  if (!detail && !isTerminal) {
+  if (!detail && !override && !isTerminal) {
     if (!data.taskId) {
       degradedReason = "missing_task_id";
     } else if (options.fetchError) {
@@ -922,12 +1083,15 @@ export function buildDelegationCardViewModel(
   const isDegraded = degradedReason !== null;
 
   const startedAtMs =
+    parseIsoMs(override?.createdAt) ??
     parseIsoMs(matchedDelegation?.createdAt) ??
     parseIsoMs(detail?.task.startedAt) ??
     parseIsoMs(detail?.task.createdAt);
   const endedAtMs = isTerminal
-    ? (parseIsoMs(matchedDelegation?.completedAt) ??
+    ? (parseIsoMs(override?.completedAt) ??
+      parseIsoMs(matchedDelegation?.completedAt) ??
       parseIsoMs(detail?.task.completedAt) ??
+      parseIsoMs(override?.updatedAt) ??
       parseIsoMs(matchedDelegation?.updatedAt) ??
       parseIsoMs(detail?.task.updatedAt))
     : null;
@@ -937,8 +1101,34 @@ export function buildDelegationCardViewModel(
       ? Math.max(0, elapsedAnchorMs - startedAtMs)
       : null;
 
-  const lastActiveAtMs = resolveLastActiveAtMs(detail, matchedDelegation);
+  const baseLastActiveAtMs = resolveLastActiveAtMs(detail, matchedDelegation);
+  const overrideLastActiveMs = parseIsoMs(override?.completedAt) ?? parseIsoMs(override?.updatedAt);
+  const lastActiveAtMs =
+    baseLastActiveAtMs !== null && overrideLastActiveMs !== null
+      ? Math.max(baseLastActiveAtMs, overrideLastActiveMs)
+      : (overrideLastActiveMs ?? baseLastActiveAtMs);
   const lastActiveSpec = computeDelegationRelativeTime(lastActiveAtMs, options.nowMs);
+
+  const callbackState = resolveCallbackState(matchedLink, matchedDelegation, override);
+  const stalledMs =
+    !isTerminal && status === "running" && lastActiveAtMs !== null && Number.isFinite(options.nowMs)
+      ? options.nowMs - lastActiveAtMs
+      : null;
+  const isStalled = stalledMs !== null && stalledMs >= DELEGATION_STALL_THRESHOLD_MS;
+  const stalledMinutes = isStalled ? Math.max(5, Math.floor(stalledMs / 60_000)) : null;
+
+  let healthState: DelegationCardHealthState;
+  if (callbackState.callbackFailed) {
+    healthState = "callback_failed";
+  } else if (isTerminal) {
+    healthState = "terminal";
+  } else if (status === "waiting_approval" || status === "waiting_input") {
+    healthState = "waiting";
+  } else if (isStalled) {
+    healthState = "stalled";
+  } else {
+    healthState = "normal";
+  }
 
   const childTasks = detail?.childTasks ?? [];
   const childStepCount = childTasks.length;
@@ -946,8 +1136,11 @@ export function buildDelegationCardViewModel(
     (child) => child.status === "done" || child.status === "cancelled",
   ).length;
 
-  const lastNote = extractLastNote(data, detail, matchedDelegation);
+  const lastNote =
+    truncateSingleLine(override?.resultSummary, DELEGATION_CARD_LAST_NOTE_MAX_CHARS) ??
+    extractLastNote(data, detail, matchedDelegation);
   const prFallbackText = [
+    override?.resultSummary,
     matchedDelegation?.resultSummary,
     detail?.task.summary,
     data.resultSummary,
@@ -957,43 +1150,54 @@ export function buildDelegationCardViewModel(
     .join(" ");
   const prLink = extractCanonicalPrLink(detail, prFallbackText || null);
 
-  const targetBotId = detail?.task.ownerBotId || data.botId || null;
-  const botName = detail?.task.ownerBotName || data.botName || targetBotId || "";
+  const targetBotId = override?.botId || detail?.task.ownerBotId || data.botId || null;
+  const botName =
+    override?.botName || detail?.task.ownerBotName || data.botName || targetBotId || "";
   const title = data.title || detail?.task.title || data.threadTitle || data.taskId || "";
   const threadId =
+    override?.botThreadId ||
     matchedDelegation?.botThreadId ||
     data.threadId ||
     detail?.task.linkedThreads?.[0]?.threadId ||
     detail?.task.sourceThreadId ||
     null;
   const targetAgentId =
+    override?.botAgentId ||
     matchedDelegation?.botAgentId ||
     (detail?.task.executionSummary.links ?? []).find(
       (link) => link.kind === "agent" || link.kind === "delegation" || link.kind === "dispatch",
     )?.targetId ||
     null;
   const targetWorkspaceId =
+    override?.callerWorkspaceId ||
     matchedDelegation?.callerWorkspaceId ||
     (detail?.task.links ?? []).find((link) => Boolean(link.workspaceId))?.workspaceId ||
     null;
 
   return {
     status,
+    healthState,
+    stalledMinutes,
+    callbackDelivered: callbackState.callbackDelivered,
+    callbackAttempts: callbackState.callbackAttempts,
+    callbackRetryability: callbackState.callbackRetryability,
+    callbackError: callbackState.callbackError,
+    callbackNextRetryAtMs: callbackState.callbackNextRetryAtMs,
     isTerminal,
     isDegraded,
     degradedReason,
     botId: targetBotId,
     botName,
     title,
-    delegationId: matchedDelegation?.delegationId || data.delegationId || null,
-    taskId: detail?.task.taskId || data.taskId || null,
+    delegationId: effectiveDelegationId,
+    taskId: override?.taskId || detail?.task.taskId || data.taskId || null,
     threadId,
     threadTitle: data.threadTitle || detail?.task.sourceThread?.title || null,
     targetAgentId,
     targetWorkspaceId,
-    intent: matchedDelegation?.intent || data.intent || null,
-    mode: matchedDelegation?.mode || data.mode || null,
-    verdict: matchedDelegation?.verdict || data.verdict || null,
+    intent: override?.intent || matchedDelegation?.intent || data.intent || null,
+    mode: override?.mode || matchedDelegation?.mode || data.mode || null,
+    verdict: override?.verdict || matchedDelegation?.verdict || data.verdict || null,
     startedAtMs,
     endedAtMs,
     elapsedMs,
@@ -1004,9 +1208,7 @@ export function buildDelegationCardViewModel(
     childStepDoneCount,
     lastNote,
     prLink,
-    pendingPermissionCount,
-    canApproveInPlace: status === "waiting_approval" && Boolean(targetAgentId),
     hasTargetThread: Boolean(targetBotId && threadId),
-    hasTaskDetail: Boolean(targetBotId && (detail?.task.taskId || data.taskId)),
+    hasTaskDetail: Boolean(targetBotId && (override?.taskId || detail?.task.taskId || data.taskId)),
   };
 }

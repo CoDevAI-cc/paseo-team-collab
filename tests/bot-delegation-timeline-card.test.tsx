@@ -65,6 +65,7 @@ import { resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import type { BotTaskChangeEvent, BotTaskDetail } from "../shared/bot-tasks.js";
 import {
   buildDelegationCardViewModel,
+  DELEGATION_STALL_THRESHOLD_MS,
   formatDelegationElapsed,
   isDelegationCardTerminalStatus,
   parseDelegationToolCall,
@@ -368,6 +369,180 @@ describe("shared/delegation-card-model", () => {
     };
     const vm = buildDelegationCardViewModel(data, detail, { nowMs: Date.now() });
     expect(vm.prLink).toBeNull();
+  });
+
+  it("parses real Paseo host ACP/Antigravity, Codex, and content-array tool_call shapes", () => {
+    const acpPlainText = parseDelegationToolCall({
+      type: "tool_call",
+      callId: "call_acp_1",
+      name: "other",
+      mcp: { server: "paseo", tool: "team_bot_delegate" },
+      status: "completed",
+      error: null,
+      detail: {
+        type: "plain_text",
+        label: "paseo.team_bot_delegate",
+        text: "Delegated task to Release Conductor (release-conductor) in thread 'Canary verify' (delegationId=del_acp_1, taskId=tsk_acp_1, intent=task). Running asynchronously.",
+        icon: "wrench",
+      },
+      metadata: {
+        kind: "other",
+        title: "paseo.team_bot_delegate",
+      },
+    });
+    expect(acpPlainText).not.toBeNull();
+    expect(acpPlainText?.toolName).toBe("team_bot_delegate");
+    expect(acpPlainText?.delegationId).toBe("del_acp_1");
+    expect(acpPlainText?.taskId).toBe("tsk_acp_1");
+    expect(acpPlainText?.threadTitle).toBe("Canary verify");
+
+    const acpMetaTitle = parseDelegationToolCall({
+      type: "tool_call",
+      callId: "call_acp_2",
+      name: "other",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: {
+          ServerName: "paseo",
+          ToolName: "team_bot_delegate",
+          Arguments: { botId: "qa-sentinel", title: "ACP wrapped run" },
+        },
+        output: [
+          {
+            type: "text",
+            text: "Delegated task to QA Sentinel (qa-sentinel) in thread 'ACP wrapped run' (delegationId=del_acp_2, taskId=tsk_acp_2, intent=task).",
+          },
+        ],
+      },
+      metadata: { kind: "other", title: "call_mcp_tool" },
+    });
+    expect(acpMetaTitle?.delegationId).toBe("del_acp_2");
+    expect(acpMetaTitle?.taskId).toBe("tsk_acp_2");
+
+    const codexShape = parseDelegationToolCall({
+      type: "tool_call",
+      callId: "call_codex_1",
+      name: "paseo.team_bot_delegate",
+      mcp: { server: "paseo", tool: "team_bot_delegate" },
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: { botId: "code-reviewer", title: "Codex review" },
+        output: {
+          structuredContent: {
+            delegationId: "del_codex_1",
+            taskId: "tsk_codex_1",
+            botId: "code-reviewer",
+            status: "running",
+          },
+        },
+      },
+    });
+    expect(codexShape?.delegationId).toBe("del_codex_1");
+    expect(codexShape?.taskId).toBe("tsk_codex_1");
+  });
+
+  it("derives 4-state health transitions and omits L-1 dead fields", () => {
+    const baseData = SHOWCASE_DELEGATION_CARD_SCENARIOS[0]!.data;
+    const baseNow = Date.parse("2026-12-29T05:00:00.000Z");
+    const agoIso = (ms: number) => new Date(baseNow - ms).toISOString();
+
+    const activeDetail = makeBaseTaskDetail({ status: "in_progress", delegationStatus: "running" });
+    activeDetail.task.progress = undefined;
+    activeDetail.task.updatedAt = agoIso(DELEGATION_STALL_THRESHOLD_MS - 1_000);
+    activeDetail.task.executionSummary.links = [
+      {
+        ...activeDetail.task.executionSummary.links[0]!,
+        lastActivityAt: agoIso(DELEGATION_STALL_THRESHOLD_MS - 1_000),
+      },
+    ];
+    activeDetail.delegations = activeDetail.delegations?.map((d) => ({
+      ...d,
+      updatedAt: agoIso(DELEGATION_STALL_THRESHOLD_MS - 1_000),
+    }));
+
+    const normalVm = buildDelegationCardViewModel(baseData, activeDetail, { nowMs: baseNow });
+    expect(normalVm.healthState).toBe("normal");
+    expect(normalVm.stalledMinutes).toBeNull();
+    expect("pendingPermissionCount" in normalVm).toBe(false);
+    expect("canApproveInPlace" in normalVm).toBe(false);
+
+    const stalledDetail = makeBaseTaskDetail({
+      status: "in_progress",
+      delegationStatus: "running",
+    });
+    stalledDetail.task.progress = undefined;
+    stalledDetail.task.updatedAt = agoIso(DELEGATION_STALL_THRESHOLD_MS);
+    stalledDetail.task.executionSummary.links = [
+      {
+        ...stalledDetail.task.executionSummary.links[0]!,
+        lastActivityAt: agoIso(DELEGATION_STALL_THRESHOLD_MS),
+      },
+    ];
+    stalledDetail.delegations = stalledDetail.delegations?.map((d) => ({
+      ...d,
+      updatedAt: agoIso(DELEGATION_STALL_THRESHOLD_MS),
+    }));
+    const stalledVm = buildDelegationCardViewModel(baseData, stalledDetail, { nowMs: baseNow });
+    expect(stalledVm.healthState).toBe("stalled");
+    expect(stalledVm.stalledMinutes).toBe(5);
+
+    const waitDetail = makeBaseTaskDetail({
+      status: "waiting",
+      delegationStatus: "waiting_permission",
+    });
+    const waitVm = buildDelegationCardViewModel(baseData, waitDetail, { nowMs: baseNow });
+    expect(waitVm.healthState).toBe("waiting");
+
+    // Permanent callback failure keeps terminal delegation in callback_failed state.
+    const cbFailScenario = SHOWCASE_DELEGATION_CARD_SCENARIOS.find(
+      (s) => s.id === "callback-failed",
+    )!;
+    const cbFailVm = buildDelegationCardViewModel(cbFailScenario.data, cbFailScenario.detail, {
+      nowMs: Date.now(),
+    });
+    expect(cbFailVm.healthState).toBe("callback_failed");
+    expect(cbFailVm.callbackAttempts).toBe(3);
+    expect(cbFailVm.callbackRetryability).toBe("permanent");
+
+    // Retryable error with scheduled nextRetryAt is NOT treated as callback_failed.
+    const retryingDetail = makeBaseTaskDetail({ status: "done", delegationStatus: "completed" });
+    retryingDetail.task.executionSummary.links = [
+      {
+        linkId: "lnk_retry",
+        kind: "delegation",
+        targetId: "del_acme_run_01",
+        relation: "executes",
+        targetBotId: "release-conductor",
+        workspaceId: "ws-apple-pay",
+        label: "Release Conductor",
+        runtimeStatus: "completed",
+        pendingPermissions: 0,
+        callbackDelivered: false,
+        callbackAttempts: 1,
+        callbackLastError: "Transient timeout",
+        callbackRetryability: "retryable",
+        callbackNextRetryAt: new Date(baseNow + 30_000).toISOString(),
+      },
+    ];
+    const retryingVm = buildDelegationCardViewModel(baseData, retryingDetail, { nowMs: baseNow });
+    expect(retryingVm.healthState).toBe("terminal");
+
+    // Delivered callback ignores stale lastError.
+    const deliveredDetail = makeBaseTaskDetail({ status: "done", delegationStatus: "completed" });
+    deliveredDetail.task.executionSummary.links = [
+      {
+        ...retryingDetail.task.executionSummary.links[0]!,
+        callbackDelivered: true,
+        callbackAttempts: 4,
+        callbackRetryability: "permanent",
+      },
+    ];
+    const deliveredVm = buildDelegationCardViewModel(baseData, deliveredDetail, { nowMs: baseNow });
+    expect(deliveredVm.healthState).toBe("terminal");
   });
 
   it("keeps zh-CN and en delegationCard locale keys symmetrical", () => {
@@ -871,11 +1046,222 @@ describe("BotDelegationTimelineCard", () => {
       renderer.unmount();
     });
   });
+
+  it("keeps callback_failed terminal cards expanded and wires manual fetch", async () => {
+    const scenario = SHOWCASE_DELEGATION_CARD_SCENARIOS.find((s) => s.id === "callback-failed")!;
+    const cardId = `bot-delegation-card-${scenario.data.delegationId}`;
+    const fetchDelegation = vi
+      .fn()
+      .mockResolvedValueOnce({
+        found: true,
+        delegation: {
+          ...scenario.detail!.delegations![0]!,
+          callbackDelivered: true,
+        },
+        task: null,
+        canEdit: true,
+        canCancel: false,
+        canNudge: false,
+      })
+      .mockRejectedValueOnce(new Error("network offline token sk-secret123456789012345678"));
+    const getBotTask = vi.fn().mockResolvedValue({
+      found: true,
+      detail: scenario.detail,
+      canEdit: true,
+    });
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          agentId="ag-acme-main"
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          timestamp={new Date()}
+          initialTaskDetail={scenario.detail}
+          getBotTask={getBotTask}
+          fetchDelegation={fetchDelegation}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: scenario.data,
+          }}
+        />,
+      );
+    });
+
+    expect(renderer.root.findAllByProps({ testID: `${cardId}-body` })).toHaveLength(1);
+    expect(renderer.root.findAllByProps({ testID: `${cardId}-anomaly` })).toHaveLength(1);
+
+    const fetchBtn = renderer.root.findByProps({ testID: `${cardId}-fetch` });
+    await act(async () => {
+      await fetchBtn.props.onPress();
+    });
+    expect(fetchDelegation).toHaveBeenCalledWith({
+      delegationId: scenario.data.delegationId,
+      actorMemberId: "alice",
+    });
+    expect(textOf(renderer.root)).toContain(enMessages.delegationCard.fetchSyncedNotice);
+    expect(getBotTask).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await renderer.root.findByProps({ testID: `${cardId}-fetch` }).props.onPress();
+    });
+    const feedback = textOf(renderer.root.findByProps({ testID: `${cardId}-action-feedback` }));
+    expect(feedback).toContain("Failed to fetch delegation");
+    expect(feedback).not.toContain("sk-secret123456789012345678");
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("handles nudge cooldown countdown, terminal response, and inline error feedback", async () => {
+    const scenario = SHOWCASE_DELEGATION_CARD_SCENARIOS.find((s) => s.id === "stalled")!;
+    const cardId = `bot-delegation-card-${scenario.data.delegationId}`;
+    const nudgeDelegation = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        found: true,
+        delegation: null,
+        action: "cooldown",
+        retryAfterMs: 3_000,
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        found: true,
+        delegation: null,
+        action: "already_terminal",
+      });
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          agentId="ag-acme-main"
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          timestamp={new Date()}
+          initialTaskDetail={scenario.detail}
+          nudgeDelegation={nudgeDelegation}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: scenario.data,
+          }}
+        />,
+      );
+    });
+
+    await act(async () => {
+      await renderer.root.findByProps({ testID: `${cardId}-nudge` }).props.onPress();
+    });
+    expect(renderer.root.findByProps({ testID: `${cardId}-nudge` }).props.disabled).toBe(true);
+    expect(textOf(renderer.root)).toContain("Nudge (3s)");
+
+    await act(async () => {
+      vi.advanceTimersByTime(3_000);
+    });
+    expect(renderer.root.findByProps({ testID: `${cardId}-nudge` }).props.disabled).toBe(false);
+
+    await act(async () => {
+      await renderer.root.findByProps({ testID: `${cardId}-nudge` }).props.onPress();
+    });
+    expect(textOf(renderer.root)).toContain(enMessages.delegationCard.nudgeAlreadyTerminalNotice);
+    expect(renderer.root.findAllByProps({ testID: `${cardId}-nudge` })).toHaveLength(0);
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("requires inline two-step cancel confirmation and collapses card on success", async () => {
+    const scenario = SHOWCASE_DELEGATION_CARD_SCENARIOS[0]!;
+    const cardId = `bot-delegation-card-${scenario.data.delegationId}`;
+    const cancelDelegation = vi.fn().mockResolvedValue({
+      ok: true,
+      found: true,
+      delegation: {
+        ...scenario.detail!.delegations![0]!,
+        status: "canceled",
+        completedAt: new Date().toISOString(),
+      },
+      canceled: true,
+      alreadyTerminal: false,
+    });
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          agentId="ag-acme-main"
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          timestamp={new Date()}
+          initialTaskDetail={scenario.detail}
+          cancelDelegation={cancelDelegation}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: scenario.data,
+          }}
+        />,
+      );
+    });
+
+    // Clicking Cancel expands inline confirmation without calling RPC yet.
+    await act(async () => {
+      renderer.root.findByProps({ testID: `${cardId}-cancel` }).props.onPress();
+    });
+    expect(cancelDelegation).not.toHaveBeenCalled();
+    expect(renderer.root.findAllByProps({ testID: `${cardId}-cancel-confirm` })).toHaveLength(1);
+
+    // Clicking Keep dismisses confirmation without calling RPC.
+    await act(async () => {
+      renderer.root.findByProps({ testID: `${cardId}-cancel-confirm-no` }).props.onPress();
+    });
+    expect(cancelDelegation).not.toHaveBeenCalled();
+    expect(renderer.root.findAllByProps({ testID: `${cardId}-cancel-confirm` })).toHaveLength(0);
+
+    // Confirming invokes RPC and collapses card.
+    await act(async () => {
+      renderer.root.findByProps({ testID: `${cardId}-cancel` }).props.onPress();
+    });
+    await act(async () => {
+      await renderer.root.findByProps({ testID: `${cardId}-cancel-confirm-yes` }).props.onPress();
+    });
+    expect(cancelDelegation).toHaveBeenCalledWith({
+      delegationId: scenario.data.delegationId,
+      actorMemberId: "alice",
+    });
+    expect(renderer.root.findAllByProps({ testID: `${cardId}-body` })).toHaveLength(0);
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
 });
 
 describe("Hermes safety static guard", () => {
   it("forbids for/for-of/for-in loops in delegation card modules", () => {
-    const files = ["shared/delegation-card-model.ts", "client/bot-delegation-timeline-card.tsx"];
+    const files = [
+      "shared/delegation-card-model.ts",
+      "client/use-delegation-task-live-state.ts",
+      "client/bot-delegation-timeline-card.tsx",
+    ];
     for (const rel of files) {
       const source = readFileSync(path.join(repoRoot, rel), "utf8");
       expect(source, rel).not.toMatch(/\bfor\s*\(/);
