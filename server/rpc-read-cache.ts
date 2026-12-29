@@ -1,9 +1,19 @@
 export type RpcReadCacheBucket =
   | "bots.list"
   | "bots.get"
+  | "bots.brain_read"
   | "bots.tasks_list"
   | "sidebar.snapshot"
   | "triage.snapshot";
+
+const ALL_RPC_READ_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
+  "bots.list",
+  "bots.get",
+  "bots.brain_read",
+  "bots.tasks_list",
+  "sidebar.snapshot",
+  "triage.snapshot",
+];
 
 export const DEFAULT_RPC_READ_CACHE_TTL_MS = 2_000;
 export const DEFAULT_RPC_READ_CACHE_MAX_ENTRIES = 256;
@@ -224,14 +234,7 @@ export class RpcReadCache {
   }
 
   invalidateAll(): void {
-    const seenBuckets = new Set<RpcReadCacheBucket>([
-      "bots.list",
-      "bots.get",
-      "bots.tasks_list",
-      "sidebar.snapshot",
-      "triage.snapshot",
-    ]);
-    for (const bucket of seenBuckets) {
+    for (const bucket of ALL_RPC_READ_CACHE_BUCKETS) {
       this.bumpBucketGeneration(bucket);
     }
     this.entries.clear();

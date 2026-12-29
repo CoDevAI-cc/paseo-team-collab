@@ -18,6 +18,7 @@ import { BotTextOptimizer } from "../server/bot-text-optimizer.js";
 import { ModelRouter } from "../server/model-router.js";
 import { RoutingFailoverManager } from "../server/routing-failover.js";
 import { SecretStore } from "../server/secret-store.js";
+import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 import { UsageLedger } from "../server/usage-ledger.js";
 import {
   BOT_LEARNING_PROMPT_VERSION,
@@ -8978,6 +8979,351 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       expect(memoryStore.getThreadHostArchivedAt("thr_db_active_run")).toBeNull();
     } finally {
       warnSpy.mockRestore();
+    }
+  });
+});
+
+describe("BotRuntime reconcileArchivedThreads throttled background mode", () => {
+  let tmpDir: string;
+  let secretStore: SecretStore;
+  let botStore: BotStore;
+  let memoryStore: BotMemoryStore;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-reconcile-bg-"));
+    secretStore = new SecretStore({ dataDir: tmpDir });
+    botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    memoryStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function seedBotWithThreads(botId: string, threadCount: number, prefix = botId) {
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: botId,
+        name: `Bot ${botId}`,
+        scope: "personal",
+        ownerMemberId: "jerry",
+        primaryAgentId: `${prefix}_ag_0`,
+      }),
+    );
+    const createdAt = "2026-12-20T00:00:00.000Z";
+    for (let i = 0; i < threadCount; i += 1) {
+      memoryStore.upsertThread({
+        threadId: `${prefix}_thr_${i}`,
+        botId,
+        agentId: `${prefix}_ag_${i}`,
+        title: `Thread ${i}`,
+        titleSource: "user",
+        isPrimary: i === 0,
+        createdByMemberId: "jerry",
+        createdAt,
+        lastActivityAt: createdAt,
+      });
+    }
+  }
+
+  it("keeps default sync mode blocking until missing threads finish refreshing", async () => {
+    seedBotWithThreads("sync-bot", 2);
+    let refreshResolved = false;
+    const syncBrainChanges: string[] = [];
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      hostSnapshotService: new HostSnapshotService({ ttlMs: 2_000 }),
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      onBrainStateChanged: (botId) => {
+        syncBrainChanges.push(botId);
+      },
+    });
+    const mockPaseo = {
+      agents: {
+        list: async () => ({
+          entries: [],
+          pageInfo: { hasMore: false, nextCursor: null },
+        }),
+        ref: (agentId: string) => ({
+          refresh: async () => {
+            await Promise.resolve();
+            refreshResolved = true;
+            return {
+              agent:
+                agentId === "sync-bot_ag_0"
+                  ? { archivedAt: "2026-12-28T01:00:00.000Z" }
+                  : { archivedAt: null },
+            };
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    try {
+      await runtime.reconcileArchivedThreads("sync-bot", mockPaseo);
+      expect(refreshResolved).toBe(true);
+      expect(memoryStore.getThread("sync-bot_thr_0")?.archivedReason).toBe("paseo_archived");
+      expect(memoryStore.getThread("sync-bot_thr_1")?.archivedAt).toBeNull();
+      expect(syncBrainChanges).toEqual(["sync-bot"]);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("coalesces 6-bot fan-out to 1 agents.list, avoids sync blocking refresh, and enforces batch/concurrency/cooldown", async () => {
+    const botIds = ["bot-1", "bot-2", "bot-3", "bot-4", "bot-5", "bot-6"];
+    for (const botId of botIds) {
+      seedBotWithThreads(botId, 10);
+    }
+
+    let listCalls = 0;
+    const brainChanges: string[] = [];
+    let inFlightRefreshes = 0;
+    let maxInFlightRefreshes = 0;
+    const refreshCallsByBot = new Map<string, string[]>();
+    const pendingRefreshResolvers = new Map<
+      string,
+      (val: { agent: { archivedAt?: string | null } | null }) => void
+    >();
+
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      hostSnapshotService: new HostSnapshotService({ ttlMs: 2_000 }),
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      onBrainStateChanged: (botId) => {
+        brainChanges.push(botId);
+      },
+    });
+
+    const mockPaseo = {
+      agents: {
+        list: async () => {
+          listCalls += 1;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return {
+            entries: [
+              // Listed with archivedAt -> must be archived synchronously even in throttled_background mode
+              { id: "bot-1_ag_0", status: "closed", archivedAt: "2026-12-28T05:00:00.000Z" },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+        ref: (agentId: string) => ({
+          refresh: async () => {
+            const botId = agentId.split("_ag_")[0]!;
+            const list = refreshCallsByBot.get(botId) ?? [];
+            list.push(agentId);
+            refreshCallsByBot.set(botId, list);
+            inFlightRefreshes += 1;
+            maxInFlightRefreshes = Math.max(maxInFlightRefreshes, inFlightRefreshes);
+            try {
+              return await new Promise<{ agent: { archivedAt?: string | null } | null }>(
+                (resolve) => {
+                  pendingRefreshResolvers.set(agentId, resolve);
+                },
+              );
+            } finally {
+              inFlightRefreshes -= 1;
+            }
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    try {
+      const baseNow = 100_000;
+      await Promise.all(
+        botIds.map((botId) =>
+          runtime.reconcileArchivedThreads(botId, mockPaseo, {
+            mode: "throttled_background",
+            nowMs: baseNow,
+          }),
+        ),
+      );
+
+      // Single shared agents.list across all 6 bots
+      expect(listCalls).toBe(1);
+      // Listed archived thread archived synchronously
+      expect(memoryStore.getThread("bot-1_thr_0")?.archivedReason).toBe("paseo_archived");
+      // Background probes started, none blocked the caller promise
+      expect(pendingRefreshResolvers.size).toBeGreaterThan(0);
+
+      // Wait briefly for initial workers to kick in; confirm <= 3 concurrent per bot (wait: 6 bots run independently)
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      expect(maxInFlightRefreshes).toBeLessThanOrEqual(6 * 3);
+
+      // Calling again past cooldown while first batch is still in flight must hit single-flight
+      await runtime.reconcileArchivedThreads("bot-2", mockPaseo, {
+        mode: "throttled_background",
+        nowMs: baseNow + 60_000,
+      });
+      expect(refreshCallsByBot.get("bot-2")?.length ?? 0).toBeLessThanOrEqual(3);
+
+      // Drain all refresh promises: bot-1 probes return deleted (flip state), bot-2..6 return alive (no flip)
+      let safety = 0;
+      while (pendingRefreshResolvers.size > 0 && safety < 200) {
+        safety += 1;
+        for (const [agentId, resolve] of Array.from(pendingRefreshResolvers.entries())) {
+          pendingRefreshResolvers.delete(agentId);
+          if (agentId.startsWith("bot-1_")) {
+            resolve({ agent: null });
+          } else {
+            resolve({ agent: { archivedAt: null } });
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+
+      // Each bot probes at most 5 threads per batch
+      for (const botId of botIds) {
+        expect(refreshCallsByBot.get(botId)?.length ?? 0).toBeLessThanOrEqual(5);
+      }
+      expect(refreshCallsByBot.get("bot-1")?.length).toBe(5);
+      expect(refreshCallsByBot.get("bot-2")?.length).toBe(5);
+
+      // Only bot-1 flipped state (once synchronously via listed archivedAt, once via background probe)
+      expect(brainChanges).toEqual(["bot-1", "bot-1"]);
+
+      // Within 30s cooldown: calling bot-2 again triggers 0 additional probes
+      await runtime.reconcileArchivedThreads("bot-2", mockPaseo, {
+        mode: "throttled_background",
+        nowMs: baseNow + 10_000,
+      });
+      expect(refreshCallsByBot.get("bot-2")?.length).toBe(5);
+
+      // After 30s cooldown: calling bot-2 triggers the next batch (capped at <= 5)
+      await runtime.reconcileArchivedThreads("bot-2", mockPaseo, {
+        mode: "throttled_background",
+        nowMs: baseNow + 30_001,
+      });
+      let safety2 = 0;
+      while (pendingRefreshResolvers.size > 0 && safety2 < 50) {
+        safety2 += 1;
+        for (const [agentId, resolve] of Array.from(pendingRefreshResolvers.entries())) {
+          pendingRefreshResolvers.delete(agentId);
+          resolve({ agent: { archivedAt: null } });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(refreshCallsByBot.get("bot-2")?.length).toBe(10);
+      expect(brainChanges).toEqual(["bot-1", "bot-1"]);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("enforces per-bot concurrency <= 3, 3s per-probe timeout, and fails closed on incomplete snapshots", async () => {
+    vi.useFakeTimers();
+    seedBotWithThreads("timeout-bot", 6);
+    seedBotWithThreads("incomplete-bot", 3);
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let timeoutBotRefreshes = 0;
+    let incompleteBotRefreshes = 0;
+    const brainChanges: string[] = [];
+
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      hostSnapshotService: new HostSnapshotService({ ttlMs: 0 }),
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      onBrainStateChanged: (botId) => brainChanges.push(botId),
+    });
+
+    const completePaseo = {
+      agents: {
+        list: async () => ({
+          entries: [],
+          pageInfo: { hasMore: false, nextCursor: null },
+        }),
+        ref: () => ({
+          refresh: () => {
+            timeoutBotRefreshes += 1;
+            inFlight += 1;
+            peakInFlight = Math.max(peakInFlight, inFlight);
+            return new Promise<never>(() => {
+              // Never resolves; must hit 3s timeout cleanly
+            });
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const incompletePaseo = {
+      agents: {
+        list: async () => ({
+          entries: [],
+          pageInfo: { hasMore: true, nextCursor: "loop-cursor" },
+        }),
+        ref: () => ({
+          refresh: async () => {
+            incompleteBotRefreshes += 1;
+            return { agent: null };
+          },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    try {
+      // Incomplete snapshot (cursor cycle on second page): fail-closed
+      let pageCall = 0;
+      const cyclicPaseo = {
+        agents: {
+          list: async () => {
+            pageCall += 1;
+            if (pageCall === 1) {
+              return { entries: [], pageInfo: { hasMore: true, nextCursor: "c1" } };
+            }
+            return { entries: [], pageInfo: { hasMore: true, nextCursor: "c1" } };
+          },
+          ref: incompletePaseo.agents.ref,
+        },
+      } as unknown as PluginHookContext["paseo"];
+
+      await runtime.reconcileArchivedThreads("incomplete-bot", cyclicPaseo, {
+        mode: "throttled_background",
+        nowMs: 1_000,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(incompleteBotRefreshes).toBe(0);
+      expect(memoryStore.getThread("incomplete-bot_thr_0")?.archivedAt).toBeNull();
+
+      // Hung probes: concurrency capped at 3, batch capped at 5, each times out at 3s
+      await runtime.reconcileArchivedThreads("timeout-bot", completePaseo, {
+        mode: "throttled_background",
+        nowMs: 2_000,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(peakInFlight).toBe(3);
+      expect(timeoutBotRefreshes).toBe(3);
+
+      // Advance past first 3s timeout -> remaining 2 threads start (total 5)
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(timeoutBotRefreshes).toBe(5);
+      // Advance past second 3s timeout -> batch completes without flipping state or leaking timers
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(brainChanges).toEqual([]);
+      expect(memoryStore.getThread("timeout-bot_thr_0")?.archivedAt).toBeNull();
+    } finally {
+      runtime.dispose();
     }
   });
 });

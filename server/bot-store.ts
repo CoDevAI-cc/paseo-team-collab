@@ -48,6 +48,36 @@ interface CachedRegistry {
   payload: BotRegistryFilePayload;
 }
 
+interface CachedArchiveMemorySummary {
+  mtimeMs: number;
+  size: number;
+  updatedAt: string;
+  snippet?: string;
+}
+
+interface CachedKnowledgeFileSummary {
+  mtimeMs: number;
+  size: number;
+  title: string;
+  whenToUse: string;
+  bytes: number;
+  updatedAt: string;
+  snippet?: string;
+}
+
+function pruneStatCacheForDir(
+  cache: Map<string, unknown>,
+  dirPath: string,
+  seenPaths?: ReadonlySet<string>,
+): void {
+  const resolvedPrefix = `${path.resolve(dirPath)}${path.sep}`;
+  for (const key of cache.keys()) {
+    if (key.startsWith(resolvedPrefix) && (!seenPaths || !seenPaths.has(key))) {
+      cache.delete(key);
+    }
+  }
+}
+
 const HUB_BASELINE_SNAPSHOT_FILENAME = "hub-baseline-snapshot.json";
 
 export const HubBaselineSnapshotSkillSchema = z.object({
@@ -432,6 +462,8 @@ export class BotStore {
   readonly memberKnowledgeRootDir: string;
   readonly registryPath: string;
   private registryCache: CachedRegistry | null = null;
+  private readonly archiveMemoryStatCache = new Map<string, CachedArchiveMemorySummary>();
+  private readonly knowledgeFileStatCache = new Map<string, CachedKnowledgeFileSummary>();
 
   constructor(options?: { dataDir?: string }) {
     this.dataDir = normalizeBotStoreDataDir(options?.dataDir);
@@ -981,12 +1013,14 @@ export class BotStore {
     const botDir = this.resolveBotDir(botId);
     const memoryDir = this.resolveBotMemoryDir(botId);
     if (!fs.existsSync(memoryDir)) {
+      pruneStatCacheForDir(this.archiveMemoryStatCache, memoryDir);
       return [];
     }
     const includePrivate = filter?.includePrivate !== false;
     const allowedPrivateOwner = filter?.allowedPrivateMemberId
       ? filter.allowedPrivateMemberId.trim().toLowerCase()
       : null;
+    const seenPaths = new Set<string>();
     const out: BotMemoryDocSummary[] = [];
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -997,6 +1031,7 @@ export class BotStore {
         if (entry.isDirectory()) {
           walk(fullPath);
         } else if (entry.isFile() && entry.name.endsWith(".md")) {
+          seenPaths.add(fullPath);
           const stat = fs.statSync(fullPath);
           const relPath = path.relative(botDir, fullPath).replace(/\\/g, "/");
           const classified = classifyMemoryRelPath(relPath);
@@ -1008,23 +1043,40 @@ export class BotStore {
               continue;
             }
           }
-          const raw = fs.readFileSync(fullPath, "utf8");
-          const firstLine = raw
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .find((line) => line.length > 0);
+          const cached = this.archiveMemoryStatCache.get(fullPath);
+          let updatedAt: string;
+          let snippet: string | undefined;
+          if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+            updatedAt = cached.updatedAt;
+            snippet = cached.snippet;
+          } else {
+            const raw = fs.readFileSync(fullPath, "utf8");
+            const firstLine = raw
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .find((line) => line.length > 0);
+            updatedAt = stat.mtime.toISOString();
+            snippet = firstLine ? firstLine.slice(0, 140) : undefined;
+            this.archiveMemoryStatCache.set(fullPath, {
+              mtimeMs: stat.mtimeMs,
+              size: stat.size,
+              updatedAt,
+              ...(snippet ? { snippet } : {}),
+            });
+          }
           out.push({
             relPath,
             bytes: stat.size,
-            updatedAt: stat.mtime.toISOString(),
+            updatedAt,
             scope: classified.scope,
             ownerMemberId: classified.ownerMemberId,
-            ...(firstLine ? { snippet: firstLine.slice(0, 140) } : {}),
+            ...(snippet ? { snippet } : {}),
           });
         }
       }
     };
     walk(memoryDir);
+    pruneStatCacheForDir(this.archiveMemoryStatCache, memoryDir, seenPaths);
     out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return out;
   }
@@ -1133,9 +1185,11 @@ export class BotStore {
   ): BotKnowledgeDocSummary[] {
     assertRealpathInside(this.dataDir, rootDir);
     if (!fs.existsSync(rootDir)) {
+      pruneStatCacheForDir(this.knowledgeFileStatCache, rootDir);
       return [];
     }
     assertRealpathInside(rootDir, rootDir);
+    const seenPaths = new Set<string>();
     const out: BotKnowledgeDocSummary[] = [];
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -1158,24 +1212,54 @@ export class BotStore {
         if (st.isDirectory()) {
           walk(fullPath);
         } else if (st.isFile() && entry.name.endsWith(".md")) {
+          seenPaths.add(fullPath);
           const subRel = path.relative(rootDir, fullPath).replace(/\\/g, "/");
           const relPath = `knowledge/${subRel}`;
-          const raw = fs.readFileSync(fullPath, "utf8");
-          const meta = parseKnowledgeFrontmatter(raw, relPath);
+          const cached = this.knowledgeFileStatCache.get(fullPath);
+          let title: string;
+          let whenToUse: string;
+          let bytes: number;
+          let updatedAt: string;
+          let snippet: string | undefined;
+          if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+            title = cached.title;
+            whenToUse = cached.whenToUse;
+            bytes = cached.bytes;
+            updatedAt = cached.updatedAt;
+            snippet = cached.snippet;
+          } else {
+            const raw = fs.readFileSync(fullPath, "utf8");
+            const meta = parseKnowledgeFrontmatter(raw, relPath);
+            title = meta.title;
+            whenToUse = meta.whenToUse;
+            bytes = Buffer.byteLength(raw, "utf8");
+            updatedAt = st.mtime.toISOString();
+            snippet = meta.snippet;
+            this.knowledgeFileStatCache.set(fullPath, {
+              mtimeMs: st.mtimeMs,
+              size: st.size,
+              title,
+              whenToUse,
+              bytes,
+              updatedAt,
+              ...(snippet ? { snippet } : {}),
+            });
+          }
           out.push({
             scope,
             ...(scopeId !== undefined ? { scopeId } : {}),
             relPath,
-            title: meta.title,
-            whenToUse: meta.whenToUse,
-            bytes: Buffer.byteLength(raw, "utf8"),
-            updatedAt: st.mtime.toISOString(),
-            ...(meta.snippet ? { snippet: meta.snippet } : {}),
+            title,
+            whenToUse,
+            bytes,
+            updatedAt,
+            ...(snippet ? { snippet } : {}),
           });
         }
       }
     };
     walk(rootDir);
+    pruneStatCacheForDir(this.knowledgeFileStatCache, rootDir, seenPaths);
     out.sort((a, b) => a.relPath.localeCompare(b.relPath));
     return out;
   }
@@ -1537,6 +1621,8 @@ export class BotStore {
     if (fs.existsSync(botDir)) {
       fs.rmSync(botDir, { recursive: true, force: true });
     }
+    pruneStatCacheForDir(this.archiveMemoryStatCache, botDir);
+    pruneStatCacheForDir(this.knowledgeFileStatCache, botDir);
   }
 
   listPrivateSkills(botId: string): Array<{ id: string; filePath: string; markdown: string }> {
