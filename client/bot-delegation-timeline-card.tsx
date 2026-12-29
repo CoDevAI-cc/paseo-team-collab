@@ -2,30 +2,32 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
-  getPaseoClient,
   openExternalUrl,
   type PluginHostNavigationActions,
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type {
-  TeamCollabBotsTaskGetInput,
-  TeamCollabBotsTaskGetOutput,
+  TeamCollabBotsDelegationCancelInput,
+  TeamCollabBotsDelegationCancelOutput,
+  TeamCollabBotsDelegationFetchInput,
+  TeamCollabBotsDelegationFetchOutput,
+  TeamCollabBotsDelegationNudgeInput,
+  TeamCollabBotsDelegationNudgeOutput,
 } from "../shared/bot-contracts.js";
-import type { BotTaskChangeEvent, BotTaskDetail } from "../shared/bot-tasks.js";
+import type { BotDelegationRecord } from "../shared/bots.js";
+import type { BotTaskDetail } from "../shared/bot-tasks.js";
 import type { WorkspaceOwnerMetadata } from "../shared/contracts.js";
 import {
-  buildDelegationCardViewModel,
+  isDelegationLiveDetailAtLeastAsFresh,
   sanitizeSafeHttpUrl,
+  type DelegationCardHealthState,
   type DelegationCardStatus,
   type DelegationCardTimelineData,
   type DelegationRelativeTimeSpec,
 } from "../shared/delegation-card-model.js";
-import {
-  buildTriagePermissionSummary,
-  type PermissionRequestLike,
-  type TriagePermissionSummary,
-} from "../shared/permission-view.js";
+import type { TriagePermissionSummary } from "../shared/permission-view.js";
+import { redactSecrets } from "../shared/turn-classifier.js";
 import {
   getActiveTeamCollabBot,
   getPreferredSnapshotActorMemberId,
@@ -38,25 +40,28 @@ import { InPlacePermissionPanel, InPlaceQuickReplyPanel } from "./in-place-actio
 import { useTeamCollabTranslation } from "./messages.js";
 import { ActionButton, monoFontFamily } from "./ui-primitives.js";
 import {
-  getDefaultMemberId,
-  isWebDocumentHidden,
-  subscribeWebVisibilityChange,
-  useEnsureSidebarDeviceSettingsBridge,
-} from "./web.js";
+  useDelegationTaskLiveState,
+  type DelegationTaskEventListener,
+  type DelegationTaskEventSubscriber,
+  type DelegationTaskGetFn,
+} from "./use-delegation-task-live-state.js";
+import { getDefaultMemberId, useEnsureSidebarDeviceSettingsBridge } from "./web.js";
 
-const ELAPSED_TICK_MS = 30_000;
-const EVENT_REFETCH_DEBOUNCE_MS = 400;
+export type { DelegationTaskEventListener, DelegationTaskEventSubscriber, DelegationTaskGetFn };
 
-export type DelegationTaskEventListener = (event: BotTaskChangeEvent) => void;
-export type DelegationTaskEventSubscriber = (listener: DelegationTaskEventListener) => () => void;
-export type DelegationTaskGetFn = (
-  input: TeamCollabBotsTaskGetInput,
-) => Promise<TeamCollabBotsTaskGetOutput>;
+export type DelegationFetchFn = (
+  input: TeamCollabBotsDelegationFetchInput,
+) => Promise<TeamCollabBotsDelegationFetchOutput>;
+export type DelegationNudgeFn = (
+  input: TeamCollabBotsDelegationNudgeInput,
+) => Promise<TeamCollabBotsDelegationNudgeOutput>;
+export type DelegationCancelFn = (
+  input: TeamCollabBotsDelegationCancelInput,
+) => Promise<TeamCollabBotsDelegationCancelOutput>;
 
-interface LiveAgentPermissionInfo {
-  permission: TriagePermissionSummary | null;
-  lastUserMessageAt: string | null;
-  activeTurnId: string | null;
+interface ActionFeedback {
+  tone: "info" | "warning" | "error";
+  text: string;
 }
 
 export type BotDelegationTimelineCardProps = PluginTimelineItemProps<DelegationCardTimelineData> & {
@@ -65,6 +70,9 @@ export type BotDelegationTimelineCardProps = PluginTimelineItemProps<DelegationC
   navigation?: PluginHostNavigationActions;
   subscribeTaskEvents?: DelegationTaskEventSubscriber;
   getBotTask?: DelegationTaskGetFn;
+  fetchDelegation?: DelegationFetchFn;
+  nudgeDelegation?: DelegationNudgeFn;
+  cancelDelegation?: DelegationCancelFn;
   onOpenThread?: (botId: string, threadId: string) => void;
   onOpenTask?: (botId: string, taskId: string) => void;
   initialTaskDetail?: BotTaskDetail | null;
@@ -74,20 +82,32 @@ export type BotDelegationTimelineCardProps = PluginTimelineItemProps<DelegationC
   initialOwner?: WorkspaceOwnerMetadata | null;
   defaultExpanded?: boolean;
   defaultShowRawCall?: boolean;
+  defaultConfirmCancel?: boolean;
+  initialNudgeCooldownMs?: number;
   nowMsOverride?: number;
 };
 
-function resolveStatusColor(status: DelegationCardStatus, theme: PluginTheme): string {
-  if (status === "completed") return theme.colors.statusSuccess;
-  if (status === "failed") return theme.colors.statusDanger;
-  if (status === "waiting_approval" || status === "waiting_input") {
+function resolveAccentColor(
+  status: DelegationCardStatus,
+  healthState: DelegationCardHealthState,
+  theme: PluginTheme,
+): string {
+  if (healthState === "callback_failed") return theme.colors.statusDanger;
+  if (healthState === "stalled" || healthState === "waiting") {
     return theme.colors.statusWarning;
   }
+  if (status === "completed") return theme.colors.statusSuccess;
+  if (status === "failed") return theme.colors.statusDanger;
   if (status === "running") return theme.colors.accent;
   return theme.colors.foregroundMuted;
 }
 
-function getStatusLabelKey(status: DelegationCardStatus) {
+function getHeaderStatusLabelKey(
+  status: DelegationCardStatus,
+  healthState: DelegationCardHealthState,
+) {
+  if (healthState === "callback_failed") return "delegationCard.statusCallbackFailed" as const;
+  if (healthState === "stalled") return "delegationCard.statusStalled" as const;
   if (status === "completed") return "delegationCard.statusCompleted" as const;
   if (status === "failed") return "delegationCard.statusFailed" as const;
   if (status === "cancelled") return "delegationCard.statusCancelled" as const;
@@ -119,6 +139,13 @@ function formatVerdictLabel(
   if (lower === "revise") return t("delegationCard.verdictRevise");
   if (lower === "escalate_to_user") return t("delegationCard.verdictEscalate");
   return null;
+}
+
+function formatActionError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const redacted = redactSecrets(raw).replace(/\s+/g, " ").trim();
+  if (!redacted) return "unknown error";
+  return redacted.length > 160 ? `${redacted.slice(0, 159)}…` : redacted;
 }
 
 function buildOwnerMetadata(
@@ -153,6 +180,9 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
     navigation,
     subscribeTaskEvents,
     getBotTask,
+    fetchDelegation,
+    nudgeDelegation,
+    cancelDelegation,
     onOpenThread,
     onOpenTask,
     initialTaskDetail = null,
@@ -162,6 +192,8 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
     initialOwner,
     defaultExpanded,
     defaultShowRawCall = false,
+    defaultConfirmCancel = false,
+    initialNudgeCooldownMs = 0,
     nowMsOverride,
   } = props;
   const payload = item.data;
@@ -170,24 +202,29 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
   const { t } = useTeamCollabTranslation();
   const mono = monoFontFamily(layout.platform);
 
-  const [detail, setDetail] = useState<BotTaskDetail | null>(initialTaskDetail);
-  const [fetchError, setFetchError] = useState(initialFetchError);
-  const [taskMissing, setTaskMissing] = useState(initialTaskMissing);
-  const [nowMs, setNowMs] = useState<number>(() => nowMsOverride ?? Date.now());
   const [showRawCall, setShowRawCall] = useState(defaultShowRawCall);
   const [quickReplyOpen, setQuickReplyOpen] = useState(false);
-  const [permissionRefreshNonce, setPermissionRefreshNonce] = useState(0);
-  const [liveInfo, setLiveInfo] = useState<LiveAgentPermissionInfo>({
-    permission: initialPermission,
-    lastUserMessageAt: null,
-    activeTurnId: null,
-  });
+  const [confirmCancelOpen, setConfirmCancelOpen] = useState(defaultConfirmCancel);
+  const [busyAction, setBusyAction] = useState<"fetch" | "nudge" | "cancel" | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<ActionFeedback | null>(null);
+  const [delegationOverride, setDelegationOverride] = useState<BotDelegationRecord | null>(null);
+  const [remoteCanCancel, setRemoteCanCancel] = useState<boolean | null>(null);
+  const [remoteCanNudge, setRemoteCanNudge] = useState<boolean | null>(null);
+  const [nudgeCooldownUntilMs, setNudgeCooldownUntilMs] = useState<number | null>(() =>
+    initialNudgeCooldownMs > 0 ? Date.now() + initialNudgeCooldownMs : null,
+  );
+  const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
 
   const mountedRef = useRef(true);
-  const fetchSeqRef = useRef(0);
-  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const actionSeqRef = useRef(0);
   const prevTerminalRef = useRef<boolean | null>(null);
-  const waitingApprovalRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const resolvedHostId = useMemo(() => {
     const direct = hostId?.trim();
@@ -205,214 +242,276 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
     [initialOwner, resolvedActorMemberId],
   );
 
-  const viewModel = useMemo(
-    () =>
-      buildDelegationCardViewModel(payload, detail, {
-        nowMs: nowMsOverride ?? nowMs,
-        fetchError,
-        taskMissing,
-        hasLivePendingPermission: Boolean(liveInfo.permission),
-      }),
-    [detail, fetchError, liveInfo.permission, nowMs, nowMsOverride, payload, taskMissing],
-  );
+  const handleTaskDetailFetched = useCallback((nextDetail: BotTaskDetail) => {
+    setDelegationOverride((prev) =>
+      prev && isDelegationLiveDetailAtLeastAsFresh(nextDetail, prev) ? null : prev,
+    );
+  }, []);
+
+  const { viewModel, liveInfo, clearLivePermission, refreshPermission, fetchTaskDetail } =
+    useDelegationTaskLiveState({
+      hostId: resolvedHostId,
+      payload,
+      actorMemberId: resolvedActorMemberId,
+      delegationOverride,
+      getBotTask,
+      subscribeTaskEvents,
+      onTaskDetailFetched: handleTaskDetailFetched,
+      initialTaskDetail,
+      initialFetchError,
+      initialTaskMissing,
+      initialPermission,
+      nowMsOverride,
+    });
+
+  // Keep broken-callback cards visible even when the delegation itself reached terminal state.
+  const shouldAutoCollapse = viewModel.isTerminal && viewModel.healthState !== "callback_failed";
 
   const [expanded, setExpanded] = useState<boolean>(() => {
     if (typeof defaultExpanded === "boolean") {
       return defaultExpanded;
     }
-    return !viewModel.isTerminal;
+    return !shouldAutoCollapse;
   });
 
-  waitingApprovalRef.current = viewModel.status === "waiting_approval";
-
-  // Auto-collapse once when transitioning from non-terminal into terminal state.
+  // Auto-collapse once when transitioning from non-terminal into a clean terminal state.
   useEffect(() => {
-    if (prevTerminalRef.current === false && viewModel.isTerminal && defaultExpanded !== true) {
+    if (prevTerminalRef.current === false && shouldAutoCollapse && defaultExpanded !== true) {
       setExpanded(false);
       setQuickReplyOpen(false);
+      setConfirmCancelOpen(false);
     }
     prevTerminalRef.current = viewModel.isTerminal;
-  }, [defaultExpanded, viewModel.isTerminal]);
+  }, [defaultExpanded, shouldAutoCollapse, viewModel.isTerminal]);
+
+  const nudgeCooldownSec = useMemo(() => {
+    if (nudgeCooldownUntilMs === null) return 0;
+    const remMs = nudgeCooldownUntilMs - cooldownNowMs;
+    return remMs > 0 ? Math.ceil(remMs / 1000) : 0;
+  }, [cooldownNowMs, nudgeCooldownUntilMs]);
 
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (debounceTimerRef.current !== null) {
-        clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  // Local 30s elapsed/activity tick (no RPC). Stops automatically when terminal or unmounted.
-  useEffect(() => {
-    if (viewModel.isTerminal || typeof nowMsOverride === "number") {
+    if (nudgeCooldownUntilMs === null) return;
+    if (nudgeCooldownUntilMs <= Date.now()) {
+      setNudgeCooldownUntilMs(null);
       return;
     }
     const timer = setInterval(() => {
       if (!mountedRef.current) return;
-      setNowMs(Date.now());
-    }, ELAPSED_TICK_MS);
+      const now = Date.now();
+      setCooldownNowMs(now);
+      if (now >= nudgeCooldownUntilMs) {
+        setNudgeCooldownUntilMs(null);
+      }
+    }, 1000);
     return () => {
       clearInterval(timer);
     };
-  }, [nowMsOverride, viewModel.isTerminal]);
+  }, [nudgeCooldownUntilMs]);
 
-  const taskId = payload.taskId;
+  const resolvedFetchFn = useMemo(
+    () => fetchDelegation ?? getTeamCollabHostEntry(resolvedHostId)?.fetchBotDelegation ?? null,
+    [fetchDelegation, resolvedHostId],
+  );
+  const resolvedNudgeFn = useMemo(
+    () => nudgeDelegation ?? getTeamCollabHostEntry(resolvedHostId)?.nudgeBotDelegation ?? null,
+    [nudgeDelegation, resolvedHostId],
+  );
+  const resolvedCancelFn = useMemo(
+    () => cancelDelegation ?? getTeamCollabHostEntry(resolvedHostId)?.cancelBotDelegation ?? null,
+    [cancelDelegation, resolvedHostId],
+  );
 
-  const fetchTaskDetail = useCallback(async () => {
-    if (!taskId || isWebDocumentHidden()) {
-      return;
-    }
-    const fetcher = getBotTask ?? getTeamCollabHostEntry(resolvedHostId)?.getBotTask;
-    if (!fetcher) {
-      return;
-    }
-    const seq = ++fetchSeqRef.current;
+  const handleFetchDelegation = useCallback(async () => {
+    const delegationId = viewModel.delegationId;
+    if (!delegationId || !resolvedFetchFn || busyAction !== null) return;
+    const seq = ++actionSeqRef.current;
+    setBusyAction("fetch");
+    setActionFeedback(null);
     try {
-      const res = await fetcher({
+      const res = await resolvedFetchFn({
+        delegationId,
         actorMemberId: resolvedActorMemberId ?? undefined,
-        taskId,
       });
-      if (!mountedRef.current || fetchSeqRef.current !== seq) {
+      if (!mountedRef.current || actionSeqRef.current !== seq) return;
+      if (!res.found) {
+        setActionFeedback({ tone: "warning", text: t("delegationCard.fetchNotFoundError") });
         return;
       }
-      if (res.found && res.detail) {
-        setDetail(res.detail);
-        setFetchError(false);
-        setTaskMissing(false);
-      } else {
-        setTaskMissing(true);
-        setFetchError(false);
+      setRemoteCanCancel(res.canCancel);
+      setRemoteCanNudge(res.canNudge);
+      if (res.delegation) {
+        setDelegationOverride(res.delegation);
       }
-    } catch {
-      if (!mountedRef.current || fetchSeqRef.current !== seq) {
-        return;
+      setActionFeedback({ tone: "info", text: t("delegationCard.fetchSyncedNotice") });
+      void fetchTaskDetail({ ignoreHidden: true });
+    } catch (err) {
+      if (!mountedRef.current || actionSeqRef.current !== seq) return;
+      setActionFeedback({
+        tone: "error",
+        text: t("delegationCard.fetchFailedError", { error: formatActionError(err) }),
+      });
+    } finally {
+      if (mountedRef.current && actionSeqRef.current === seq) {
+        setBusyAction(null);
       }
-      setFetchError(true);
     }
-  }, [getBotTask, resolvedActorMemberId, resolvedHostId, taskId]);
-
-  // Real-time task event subscription with 400ms debounce, visibility gating, and terminal unsubscribe.
-  useEffect(() => {
-    if (!taskId || viewModel.isTerminal) {
-      if (debounceTimerRef.current !== null) {
-        clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-      return;
-    }
-
-    let cancelled = false;
-    const clearDebounce = () => {
-      if (debounceTimerRef.current !== null) {
-        clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-      }
-    };
-
-    const scheduleRefetch = () => {
-      if (cancelled || isWebDocumentHidden()) {
-        return;
-      }
-      clearDebounce();
-      debounceTimerRef.current = setTimeout(() => {
-        debounceTimerRef.current = null;
-        if (!cancelled && !isWebDocumentHidden()) {
-          void fetchTaskDetail();
-        }
-      }, EVENT_REFETCH_DEBOUNCE_MS);
-    };
-
-    // Initial hydration fetch (unless caller explicitly injected preview state without a fetcher).
-    if (!initialTaskDetail && !initialFetchError && !initialTaskMissing) {
-      void fetchTaskDetail();
-    }
-
-    const unsubscribeEvents = subscribeTaskEvents
-      ? subscribeTaskEvents((event) => {
-          if (cancelled || !event.taskId || event.taskId !== taskId) {
-            return;
-          }
-          scheduleRefetch();
-        })
-      : undefined;
-
-    const unsubscribeVisibility = subscribeWebVisibilityChange(() => {
-      if (cancelled) {
-        return;
-      }
-      clearDebounce();
-      void fetchTaskDetail();
-      if (waitingApprovalRef.current) {
-        setPermissionRefreshNonce((n) => n + 1);
-      }
-    });
-
-    return () => {
-      cancelled = true;
-      clearDebounce();
-      unsubscribeEvents?.();
-      unsubscribeVisibility();
-    };
   }, [
+    busyAction,
     fetchTaskDetail,
-    initialFetchError,
-    initialTaskDetail,
-    initialTaskMissing,
-    subscribeTaskEvents,
-    taskId,
-    viewModel.isTerminal,
+    resolvedActorMemberId,
+    resolvedFetchFn,
+    t,
+    viewModel.delegationId,
   ]);
 
-  // Fetch live pending permission request when waiting for approval and no permission was injected.
-  useEffect(() => {
+  const handleNudgeDelegation = useCallback(async () => {
+    const delegationId = viewModel.delegationId;
     if (
-      initialPermission ||
-      viewModel.status !== "waiting_approval" ||
-      !viewModel.targetAgentId ||
-      isWebDocumentHidden()
+      !delegationId ||
+      !resolvedActorMemberId ||
+      !resolvedNudgeFn ||
+      busyAction !== null ||
+      nudgeCooldownSec > 0
     ) {
       return;
     }
-    let cancelled = false;
+    const seq = ++actionSeqRef.current;
+    setBusyAction("nudge");
+    setActionFeedback(null);
     try {
-      const handle = getPaseoClient(resolvedHostId)?.agents?.ref?.(viewModel.targetAgentId);
-      if (!handle) {
-        return;
+      const res = await resolvedNudgeFn({
+        delegationId,
+        actorMemberId: resolvedActorMemberId,
+      });
+      if (!mountedRef.current || actionSeqRef.current !== seq) return;
+      if (res.delegation) {
+        setDelegationOverride(res.delegation);
       }
-      void handle
-        .refresh()
-        .then((res) => {
-          if (cancelled || !res?.agent) return;
-          const pending =
-            (res.agent as { pendingPermissions?: readonly PermissionRequestLike[] })
-              .pendingPermissions ?? [];
-          const first = pending[0] ?? null;
-          const activeTurn = (
-            res.agent as { activeTurn?: { id?: string | null; turnId?: string | null } | null }
-          ).activeTurn;
-          setLiveInfo({
-            permission: first ? buildTriagePermissionSummary(first) : null,
-            lastUserMessageAt:
-              (res.agent as { lastUserMessageAt?: string | null }).lastUserMessageAt ?? null,
-            activeTurnId: activeTurn?.turnId ?? activeTurn?.id ?? null,
-          });
-        })
-        .catch(() => {});
-    } catch {
-      // Live client unavailable (e.g., preview sandbox); fall back to jump-to-thread affordance.
+      if (res.action === "nudged") {
+        if (
+          typeof res.retryAfterMs === "number" &&
+          Number.isFinite(res.retryAfterMs) &&
+          res.retryAfterMs > 0
+        ) {
+          const now = Date.now();
+          setCooldownNowMs(now);
+          setNudgeCooldownUntilMs(now + res.retryAfterMs);
+        }
+        setActionFeedback({ tone: "info", text: t("delegationCard.nudgeSentNotice") });
+        void fetchTaskDetail({ ignoreHidden: true });
+      } else if (res.action === "cooldown") {
+        const retryMs = Math.max(1000, res.retryAfterMs ?? 60_000);
+        const now = Date.now();
+        setCooldownNowMs(now);
+        setNudgeCooldownUntilMs(now + retryMs);
+        setActionFeedback({
+          tone: "warning",
+          text: t("delegationCard.nudgeCooldownNotice", { seconds: Math.ceil(retryMs / 1000) }),
+        });
+      } else if (res.action === "already_terminal") {
+        setRemoteCanNudge(false);
+        setRemoteCanCancel(false);
+        setActionFeedback({
+          tone: "warning",
+          text: t("delegationCard.nudgeAlreadyTerminalNotice"),
+        });
+        void fetchTaskDetail({ ignoreHidden: true });
+      } else if (res.action === "not_found") {
+        setActionFeedback({ tone: "error", text: t("delegationCard.nudgeNotFoundError") });
+      } else {
+        setActionFeedback({
+          tone: "error",
+          text: t("delegationCard.nudgeFailedError", {
+            error: formatActionError(res.error ?? "unknown error"),
+          }),
+        });
+      }
+    } catch (err) {
+      if (!mountedRef.current || actionSeqRef.current !== seq) return;
+      setActionFeedback({
+        tone: "error",
+        text: t("delegationCard.nudgeFailedError", { error: formatActionError(err) }),
+      });
+    } finally {
+      if (mountedRef.current && actionSeqRef.current === seq) {
+        setBusyAction(null);
+      }
     }
-    return () => {
-      cancelled = true;
-    };
   }, [
-    initialPermission,
-    permissionRefreshNonce,
-    resolvedHostId,
-    viewModel.status,
-    viewModel.targetAgentId,
+    busyAction,
+    fetchTaskDetail,
+    nudgeCooldownSec,
+    resolvedActorMemberId,
+    resolvedNudgeFn,
+    t,
+    viewModel.delegationId,
+  ]);
+
+  const handleConfirmCancel = useCallback(async () => {
+    const delegationId = viewModel.delegationId;
+    if (!delegationId || !resolvedActorMemberId || !resolvedCancelFn || busyAction !== null) {
+      return;
+    }
+    const seq = ++actionSeqRef.current;
+    setBusyAction("cancel");
+    setActionFeedback(null);
+    try {
+      const res = await resolvedCancelFn({
+        delegationId,
+        actorMemberId: resolvedActorMemberId,
+      });
+      if (!mountedRef.current || actionSeqRef.current !== seq) return;
+      if (res.delegation) {
+        setDelegationOverride(res.delegation);
+      }
+      if (res.canceled) {
+        setConfirmCancelOpen(false);
+        setQuickReplyOpen(false);
+        setRemoteCanCancel(false);
+        setRemoteCanNudge(false);
+        setActionFeedback({ tone: "info", text: t("delegationCard.cancelDoneNotice") });
+        if (defaultExpanded !== true) {
+          setExpanded(false);
+        }
+        void fetchTaskDetail({ ignoreHidden: true });
+      } else if (res.alreadyTerminal) {
+        setConfirmCancelOpen(false);
+        setRemoteCanCancel(false);
+        setRemoteCanNudge(false);
+        setActionFeedback({
+          tone: "warning",
+          text: t("delegationCard.cancelAlreadyTerminalNotice"),
+        });
+        void fetchTaskDetail({ ignoreHidden: true });
+      } else if (!res.found) {
+        setConfirmCancelOpen(false);
+        setActionFeedback({ tone: "error", text: t("delegationCard.fetchNotFoundError") });
+      } else {
+        setActionFeedback({
+          tone: "error",
+          text: t("delegationCard.cancelDeclinedError"),
+        });
+      }
+    } catch (err) {
+      if (!mountedRef.current || actionSeqRef.current !== seq) return;
+      setActionFeedback({
+        tone: "error",
+        text: t("delegationCard.cancelFailedError", { error: formatActionError(err) }),
+      });
+    } finally {
+      if (mountedRef.current && actionSeqRef.current === seq) {
+        setBusyAction(null);
+      }
+    }
+  }, [
+    busyAction,
+    defaultExpanded,
+    fetchTaskDetail,
+    resolvedActorMemberId,
+    resolvedCancelFn,
+    t,
+    viewModel.delegationId,
   ]);
 
   const handleOpenThread = useCallback(() => {
@@ -455,8 +554,8 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
     void openExternalUrl(safeUrl);
   }, [viewModel.prLink?.url]);
 
-  const statusColor = resolveStatusColor(viewModel.status, theme);
-  const statusLabel = t(getStatusLabelKey(viewModel.status));
+  const accentColor = resolveAccentColor(viewModel.status, viewModel.healthState, theme);
+  const statusLabel = t(getHeaderStatusLabelKey(viewModel.status, viewModel.healthState));
   const verdictLabel = formatVerdictLabel(viewModel.verdict, t);
   const relativeActiveLabel = formatRelativeLabel(viewModel.lastActiveSpec, t);
   const displayBot = viewModel.botName || t("delegationCard.unknownBot");
@@ -474,6 +573,65 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
     return t("delegationCard.degradedFetchError");
   }, [t, viewModel.degradedReason, viewModel.isDegraded]);
 
+  const anomalyNotice = useMemo(() => {
+    if (viewModel.healthState === "callback_failed") {
+      const base = viewModel.callbackError
+        ? t("delegationCard.callbackFailedWithError", { error: viewModel.callbackError })
+        : t("delegationCard.callbackFailedHint", { attempts: viewModel.callbackAttempts });
+      return {
+        tone: "danger" as const,
+        icon: "AlertTriangle" as const,
+        text:
+          viewModel.callbackRetryability === "permanent"
+            ? `${base} · ${t("delegationCard.callbackPermanentTag")}`
+            : base,
+      };
+    }
+    if (viewModel.healthState === "stalled") {
+      return {
+        tone: "warning" as const,
+        icon: "Clock" as const,
+        text: t("delegationCard.stalledHint", { minutes: viewModel.stalledMinutes ?? 5 }),
+      };
+    }
+    return null;
+  }, [
+    t,
+    viewModel.callbackAttempts,
+    viewModel.callbackError,
+    viewModel.callbackRetryability,
+    viewModel.healthState,
+    viewModel.stalledMinutes,
+  ]);
+
+  const canShowFetch = Boolean(viewModel.delegationId && resolvedFetchFn);
+  const canShowNudge =
+    !viewModel.isTerminal &&
+    Boolean(viewModel.delegationId) &&
+    Boolean(resolvedActorMemberId) &&
+    Boolean(resolvedNudgeFn) &&
+    remoteCanNudge !== false;
+  const canShowCancel =
+    !viewModel.isTerminal &&
+    Boolean(viewModel.delegationId) &&
+    Boolean(resolvedActorMemberId) &&
+    Boolean(resolvedCancelFn) &&
+    remoteCanCancel !== false;
+
+  const isPermissionInlineVisible =
+    viewModel.status === "waiting_approval" &&
+    Boolean(viewModel.targetAgentId) &&
+    Boolean(liveInfo.permission);
+
+  let primaryAction: "fetch" | "nudge" | "thread" | "none" = "none";
+  if (viewModel.healthState === "callback_failed" && canShowFetch) {
+    primaryAction = "fetch";
+  } else if (viewModel.healthState === "stalled" && canShowNudge && nudgeCooldownSec === 0) {
+    primaryAction = "nudge";
+  } else if (!isPermissionInlineVisible && viewModel.hasTargetThread) {
+    primaryAction = "thread";
+  }
+
   const styles = useMemo(
     () =>
       StyleSheet.create({
@@ -482,7 +640,7 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
           borderWidth: 1,
           borderColor: theme.colors.border,
           borderLeftWidth: 3,
-          borderLeftColor: statusColor,
+          borderLeftColor: accentColor,
           borderRadius: 10,
           paddingHorizontal: 12,
           paddingVertical: expanded ? 12 : 8,
@@ -532,7 +690,7 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
           width: 7,
           height: 7,
           borderRadius: 4,
-          backgroundColor: statusColor,
+          backgroundColor: accentColor,
           flexShrink: 0,
         },
         compactBotNameText: {
@@ -564,7 +722,7 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
         statusText: {
           fontSize: 11,
           fontWeight: "500",
-          color: statusColor,
+          color: accentColor,
           flexShrink: 0,
         },
         monoMeta: {
@@ -630,11 +788,66 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
           paddingHorizontal: 10,
           paddingVertical: 8,
         },
+        anomalyBannerDanger: {
+          borderColor: theme.colors.border,
+          borderLeftWidth: 2,
+          borderLeftColor: theme.colors.statusDanger,
+        },
+        anomalyBannerWarning: {
+          borderColor: theme.colors.border,
+          borderLeftWidth: 2,
+          borderLeftColor: theme.colors.statusWarning,
+        },
         degradedText: {
           flex: 1,
           fontSize: 12,
           lineHeight: 17,
           color: theme.colors.foregroundMuted,
+        },
+        anomalyTextDanger: {
+          color: theme.colors.foreground,
+        },
+        anomalyTextWarning: {
+          color: theme.colors.foreground,
+        },
+        feedbackTextError: {
+          fontSize: 12,
+          lineHeight: 17,
+          color: theme.colors.statusDanger,
+        },
+        feedbackTextWarning: {
+          fontSize: 12,
+          lineHeight: 17,
+          color: theme.colors.statusWarning,
+        },
+        feedbackTextInfo: {
+          fontSize: 12,
+          lineHeight: 17,
+          color: theme.colors.foregroundMuted,
+        },
+        confirmBar: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 8,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: theme.colors.statusDanger,
+          backgroundColor: theme.colors.surface0,
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+        },
+        confirmText: {
+          flex: 1,
+          minWidth: 140,
+          fontSize: 12,
+          fontWeight: "500",
+          color: theme.colors.foreground,
+        },
+        confirmActions: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
         },
         prLinkBtn: {
           flexDirection: "row",
@@ -656,14 +869,48 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
           color: theme.colors.accent,
           flexShrink: 1,
         },
+        actionsBar: {
+          gap: 6,
+        },
         actionsRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 6,
+        },
+        utilityActionsRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: layout.compact ? "flex-start" : "space-between",
+          gap: 8,
+          borderTopWidth: StyleSheet.hairlineWidth,
+          borderTopColor: theme.colors.border,
+          paddingTop: 6,
+        },
+        utilityActionsLeft: {
           flexDirection: "row",
           flexWrap: "wrap",
           alignItems: "center",
           gap: 8,
         },
-        rawActionSpacer: {
-          marginLeft: layout.compact ? 0 : "auto",
+        utilityBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingVertical: 4,
+          paddingHorizontal: 2,
+        },
+        utilityBtnText: {
+          fontSize: 11,
+          fontWeight: "500",
+          color: theme.colors.foregroundMuted,
+        },
+        utilityBtnDangerText: {
+          color: theme.colors.statusDanger,
+        },
+        utilityBtnDisabled: {
+          opacity: 0.45,
         },
         rawBox: {
           borderRadius: 8,
@@ -685,13 +932,8 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
           flexShrink: 0,
         },
       }),
-    [expanded, layout.compact, mono, statusColor, theme],
+    [accentColor, expanded, layout.compact, mono, theme],
   );
-
-  const isPermissionInlineVisible =
-    viewModel.status === "waiting_approval" &&
-    Boolean(viewModel.targetAgentId) &&
-    Boolean(liveInfo.permission);
 
   const shouldShowQuickReply =
     !viewModel.isTerminal &&
@@ -699,6 +941,19 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
     (viewModel.status === "waiting_input" || quickReplyOpen);
 
   const useStackedMobileHeader = layout.compact && expanded;
+  let nudgeLabel = t("delegationCard.nudgeAction");
+  if (busyAction === "nudge") {
+    nudgeLabel = t("delegationCard.nudgingAction");
+  } else if (nudgeCooldownSec > 0) {
+    nudgeLabel = t("delegationCard.nudgeCooldownAction", { seconds: nudgeCooldownSec });
+  }
+
+  let feedbackTextStyle = styles.feedbackTextInfo;
+  if (actionFeedback?.tone === "error") {
+    feedbackTextStyle = styles.feedbackTextError;
+  } else if (actionFeedback?.tone === "warning") {
+    feedbackTextStyle = styles.feedbackTextWarning;
+  }
 
   return (
     <View testID={cardTestId} style={styles.card}>
@@ -807,6 +1062,38 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
             {verdictLabel ? <Text style={styles.metaLabel}>{verdictLabel}</Text> : null}
           </View>
 
+          {anomalyNotice ? (
+            <View
+              testID={`${cardTestId}-anomaly`}
+              style={[
+                styles.degradedBanner,
+                anomalyNotice.tone === "danger"
+                  ? styles.anomalyBannerDanger
+                  : styles.anomalyBannerWarning,
+              ]}
+            >
+              <Icon
+                name={anomalyNotice.icon}
+                size={14}
+                color={
+                  anomalyNotice.tone === "danger"
+                    ? theme.colors.statusDanger
+                    : theme.colors.statusWarning
+                }
+              />
+              <Text
+                style={[
+                  styles.degradedText,
+                  anomalyNotice.tone === "danger"
+                    ? styles.anomalyTextDanger
+                    : styles.anomalyTextWarning,
+                ]}
+              >
+                {anomalyNotice.text}
+              </Text>
+            </View>
+          ) : null}
+
           {degradedCopy ? (
             <View testID={`${cardTestId}-degraded`} style={styles.degradedBanner}>
               <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
@@ -850,8 +1137,8 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
               theme={theme}
               layout={layout}
               onCompleted={() => {
-                setLiveInfo((prev) => ({ ...prev, permission: null }));
-                setPermissionRefreshNonce((n) => n + 1);
+                clearLivePermission();
+                refreshPermission();
                 void fetchTaskDetail();
               }}
             />
@@ -891,60 +1178,164 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
             />
           ) : null}
 
-          <View style={styles.actionsRow}>
-            {viewModel.hasTargetThread ? (
-              <ActionButton
-                label={t("delegationCard.openThreadAction")}
-                icon="ExternalLink"
-                variant={isPermissionInlineVisible ? "secondary" : "primary"}
-                compactSize
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={handleOpenThread}
-              />
-            ) : null}
-            {viewModel.hasTaskDetail ? (
-              <ActionButton
-                label={t("delegationCard.openTaskAction")}
-                icon="ListChecks"
-                variant="secondary"
-                compactSize
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={handleOpenTask}
-              />
-            ) : null}
-            {!viewModel.isTerminal &&
-            viewModel.targetAgentId &&
-            viewModel.status !== "waiting_input" ? (
-              <ActionButton
-                label={
-                  quickReplyOpen
-                    ? t("delegationCard.hideReplyAction")
-                    : t("delegationCard.quickReplyAction")
-                }
-                icon="MessageSquare"
-                variant="ghost"
-                compactSize
-                theme={theme}
-                compactLayout={layout.compact}
-                onPress={() => setQuickReplyOpen((prev) => !prev)}
-              />
-            ) : null}
-            <View style={styles.rawActionSpacer}>
-              <ActionButton
-                label={
+          {actionFeedback ? (
+            <Text testID={`${cardTestId}-action-feedback`} style={feedbackTextStyle}>
+              {actionFeedback.text}
+            </Text>
+          ) : null}
+
+          {confirmCancelOpen && canShowCancel ? (
+            <View testID={`${cardTestId}-cancel-confirm`} style={styles.confirmBar}>
+              <Text style={styles.confirmText}>{t("delegationCard.confirmCancelTitle")}</Text>
+              <View style={styles.confirmActions}>
+                <ActionButton
+                  testID={`${cardTestId}-cancel-confirm-yes`}
+                  label={
+                    busyAction === "cancel"
+                      ? t("delegationCard.cancelingAction")
+                      : t("delegationCard.confirmCancelAction")
+                  }
+                  icon="Ban"
+                  variant="danger"
+                  compactSize
+                  disabled={busyAction !== null}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => void handleConfirmCancel()}
+                />
+                <ActionButton
+                  testID={`${cardTestId}-cancel-confirm-no`}
+                  label={t("delegationCard.keepRunningAction")}
+                  variant="ghost"
+                  compactSize
+                  disabled={busyAction !== null}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => setConfirmCancelOpen(false)}
+                />
+              </View>
+            </View>
+          ) : null}
+
+          <View style={styles.actionsBar}>
+            <View style={styles.actionsRow}>
+              {canShowFetch ? (
+                <ActionButton
+                  testID={`${cardTestId}-fetch`}
+                  label={
+                    busyAction === "fetch"
+                      ? t("delegationCard.fetchingAction")
+                      : t("delegationCard.fetchAction")
+                  }
+                  icon="RefreshCw"
+                  variant={primaryAction === "fetch" ? "primary" : "secondary"}
+                  compactSize
+                  disabled={busyAction !== null}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => void handleFetchDelegation()}
+                />
+              ) : null}
+              {canShowNudge ? (
+                <ActionButton
+                  testID={`${cardTestId}-nudge`}
+                  label={nudgeLabel}
+                  icon="Send"
+                  variant={primaryAction === "nudge" ? "primary" : "secondary"}
+                  compactSize
+                  disabled={busyAction !== null || nudgeCooldownSec > 0}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => void handleNudgeDelegation()}
+                />
+              ) : null}
+              {viewModel.hasTargetThread ? (
+                <ActionButton
+                  testID={`${cardTestId}-open-thread`}
+                  label={t("delegationCard.openThreadAction")}
+                  icon="ExternalLink"
+                  variant={primaryAction === "thread" ? "primary" : "secondary"}
+                  compactSize
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={handleOpenThread}
+                />
+              ) : null}
+              {viewModel.hasTaskDetail ? (
+                <ActionButton
+                  testID={`${cardTestId}-open-task`}
+                  label={t("delegationCard.openTaskAction")}
+                  icon="ListChecks"
+                  variant="secondary"
+                  compactSize
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={handleOpenTask}
+                />
+              ) : null}
+            </View>
+
+            <View style={styles.utilityActionsRow}>
+              <View style={styles.utilityActionsLeft}>
+                {!viewModel.isTerminal &&
+                viewModel.targetAgentId &&
+                viewModel.status !== "waiting_input" ? (
+                  <Pressable
+                    testID={`${cardTestId}-quick-reply`}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      quickReplyOpen
+                        ? t("delegationCard.hideReplyAction")
+                        : t("delegationCard.quickReplyAction")
+                    }
+                    onPress={() => setQuickReplyOpen((prev) => !prev)}
+                    style={styles.utilityBtn}
+                  >
+                    <Icon name="MessageSquare" size={12} color={theme.colors.foregroundMuted} />
+                    <Text style={styles.utilityBtnText}>
+                      {quickReplyOpen
+                        ? t("delegationCard.hideReplyAction")
+                        : t("delegationCard.quickReplyAction")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {canShowCancel && !confirmCancelOpen ? (
+                  <Pressable
+                    testID={`${cardTestId}-cancel`}
+                    accessibilityRole="button"
+                    accessibilityLabel={t("delegationCard.cancelAction")}
+                    disabled={busyAction !== null}
+                    onPress={() => {
+                      setActionFeedback(null);
+                      setConfirmCancelOpen(true);
+                    }}
+                    style={[styles.utilityBtn, busyAction !== null && styles.utilityBtnDisabled]}
+                  >
+                    <Icon name="Ban" size={12} color={theme.colors.statusDanger} />
+                    <Text style={[styles.utilityBtnText, styles.utilityBtnDangerText]}>
+                      {t("delegationCard.cancelAction")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+              <Pressable
+                testID={`${cardTestId}-raw-toggle`}
+                accessibilityRole="button"
+                accessibilityLabel={
                   showRawCall
                     ? t("delegationCard.hideRawCallAction")
                     : t("delegationCard.viewRawCallAction")
                 }
-                icon="Terminal"
-                variant="ghost"
-                compactSize
-                theme={theme}
-                compactLayout={layout.compact}
                 onPress={() => setShowRawCall((prev) => !prev)}
-              />
+                style={styles.utilityBtn}
+              >
+                <Icon name="Terminal" size={12} color={theme.colors.foregroundMuted} />
+                <Text style={styles.utilityBtnText}>
+                  {showRawCall
+                    ? t("delegationCard.hideRawCallAction")
+                    : t("delegationCard.viewRawCallAction")}
+                </Text>
+              </Pressable>
             </View>
           </View>
 

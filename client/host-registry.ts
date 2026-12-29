@@ -24,6 +24,12 @@ import type {
   TeamCollabBotsBrainSaveOutput,
   TeamCollabBotsCreateInput,
   TeamCollabBotsCreateOutput,
+  TeamCollabBotsDelegationCancelInput,
+  TeamCollabBotsDelegationCancelOutput,
+  TeamCollabBotsDelegationFetchInput,
+  TeamCollabBotsDelegationFetchOutput,
+  TeamCollabBotsDelegationNudgeInput,
+  TeamCollabBotsDelegationNudgeOutput,
   TeamCollabBotsDeleteInput,
   TeamCollabBotsDeleteOutput,
   TeamCollabBotsEnsurePrimaryInput,
@@ -475,6 +481,15 @@ export interface TeamCollabHostEntry {
     input?: Partial<TeamCollabBotsTasksListInput>,
   ): Promise<TeamCollabBotsTasksListOutput>;
   getBotTask?(input: TeamCollabBotsTaskGetInput): Promise<TeamCollabBotsTaskGetOutput>;
+  fetchBotDelegation?(
+    input: TeamCollabBotsDelegationFetchInput,
+  ): Promise<TeamCollabBotsDelegationFetchOutput>;
+  nudgeBotDelegation?(
+    input: TeamCollabBotsDelegationNudgeInput,
+  ): Promise<TeamCollabBotsDelegationNudgeOutput>;
+  cancelBotDelegation?(
+    input: TeamCollabBotsDelegationCancelInput,
+  ): Promise<TeamCollabBotsDelegationCancelOutput>;
   listBotTaskDecisions?(
     input: TeamCollabBotsTaskDecisionsListInput,
   ): Promise<TeamCollabBotsTaskDecisionsListOutput>;
@@ -749,6 +764,15 @@ export interface RegisterTeamCollabHostInput {
     input?: Partial<TeamCollabBotsTasksListInput>,
   ): Promise<TeamCollabBotsTasksListOutput>;
   getBotTask?(input: TeamCollabBotsTaskGetInput): Promise<TeamCollabBotsTaskGetOutput>;
+  fetchBotDelegation?(
+    input: TeamCollabBotsDelegationFetchInput,
+  ): Promise<TeamCollabBotsDelegationFetchOutput>;
+  nudgeBotDelegation?(
+    input: TeamCollabBotsDelegationNudgeInput,
+  ): Promise<TeamCollabBotsDelegationNudgeOutput>;
+  cancelBotDelegation?(
+    input: TeamCollabBotsDelegationCancelInput,
+  ): Promise<TeamCollabBotsDelegationCancelOutput>;
   listBotTaskDecisions?(
     input: TeamCollabBotsTaskDecisionsListInput,
   ): Promise<TeamCollabBotsTaskDecisionsListOutput>;
@@ -1190,6 +1214,9 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.getBotTaskFlow ? { getBotTaskFlow: entry.getBotTaskFlow } : {}),
     ...(entry.listBotTasks ? { listBotTasks: entry.listBotTasks } : {}),
     ...(entry.getBotTask ? { getBotTask: entry.getBotTask } : {}),
+    ...(entry.fetchBotDelegation ? { fetchBotDelegation: entry.fetchBotDelegation } : {}),
+    ...(entry.nudgeBotDelegation ? { nudgeBotDelegation: entry.nudgeBotDelegation } : {}),
+    ...(entry.cancelBotDelegation ? { cancelBotDelegation: entry.cancelBotDelegation } : {}),
     ...(entry.listBotTaskDecisions ? { listBotTaskDecisions: entry.listBotTaskDecisions } : {}),
     ...(entry.confirmBotDecision ? { confirmBotDecision: entry.confirmBotDecision } : {}),
     ...(entry.overrideBotDecision ? { overrideBotDecision: entry.overrideBotDecision } : {}),
@@ -1758,6 +1785,15 @@ export function registerTeamCollabHost(
     ...(input.getBotTaskFlow ? { getBotTaskFlow: (i) => input.getBotTaskFlow!(i) } : {}),
     ...(input.listBotTasks ? { listBotTasks: (i) => input.listBotTasks!(i) } : {}),
     ...(input.getBotTask ? { getBotTask: (i) => input.getBotTask!(i) } : {}),
+    ...(input.fetchBotDelegation
+      ? { fetchBotDelegation: (i) => input.fetchBotDelegation!(i) }
+      : {}),
+    ...(input.nudgeBotDelegation
+      ? { nudgeBotDelegation: (i) => input.nudgeBotDelegation!(i) }
+      : {}),
+    ...(input.cancelBotDelegation
+      ? { cancelBotDelegation: (i) => input.cancelBotDelegation!(i) }
+      : {}),
     ...(input.listBotTaskDecisions
       ? { listBotTaskDecisions: (i) => input.listBotTaskDecisions!(i) }
       : {}),

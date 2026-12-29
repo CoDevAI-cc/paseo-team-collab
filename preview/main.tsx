@@ -271,6 +271,9 @@ function SingleView({
   }
 
   if (activeView === "delegation-card") {
+    const delegationLayout = compactParam
+      ? { compact: true, platform: "web" as const }
+      : desktopLayout;
     return (
       <ScrollView
         style={{ flex: 1, backgroundColor: activeTheme.colors.surface0 }}
@@ -286,7 +289,7 @@ function SingleView({
           <View key={scenario.id} testID={`preview-delegation-${scenario.id}`} style={{ gap: 4 }}>
             <BotDelegationTimelineCard
               theme={activeTheme}
-              layout={desktopLayout}
+              layout={delegationLayout}
               host={macHost}
               agentId="ag-acme-main"
               hostId="mac-studio-01"
@@ -297,6 +300,31 @@ function SingleView({
               initialFetchError={Boolean(scenario.fetchError)}
               initialPermission={scenario.permission ?? null}
               initialOwner={scenario.owner ?? null}
+              defaultConfirmCancel={Boolean(scenario.defaultConfirmCancel)}
+              initialNudgeCooldownMs={scenario.initialNudgeCooldownMs ?? 0}
+              fetchDelegation={async ({ delegationId }) => ({
+                found: true,
+                delegation: null,
+                task: null,
+                canEdit: true,
+                canCancel: !scenario.detail?.task.completedAt,
+                canNudge: !scenario.detail?.task.completedAt,
+                ...(delegationId === "del_acme_err_04" ? { found: false } : {}),
+              })}
+              nudgeDelegation={async () => ({
+                ok: true,
+                found: true,
+                delegation: null,
+                action: "nudged" as const,
+                delivered: true,
+              })}
+              cancelDelegation={async () => ({
+                ok: true,
+                found: true,
+                delegation: null,
+                canceled: true,
+                alreadyTerminal: false,
+              })}
               item={{
                 type: "plugin",
                 kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
