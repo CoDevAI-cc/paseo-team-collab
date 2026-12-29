@@ -270,17 +270,31 @@ export const BotWebhookChannelSchema = z.object({
 });
 export type BotWebhookChannel = z.infer<typeof BotWebhookChannelSchema>;
 
+export const BuiltinSkillToolGroupSchema = z.enum(["always", "delegation", "setup"]);
+export type BuiltinSkillToolGroup = z.infer<typeof BuiltinSkillToolGroupSchema>;
+
+export const BuiltinSkillInstallStatusSchema = z.enum([
+  "not_installed",
+  "installed",
+  "updatable",
+  "overridden",
+]);
+export type BuiltinSkillInstallStatus = z.infer<typeof BuiltinSkillInstallStatusSchema>;
+
 export const BotSkillSummarySchema = z.object({
   id: z.string().trim().min(1).max(128),
   name: z.string().trim().min(1).max(120),
   description: z.string().max(400).default(""),
   whenToUse: z.string().max(400).optional(),
   alwaysLoad: z.boolean().optional(),
-  source: z.enum(["host", "private"]),
+  source: z.enum(["host", "private", "builtin"]),
   filePath: z.string().min(1),
   enabled: z.boolean().default(true),
   referenceFiles: z.array(z.string()).optional(),
   scriptFiles: z.array(z.string()).optional(),
+  builtinVersion: z.string().max(32).optional(),
+  builtinToolGroup: BuiltinSkillToolGroupSchema.optional(),
+  builtinDisabled: z.boolean().optional(),
 });
 export type BotSkillSummary = z.infer<typeof BotSkillSummarySchema>;
 
@@ -654,6 +668,11 @@ export const BotDefinitionSchema = z.object({
     .array(z.string().trim().min(1).max(128))
     .catch(() => [])
     .default(() => []),
+  disabledBuiltinSkillIds: z
+    .array(BotIdSchema)
+    .max(50)
+    .catch(() => [])
+    .optional(),
   enabledBuiltinToolGroups: z
     .array(BotBuiltinToolGroupSchema)
     .catch(() => [])

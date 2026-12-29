@@ -55,6 +55,7 @@
     "preview:verify": "node scripts/capture-screenshots.mjs --verify",
     "registry:check": "node scripts/registry-pin-check.mjs",
     "registry:sync": "node scripts/sync-paseo-registry.mjs",
+    "skills:install": "node scripts/install-builtin-skills.mjs",
     "screenshots": "node scripts/capture-screenshots.mjs",
     "promo:draft": "node scripts/generate-release-promo.mjs",
     "release:prepare": "node scripts/prepare-release.mjs"

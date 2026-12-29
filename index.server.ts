@@ -120,6 +120,8 @@ import {
   teamCollabBotsAvatarUploadRpc,
   teamCollabBotsBrainReadRpc,
   teamCollabBotsBrainSaveRpc,
+  teamCollabBotsBuiltinSkillsInstallRpc,
+  teamCollabBotsBuiltinSkillsStatusRpc,
   teamCollabBotsCreateRpc,
   teamCollabBotsDelegationCancelRpc,
   teamCollabBotsDelegationFetchRpc,
@@ -3135,6 +3137,16 @@ export default function contribute(
   server.handle(teamCollabBotsSkillFileReadRpc, async (input) => {
     await initialSettingsReady;
     return botRuntime.readPrivateSkillFile(input);
+  });
+  server.handle(teamCollabBotsBuiltinSkillsStatusRpc, async (input) => {
+    await initialSettingsReady;
+    return botRuntime.getBuiltinSkillsStatus(input);
+  });
+  server.handle(teamCollabBotsBuiltinSkillsInstallRpc, async (input) => {
+    await initialSettingsReady;
+    const res = botRuntime.installBuiltinSkills(input);
+    invalidateRpcReadCache(BOT_PROFILE_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsSkillFileSaveRpc, async (input) => {
     await initialSettingsReady;
