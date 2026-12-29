@@ -909,12 +909,52 @@ const PLACEHOLDER_SEGMENTS = new Set([
   "your_repo",
   "your-project",
   "your_project",
+  "your-team",
+  "your_team",
   "repo-owner",
   "repo_owner",
   "repo-name",
   "repo_name",
   "placeholder",
+  "example-org",
+  "example_org",
+  "example-repo",
+  "example_repo",
+  "my-org",
+  "my_org",
+  "my-repo",
+  "my_repo",
+  "demo-org",
+  "demo_org",
+  "demo-repo",
+  "demo_repo",
+  "sample-org",
+  "sample_org",
+  "sample-repo",
+  "sample_repo",
+  "acme-corp",
+  "acme_corp",
+  "acme-inc",
+  "acme_inc",
+  "acme-demo",
+  "acme_demo",
 ]);
+
+// Exact fictional demo owner/repo pairs (e.g. preview/showcase.ts) so copied demo links
+// are blocked without breaking unit-test fixtures that use `acme/web` or `org/repo`.
+const PLACEHOLDER_OWNER_REPO_PAIRS = new Set([
+  "owner/repo",
+  "user/repo",
+  "acme/billing-api",
+  "acme/storefront",
+  "acme/checkout",
+  "acme/auth-gateway",
+  "acme/mobile-app",
+  "acme/team-skills",
+]);
+
+const EXTRA_PLACEHOLDER_EXACT_HOSTS = new Set(["local", "localhost"]);
+const EXTRA_PLACEHOLDER_HOST_SUFFIXES = [".localhost"];
 
 const PLACEHOLDER_OWNER_PAIR_WORDS = new Set([
   "owner",
@@ -1022,7 +1062,58 @@ function hasPlaceholderRepoSegments(segments: readonly string[]): boolean {
   if (ownerLower === "owner") {
     return true;
   }
+  if (
+    segments.length >= 2 &&
+    PLACEHOLDER_OWNER_REPO_PAIRS.has(`${segments[0].toLowerCase()}/${segments[1].toLowerCase()}`)
+  ) {
+    return true;
+  }
   return PLACEHOLDER_OWNER_PAIR_WORDS.has(ownerLower) && PLACEHOLDER_REPO_PAIR_WORDS.has(repoLower);
+}
+
+export function isPlaceholderPrUrl(raw: string | null | undefined): boolean {
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  const hostname = parsed.hostname.trim().toLowerCase().replace(/\.+$/, "");
+  if (
+    isPlaceholderHost(hostname) ||
+    EXTRA_PLACEHOLDER_EXACT_HOSTS.has(hostname) ||
+    EXTRA_PLACEHOLDER_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
+  ) {
+    return true;
+  }
+  const segments = parsed.pathname
+    .split("/")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (segments.some((seg) => PLACEHOLDER_SEGMENTS.has(seg))) {
+    return true;
+  }
+  if (segments.length >= 2) {
+    const first = segments[0];
+    const second = segments[1];
+    if (first === "owner" || PLACEHOLDER_OWNER_REPO_PAIRS.has(`${first}/${second}`)) {
+      return true;
+    }
+    if (PLACEHOLDER_OWNER_PAIR_WORDS.has(first) && PLACEHOLDER_REPO_PAIR_WORDS.has(second)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function parseStrictPositiveInt(rawSegment: string | undefined): number | null {

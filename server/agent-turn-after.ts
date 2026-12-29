@@ -939,6 +939,10 @@ async function settleLinkedTaskAndEscalation(params: {
     await deps.botTaskService.handleLinkedAgentTurnAfter({
       agentId: agent.id,
       workspaceId: ownership.effectiveWorkspaceId ?? null,
+      cwd: ownership.effectiveCwd || agent.cwd || null,
+      ...(ownership.workspaceRemoteUrls.length > 0
+        ? { workspaceRemoteUrls: ownership.workspaceRemoteUrls }
+        : {}),
       outcomeKind,
       prUrl: artifacts.prUrl,
       paseo: servicePaseo,

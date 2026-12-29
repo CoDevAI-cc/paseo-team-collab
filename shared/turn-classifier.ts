@@ -1,5 +1,7 @@
 import type { ChangedFilesSummary, TurnNudgeKind, TurnStopKind } from "./contracts.js";
 import {
+  extractRemoteRepoIdentity,
+  isPlaceholderPrUrl,
   matchesWorkspaceGitRemote,
   parseCanonicalPrUrl,
   type CanonicalPrUrl,
@@ -495,14 +497,24 @@ export function classifyTurnStop(input: ClassifyTurnStopInput): TurnStopClassifi
 
 const PR_URL_CANDIDATE_RE = /https?:\/\/[^\s<>()[\]{}"'`\u3000-\u303f\uff00-\uffef]+/gi;
 
-export function extractFirstPrUrl(texts: readonly (string | null | undefined)[]): string | null {
+export function extractFirstPrUrl(
+  texts: readonly (string | null | undefined)[],
+  workspaceRemoteUrls?: readonly string[] | null,
+): string | null {
+  const hasResolvableRemote =
+    Array.isArray(workspaceRemoteUrls) &&
+    workspaceRemoteUrls.some((remoteUrl) => extractRemoteRepoIdentity(remoteUrl) !== null);
   for (const raw of texts) {
     if (!raw) continue;
     for (const match of raw.matchAll(PR_URL_CANDIDATE_RE)) {
       const parsed = parseCanonicalPrUrl(match[0]);
-      if (parsed) {
-        return parsed.canonicalWebUrl;
+      if (!parsed || isPlaceholderPrUrl(parsed.canonicalWebUrl)) {
+        continue;
       }
+      if (hasResolvableRemote && !matchesWorkspaceGitRemote(parsed, workspaceRemoteUrls)) {
+        continue;
+      }
+      return parsed.canonicalWebUrl;
     }
   }
   return null;
@@ -1200,10 +1212,13 @@ function acceptCanonicalPr(
   workspaceRemoteUrls: readonly string[] | null | undefined,
 ): CanonicalPrUrl | null {
   const parsed = parseCanonicalPrUrl(rawUrl);
-  if (!parsed) {
+  if (!parsed || isPlaceholderPrUrl(parsed.canonicalWebUrl)) {
     return null;
   }
-  if (workspaceRemoteUrls && workspaceRemoteUrls.length > 0) {
+  if (
+    workspaceRemoteUrls &&
+    workspaceRemoteUrls.some((remoteUrl) => extractRemoteRepoIdentity(remoteUrl) !== null)
+  ) {
     if (!matchesWorkspaceGitRemote(parsed, workspaceRemoteUrls)) {
       return null;
     }
@@ -1627,8 +1642,8 @@ export function extractTurnArtifacts(
     turnMatched,
     prUrl:
       createdPr?.canonicalWebUrl ??
-      extractFirstPrUrl(shellPrCandidateTexts) ??
-      extractFirstPrUrl(assistantPrCandidateTexts),
+      extractFirstPrUrl(shellPrCandidateTexts, workspaceRemoteUrls) ??
+      extractFirstPrUrl(assistantPrCandidateTexts, workspaceRemoteUrls),
     createdPrUrl: createdPr?.canonicalWebUrl ?? null,
     createdPrKey: createdPr?.canonicalKey ?? null,
     errorMessage,
