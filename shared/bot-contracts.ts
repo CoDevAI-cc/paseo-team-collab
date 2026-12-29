@@ -1785,3 +1785,83 @@ export type TeamCollabBotsProgressReportReadInput = z.infer<
 export type TeamCollabBotsProgressReportReadOutput = z.infer<
   typeof teamCollabBotsProgressReportReadRpc.output
 >;
+
+export const teamCollabBotsDelegationFetchRpc = definePermittedRpc({
+  name: "team_collab.bots.delegation_fetch.request",
+  permissions: ["workspace.read"],
+  input: z.object({
+    delegationId: z.string().trim().min(1).max(128),
+    actorMemberId: ActorMemberIdInput,
+  }),
+  output: z.object({
+    found: z.boolean(),
+    delegation: BotDelegationRecordSchema.nullable().default(null),
+    task: z
+      .object({
+        taskId: BotTaskIdSchema,
+        title: z.string(),
+        status: BotTaskStatusSchema,
+        ownerBotId: z.string(),
+        updatedAt: z.string(),
+      })
+      .nullable()
+      .default(null),
+    canEdit: z.boolean().default(false),
+    canCancel: z.boolean().default(false),
+    canNudge: z.boolean().default(false),
+  }),
+});
+export type TeamCollabBotsDelegationFetchInput = z.infer<
+  typeof teamCollabBotsDelegationFetchRpc.input
+>;
+export type TeamCollabBotsDelegationFetchOutput = z.infer<
+  typeof teamCollabBotsDelegationFetchRpc.output
+>;
+
+export const teamCollabBotsDelegationCancelRpc = definePermittedRpc({
+  name: "team_collab.bots.delegation_cancel.request",
+  permissions: ["workspace.write"],
+  input: z.object({
+    delegationId: z.string().trim().min(1).max(128),
+    actorMemberId: z.string().trim().min(1).max(64),
+    reason: z.string().trim().max(500).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    found: z.boolean(),
+    delegation: BotDelegationRecordSchema.nullable().default(null),
+    canceled: z.boolean().default(false),
+    alreadyTerminal: z.boolean().default(false),
+  }),
+});
+export type TeamCollabBotsDelegationCancelInput = z.infer<
+  typeof teamCollabBotsDelegationCancelRpc.input
+>;
+export type TeamCollabBotsDelegationCancelOutput = z.infer<
+  typeof teamCollabBotsDelegationCancelRpc.output
+>;
+
+export const teamCollabBotsDelegationNudgeRpc = definePermittedRpc({
+  name: "team_collab.bots.delegation_nudge.request",
+  permissions: ["workspace.write"],
+  input: z.object({
+    delegationId: z.string().trim().min(1).max(128),
+    actorMemberId: z.string().trim().min(1).max(64),
+    message: z.string().trim().max(1000).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    found: z.boolean(),
+    delegation: BotDelegationRecordSchema.nullable().default(null),
+    action: z.enum(["nudged", "already_terminal", "cooldown", "not_found", "failed"]),
+    retryAfterMs: z.number().int().nonnegative().optional(),
+    delivered: z.boolean().optional(),
+    error: z.string().max(300).optional(),
+  }),
+});
+export type TeamCollabBotsDelegationNudgeInput = z.infer<
+  typeof teamCollabBotsDelegationNudgeRpc.input
+>;
+export type TeamCollabBotsDelegationNudgeOutput = z.infer<
+  typeof teamCollabBotsDelegationNudgeRpc.output
+>;

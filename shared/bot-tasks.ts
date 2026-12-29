@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  BotDelegationCallbackRetryabilitySchema,
   BotDelegationRecordSchema,
   BotIdSchema,
   BotReviewVerdictSchema,
@@ -444,6 +445,12 @@ export const BotTaskExecutionLinkSummarySchema = z.object({
   lastTerminalAt: z.string().nullable().optional(),
   failureReason: z.string().max(240).nullable().optional(),
   superseded: z.boolean().optional(),
+  callbackDelivered: z.boolean().optional(),
+  callbackDeliveredAt: z.string().nullable().catch(null).optional(),
+  callbackAttempts: z.number().int().min(0).catch(0).optional(),
+  callbackLastError: z.string().nullable().catch(null).optional(),
+  callbackRetryability: BotDelegationCallbackRetryabilitySchema.nullable().catch(null).optional(),
+  callbackNextRetryAt: z.string().nullable().catch(null).optional(),
 });
 export type BotTaskExecutionLinkSummary = z.infer<typeof BotTaskExecutionLinkSummarySchema>;
 

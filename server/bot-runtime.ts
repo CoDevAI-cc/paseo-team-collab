@@ -45,6 +45,9 @@ import type { BotNotifier } from "./bot-notifier.js";
 import type { BotScheduler } from "./bot-scheduler.js";
 import { resolveBotSkills } from "./bot-skills.js";
 import {
+  BoundedNotificationDeduper,
+  CALLBACK_EXPIRED_TTL_ERROR,
+  classifyCallbackFailureCategory,
   classifyCallbackSendError,
   DispatchCallbackDeliveryChannel,
   type CallbackTimerAdapter,
@@ -1102,6 +1105,7 @@ export class BotRuntime {
   private readonly daemonStartedAtMs: number;
   private readonly getPaseo?: () => PaseoApi | null | undefined;
   private readonly dispatchCallbackChannel: DispatchCallbackDeliveryChannel;
+  private readonly failureAlertDeduper = new BoundedNotificationDeduper(512);
   private orphanDispatchSweepInFlight = false;
   private lastOrphanSweepMs = 0;
   private orphanSweepCount = 0;
@@ -1289,6 +1293,7 @@ export class BotRuntime {
           ? { ...dispatch, sourceThreadId: callbackThreadId }
           : dispatch;
         await this.dispatchWakeupHooks?.onUnavailable?.(target, reason, paseo, nowIso);
+        await this.notifyPermanentDispatchCallbackFailure(target, reason);
       },
     });
     this.getPolicies = options.getPolicies;
@@ -3603,6 +3608,7 @@ export class BotRuntime {
   dispose(): void {
     this.disposed = true;
     this.dispatchCallbackChannel.dispose();
+    this.failureAlertDeduper.clear();
     for (const cancel of Array.from(this.activeReconcileCancels)) {
       cancel();
     }
@@ -9549,6 +9555,48 @@ export class BotRuntime {
     } catch (notifyErr) {
       console.warn(
         `[TeamCollab] Failed to notify owner for missing dispatch callback thread '${dispatch.dispatchId}':`,
+        notifyErr,
+      );
+    }
+  }
+
+  private async notifyPermanentDispatchCallbackFailure(
+    dispatch: BotDispatchRecord,
+    reason: string,
+  ): Promise<void> {
+    if (!this.botNotifier) {
+      return;
+    }
+    const cleanReason = reason.trim() || "Callback delivery permanently failed";
+    if (cleanReason === CALLBACK_EXPIRED_TTL_ERROR) {
+      if (this.failureAlertDeduper.claim("ttl_storm_suppressed:dispatch")) {
+        console.warn(
+          `[TeamCollab] Suppressing per-row dispatch callback TTL expiry notifications (first dispatchId=${dispatch.dispatchId}).`,
+        );
+      }
+      return;
+    }
+    const category = classifyCallbackFailureCategory(cleanReason);
+    if (!this.failureAlertDeduper.claim(`dispatch:${dispatch.dispatchId}:${category}`)) {
+      return;
+    }
+    const bot = this.botStore.getBot(dispatch.sourceBotId);
+    if (!bot) {
+      return;
+    }
+    try {
+      await this.botNotifier.notifyTeammates({
+        bot,
+        hostId: this.getHostId(),
+        title: `派发回调「${dispatch.dispatchId}」永久失败`,
+        body: redactSecrets(cleanReason).slice(0, 500),
+        severity: "warning",
+        targetMemberIds: [bot.ownerMemberId],
+        ...(dispatch.sourceThreadId ? { threadId: dispatch.sourceThreadId } : {}),
+      });
+    } catch (notifyErr) {
+      console.warn(
+        `[TeamCollab] Failed to notify owner for permanent dispatch callback failure '${dispatch.dispatchId}':`,
         notifyErr,
       );
     }
