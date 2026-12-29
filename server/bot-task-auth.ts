@@ -37,6 +37,8 @@ export function resolveMemberTeams(
  *   even if `actorMemberId` matches `taskRequesterId` or belongs to the roster.
  * - Blank / invalid `actorMemberId` always returns `false`.
  * - Live bots delegate to `canMemberViewBot` with resolved member teams.
+ * @param _taskRequesterId Deprecated and intentionally ignored (kept for caller compatibility;
+ *   deleted bots fail closed even when requester matches).
  */
 export function canMemberViewBotRecord(
   bot: BotDefinition | null | undefined,
@@ -62,7 +64,8 @@ export function canMemberViewBotRecord(
  * - Blank / invalid `actorMemberId` always returns `false`.
  * - Owners and team maintainers pass via `canMemberEditBot`.
  * - Other members may write only to visible `team`-scoped bots; host-wide team bots
- *   without `teamSlug` require membership in the roster when a roster is configured.
+ *   without `teamSlug` require explicit membership in `roster` (empty roster denies
+ *   non-owner/non-maintainer callers).
  */
 export function canMemberWriteBot(
   bot: BotDefinition | null | undefined,
@@ -90,7 +93,7 @@ export function canMemberWriteBot(
     return true;
   }
   const safeRoster = roster ?? [];
-  return safeRoster.length === 0 || safeRoster.some((m) => normalizeMemberId(m.id) === actor);
+  return safeRoster.some((m) => normalizeMemberId(m.id) === actor);
 }
 
 /**
@@ -121,4 +124,66 @@ export function authorizeBotTaskListAllScope(
     };
   }
   return { ok: true, bot: liveBot };
+}
+
+/**
+ * Compute live owner bot IDs that an authorized `scope="all"` caller may inspect.
+ *
+ * Tenant boundaries (fail-closed, live bots only — deleted/missing bots are excluded):
+ * - `personal` caller: same-owner `personal` bots plus `team` bots visible to `ownerMemberId`.
+ *   If `ownerMemberId` is blank, only the caller bot itself is allowed.
+ * - `team` caller: live `team` bots with matching `teamSlug` or host-wide `teamSlug == null`.
+ *   Never includes any member's `personal` bot.
+ */
+export function resolveAuthorizedTaskListAllOwnerBotIds(
+  callerBot: BotDefinition,
+  liveBots: readonly BotDefinition[],
+  roster: RosterMemberTeamsSource | null | undefined,
+): string[] {
+  const callerOwner = normalizeMemberId(callerBot.ownerMemberId);
+  const callerTeam =
+    typeof callerBot.teamSlug === "string" ? callerBot.teamSlug.trim().toLowerCase() : "";
+  const allowed: string[] = [];
+  const seen = new Set<string>();
+  const add = (id: string) => {
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      allowed.push(id);
+    }
+  };
+
+  if (callerBot.scope === "personal") {
+    if (!callerOwner) {
+      if (liveBots.some((b) => b.id === callerBot.id)) {
+        add(callerBot.id);
+      }
+      return allowed;
+    }
+    const ownerTeams = resolveMemberTeams(callerBot.ownerMemberId, roster);
+    for (const candidate of liveBots) {
+      if (candidate.scope === "personal") {
+        if (normalizeMemberId(candidate.ownerMemberId) === callerOwner) {
+          add(candidate.id);
+        }
+      } else if (
+        candidate.scope === "team" &&
+        canMemberViewBot(candidate, callerBot.ownerMemberId, ownerTeams)
+      ) {
+        add(candidate.id);
+      }
+    }
+    return allowed;
+  }
+
+  for (const candidate of liveBots) {
+    if (candidate.scope !== "team") {
+      continue;
+    }
+    const candidateTeam =
+      typeof candidate.teamSlug === "string" ? candidate.teamSlug.trim().toLowerCase() : "";
+    if (!candidateTeam || (callerTeam && candidateTeam === callerTeam)) {
+      add(candidate.id);
+    }
+  }
+  return allowed;
 }

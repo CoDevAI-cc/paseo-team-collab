@@ -113,6 +113,7 @@ import {
   authorizeBotTaskListAllScope,
   canMemberViewBotRecord as canMemberViewBotRecordShared,
   canMemberWriteBot as canMemberWriteBotShared,
+  resolveAuthorizedTaskListAllOwnerBotIds,
   resolveMemberTeams as resolveMemberTeamsShared,
 } from "./bot-task-auth.js";
 import { HostSnapshotService, toLiveAgentMeta } from "./host-snapshot-service.js";
@@ -5551,9 +5552,21 @@ export class BotTaskService {
           `threadId is only supported when scope is "thread" (got scope="${params.scope}").`,
         );
       }
-      const limit = Math.max(1, Math.min(50, Math.floor(params.limit ?? 20)));
+      const limit = Number.isFinite(params.limit)
+        ? Math.max(1, Math.min(50, Math.floor(params.limit!)))
+        : 20;
+      const ownerBotIds = resolveAuthorizedTaskListAllOwnerBotIds(
+        auth.bot,
+        this.botStore.listBots(),
+        this.getRosterMembers(),
+      );
+      if (ownerBotIds.length === 0) {
+        return { tasks: [], scope: "all", threadId: null };
+      }
+      const authorizedOwnerBotIdSet = new Set(ownerBotIds);
       const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
       const queried = this.memoryStore.listTasks({
+        ownerBotIds,
         statuses: params.statuses,
         includeClosed: params.includeClosed ?? false,
         limit,
@@ -5562,8 +5575,8 @@ export class BotTaskService {
         rows: queried.rows,
         liveMap,
         nowMs: Date.now(),
-        canViewTask: (row) => this.canBotViewTask(auth.bot, row),
-        canViewThreadBot: this.makeBotThreadBotViewer(auth.bot),
+        canViewTask: (row) => authorizedOwnerBotIdSet.has(row.ownerBotId),
+        canViewThreadBot: (botId) => authorizedOwnerBotIdSet.has(botId),
       });
       return { tasks, scope: "all", threadId: null };
     } else if (params.scope === "mine" || params.scope === "related") {
@@ -5587,7 +5600,9 @@ export class BotTaskService {
       effectiveScope = effectiveThreadId ? "thread" : "mine";
     }
 
-    const limit = Math.max(1, Math.min(50, Math.floor(params.limit ?? 20)));
+    const limit = Number.isFinite(params.limit)
+      ? Math.max(1, Math.min(50, Math.floor(params.limit!)))
+      : 20;
 
     if (effectiveScope === "thread") {
       const targetThreadId = effectiveThreadId!;

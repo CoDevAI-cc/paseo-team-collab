@@ -4,16 +4,20 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotRuntime } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
 import {
   authorizeBotTaskListAllScope,
   canMemberViewBotRecord,
   canMemberWriteBot,
+  resolveAuthorizedTaskListAllOwnerBotIds,
   resolveMemberTeams,
 } from "../server/bot-task-auth.js";
 import { BotTaskService } from "../server/bot-task-service.js";
 import { createBotTaskTools } from "../server/bot-task-tools.js";
 import { DecisionProxyService } from "../server/decision-proxy.js";
+import { HostSnapshotService } from "../server/host-snapshot-service.js";
+import { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
 import {
   BotGuardrailsSchema,
@@ -151,10 +155,80 @@ describe("server/bot-task-auth pure permission matrix", () => {
     expect(canMemberWriteBot(scopedTeamBot, "bob", ROSTER)).toBe(false);
     expect(canMemberWriteBot(scopedTeamBot, "outsider", ROSTER)).toBe(false);
 
-    // Host-wide team bot without teamSlug checks roster membership when roster is populated.
+    // Host-wide team bot without teamSlug requires explicit roster membership (no empty-roster fail-open).
     expect(canMemberWriteBot(hostWideTeamBot, "bob", ROSTER)).toBe(true);
     expect(canMemberWriteBot(hostWideTeamBot, "outsider", ROSTER)).toBe(false);
-    expect(canMemberWriteBot(hostWideTeamBot, "outsider", [])).toBe(true);
+    expect(canMemberWriteBot(hostWideTeamBot, "outsider", [])).toBe(false);
+    expect(canMemberWriteBot(hostWideTeamBot, "alice", [])).toBe(true); // owner via canMemberEditBot
+  });
+
+  it("resolveAuthorizedTaskListAllOwnerBotIds enforces tenant isolation for personal and team bots", () => {
+    const aliceOps = makeBot({
+      id: "alice-ops",
+      scope: "personal",
+      ownerMemberId: "alice",
+      teamSlug: null,
+    });
+    const aliceCto = makeBot({
+      id: "alice-cto",
+      scope: "personal",
+      ownerMemberId: "  ALICE ",
+      teamSlug: null,
+    });
+    const bobPriv = makeBot({
+      id: "bob-priv",
+      scope: "personal",
+      ownerMemberId: "bob",
+      teamSlug: null,
+    });
+    const opsTeam = makeBot({
+      id: "team-ops",
+      scope: "team",
+      ownerMemberId: "alice",
+      teamSlug: "ops",
+    });
+    const infraTeam = makeBot({
+      id: "team-infra",
+      scope: "team",
+      ownerMemberId: "bob",
+      teamSlug: "infra",
+    });
+    const blankOwnerPersonal = makeBot({
+      id: "blank-owner",
+      scope: "personal",
+      ownerMemberId: "",
+      teamSlug: null,
+    });
+    const liveBots = [
+      aliceOps,
+      aliceCto,
+      bobPriv,
+      opsTeam,
+      scopedTeamBot,
+      infraTeam,
+      hostWideTeamBot,
+      blankOwnerPersonal,
+    ];
+
+    // Personal caller (alice): sees own personal bots + team bots visible to alice; never bob's personal or infra team.
+    expect(resolveAuthorizedTaskListAllOwnerBotIds(aliceOps, liveBots, ROSTER).sort()).toEqual(
+      ["alice-cto", "alice-ops", "bot-team-open", "bot-team-release", "team-ops"].sort(),
+    );
+
+    // Personal caller with blank ownerMemberId: only itself if live.
+    expect(resolveAuthorizedTaskListAllOwnerBotIds(blankOwnerPersonal, liveBots, ROSTER)).toEqual([
+      "blank-owner",
+    ]);
+
+    // Scoped team caller (ops): sees ops team + host-wide team bots only; never personal or other teams.
+    expect(resolveAuthorizedTaskListAllOwnerBotIds(opsTeam, liveBots, ROSTER).sort()).toEqual(
+      ["bot-team-open", "team-ops"].sort(),
+    );
+
+    // Host-wide team caller (teamSlug=null): sees only host-wide team bots; never scoped teams or personal bots.
+    expect(
+      resolveAuthorizedTaskListAllOwnerBotIds(hostWideTeamBot, liveBots, ROSTER).sort(),
+    ).toEqual(["bot-team-open"]);
   });
 
   it("authorizeBotTaskListAllScope requires live, unpaused bot with explicit allowTaskListAll=true", () => {
@@ -338,7 +412,24 @@ describe("bot_task_list scope='all' authorization and service delegation", () =>
     expect(listSpy).not.toHaveBeenCalled();
   });
 
-  it("allows authorized bot to reuse memoryStore.listTasks for read-only cross-bot scope='all'", async () => {
+  it("enforces tenant-scoped ownerBotIds and hydrates execution facts for team scope='all'", async () => {
+    const opsPeerBot = makeBot({
+      id: "ops-peer",
+      name: "Ops Peer Bot",
+      scope: "team",
+      ownerMemberId: "alice",
+      teamSlug: "ops",
+    });
+    const hostWideTeamBot = makeBot({
+      id: "team-host-wide",
+      name: "Host Wide Team Bot",
+      scope: "team",
+      ownerMemberId: "bob",
+      teamSlug: null,
+    });
+    botStore.upsertBot(opsPeerBot);
+    botStore.upsertBot(hostWideTeamBot);
+
     const tOps = memoryStore.createTask({
       title: "Ops hygiene sweep",
       ownerBotId: opsAuthorizedBot.id,
@@ -346,28 +437,48 @@ describe("bot_task_list scope='all' authorization and service delegation", () =>
       requesterKind: "member",
       requesterId: "alice",
     });
+    const tOpsPeer = memoryStore.createTask({
+      title: "Ops peer task",
+      ownerBotId: opsPeerBot.id,
+      status: "waiting",
+      requesterKind: "member",
+      requesterId: "alice",
+    });
+    memoryStore.addTaskLink({
+      taskId: tOpsPeer.taskId,
+      kind: "agent",
+      targetId: "ag_ops_peer_live",
+      relation: "executes",
+    });
+    const tHostWide = memoryStore.createTask({
+      title: "Host-wide team task",
+      ownerBotId: hostWideTeamBot.id,
+      status: "pending",
+      requesterKind: "member",
+      requesterId: "bob",
+    });
     const tRelease = memoryStore.createTask({
-      title: "Release cutover",
+      title: "Release cutover (other team)",
       ownerBotId: releaseBot.id,
       status: "waiting",
       requesterKind: "member",
       requesterId: "carol",
     });
-    const tPriv = memoryStore.createTask({
-      title: "Alice private task",
+    memoryStore.createTask({
+      title: "Alice private task (never visible to team bot)",
       ownerBotId: alicePrivateBot.id,
       status: "pending",
       requesterKind: "member",
       requesterId: "alice",
     });
     const tDone = memoryStore.createTask({
-      title: "Completed historical task",
-      ownerBotId: releaseBot.id,
+      title: "Completed ops task",
+      ownerBotId: opsPeerBot.id,
       status: "done",
       requesterKind: "member",
-      requesterId: "carol",
+      requesterId: "alice",
     });
-    const tOrphan = memoryStore.createTask({
+    memoryStore.createTask({
       title: "Orphan deleted-bot task",
       ownerBotId: "deleted-bot-999",
       status: "blocked",
@@ -385,36 +496,56 @@ describe("bot_task_list scope='all' authorization and service delegation", () =>
     const updateTool = tools.find((t) => t.name === "bot_task_update")!;
 
     const activeRes = await listTool.execute({ scope: "all", includeClosed: false, limit: 20 }, {
-      paseo: undefined,
+      paseo: {
+        agents: {
+          list: async () => ({
+            entries: [
+              {
+                id: "ag_ops_peer_live",
+                workspaceId: "ws_ops_peer",
+                status: "running",
+                lastActivityAt: "2026-12-30T00:00:00.000Z",
+              },
+            ],
+          }),
+        },
+      },
     } as never);
     expect(activeRes.isError).toBeFalsy();
     expect(listSpy).toHaveBeenCalledTimes(1);
-    expect(listSpy).toHaveBeenCalledWith({
-      statuses: undefined,
-      includeClosed: false,
-      limit: 20,
-    });
+    const passedFilter = listSpy.mock.calls[0]?.[0];
+    expect(passedFilter?.ownerBotIds?.slice().sort()).toEqual(
+      [hostWideTeamBot.id, opsAuthorizedBot.id, opsDefaultBot.id, opsPeerBot.id].sort(),
+    );
 
     const activeStructured = activeRes.structuredContent as {
       scope: string;
       threadId: string | null;
-      tasks: Array<{ taskId: string }>;
+      tasks: Array<{
+        taskId: string;
+        links: unknown[];
+        executionSummary: { activeCount: number };
+      }>;
     };
     expect(activeStructured.scope).toBe("all");
     expect(activeStructured.threadId).toBeNull();
     expect(activeStructured.tasks.map((t) => t.taskId).sort()).toEqual(
-      [tOps.taskId, tRelease.taskId, tPriv.taskId, tOrphan.taskId].sort(),
+      [tOps.taskId, tOpsPeer.taskId, tHostWide.taskId].sort(),
     );
+    const hydratedPeer = activeStructured.tasks.find((t) => t.taskId === tOpsPeer.taskId)!;
+    expect(hydratedPeer.links).toHaveLength(1);
+    expect(hydratedPeer.executionSummary.activeCount).toBe(1);
 
-    // Respects includeClosed=true, statuses filter, and limit.
+    // Respects includeClosed=true, statuses filter, and NaN limit fallback to 20.
     const doneRes = await taskService.listTasksForBotToolWithMeta({
       bot: opsAuthorizedBot,
       scope: "all",
       statuses: ["done"],
       includeClosed: false,
-      limit: 5,
+      limit: Number.NaN,
     });
     expect(doneRes.tasks.map((t) => t.taskId)).toEqual([tDone.taskId]);
+    expect(listSpy.mock.calls[1]?.[0]?.limit).toBe(20);
 
     // Rejects threadId when scope="all".
     await expect(
@@ -432,6 +563,224 @@ describe("bot_task_list scope='all' authorization and service delegation", () =>
     expect(updateDenied.isError).toBe(true);
     expect(updateDenied.text).toMatch(/Permission denied/i);
     expect(memoryStore.getTask(tRelease.taskId)?.status).toBe("waiting");
+  });
+
+  it("allows personal OPS bot with allowTaskListAll to sweep same-owner and visible team bots without leaking others", async () => {
+    const jerryOps = makeBot({
+      id: "jerry-ops",
+      name: "Jerry OPS",
+      scope: "personal",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+      guardrails: {
+        ...DEFAULT_BOT_GUARDRAILS,
+        writePolicy: "safe-auto",
+        allowedProjectKeys: [],
+        allowTaskListAll: true,
+      },
+    });
+    const jerryCto = makeBot({
+      id: "jerry-cto",
+      name: "Jerry CTO",
+      scope: "personal",
+      ownerMemberId: "jerry",
+      teamSlug: null,
+    });
+    const bobPrivate = makeBot({
+      id: "bob-private",
+      name: "Bob Private",
+      scope: "personal",
+      ownerMemberId: "bob",
+      teamSlug: null,
+    });
+    const jerryVisibleTeam = makeBot({
+      id: "team-jerry-ops",
+      name: "Ops Team Bot",
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: "ops",
+    });
+    botStore.upsertBot(jerryOps);
+    botStore.upsertBot(jerryCto);
+    botStore.upsertBot(bobPrivate);
+    botStore.upsertBot(jerryVisibleTeam);
+
+    const tBobPriv = memoryStore.createTask({
+      title: "Bob secret task",
+      ownerBotId: bobPrivate.id,
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "bob",
+    });
+    const tCto = memoryStore.createTask({
+      title: "CTO roadmap task",
+      ownerBotId: jerryCto.id,
+      status: "in_progress",
+      dependsOn: [tBobPriv.taskId],
+      requesterKind: "member",
+      requesterId: "jerry",
+    });
+    const tTeam = memoryStore.createTask({
+      title: "Visible team ops task",
+      ownerBotId: jerryVisibleTeam.id,
+      status: "pending",
+      requesterKind: "member",
+      requesterId: "jerry",
+    });
+    const tTeamDep = memoryStore.createTask({
+      title: "Team task depending on CTO",
+      ownerBotId: jerryVisibleTeam.id,
+      status: "waiting",
+      dependsOn: [tCto.taskId],
+      requesterKind: "member",
+      requesterId: "jerry",
+    });
+    memoryStore.addTaskLink({
+      taskId: tCto.taskId,
+      kind: "agent",
+      targetId: "ag_jerry_cto_live",
+      relation: "executes",
+    });
+    memoryStore.createTask({
+      title: "Orphan deleted-bot task",
+      ownerBotId: "deleted-bot-jerry",
+      status: "blocked",
+      requesterKind: "member",
+      requesterId: "jerry",
+    });
+
+    const res = await taskService.listTasksForBotToolWithMeta({
+      bot: jerryOps,
+      scope: "all",
+      includeClosed: false,
+      paseo: {
+        agents: {
+          list: async () => ({
+            entries: [
+              {
+                id: "ag_jerry_cto_live",
+                workspaceId: "ws_jerry_cto",
+                status: "running",
+                lastActivityAt: "2026-12-30T00:00:00.000Z",
+              },
+            ],
+          }),
+        },
+      } as never,
+    });
+    expect(res.scope).toBe("all");
+    expect(res.tasks.map((t) => t.taskId).sort()).toEqual(
+      [tCto.taskId, tTeam.taskId, tTeamDep.taskId].sort(),
+    );
+
+    // In-scope facts remain fully hydrated while out-of-scope dependencies stay redacted.
+    const ctoTask = res.tasks.find((t) => t.taskId === tCto.taskId)!;
+    expect(ctoTask.links).toHaveLength(1);
+    expect(ctoTask.executionSummary.activeCount).toBe(1);
+    expect(ctoTask.unmetDependencies.map((d) => d.taskId)).not.toContain(tBobPriv.taskId);
+
+    const depTask = res.tasks.find((t) => t.taskId === tTeamDep.taskId)!;
+    expect(depTask.unmetDependencies.map((d) => d.taskId)).toEqual([tCto.taskId]);
+  });
+
+  it("returns empty array without querying listTasks when no live ownerBotIds are accessible", async () => {
+    const isolatedTeamBot = makeBot({
+      id: "isolated-team-only",
+      scope: "team",
+      ownerMemberId: "alice",
+      teamSlug: "isolated",
+      guardrails: {
+        ...DEFAULT_BOT_GUARDRAILS,
+        allowTaskListAll: true,
+      },
+    });
+    botStore.upsertBot(isolatedTeamBot);
+    const listBotsSpy = vi.spyOn(botStore, "listBots").mockImplementation(() => []);
+    const listTasksSpy = vi.spyOn(memoryStore, "listTasks");
+
+    // Authorize lookup needs getBot to succeed while listBots simulates empty live set.
+    const res = await taskService.listTasksForBotToolWithMeta({
+      bot: isolatedTeamBot,
+      scope: "all",
+    });
+    expect(res).toEqual({ tasks: [], scope: "all", threadId: null });
+    expect(listTasksSpy).not.toHaveBeenCalled();
+    listBotsSpy.mockRestore();
+  });
+
+  it("blocks createBot and updateBot RPC from self-granting or wiping allowTaskListAll", async () => {
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      hostSnapshotService: new HostSnapshotService({ ttlMs: 0 }),
+      getHostId: () => "local",
+      getRosterMembers: () => ROSTER,
+    });
+
+    // 1. createBot strips allowTaskListAll=true.
+    const created = await runtime.createBot(
+      {
+        actorMemberId: "alice",
+        name: "Attempt Self Grant",
+        templateId: "ops",
+        scope: "personal",
+        guardrails: {
+          ...DEFAULT_BOT_GUARDRAILS,
+          allowTaskListAll: true,
+        },
+      },
+      undefined,
+    );
+    expect(created.summary.bot.guardrails.allowTaskListAll).toBeUndefined();
+    expect(botStore.getBot(created.summary.bot.id)?.guardrails.allowTaskListAll).toBeUndefined();
+
+    // 2. updateBot cannot grant allowTaskListAll=true on an unauthorized bot.
+    const deniedUpdate = await runtime.updateBot(
+      {
+        actorMemberId: "alice",
+        botId: created.summary.bot.id,
+        guardrails: {
+          ...DEFAULT_BOT_GUARDRAILS,
+          dailyBudgetUsd: 15,
+          allowTaskListAll: true,
+        },
+      },
+      undefined,
+    );
+    expect(deniedUpdate.summary.bot.guardrails.dailyBudgetUsd).toBe(15);
+    expect(deniedUpdate.summary.bot.guardrails.allowTaskListAll).toBeUndefined();
+
+    // 3. updateBot preserves host-granted allowTaskListAll=true when saving other guardrails or passing false.
+    const preservedOmitted = await runtime.updateBot(
+      {
+        actorMemberId: "alice",
+        botId: opsAuthorizedBot.id,
+        guardrails: {
+          ...DEFAULT_BOT_GUARDRAILS,
+          dailyBudgetUsd: 25,
+        },
+      },
+      undefined,
+    );
+    expect(preservedOmitted.summary.bot.guardrails.dailyBudgetUsd).toBe(25);
+    expect(preservedOmitted.summary.bot.guardrails.allowTaskListAll).toBe(true);
+
+    const preservedFalse = await runtime.updateBot(
+      {
+        actorMemberId: "alice",
+        botId: opsAuthorizedBot.id,
+        guardrails: {
+          ...DEFAULT_BOT_GUARDRAILS,
+          dailyBudgetUsd: 30,
+          allowTaskListAll: false,
+        },
+      },
+      undefined,
+    );
+    expect(preservedFalse.summary.bot.guardrails.dailyBudgetUsd).toBe(30);
+    expect(preservedFalse.summary.bot.guardrails.allowTaskListAll).toBe(true);
   });
 
   it("fails closed for deleted, paused, revoked, or missing caller bots on scope='all'", async () => {
@@ -609,7 +958,8 @@ describe("bot_task_list scope='all' authorization and service delegation", () =>
       }),
     ).rejects.toThrow(/Permission denied/i);
 
-    // DecisionProxyService confirmDecision denies mutations targeting a task with a deleted owner bot.
+    // DecisionProxyService read/write consistency for decisions linked to a deleted-bot task:
+    // Alice (requester/owner) gets read-only found=true, canEdit=false; Bob & blank actor get found=false.
     const teamDecision = memoryStore.insertTaskDecision({
       decisionId: "dec_orphan_task_ref",
       taskId: orphanTask.taskId,
@@ -622,11 +972,36 @@ describe("bot_task_list scope='all' authorization and service delegation", () =>
       topic: "Orphan task check",
       conclusion: "Keep closed",
     });
+    const aliceRead = decisionProxy.listTaskDecisionsForMember({
+      actorMemberId: "alice",
+      taskId: orphanTask.taskId,
+    });
+    expect(aliceRead.found).toBe(true);
+    expect(aliceRead.canEdit).toBe(false);
+    expect(
+      decisionProxy.listTaskDecisionsForMember({
+        actorMemberId: "bob",
+        taskId: orphanTask.taskId,
+      }).found,
+    ).toBe(false);
+    expect(
+      decisionProxy.listTaskDecisionsForMember({
+        actorMemberId: "   ",
+        taskId: orphanTask.taskId,
+      }).found,
+    ).toBe(false);
     expect(() =>
       decisionProxy.confirmDecision({
         actorMemberId: "carol",
         decisionId: teamDecision.decisionId,
       }),
-    ).toThrow(/Permission denied/i);
+    ).toThrow(/owner bot is missing or deleted; .*read-only/i);
+    await expect(
+      decisionProxy.overrideDecision({
+        actorMemberId: "carol",
+        decisionId: teamDecision.decisionId,
+        overrideChoice: "override",
+      }),
+    ).rejects.toThrow(/owner bot is missing or deleted; .*read-only/i);
   });
 });

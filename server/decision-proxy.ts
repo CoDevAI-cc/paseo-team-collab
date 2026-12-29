@@ -770,8 +770,16 @@ export class DecisionProxyService {
     } else if (decision.ownerMemberId.trim().toLowerCase() !== actor.toLowerCase()) {
       throw new Error(`Permission denied: cannot modify decision '${decision.decisionId}'.`);
     }
-    if (task && !this.isTaskVisibleToMember(task, actor)) {
-      throw new Error(`Permission denied: cannot access task '${task.taskId}'.`);
+    if (task) {
+      const taskOwnerBot = this.botStore.getBot(task.ownerBotId);
+      if (!taskOwnerBot) {
+        throw new Error(
+          `Permission denied: task '${task.taskId}' owner bot is missing or deleted; decision '${decision.decisionId}' is read-only.`,
+        );
+      }
+      if (!this.isTaskVisibleToMember(task, actor)) {
+        throw new Error(`Permission denied: cannot access task '${task.taskId}'.`);
+      }
     }
   }
 
@@ -1395,10 +1403,13 @@ export class DecisionProxyService {
       return { found: false, canEdit: false, summary: null, decisions: [] };
     }
     const actor = typeof params.actorMemberId === "string" ? params.actorMemberId.trim() : "";
+    if (!actor) {
+      return { found: false, canEdit: false, summary: null, decisions: [] };
+    }
     const normalizedActor = actor.toLowerCase();
     const actorTeams = this.resolveMemberTeams(actor);
     const ownerBot = this.botStore.getBot(task.ownerBotId);
-    if (ownerBot && !canMemberViewBot(ownerBot, actor, actorTeams)) {
+    if (ownerBot && !this.canMemberViewBotRecord(ownerBot, actor)) {
       return { found: false, canEdit: false, summary: null, decisions: [] };
     }
 
