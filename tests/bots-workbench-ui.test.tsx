@@ -567,24 +567,31 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
     expect(renderer.root.findAll((n) => n.props?.testID === "loading")).toEqual([]);
     expect(renderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_bot_1")).toHaveLength(1);
 
-    // 2. External notifyTeamBotsChanged triggers silent refresh WITHOUT unmounting AgentChat or showing Loading
-    deferNextGetBot = true;
-    await act(async () => {
-      notifyTeamBotsChanged();
-    });
-    expect(getBotCount).toBe(2);
-    expect(renderer.root.findAll((n) => n.props?.testID === "loading")).toEqual([]);
-    expect(renderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_bot_1")).toHaveLength(1);
+    // 2. External notifyTeamBotsChanged triggers debounced silent refresh WITHOUT unmounting AgentChat or showing Loading
+    try {
+      deferNextGetBot = true;
+      await act(async () => {
+        notifyTeamBotsChanged();
+        await new Promise((resolve) => setTimeout(resolve, 240));
+      });
+      expect(getBotCount).toBe(2);
+      expect(renderer.root.findAll((n) => n.props?.testID === "loading")).toEqual([]);
+      expect(renderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_bot_1")).toHaveLength(
+        1,
+      );
 
-    await act(async () => {
-      deferredGetBot?.({ found: true, summary: SAMPLE_BOT_SUMMARY });
-      await new Promise((resolve) => setTimeout(resolve, 15));
-    });
-    expect(readBrainCount).toBe(2);
-    expect(renderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_bot_1")).toHaveLength(1);
-
-    await act(async () => renderer.unmount());
-    reg.dispose();
+      await act(async () => {
+        deferredGetBot?.({ found: true, summary: SAMPLE_BOT_SUMMARY });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      });
+      expect(readBrainCount).toBe(2);
+      expect(renderer.root.findAll((n) => n.props?.testID === "agent-chat:ag_bot_1")).toHaveLength(
+        1,
+      );
+    } finally {
+      await act(async () => renderer.unmount());
+      reg.dispose();
+    }
   });
 
   it("supports Apply & Save, dirty-draft protection, budget/rollover workbench controls, create-thread lock, 3-tier writePolicy, and recommended host skills on iOS native", async () => {
@@ -2990,7 +2997,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       // Same-targetKey refresh via notifyTeamBotsChanged() MUST preserve prev (ag_a2)
       await act(async () => {
         notifyTeamBotsChanged();
-        await new Promise((r) => setTimeout(r, 25));
+        await new Promise((r) => setTimeout(r, 240));
       });
       expect(
         renderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_a2").length,
@@ -3746,7 +3753,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       isArchivedReopened = true;
       await act(async () => {
         notifyBotTasksChanged();
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        await new Promise((resolve) => setTimeout(resolve, 240));
       });
       const textAfter = JSON.stringify(wbRenderer!.toJSON());
       expect(textAfter).not.toContain("bots.threadTasksCompletedBadge");
@@ -4036,7 +4043,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       pollClearedSummary = true;
       await act(async () => {
         notifyTeamBotsChanged();
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        await new Promise((resolve) => setTimeout(resolve, 240));
       });
       expect(JSON.stringify(wbRenderer.toJSON())).not.toContain("Stale Linked Task");
 
@@ -4063,7 +4070,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       addSecondThread = true;
       await act(async () => {
         notifyBotTasksChanged();
-        await new Promise((resolve) => setTimeout(resolve, 40));
+        await new Promise((resolve) => setTimeout(resolve, 240));
       });
       // Active thread header must remain M3 Main (not hijacked to Recreated Thread)
       const triggerBtn = wbRenderer.root.findAll(
@@ -4665,7 +4672,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await act(async () => {
         notifyBotTasksChanged();
       });
-      await flushAsync();
+      await flushAsync(240);
       expect(getToggleText()).toContain("bots.tabTasks");
       expect(getToggleText()).not.toContain("bots.tabTasks (");
 
@@ -4674,7 +4681,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       await act(async () => {
         notifyBotTasksChanged();
       });
-      await flushAsync();
+      await flushAsync(240);
       await act(async () => {
         wbRenderer!.root
           .find((n) => n.type === Pressable && n.props?.testID === "bot-workbench-inspector-toggle")
@@ -4987,7 +4994,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         await act(async () => {
           wbRenderer!.update(el);
           notifyTeamBotsChanged();
-          await new Promise((r) => setTimeout(r, 30));
+          await new Promise((r) => setTimeout(r, 240));
         });
       }
     };
@@ -5933,7 +5940,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         await act(async () => {
           wbRenderer!.update(el);
           notifyTeamBotsChanged();
-          await new Promise((r) => setTimeout(r, 40));
+          await new Promise((r) => setTimeout(r, 240));
         });
       }
     };
@@ -6163,7 +6170,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       // 3. Scenario (e): Background refreshSeq poll must NOT snap T2 back to initialParams.threadId (T1)
       await act(async () => {
         notifyTeamBotsChanged();
-        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => setTimeout(r, 240));
       });
       expect(
         wbRenderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_wb_t2").length,
@@ -6491,7 +6498,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       // Subsequent refreshSeq polls must NOT snap t2 back to t1 even though thr_never_exists is still unconsumed
       await act(async () => {
         notifyTeamBotsChanged();
-        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => setTimeout(r, 240));
       });
       expect(
         wbRenderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_m1_t2").length,
@@ -6526,7 +6533,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       includeArrivingThread = true;
       await act(async () => {
         notifyTeamBotsChanged();
-        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => setTimeout(r, 240));
       });
       expect(
         wbRenderer!.root.findAll((n) => n.props?.testID === "agent-chat:ag_m1_arriving").length,
@@ -6536,6 +6543,99 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       reg.dispose();
       resetTeamCollabHostRegistry();
       resetSidebarPreferencesForTests();
+    }
+  });
+
+  it("coalesces dual bot/task subscription pulses into one trailing refresh and clears timer on unmount", async () => {
+    setPlatformOs("ios");
+    vi.useFakeTimers();
+    let getBotCalls = 0;
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => {
+        getBotCalls += 1;
+        return { found: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+      readBotBrain: async () => ({
+        bot: SAMPLE_BOT_SUMMARY.bot,
+        hostId: "m4",
+        canEdit: true,
+        soulMarkdown: "# Soul",
+        coreMemoryMarkdown: "",
+        coreMemoryBytes: 0,
+        memoryDocs: [],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        threads: SAMPLE_BOT_SUMMARY.threads,
+        archivedThreads: [],
+        evolutionProposals: [],
+        skills: [],
+        recentRuns: [],
+      }),
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: true, platform: "ios" }}
+            host={{ id: "m4", label: "m4" }}
+            params={{ hostId: "m4", botId: SAMPLE_BOT_SUMMARY.bot.id, actorMemberId: "jerry" }}
+          />,
+        );
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(getBotCalls).toBe(1);
+
+      // 10 paired pulses across both subscriptions -> single refresh at 200ms
+      await act(async () => {
+        Array.from({ length: 10 }).forEach(() => {
+          notifyBotTasksChanged();
+          notifyTeamBotsChanged();
+        });
+        await vi.advanceTimersByTimeAsync(199);
+      });
+      expect(getBotCalls).toBe(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+        await Promise.resolve();
+      });
+      expect(getBotCalls).toBe(2);
+
+      // Unmount cancels pending debounced refresh
+      await act(async () => {
+        notifyBotTasksChanged();
+        notifyTeamBotsChanged();
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      await act(async () => {
+        renderer?.unmount();
+        renderer = null;
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(getBotCalls).toBe(2);
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      vi.useRealTimers();
+      reg.dispose();
     }
   });
 });

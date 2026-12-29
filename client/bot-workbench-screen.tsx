@@ -91,6 +91,7 @@ type CompactContextRibbonKind =
 
 export const MAX_TOPBAR_BOT_ACTIONS = 4;
 export const DESKTOP_OVERLAY_INSPECTOR_MAX_WIDTH = 820;
+const WORKBENCH_EVENT_DEBOUNCE_MS = 200;
 
 function resolveThreadStatusColor(
   status: BotRuntimeStatus | undefined,
@@ -536,23 +537,32 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     }
   }, []);
 
-  useEffect(
-    () =>
-      subscribeTeamBotsChanged(() => {
-        if (selfNotifyRef.current) return;
+  useEffect(() => {
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (disposed || selfNotifyRef.current) return;
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        if (disposed) return;
         setRefreshSeq((n) => n + 1);
-      }),
-    [],
-  );
-
-  useEffect(
-    () =>
-      subscribeBotTasksChanged(() => {
-        if (selfNotifyRef.current) return;
-        setRefreshSeq((n) => n + 1);
-      }),
-    [],
-  );
+      }, WORKBENCH_EVENT_DEBOUNCE_MS);
+    };
+    const unsubBots = subscribeTeamBotsChanged(scheduleRefresh);
+    const unsubTasks = subscribeBotTasksChanged(scheduleRefresh);
+    return () => {
+      disposed = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      unsubBots();
+      unsubTasks();
+    };
+  }, []);
 
   const loadData = useCallback(async () => {
     if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) return;

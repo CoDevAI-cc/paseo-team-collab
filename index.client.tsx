@@ -2220,6 +2220,26 @@ export default function contribute(client: PluginClientContext) {
   const knownWorkspaceIds = new Set<string>();
   const knownAgents = new Map<string, ObservedAgent>();
 
+  const TASKS_EVENT_PULSE_DEBOUNCE_MS = 200;
+  let tasksEventsDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearTasksEventsDebounceTimer = () => {
+    if (tasksEventsDebounceTimer !== null) {
+      clearTimeout(tasksEventsDebounceTimer);
+      tasksEventsDebounceTimer = null;
+    }
+  };
+  const scheduleTasksEventBroadcast = () => {
+    if (stopped || lifetime.signal.aborted) return;
+    clearTasksEventsDebounceTimer();
+    tasksEventsDebounceTimer = setTimeout(() => {
+      tasksEventsDebounceTimer = null;
+      if (stopped || lifetime.signal.aborted) return;
+      notifyBotTasksChanged();
+      notifyTeamBotsChanged();
+    }, TASKS_EVENT_PULSE_DEBOUNCE_MS);
+  };
+  lifetime.signal.addEventListener("abort", clearTasksEventsDebounceTimer, { once: true });
+
   let soundEventsSub: PluginSubscriptionHandle | null = null;
   let tasksEventsSub: PluginSubscriptionHandle | null = null;
   if (typeof client.subscribe === "function") {
@@ -2245,12 +2265,11 @@ export default function contribute(client: PluginClientContext) {
         teamCollabBotsTasksEventsSubscription,
         {},
         (event) => {
-          if (stopped) return;
+          if (stopped || lifetime.signal.aborted) return;
           if (event.hostId && !resolvedHostId) {
             publishResolvedHostId(event.hostId);
           }
-          notifyBotTasksChanged();
-          notifyTeamBotsChanged();
+          scheduleTasksEventBroadcast();
         },
         { signal: lifetime.signal },
       );
@@ -2812,6 +2831,8 @@ export default function contribute(client: PluginClientContext) {
 
   cleanups.push(() => {
     stopped = true;
+    lifetime.signal.removeEventListener("abort", clearTasksEventsDebounceTimer);
+    clearTasksEventsDebounceTimer();
     lifetime.abort();
     soundEventsSub?.();
     tasksEventsSub?.();

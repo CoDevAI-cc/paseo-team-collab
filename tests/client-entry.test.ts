@@ -63,6 +63,8 @@ import {
   getTeamCollabHostEntry,
   publishSharedBotSummaries,
   resetTeamCollabHostRegistry,
+  subscribeBotTasksChanged,
+  subscribeTeamBotsChanged,
 } from "../client/host-registry.js";
 import {
   TEAM_BOT_GRAPH_SCREEN_ID,
@@ -87,6 +89,7 @@ import {
   TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_KIND,
   TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_VERSION,
   teamCollabBotsListRpc,
+  teamCollabBotsTasksEventsSubscription,
   teamCollabSidebarSnapshotRpc,
 } from "../shared/contracts.js";
 import {
@@ -757,6 +760,70 @@ describe("index.client.tsx entry wiring", () => {
       });
     } finally {
       cleanup();
+    }
+  });
+
+  it("debounces rapid teamCollabBotsTasksEventsSubscription pulses to one broadcast and cancels on cleanup", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+    vi.useFakeTimers();
+
+    let emitTaskEvent: ((event: { hostId?: string; reason?: string }) => void) | null = null;
+    let capturedSignal: AbortSignal | undefined;
+    const harness = createStrictPluginClientContext({
+      rpc: createTeamCollabRpcMock(),
+      subscribe: ((
+        def: unknown,
+        _input: unknown,
+        listener: unknown,
+        options?: { signal?: AbortSignal },
+      ) => {
+        if (def === teamCollabBotsTasksEventsSubscription) {
+          emitTaskEvent = listener as (event: { hostId?: string; reason?: string }) => void;
+          capturedSignal = options?.signal;
+        }
+        return Object.assign(() => {}, {
+          ready: Promise.resolve(),
+          release: async () => {},
+        });
+      }) as PluginClientContext["subscribe"],
+    });
+
+    const onTasksChanged = vi.fn();
+    const onBotsChanged = vi.fn();
+    const unsubTasks = subscribeBotTasksChanged(onTasksChanged);
+    const unsubBots = subscribeTeamBotsChanged(onBotsChanged);
+    const cleanup = contributeClient(harness.client);
+    try {
+      expect(emitTaskEvent).not.toBeNull();
+      expect(capturedSignal?.aborted).toBe(false);
+
+      // 10 consecutive pulses coalesce into 1 trailing broadcast after 200ms; hostId resolves immediately
+      Array.from({ length: 10 }).forEach((_, idx) => {
+        emitTaskEvent!({ hostId: "srv_pulse", reason: `pulse_${idx}` });
+      });
+      expect(getTeamCollabHostEntry("srv_pulse")).toBeDefined();
+      await vi.advanceTimersByTimeAsync(199);
+      expect(onTasksChanged).toHaveBeenCalledTimes(0);
+      expect(onBotsChanged).toHaveBeenCalledTimes(0);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onTasksChanged).toHaveBeenCalledTimes(1);
+      expect(onBotsChanged).toHaveBeenCalledTimes(1);
+
+      // Cleanup / abort cancels any pending debounced broadcast
+      emitTaskEvent!({ hostId: "srv_pulse", reason: "late_pulse" });
+      await vi.advanceTimersByTimeAsync(100);
+      cleanup();
+      expect(capturedSignal?.aborted).toBe(true);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(onTasksChanged).toHaveBeenCalledTimes(1);
+      expect(onBotsChanged).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubTasks();
+      unsubBots();
+      cleanup();
+      vi.useRealTimers();
     }
   });
 

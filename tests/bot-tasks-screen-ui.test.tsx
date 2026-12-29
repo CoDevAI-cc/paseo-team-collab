@@ -1157,6 +1157,7 @@ describe("BotTasksScreen & Plan B PR-1 fullscreen tasks flows", () => {
     const brainCallsBeforeSilentPoll = readBotBrain.mock.calls.length;
     await act(async () => {
       notifyTeamBotsChanged();
+      await new Promise((resolve) => setTimeout(resolve, 240));
       await flushUi();
     });
     expect(readBotBrain.mock.calls.length).toBe(brainCallsBeforeSilentPoll);
