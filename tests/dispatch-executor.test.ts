@@ -800,4 +800,218 @@ describe("DispatchExecutor (C6)", () => {
     expect(fallbackAudit?.actorName).toBe("Renamed Live Bot");
     failover.dispose();
   });
+
+  it("rethrows non_retryable create errors without emitting bot.routing.fallback audit", async () => {
+    const bot = makeBotDefinition({ id: "exec-nonretry-bot", provider: "claude", model: "sonnet" });
+    botStore.upsertBot(bot);
+    const settings = makeRoutingSettings();
+    const failover = new RoutingFailoverManager({
+      getProviderConcurrencyLimits: () => settings.providerConcurrencyLimits,
+    });
+    const router = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+      routingFailover: failover,
+    });
+    const kernel = new RoutingExecutionKernel({
+      botStore,
+      memoryStore,
+      modelRouter: router,
+      routingFailover: failover,
+      usageLedger,
+      getHostModelRoutingSettings: () => settings,
+      getHostId: () => "host-1",
+    });
+    const paseo = {
+      ...makeProviderSnapshot([
+        { provider: "claude", models: [{ id: "sonnet" }] },
+        { provider: "codex", models: [{ id: "gpt-5" }] },
+      ]),
+      workspaces: {
+        ref: (wsId: string) => ({
+          refresh: async () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          current: () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          agents: {
+            create: async () => {
+              throw new Error("Invalid parameter: prompt schema validation failed");
+            },
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const executor = new DispatchExecutor({
+      hostId: "host-1",
+      botStore,
+      memoryStore,
+      usageLedger,
+      modelRouter: router,
+      routingFailover: failover,
+      routingKernel: kernel,
+      getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+      getHostModelRoutingSettings: () => settings,
+    });
+
+    await expect(
+      executor.executeCreate({
+        workspaceId: "ws_1",
+        prompt: "Bad payload",
+        profile: "impl",
+        notifyOnComplete: true,
+        paseo,
+      }),
+    ).rejects.toThrow("Invalid parameter");
+    const fallbackAudits = usageLedger
+      .queryAuditEvents({ category: "policy_guard", limit: 20 })
+      .events.filter((e) => e.action === "bot.routing.fallback");
+    expect(fallbackAudits).toHaveLength(0);
+    failover.dispose();
+  });
+
+  it("logs detailed mode_blocked audit without bot.routing.fallback on hop-0 route failure", async () => {
+    const bot = makeBotDefinition({
+      id: "exec-modeblock-bot",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      guardrails: {
+        dailyBudgetUsd: 5,
+        maxAutoRunsPerHour: 12,
+        eventCooldownSec: 120,
+        writePolicy: "safe-auto",
+        allowedProjectKeys: [],
+        pausedByGuardrail: false,
+        taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "block",
+      },
+    });
+    botStore.upsertBot(bot);
+    const settings = makeRoutingSettings();
+    const router = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+    });
+    const kernel = new RoutingExecutionKernel({
+      botStore,
+      memoryStore,
+      modelRouter: router,
+      usageLedger,
+      getHostModelRoutingSettings: () => settings,
+      getHostId: () => "host-1",
+    });
+    const paseo = {
+      ...makeProviderSnapshot([
+        {
+          provider: "antigravity",
+          models: [{ id: "gemini-4-hydrogen" }],
+          defaultModeId: "plan",
+          modes: [
+            { id: "plan", isUnattended: false },
+            { id: "full-access", isUnattended: true },
+          ],
+        },
+      ]),
+      workspaces: {
+        ref: (wsId: string) => ({
+          refresh: async () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          current: () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          agents: { create: vi.fn() },
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const executor = new DispatchExecutor({
+      hostId: "host-1",
+      botStore,
+      memoryStore,
+      usageLedger,
+      modelRouter: router,
+      routingKernel: kernel,
+      getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+      getHostModelRoutingSettings: () => settings,
+    });
+
+    const res = await executor.executeCreate({
+      workspaceId: "ws_1",
+      prompt: "Blocked mode test",
+      provider: "antigravity",
+      modeId: "plan",
+      profile: "impl",
+      notifyOnComplete: true,
+      paseo,
+    });
+    expect(res.isError).toBe(true);
+    const audits = usageLedger.queryAuditEvents({ category: "policy_guard", limit: 20 }).events;
+    expect(audits.some((e) => e.action === "bot.routing.fallback")).toBe(false);
+    const blocked = audits.find((e) => e.action === "bot.child_mode_guard.blocked");
+    expect(blocked?.summary).toContain("'plan'");
+    expect(blocked?.summary).toContain(`bot '${bot.id}'`);
+    expect(blocked?.summary).toMatch(/\([^)]+\)$/);
+  });
+
+  it("reuses the same fallback ModelRouter instance across executeCreate and armFirstByteWatch", async () => {
+    vi.useFakeTimers();
+    const bot = makeBotDefinition({ id: "exec-reuse-bot", provider: "claude", model: "sonnet" });
+    botStore.upsertBot(bot);
+    const settings = makeRoutingSettings();
+    const failover = new RoutingFailoverManager({
+      getProviderConcurrencyLimits: () => settings.providerConcurrencyLimits,
+    });
+    let seq = 0;
+    const paseo = {
+      ...makeProviderSnapshot([
+        { provider: "claude", models: [{ id: "sonnet" }] },
+        { provider: "codex", models: [{ id: "gpt-5" }] },
+      ]),
+      workspaces: {
+        ref: (wsId: string) => ({
+          refresh: async () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          current: () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          agents: {
+            create: async () => ({ id: `ag_reuse_${++seq}` }),
+          },
+        }),
+      },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { id, status: "running" } }),
+          current: () => ({ id, status: "running" }),
+          timeline: { refetch: async () => ({ entries: [] }) },
+          archive: async () => ({}),
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const registerSpy = vi.spyOn(ModelRouter.prototype, "registerActiveRouting");
+    const forgetSpy = vi.spyOn(ModelRouter.prototype, "forgetActiveRouting");
+    try {
+      const executor = new DispatchExecutor({
+        hostId: "host-1",
+        botStore,
+        memoryStore,
+        usageLedger,
+        routingFailover: failover,
+        getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+        getHostModelRoutingSettings: () => settings,
+      });
+
+      await executor.executeCreate({
+        workspaceId: "ws_reuse",
+        prompt: "Reuse fallback router",
+        profile: "impl",
+        notifyOnComplete: true,
+        paseo,
+      });
+      await vi.advanceTimersByTimeAsync(5_500);
+      await vi.waitFor(() => {
+        expect(seq).toBe(2);
+      });
+
+      expect(registerSpy).toHaveBeenCalledTimes(2);
+      expect(forgetSpy).toHaveBeenCalledTimes(1);
+      expect(forgetSpy.mock.instances[0]).toBe(registerSpy.mock.instances[0]);
+      expect(registerSpy.mock.instances[1]).toBe(registerSpy.mock.instances[0]);
+    } finally {
+      registerSpy.mockRestore();
+      forgetSpy.mockRestore();
+      failover.dispose();
+    }
+  });
 });

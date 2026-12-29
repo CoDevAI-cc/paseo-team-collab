@@ -447,9 +447,20 @@ function recordPostCreateModeGuardAudit(
 export class DispatchExecutor {
   private readonly deps: DispatchExecutorDeps;
   private readonly providerModeCapsReader = createProviderModeCapabilitiesReader();
+  private fallbackModelRouter?: ModelRouter;
 
   constructor(deps: DispatchExecutorDeps) {
     this.deps = deps;
+  }
+
+  private getOrCreateFallbackModelRouter(): ModelRouter {
+    if (!this.fallbackModelRouter) {
+      this.fallbackModelRouter = new ModelRouter({
+        getHostModelRoutingSettings: this.deps.getHostModelRoutingSettings,
+        ...(this.deps.routingFailover ? { routingFailover: this.deps.routingFailover } : {}),
+      });
+    }
+    return this.fallbackModelRouter;
   }
 
   private resolveRoutingKernel(activeModelRouter: ModelRouter | undefined): RoutingExecutionKernel {
@@ -457,6 +468,7 @@ export class DispatchExecutor {
       return this.deps.routingKernel;
     }
     return new RoutingExecutionKernel({
+      // botStore and memoryStore are only accessed on non-executeRoutedCreate kernel paths.
       botStore: this.deps.botStore as BotStore,
       memoryStore: this.deps.memoryStore as BotMemoryStore,
       modelRouter: activeModelRouter ?? this.deps.modelRouter,
@@ -840,12 +852,7 @@ export class DispatchExecutor {
 
     const activeModelRouter =
       modelRouter ??
-      (hasExplicitDispatchRoutingParams(input)
-        ? new ModelRouter({
-            getHostModelRoutingSettings,
-            ...(routingFailover ? { routingFailover } : {}),
-          })
-        : undefined);
+      (hasExplicitDispatchRoutingParams(input) ? this.getOrCreateFallbackModelRouter() : undefined);
     const cwdPath = getWorkspaceDirPath(resolvedWs.wsLike);
     const fallbackBotProvider = resolveFallbackBotProvider(liveBot);
     const sourceThreadId = input.sourceThreadId ?? null;
@@ -976,15 +983,6 @@ export class DispatchExecutor {
             return;
           }
           if (ctx.failoverHops === 0 && ctx.triedProviders.length === 0) {
-            if (ctx.reason === "mode_blocked") {
-              recordDispatchAudit(usageLedger, liveBot, {
-                category: "policy_guard",
-                action: "bot.child_mode_guard.blocked",
-                riskLevel: "medium",
-                workspaceId: session.workspaceId,
-                summary: `Blocked interactive mode for bot '${liveBot.id}' dispatch (${ctx.reason})`,
-              });
-            }
             return;
           }
           if (ctx.reason === "concurrency_limit" && ctx.failoverHops === 0) {
@@ -1029,6 +1027,15 @@ export class DispatchExecutor {
           throw execRes.rawError;
         }
         if (execRes.failedAtHop === 0 && execRes.routeResolutionFailed) {
+          if (execRes.reason === "mode_blocked" && execRes.modeGuard) {
+            recordDispatchAudit(usageLedger, liveBot, {
+              category: "policy_guard",
+              action: "bot.child_mode_guard.blocked",
+              riskLevel: "medium",
+              workspaceId: session.workspaceId,
+              summary: `Blocked interactive mode '${execRes.modeGuard.requestedModeId ?? "default"}' for bot '${liveBot.id}' dispatch (${execRes.modeGuard.reason})`,
+            });
+          }
           return { text: redactSecrets(execRes.message), isError: true };
         }
         if (execRes.reason === "concurrency_limit" && execRes.failedAtHop === 0) {
@@ -1241,12 +1248,7 @@ export class DispatchExecutor {
           }
           const liveBot = this.deps.botStore?.getBot(session.botId) ?? this.deps.getLiveBot();
           const { memoryStore, usageLedger, hostId } = this.deps;
-          const activeModelRouter =
-            this.deps.modelRouter ??
-            new ModelRouter({
-              getHostModelRoutingSettings: this.deps.getHostModelRoutingSettings,
-              routingFailover,
-            });
+          const activeModelRouter = this.deps.modelRouter ?? this.getOrCreateFallbackModelRouter();
           const activeCircuitBreaker =
             routingFailover.getCircuitBreaker() ?? activeModelRouter.getCircuitBreaker();
           const reasonTag = `first_byte_timeout:${attempt.timeoutSec}s`;
