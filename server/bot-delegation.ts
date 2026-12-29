@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import {
   defineAgentTool,
@@ -79,6 +80,8 @@ import {
 import type { PermissionRequestLike } from "../shared/permission-view.js";
 import {
   buildDelegationFooterCardItem,
+  DELEGATION_FOOTER_STATE_MAX_IDS,
+  normalizeFooterCutoffAtMs,
   parseDelegationToolCall,
   type DelegationCardTimelineData,
   type DelegationFooterStateSnapshot,
@@ -86,10 +89,7 @@ import {
 } from "../shared/delegation-card-model.js";
 import { settleResultText, type ResultSurface } from "../shared/result-settlement.js";
 import { readTimelineEntries, unwrapTimelineItem } from "../shared/turn-classifier.js";
-import {
-  DelegationFooterCardStore,
-  type CommitAppendedFooterEntryInput,
-} from "./delegation-footer-store.js";
+import { ensurePrivateDir, writeFileAtomicSecure } from "./secret-store.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
 import type { AttributionGuard } from "./attribution-guard.js";
 import type { BotDispatchRecord, BotMemoryStore } from "./bot-memory.js";
@@ -118,6 +118,44 @@ import {
 } from "./bot-task-service.js";
 import type { DecisionProxyService } from "./decision-proxy.js";
 import type { ModelRouter } from "./model-router.js";
+
+const DELEGATION_FOOTER_STATE_FILENAME = "delegation-footer-state.json";
+const MAX_PENDING_FOOTER_CARDS_PER_CALLER = 32;
+
+export interface PendingDelegationFooterEntry {
+  delegationId: string;
+  callId: string | null;
+  toolName?: string | null;
+  taskId: string | null;
+  botId: string;
+  botName: string;
+  threadId: string;
+  threadTitle: string;
+  intent: string;
+  mode: string;
+  title: string | null;
+  rawTask: string;
+  taskSummary: string;
+  initialStatus: string;
+  verdict: string | null;
+  resultSummary: string | null;
+  isError: boolean;
+  rawCall?: unknown;
+}
+
+function extractContextToolCallId(context: unknown): string | null {
+  if (!context || typeof context !== "object") {
+    return null;
+  }
+  const rec = context as { callId?: unknown; toolCallId?: unknown };
+  if (typeof rec.callId === "string" && rec.callId.trim()) {
+    return rec.callId.trim();
+  }
+  if (typeof rec.toolCallId === "string" && rec.toolCallId.trim()) {
+    return rec.toolCallId.trim();
+  }
+  return null;
+}
 import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
@@ -278,12 +316,30 @@ export class BotDelegationCoordinator {
   private readonly failureAlertDeduper = new BoundedNotificationDeduper(512);
   private readonly nudgeCooldownByDelegationId = new Map<string, number>();
   private readonly nudgeInFlightIds = new Set<string>();
-  private readonly footerStore: DelegationFooterCardStore;
+  private readonly pendingFooterCardsByCallerAgentId = new Map<
+    string,
+    PendingDelegationFooterEntry[]
+  >();
+  private readonly flushingFooterDelegationIds = new Set<string>();
+  private readonly footerStateFilePath: string | null;
+  private persistedFooterCutoffAtMs: number | null = null;
+  private persistedFooterDelegationIds: string[] = [];
+  private readonly persistedFooterDelegationIdSet = new Set<string>();
+  private persistedFooterCallIds: string[] = [];
+  private readonly persistedFooterCallIdSet = new Set<string>();
+  private readonly footerStateSubscribers = new Set<
+    (snapshot: DelegationFooterStateSnapshot) => void
+  >();
   private delegationSweepInFlight = false;
 
   constructor(options: BotDelegationCoordinatorOptions) {
     this.botStore = options.botStore;
-    this.footerStore = new DelegationFooterCardStore(this.botStore.botsRootDir);
+    const cleanRoot =
+      typeof this.botStore.botsRootDir === "string" ? this.botStore.botsRootDir.trim() : "";
+    this.footerStateFilePath = cleanRoot
+      ? path.join(cleanRoot, DELEGATION_FOOTER_STATE_FILENAME)
+      : null;
+    this.loadPersistedFooterState();
     this.memoryStore = options.memoryStore;
     this.botRuntime = options.botRuntime;
     this.botTaskService = options.botTaskService;
@@ -2059,13 +2115,6 @@ export class BotDelegationCoordinator {
             text: envelope,
             paseo: context.paseo,
           });
-          this.footerStore.registerPendingDelegation({
-            delegationId,
-            callerAgentId: context.agent.id,
-            rawTask: rawInput.task,
-            title: explicitTitle ?? null,
-            createdAtMs: Date.now(),
-          });
           this.recordTriggerAudit({
             botId: bot.id,
             callerAgentId: context.agent.id,
@@ -2137,85 +2186,10 @@ export class BotDelegationCoordinator {
         const reparentSuffix = reparentHint ? `\nNote: ${reparentHint}` : "";
 
         const trackTaskMeta = !trackTask ? { trackTask: false as const } : {};
+        const contextCallId = extractContextToolCallId(context);
 
         if (!waiterPromise) {
-          return {
-            text: `Delegated task to ${bot.name} (${bot.id}) in thread '${thread.title}' (delegationId=${delegationId}${taskId ? `, taskId=${taskId}` : ""}, intent=${intent}). Running asynchronously; the result will be sent back here automatically when complete.${reparentSuffix}`,
-            structuredContent: {
-              delegationId,
-              ...(taskId ? { taskId, taskAutoCreated } : {}),
-              ...trackTaskMeta,
-              ...callerMeta,
-              botId: bot.id,
-              botName: bot.name,
-              threadId: thread.threadId,
-              threadTitle: thread.title,
-              threadMode: resolvedThreadMode,
-              intent,
-              status: "running",
-              mode: "async",
-            },
-          };
-        }
-
-        const outcome = await waiterPromise;
-        if (outcome.kind === "terminal") {
-          const isFailed = outcome.status === "failed" || outcome.status === "canceled";
-          const summaryText = outcome.resultSummary?.trim() || "(no text output)";
-          const verdictPart = outcome.verdict ? ` · verdict=${outcome.verdict.toUpperCase()}` : "";
-          const prReminderSuffix = outcome.prLinkReminder ? `\n${outcome.prLinkReminder}` : "";
-          return {
-            text: `[Bot Result · ${bot.name} (${bot.id})${taskId ? ` · Task ID: ${taskId}` : ""} · status=${outcome.status}${verdictPart}]\n${summaryText}${prReminderSuffix}${reparentSuffix}`,
-            isError: isFailed,
-            structuredContent: {
-              delegationId,
-              ...(taskId ? { taskId, taskAutoCreated } : {}),
-              ...trackTaskMeta,
-              ...callerMeta,
-              botId: bot.id,
-              botName: bot.name,
-              threadId: thread.threadId,
-              threadTitle: thread.title,
-              threadMode: resolvedThreadMode,
-              intent,
-              status: outcome.status,
-              verdict: outcome.verdict,
-              resultSummary: summaryText,
-              ...(outcome.prLinkReminder ? { prLinkReminder: outcome.prLinkReminder } : {}),
-            },
-          };
-        }
-
-        if (outcome.kind === "paused") {
-          this.memoryStore.markDelegationSyncFallback(delegationId);
-          const reasonLabel =
-            outcome.status === "waiting_permission"
-              ? "waiting for user approval"
-              : "waiting for user reply";
-          const extra = outcome.resultSummary ? `\nBot note: ${outcome.resultSummary}` : "";
-          return {
-            text: `Bot ${bot.name} (${bot.id}) is currently ${reasonLabel} in thread '${thread.title}' (delegationId=${delegationId}${taskId ? `, taskId=${taskId}` : ""}). Ask the user to respond in the Bots panel or Bot workbench; once resumed and completed, the final result will be delivered back here automatically.${extra}${reparentSuffix}`,
-            structuredContent: {
-              delegationId,
-              ...(taskId ? { taskId, taskAutoCreated } : {}),
-              ...trackTaskMeta,
-              ...callerMeta,
-              botId: bot.id,
-              botName: bot.name,
-              threadId: thread.threadId,
-              threadTitle: thread.title,
-              threadMode: resolvedThreadMode,
-              intent,
-              status: outcome.status,
-              resultSummary: outcome.resultSummary,
-            },
-          };
-        }
-
-        this.memoryStore.markDelegationSyncFallback(delegationId);
-        return {
-          text: `Bot ${bot.name} (${bot.id}) is still working on delegationId=${delegationId}${taskId ? ` (taskId=${taskId})` : ""} in thread '${thread.title}'. Continuing asynchronously; the result will be sent back here automatically when it finishes (or check via team_bot_delegation_status).${reparentSuffix}`,
-          structuredContent: {
+          const structuredContent = {
             delegationId,
             ...(taskId ? { taskId, taskAutoCreated } : {}),
             ...trackTaskMeta,
@@ -2226,9 +2200,185 @@ export class BotDelegationCoordinator {
             threadTitle: thread.title,
             threadMode: resolvedThreadMode,
             intent,
-            status: "running",
-            mode: "async_fallback",
+            status: "running" as const,
+            mode: "async" as const,
+          };
+          this.enqueueCallerFooterCard(context.agent.id, {
+            delegationId,
+            callId: contextCallId,
+            taskId,
+            botId: bot.id,
+            botName: bot.name,
+            threadId: thread.threadId,
+            threadTitle: thread.title,
+            intent,
+            mode: "async",
+            title: explicitTitle ?? null,
+            rawTask: rawInput.task,
+            taskSummary,
+            initialStatus: "running",
+            verdict: null,
+            resultSummary: null,
+            isError: false,
+            rawCall: {
+              ...(contextCallId ? { callId: contextCallId } : {}),
+              name: "team_bot_delegate",
+              input: rawInput,
+              output: structuredContent,
+            },
+          });
+          return {
+            text: `Delegated task to ${bot.name} (${bot.id}) in thread '${thread.title}' (delegationId=${delegationId}${taskId ? `, taskId=${taskId}` : ""}, intent=${intent}). Running asynchronously; the result will be sent back here automatically when complete.${reparentSuffix}`,
+            structuredContent,
+          };
+        }
+
+        const outcome = await waiterPromise;
+        if (outcome.kind === "terminal") {
+          const isFailed = outcome.status === "failed" || outcome.status === "canceled";
+          const summaryText = outcome.resultSummary?.trim() || "(no text output)";
+          const verdictPart = outcome.verdict ? ` · verdict=${outcome.verdict.toUpperCase()}` : "";
+          const prReminderSuffix = outcome.prLinkReminder ? `\n${outcome.prLinkReminder}` : "";
+          const structuredContent = {
+            delegationId,
+            ...(taskId ? { taskId, taskAutoCreated } : {}),
+            ...trackTaskMeta,
+            ...callerMeta,
+            botId: bot.id,
+            botName: bot.name,
+            threadId: thread.threadId,
+            threadTitle: thread.title,
+            threadMode: resolvedThreadMode,
+            intent,
+            status: outcome.status,
+            verdict: outcome.verdict,
+            resultSummary: summaryText,
+            ...(outcome.prLinkReminder ? { prLinkReminder: outcome.prLinkReminder } : {}),
+          };
+          this.enqueueCallerFooterCard(context.agent.id, {
+            delegationId,
+            callId: contextCallId,
+            taskId,
+            botId: bot.id,
+            botName: bot.name,
+            threadId: thread.threadId,
+            threadTitle: thread.title,
+            intent,
+            mode,
+            title: explicitTitle ?? null,
+            rawTask: rawInput.task,
+            taskSummary,
+            initialStatus: outcome.status,
+            verdict: outcome.verdict ?? null,
+            resultSummary: summaryText,
+            isError: isFailed,
+            rawCall: {
+              ...(contextCallId ? { callId: contextCallId } : {}),
+              name: "team_bot_delegate",
+              input: rawInput,
+              output: structuredContent,
+            },
+          });
+          return {
+            text: `[Bot Result · ${bot.name} (${bot.id}) · Delegation ID: ${delegationId}${taskId ? ` · Task ID: ${taskId}` : ""} · status=${outcome.status}${verdictPart}]\n${summaryText}${prReminderSuffix}${reparentSuffix}`,
+            isError: isFailed,
+            structuredContent,
+          };
+        }
+
+        if (outcome.kind === "paused") {
+          this.memoryStore.markDelegationSyncFallback(delegationId);
+          const reasonLabel =
+            outcome.status === "waiting_permission"
+              ? "waiting for user approval"
+              : "waiting for user reply";
+          const extra = outcome.resultSummary ? `\nBot note: ${outcome.resultSummary}` : "";
+          const structuredContent = {
+            delegationId,
+            ...(taskId ? { taskId, taskAutoCreated } : {}),
+            ...trackTaskMeta,
+            ...callerMeta,
+            botId: bot.id,
+            botName: bot.name,
+            threadId: thread.threadId,
+            threadTitle: thread.title,
+            threadMode: resolvedThreadMode,
+            intent,
+            status: outcome.status,
+            resultSummary: outcome.resultSummary,
+          };
+          this.enqueueCallerFooterCard(context.agent.id, {
+            delegationId,
+            callId: contextCallId,
+            taskId,
+            botId: bot.id,
+            botName: bot.name,
+            threadId: thread.threadId,
+            threadTitle: thread.title,
+            intent,
+            mode,
+            title: explicitTitle ?? null,
+            rawTask: rawInput.task,
+            taskSummary,
+            initialStatus: outcome.status,
+            verdict: null,
+            resultSummary: outcome.resultSummary ?? null,
+            isError: false,
+            rawCall: {
+              ...(contextCallId ? { callId: contextCallId } : {}),
+              name: "team_bot_delegate",
+              input: rawInput,
+              output: structuredContent,
+            },
+          });
+          return {
+            text: `Bot ${bot.name} (${bot.id}) is currently ${reasonLabel} in thread '${thread.title}' (delegationId=${delegationId}${taskId ? `, taskId=${taskId}` : ""}). Ask the user to respond in the Bots panel or Bot workbench; once resumed and completed, the final result will be delivered back here automatically.${extra}${reparentSuffix}`,
+            structuredContent,
+          };
+        }
+
+        this.memoryStore.markDelegationSyncFallback(delegationId);
+        const fallbackStructured = {
+          delegationId,
+          ...(taskId ? { taskId, taskAutoCreated } : {}),
+          ...trackTaskMeta,
+          ...callerMeta,
+          botId: bot.id,
+          botName: bot.name,
+          threadId: thread.threadId,
+          threadTitle: thread.title,
+          threadMode: resolvedThreadMode,
+          intent,
+          status: "running" as const,
+          mode: "async_fallback" as const,
+        };
+        this.enqueueCallerFooterCard(context.agent.id, {
+          delegationId,
+          callId: contextCallId,
+          taskId,
+          botId: bot.id,
+          botName: bot.name,
+          threadId: thread.threadId,
+          threadTitle: thread.title,
+          intent,
+          mode: "async_fallback",
+          title: explicitTitle ?? null,
+          rawTask: rawInput.task,
+          taskSummary,
+          initialStatus: "running",
+          verdict: null,
+          resultSummary: null,
+          isError: false,
+          rawCall: {
+            ...(contextCallId ? { callId: contextCallId } : {}),
+            name: "team_bot_delegate",
+            input: rawInput,
+            output: fallbackStructured,
           },
+        });
+        return {
+          text: `Bot ${bot.name} (${bot.id}) is still working on delegationId=${delegationId}${taskId ? ` (taskId=${taskId})` : ""} in thread '${thread.title}'. Continuing asynchronously; the result will be sent back here automatically when it finishes (or check via team_bot_delegation_status).${reparentSuffix}`,
+          structuredContent: fallbackStructured,
         };
       },
     });
@@ -3520,38 +3670,186 @@ export class BotDelegationCoordinator {
     this.resumeAncestorsIfUnblocked(active, nowIso);
   }
 
+  private loadPersistedFooterState(): void {
+    if (!this.footerStateFilePath) {
+      return;
+    }
+    let raw: string;
+    try {
+      if (!fs.existsSync(this.footerStateFilePath)) {
+        return;
+      }
+      raw = fs.readFileSync(this.footerStateFilePath, "utf8");
+    } catch {
+      return;
+    }
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
+      return;
+    }
+    const rec = parsedJson as Record<string, unknown>;
+    this.persistedFooterCutoffAtMs = normalizeFooterCutoffAtMs(rec.cutoffAtMs);
+
+    this.persistedFooterDelegationIds = [];
+    this.persistedFooterDelegationIdSet.clear();
+    if (Array.isArray(rec.delegationIds)) {
+      for (const item of rec.delegationIds) {
+        if (typeof item !== "string") continue;
+        const clean = item.trim();
+        if (!clean) continue;
+        this.pushBoundedFifo(
+          this.persistedFooterDelegationIds,
+          this.persistedFooterDelegationIdSet,
+          clean,
+          DELEGATION_FOOTER_STATE_MAX_IDS,
+        );
+      }
+    }
+
+    this.persistedFooterCallIds = [];
+    this.persistedFooterCallIdSet.clear();
+    if (Array.isArray(rec.callIds)) {
+      for (const item of rec.callIds) {
+        if (typeof item !== "string") continue;
+        const clean = item.trim();
+        if (!clean || clean === "unknown-call") continue;
+        this.pushBoundedFifo(
+          this.persistedFooterCallIds,
+          this.persistedFooterCallIdSet,
+          clean,
+          DELEGATION_FOOTER_STATE_MAX_IDS,
+        );
+      }
+    }
+  }
+
+  private pushBoundedFifo(
+    order: string[],
+    lookup: Set<string>,
+    value: string,
+    maxEntries: number,
+  ): boolean {
+    if (lookup.has(value)) {
+      return false;
+    }
+    order.push(value);
+    lookup.add(value);
+    while (order.length > maxEntries) {
+      const evicted = order.shift();
+      if (evicted !== undefined) {
+        lookup.delete(evicted);
+      }
+    }
+    return true;
+  }
+
+  private persistFooterStateToDisk(): void {
+    if (!this.footerStateFilePath) {
+      return;
+    }
+    const payload = {
+      version: 1 as const,
+      cutoffAtMs: normalizeFooterCutoffAtMs(this.persistedFooterCutoffAtMs),
+      delegationIds: this.persistedFooterDelegationIds,
+      callIds: this.persistedFooterCallIds,
+    };
+    try {
+      ensurePrivateDir(path.dirname(this.footerStateFilePath));
+      writeFileAtomicSecure(
+        this.footerStateFilePath,
+        `${JSON.stringify(payload, null, 2)}\n`,
+        0o600,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[TeamCollab] Failed to persist delegation footer state: ${msg}`);
+    }
+  }
+
   getDelegationFooterState(): DelegationFooterStateSnapshot {
-    return this.footerStore.getSnapshot(this.getHostId());
+    return {
+      cutoffAtMs: normalizeFooterCutoffAtMs(this.persistedFooterCutoffAtMs),
+      delegationIds: [...this.persistedFooterDelegationIds],
+      callIds: [...this.persistedFooterCallIds],
+    };
   }
 
   subscribeDelegationFooterState(
     push: (snapshot: DelegationFooterStateSnapshot) => void,
     signal: AbortSignal,
   ): void {
-    this.footerStore.addSubscriber(() => this.getHostId(), push, signal);
+    if (signal.aborted) {
+      return;
+    }
+    this.footerStateSubscribers.add(push);
+    signal.addEventListener(
+      "abort",
+      () => {
+        this.footerStateSubscribers.delete(push);
+      },
+      { once: true },
+    );
+    queueMicrotask(() => {
+      if (signal.aborted || !this.footerStateSubscribers.has(push)) {
+        return;
+      }
+      try {
+        push(this.getDelegationFooterState());
+      } catch {
+        // Ignore closed subscriber push errors
+      }
+    });
   }
 
   hasAppendedDelegationFooterCard(delegationId: string): boolean {
-    return this.footerStore.hasAppended(delegationId);
+    const clean = delegationId.trim();
+    return Boolean(clean && this.persistedFooterDelegationIdSet.has(clean));
   }
 
-  private extractTurnDelegationToolCalls(
+  enqueueCallerFooterCard(callerAgentId: string, entry: PendingDelegationFooterEntry): void {
+    const cleanCaller = callerAgentId.trim();
+    const cleanDelId = entry.delegationId.trim();
+    if (!cleanCaller || !cleanDelId || cleanDelId.startsWith("del_pg_")) {
+      return;
+    }
+    if (this.persistedFooterDelegationIdSet.has(cleanDelId)) {
+      return;
+    }
+    const normalizedEntry: PendingDelegationFooterEntry = {
+      ...entry,
+      delegationId: cleanDelId,
+      callId:
+        entry.callId && entry.callId.trim() && entry.callId.trim() !== "unknown-call"
+          ? entry.callId.trim()
+          : null,
+    };
+    const existingQueue = this.pendingFooterCardsByCallerAgentId.get(cleanCaller) ?? [];
+    const existingIdx = existingQueue.findIndex((item) => item.delegationId === cleanDelId);
+    if (existingIdx !== -1) {
+      existingQueue[existingIdx] = normalizedEntry;
+      this.pendingFooterCardsByCallerAgentId.set(cleanCaller, existingQueue);
+      return;
+    }
+    while (existingQueue.length >= MAX_PENDING_FOOTER_CARDS_PER_CALLER) {
+      existingQueue.shift();
+    }
+    existingQueue.push(normalizedEntry);
+    this.pendingFooterCardsByCallerAgentId.set(cleanCaller, existingQueue);
+  }
+
+  private extractTimelineDelegationToolCalls(
     rawTimeline: unknown,
-    turnId: string | null | undefined,
-  ): {
-    byDelegationId: Map<string, { rawCallId: string | null; parsed: DelegationCardTimelineData }>;
-    turnDelegationIds: string[];
-  } {
+  ): Map<string, { rawCallId: string | null; parsed: DelegationCardTimelineData }> {
     const byDelegationId = new Map<
       string,
       { rawCallId: string | null; parsed: DelegationCardTimelineData }
     >();
-    const turnDelegationIds: string[] = [];
     const allEntries = readTimelineEntries(rawTimeline);
-    if (allEntries.length === 0) {
-      return { byDelegationId, turnDelegationIds };
-    }
-
     for (const entry of allEntries) {
       const item = unwrapTimelineItem(entry) as ToolCallItemLike;
       if (item.type !== "tool_call") continue;
@@ -3563,198 +3861,156 @@ export class BotDelegationCoordinator {
           : null;
       byDelegationId.set(parsed.delegationId, { rawCallId, parsed });
     }
-
-    const cleanTurnId = typeof turnId === "string" ? turnId.trim() : "";
-    let selectedEntries: Record<string, unknown>[] = [];
-    if (cleanTurnId) {
-      selectedEntries = allEntries.filter(
-        (entry) => typeof entry.turnId === "string" && entry.turnId === cleanTurnId,
-      );
-    } else {
-      let lastUserIdx = -1;
-      for (let i = allEntries.length - 1; i >= 0; i -= 1) {
-        const item = unwrapTimelineItem(allEntries[i]!);
-        if (item.type === "user_message") {
-          lastUserIdx = i;
-          break;
-        }
-      }
-      selectedEntries = lastUserIdx >= 0 ? allEntries.slice(lastUserIdx) : allEntries;
-    }
-
-    const seenTurnIds = new Set<string>();
-    for (const entry of selectedEntries) {
-      const item = unwrapTimelineItem(entry) as ToolCallItemLike;
-      if (item.type !== "tool_call") continue;
-      const parsed = parseDelegationToolCall(item);
-      if (!parsed?.delegationId || seenTurnIds.has(parsed.delegationId)) continue;
-      seenTurnIds.add(parsed.delegationId);
-      turnDelegationIds.push(parsed.delegationId);
-    }
-
-    return { byDelegationId, turnDelegationIds };
+    return byDelegationId;
   }
 
-  private async appendPendingCallerDelegationFooterCards(params: {
-    callerAgentId: string;
-    turnId?: string | null;
-    turnStartedAtMs?: number | null;
-    timelinePage?: unknown;
-    paseo: PaseoApi | null | undefined;
-  }): Promise<void> {
-    const callerAgentId = params.callerAgentId.trim();
-    if (!callerAgentId || !params.paseo?.agents?.ref) {
-      return;
+  async flushCallerTurnFooterCards(
+    callerAgentId: string,
+    paseo: PaseoApi | null | undefined,
+    options?: {
+      timelinePage?: unknown;
+      turnId?: string | null;
+    },
+  ): Promise<string[]> {
+    const cleanCaller = callerAgentId.trim();
+    if (!cleanCaller) {
+      return [];
+    }
+    const queued = this.pendingFooterCardsByCallerAgentId.get(cleanCaller);
+    this.pendingFooterCardsByCallerAgentId.delete(cleanCaller);
+    if (!queued || queued.length === 0) {
+      return [];
     }
 
-    const pendingList = this.footerStore.listPendingForCaller(callerAgentId);
-    let effectiveTimeline = params.timelinePage;
-    const initialExtracted = this.extractTurnDelegationToolCalls(effectiveTimeline, params.turnId);
-
-    if (pendingList.length === 0 && initialExtracted.turnDelegationIds.length === 0) {
-      return;
-    }
-
-    const handle = params.paseo.agents.ref(callerAgentId) as
-      | {
-          current?: () => { status?: unknown; archivedAt?: unknown } | null | undefined;
-          timeline?: {
-            append?: (item: unknown) => Promise<unknown>;
-            refetch?: (opts: {
-              direction: "tail";
-              limit: number;
-              wholeTurns: boolean;
-            }) => Promise<unknown>;
-          };
-        }
-      | null
-      | undefined;
-
-    const snap = handle?.current?.();
-    if (snap && (snap.status === "closed" || Boolean(snap.archivedAt))) {
-      return;
-    }
-    const timeline = handle?.timeline;
-    if (typeof timeline?.append !== "function") {
-      return;
-    }
-
-    if (
-      effectiveTimeline === undefined &&
-      pendingList.length > 0 &&
-      typeof timeline.refetch === "function"
-    ) {
-      effectiveTimeline = await timeline
-        .refetch({ direction: "tail", limit: 1, wholeTurns: true })
-        .catch(() => null);
-    }
-
-    const { byDelegationId, turnDelegationIds } =
-      effectiveTimeline === params.timelinePage
-        ? initialExtracted
-        : this.extractTurnDelegationToolCalls(effectiveTimeline, params.turnId);
-
-    const candidateIds: string[] = [];
-    const seenCandidates = new Set<string>();
-    for (const pending of pendingList) {
-      if (!seenCandidates.has(pending.delegationId)) {
-        seenCandidates.add(pending.delegationId);
-        candidateIds.push(pending.delegationId);
-      }
-    }
-    for (const timelineDelId of turnDelegationIds) {
-      if (seenCandidates.has(timelineDelId) || timelineDelId.startsWith("del_pg_")) {
+    const claimedEntries: PendingDelegationFooterEntry[] = [];
+    for (const entry of queued) {
+      const id = entry.delegationId.trim();
+      if (!id) continue;
+      if (this.persistedFooterDelegationIdSet.has(id) || this.flushingFooterDelegationIds.has(id)) {
         continue;
       }
-      const existingRec = this.memoryStore.getDelegation(timelineDelId);
-      if (existingRec && existingRec.callerAgentId !== callerAgentId) {
-        continue;
-      }
-      // Never append onto a delegated sub-bot's timeline for its own inbound delegation.
-      if (existingRec && existingRec.botAgentId === callerAgentId) {
-        continue;
-      }
-      seenCandidates.add(timelineDelId);
-      candidateIds.push(timelineDelId);
+      this.flushingFooterDelegationIds.add(id);
+      claimedEntries.push(entry);
+    }
+    if (claimedEntries.length === 0) {
+      return [];
     }
 
-    const claimedIds: string[] = [];
-    for (const delegationId of candidateIds) {
-      if (this.footerStore.tryBeginAppend(delegationId)) {
-        claimedIds.push(delegationId);
-      }
-    }
-    if (claimedIds.length === 0) {
-      return;
-    }
-
-    const succeededBatch: CommitAppendedFooterEntryInput[] = [];
-    const succeededSet = new Set<string>();
+    const appendedIds: string[] = [];
+    const appendedCallIds: string[] = [];
     try {
-      for (const delegationId of claimedIds) {
-        const del = this.memoryStore.getDelegation(delegationId);
-        if (del && (del.callerAgentId !== callerAgentId || del.botAgentId === callerAgentId)) {
-          this.footerStore.abortAppend(delegationId);
+      if (!paseo?.agents?.ref) {
+        return [];
+      }
+      const handle = paseo.agents.ref(cleanCaller) as
+        | {
+            current?: () => { status?: unknown; archivedAt?: unknown } | null | undefined;
+            timeline?: { append?: (item: unknown) => Promise<unknown> };
+          }
+        | null
+        | undefined;
+      const snap = handle?.current?.();
+      if (snap && (snap.status === "closed" || Boolean(snap.archivedAt))) {
+        return [];
+      }
+      const timeline = handle?.timeline;
+      if (typeof timeline?.append !== "function") {
+        return [];
+      }
+
+      const timelineToolCalls =
+        options?.timelinePage !== undefined
+          ? this.extractTimelineDelegationToolCalls(options.timelinePage)
+          : null;
+
+      for (const entry of claimedEntries) {
+        const latest = this.memoryStore.getDelegation(entry.delegationId);
+        if (latest && (latest.callerAgentId !== cleanCaller || latest.botAgentId === cleanCaller)) {
           continue;
         }
-        const pending = this.footerStore.getPending(delegationId);
-        const toolMatch = byDelegationId.get(delegationId);
+        const toolMatch = timelineToolCalls?.get(entry.delegationId) ?? null;
         const parsedTool = toolMatch?.parsed ?? null;
         const resolvedCallId =
-          toolMatch?.rawCallId ??
+          entry.callId ||
+          toolMatch?.rawCallId ||
           (parsedTool?.callId && parsedTool.callId !== "unknown-call" ? parsedTool.callId : "");
-        const threadRecord = del?.botThreadId ? this.memoryStore.getThread(del.botThreadId) : null;
-        const liveBot = del?.botId ? this.botStore.getBot(del.botId) : null;
+        const threadRecord = latest?.botThreadId
+          ? this.memoryStore.getThread(latest.botThreadId)
+          : null;
+        const liveBot = latest?.botId ? this.botStore.getBot(latest.botId) : null;
 
-        const footerItem = buildDelegationFooterCardItem({
-          delegationId,
+        const cardItem = buildDelegationFooterCardItem({
+          delegationId: entry.delegationId,
           callId: resolvedCallId,
-          toolName: parsedTool?.toolName || "team_bot_delegate",
-          taskId: del?.taskId ?? parsedTool?.taskId ?? null,
-          botId: del?.botId ?? parsedTool?.botId ?? null,
-          botName: liveBot?.name ?? del?.botName ?? parsedTool?.botName ?? null,
-          threadId: del?.botThreadId ?? parsedTool?.threadId ?? null,
-          threadTitle: threadRecord?.title ?? parsedTool?.threadTitle ?? null,
-          intent: del?.intent ?? parsedTool?.intent ?? null,
-          mode: del?.mode ?? parsedTool?.mode ?? null,
-          title: pending?.title ?? parsedTool?.title ?? null,
-          rawTask: pending?.rawTask ?? null,
-          taskSummary: del?.taskSummary ?? null,
-          initialStatus: del?.status ?? parsedTool?.initialStatus ?? "running",
-          verdict: del?.verdict ?? parsedTool?.verdict ?? null,
-          resultSummary: del?.resultSummary ?? parsedTool?.resultSummary ?? null,
-          isError: parsedTool?.isError ?? del?.status === "failed",
+          toolName: entry.toolName ?? parsedTool?.toolName ?? "team_bot_delegate",
+          taskId: latest?.taskId ?? entry.taskId ?? parsedTool?.taskId ?? null,
+          botId: latest?.botId ?? entry.botId ?? parsedTool?.botId ?? null,
+          botName: liveBot?.name ?? latest?.botName ?? entry.botName ?? parsedTool?.botName ?? null,
+          threadId: latest?.botThreadId ?? entry.threadId ?? parsedTool?.threadId ?? null,
+          threadTitle: threadRecord?.title ?? entry.threadTitle ?? parsedTool?.threadTitle ?? null,
+          intent: latest?.intent ?? entry.intent ?? parsedTool?.intent ?? null,
+          mode: latest?.mode ?? entry.mode ?? parsedTool?.mode ?? null,
+          title: entry.title ?? parsedTool?.title ?? null,
+          rawTask: entry.rawTask ?? null,
+          taskSummary: latest?.taskSummary ?? entry.taskSummary ?? null,
+          initialStatus:
+            latest?.status ?? entry.initialStatus ?? parsedTool?.initialStatus ?? "running",
+          verdict: latest?.verdict ?? entry.verdict ?? parsedTool?.verdict ?? null,
+          resultSummary:
+            latest?.resultSummary ?? entry.resultSummary ?? parsedTool?.resultSummary ?? null,
+          isError: entry.isError || Boolean(parsedTool?.isError) || latest?.status === "failed",
+          rawCall: entry.rawCall,
           rawCallJson: parsedTool?.rawCallJson ?? null,
         });
 
         try {
-          await timeline.append(footerItem);
-          const parsedCreatedAt = del?.createdAt ? Date.parse(del.createdAt) : Number.NaN;
-          succeededBatch.push({
-            delegationId,
-            callId: resolvedCallId || null,
-            createdAtMs: Number.isFinite(parsedCreatedAt)
-              ? parsedCreatedAt
-              : (pending?.createdAtMs ?? params.turnStartedAtMs ?? null),
-            appendedAtMs: Date.now(),
-          });
-          succeededSet.add(delegationId);
+          await timeline.append(cardItem);
+          appendedIds.push(entry.delegationId);
+          if (resolvedCallId && resolvedCallId !== "unknown-call") {
+            appendedCallIds.push(resolvedCallId);
+          }
         } catch (err) {
-          this.footerStore.abortAppend(delegationId);
           const msg = err instanceof Error ? err.message : String(err);
           console.warn(
-            `[TeamCollab] Failed to append delegation footer card (${delegationId}) on caller '${callerAgentId}': ${msg}`,
+            `[TeamCollab] Failed to append delegation footer card (${entry.delegationId}) on caller '${cleanCaller}': ${msg}`,
           );
         }
       }
-    } finally {
-      for (const delegationId of claimedIds) {
-        if (!succeededSet.has(delegationId)) {
-          this.footerStore.abortAppend(delegationId);
+
+      if (appendedIds.length > 0) {
+        if (this.persistedFooterCutoffAtMs === null) {
+          this.persistedFooterCutoffAtMs = normalizeFooterCutoffAtMs(Date.now());
+        }
+        for (const id of appendedIds) {
+          this.pushBoundedFifo(
+            this.persistedFooterDelegationIds,
+            this.persistedFooterDelegationIdSet,
+            id,
+            DELEGATION_FOOTER_STATE_MAX_IDS,
+          );
+        }
+        for (const callId of appendedCallIds) {
+          this.pushBoundedFifo(
+            this.persistedFooterCallIds,
+            this.persistedFooterCallIdSet,
+            callId,
+            DELEGATION_FOOTER_STATE_MAX_IDS,
+          );
+        }
+        this.persistFooterStateToDisk();
+        const nextSnapshot = this.getDelegationFooterState();
+        for (const push of Array.from(this.footerStateSubscribers)) {
+          try {
+            push(nextSnapshot);
+          } catch {
+            // Ignore closed subscriber push errors
+          }
         }
       }
-      if (succeededBatch.length > 0) {
-        this.footerStore.commitAppendedBatch(succeededBatch, this.getHostId());
+      return appendedIds;
+    } finally {
+      for (const entry of claimedEntries) {
+        this.flushingFooterDelegationIds.delete(entry.delegationId.trim());
       }
     }
   }
@@ -3768,17 +4024,9 @@ export class BotDelegationCoordinator {
     errorMessage?: string | null;
     turnId?: string | null;
     turnStartedAtMs?: number | null;
-    timelinePage?: unknown;
     paseo: PaseoApi | null | undefined;
   }): Promise<void> {
     try {
-      await this.appendPendingCallerDelegationFooterCards({
-        callerAgentId: params.botAgentId,
-        turnId: params.turnId ?? null,
-        turnStartedAtMs: params.turnStartedAtMs ?? null,
-        timelinePage: params.timelinePage,
-        paseo: params.paseo,
-      });
       await this.handleBotTurnAfterInner(params);
     } finally {
       this.clearTurnMutatedTasks(params.botAgentId);
@@ -4090,19 +4338,7 @@ export class BotDelegationCoordinator {
   async handleCallerTurnAfter(
     callerAgentId: string,
     paseo: PaseoApi | null | undefined,
-    options?: {
-      turnId?: string | null;
-      turnStartedAtMs?: number | null;
-      timelinePage?: unknown;
-    },
   ): Promise<void> {
-    await this.appendPendingCallerDelegationFooterCards({
-      callerAgentId,
-      turnId: options?.turnId ?? null,
-      turnStartedAtMs: options?.turnStartedAtMs ?? null,
-      timelinePage: options?.timelinePage,
-      paseo,
-    });
     if (!this.pendingReloadAgents.delete(callerAgentId)) {
       return;
     }
@@ -4868,6 +5104,7 @@ export class BotDelegationCoordinator {
     this.pendingReloadAgents.delete(agentId);
     this.planGateReviseCountByAgent.delete(agentId);
     this.activeTurnMutatedTaskIdsByAgent.delete(agentId);
+    this.pendingFooterCardsByCallerAgentId.delete(agentId);
   }
 
   handleAgentArchived(agentId: string, paseo?: PaseoApi | null): void {

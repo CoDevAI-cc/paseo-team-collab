@@ -155,7 +155,9 @@ export interface AgentTurnAfterDeps {
   botDelegation: Pick<
     BotDelegationCoordinator,
     "handleBotTurnAfter" | "handleCallerTurnAfter" | "clearTurnMutatedTasks"
-  >;
+  > & {
+    flushCallerTurnFooterCards?: BotDelegationCoordinator["flushCallerTurnFooterCards"];
+  };
   botScheduler: Pick<BotScheduler, "evaluatePostTurnBudget" | "handlePluginEvent">;
   soundAlertHub: Pick<SoundAlertHub, "emitTurnStopAlert">;
   namingManager: Pick<NamingManager, "isInternalAgent" | "handleAgentTurnPrompt">;
@@ -623,6 +625,10 @@ async function settleManagedBotTurnAfter(params: {
       // Ignore provider sync / auto-extract failure
     }
     if (!relayedAfterTurn) {
+      await deps.botDelegation.flushCallerTurnFooterCards?.(agent.id, servicePaseo, {
+        timelinePage: snapshot.timelinePage,
+        turnId: turnId ?? null,
+      });
       await deps.botDelegation.handleBotTurnAfter({
         botAgentId: agent.id,
         outcomeKind,
@@ -632,7 +638,6 @@ async function settleManagedBotTurnAfter(params: {
         errorMessage: outcomeErrorMessage,
         turnId: turnId ?? null,
         turnStartedAtMs: recordedStartMs ?? null,
-        timelinePage: snapshot.timelinePage,
         paseo: servicePaseo,
       });
       try {
@@ -688,11 +693,13 @@ async function settleHumanOrDispatchedTurnAfter(params: {
     deps,
   } = params;
 
-  await deps.botDelegation.handleCallerTurnAfter(agent.id, servicePaseo, {
-    turnId: turnId ?? null,
-    turnStartedAtMs: timing.recordedStartMs ?? null,
-    timelinePage: snapshot.timelinePage,
-  });
+  await deps.botDelegation.handleCallerTurnAfter(agent.id, servicePaseo);
+  if (!relayedAfterTurn) {
+    await deps.botDelegation.flushCallerTurnFooterCards?.(agent.id, servicePaseo, {
+      timelinePage: snapshot.timelinePage,
+      turnId: turnId ?? null,
+    });
+  }
 
   // Async budget threshold evaluation (non-blocking)
   try {

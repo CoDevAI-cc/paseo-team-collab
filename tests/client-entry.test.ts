@@ -55,6 +55,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 import contributeClient from "../index.client.js";
+import { resetDelegationFooterRegistryForTests } from "../client/delegation-footer-registry.js";
 import {
   DEFAULT_LOCAL_HOST_WAIT_MS,
   cacheBotName,
@@ -188,6 +189,7 @@ describe("index.client.tsx entry wiring", () => {
     vi.restoreAllMocks();
     resetTeamCollabHostRegistry();
     resetSidebarPreferencesForTests();
+    resetDelegationFooterRegistryForTests();
   });
 
   it("decodes wire compactSnapshot in listProviders, bounds slow refreshProviders with warning logs, and routes bot notifications", async () => {
@@ -1220,19 +1222,15 @@ describe("strict PluginClientContext contribution ID validation", () => {
           rpcCount += 1;
           if (rpcCount === 1) {
             return {
-              hostId: "srv_test",
-              revision: 1,
-              footerCutoffAtMs: 1_700_000_000, // seconds -> normalized to ms
-              footerDelegationIds: ["del_client_1"],
-              footerCallIds: ["call_client_1"],
+              cutoffAtMs: 1_700_000_000, // seconds -> normalized to ms
+              delegationIds: ["del_client_1"],
+              callIds: ["call_client_1"],
             };
           }
           return {
-            hostId: "srv_test",
-            revision: 3,
-            footerCutoffAtMs: 1_700_000_000_000,
-            footerDelegationIds: ["del_client_1", "del_client_2", "del_client_3"],
-            footerCallIds: ["call_client_1", "call_client_2", "call_client_3"],
+            cutoffAtMs: 1_700_000_000_000,
+            delegationIds: ["del_client_1", "del_client_2", "del_client_3"],
+            callIds: ["call_client_1", "call_client_2", "call_client_3"],
           };
         }
         return undefined;
@@ -1308,11 +1306,9 @@ describe("strict PluginClientContext contribution ID validation", () => {
 
     // Live event push updates sets and re-registers transformer
     subCallbacks.push?.({
-      hostId: "srv_test",
-      revision: 2,
-      footerCutoffAtMs: 1_700_000_000_000,
-      footerDelegationIds: ["del_client_1", "del_client_2"],
-      footerCallIds: ["call_client_1", "call_client_2"],
+      cutoffAtMs: 1_700_000_000_000,
+      delegationIds: ["del_client_1", "del_client_2"],
+      callIds: ["call_client_1", "call_client_2"],
     });
     const transformer2 = strict.registered.timelineTransformers.get(
       TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,

@@ -1820,4 +1820,47 @@ describe("server/agent-turn-after.ts", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("calls flushCallerTurnFooterCards on both managed bot and human/dispatched turns without calling handleCallerTurnAfter on managed bots", async () => {
+    // 1. Human / Dispatched branch
+    const hHuman = createDepsHarness();
+    const humanFlushSpy = vi.fn(async () => ["del_h1"]);
+    hHuman.deps.botDelegation.flushCallerTurnFooterCards = humanFlushSpy;
+    await handleAgentTurnAfter(
+      makePayload({ turnId: "t_human_flush" }),
+      hHuman.context,
+      hHuman.deps,
+    );
+    expect(hHuman.deps.botDelegation.handleCallerTurnAfter).toHaveBeenCalledTimes(1);
+    expect(humanFlushSpy).toHaveBeenCalledWith(
+      "ag_1",
+      hHuman.servicePaseo,
+      expect.objectContaining({ turnId: "t_human_flush" }),
+    );
+
+    // 2. Managed Bot branch (non-relayed)
+    const bot = makeBotDefinition({ id: "coo_bot", primaryAgentId: "ag_coo_1" });
+    const hBot = createDepsHarness();
+    const botFlushSpy = vi.fn(async () => ["del_b1"]);
+    hBot.deps.botDelegation.flushCallerTurnFooterCards = botFlushSpy;
+    vi.mocked(hBot.deps.botStore.getBot).mockReturnValue(bot);
+    await handleAgentTurnAfter(
+      makePayload({
+        agent: {
+          ...makePayload().agent!,
+          id: "ag_coo_1",
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "coo_bot" },
+        },
+        turnId: "t_bot_flush",
+      }),
+      hBot.context,
+      hBot.deps,
+    );
+    expect(hBot.deps.botDelegation.handleCallerTurnAfter).not.toHaveBeenCalled();
+    expect(botFlushSpy).toHaveBeenCalledWith(
+      "ag_coo_1",
+      hBot.servicePaseo,
+      expect.objectContaining({ turnId: "t_bot_flush" }),
+    );
+  });
 });

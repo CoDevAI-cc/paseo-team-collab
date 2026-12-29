@@ -164,10 +164,12 @@ import {
 import { BotTaskTimelineCard } from "./client/bot-task-timeline-card.js";
 import { ProgressReportCard } from "./client/progress-report-card.js";
 import { BotGraphScreen } from "./client/bot-graph-screen.js";
+import { BotDelegationTimelineCard } from "./client/bot-delegation-timeline-card.js";
 import {
-  createDelegationFooterStateController,
-  GuardedBotDelegationTimelineCard,
-} from "./client/delegation-footer-sync.js";
+  adoptLocalDelegationFooterState,
+  createDelegationFooterSyncSession,
+  getDelegationFooterRegistrySnapshot,
+} from "./client/delegation-footer-registry.js";
 import { BotLearningTab } from "./client/bot-learning-tab.js";
 import { BotTasksScreen } from "./client/bot-tasks-screen.js";
 import { BotWorkbenchScreen } from "./client/bot-workbench-screen.js";
@@ -1012,6 +1014,9 @@ export default function contribute(client: PluginClientContext) {
 
   let removeDelegationTransformer: (() => void) | null = null;
   let delegationFooterDisposed = false;
+  const getDelegationFooterCutoffAtMs = (): number | null =>
+    getDelegationFooterRegistrySnapshot(resolvedHostId).footerCutoffAtMs;
+
   const registerDelegationTransformer = (): (() => void) | null => {
     if (delegationFooterDisposed || typeof client.addTimelineTransformer !== "function") {
       return null;
@@ -1020,17 +1025,18 @@ export default function contribute(client: PluginClientContext) {
       id: TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
       query: { itemType: "tool_call" },
       transform: ({ item }) => {
-        const footerState = delegationFooterController.getState();
+        const footerSnap = getDelegationFooterRegistrySnapshot(resolvedHostId);
         return transformDelegationToolCallItem(item, {
           footerCutoffAtMs: getDelegationFooterCutoffAtMs(),
-          footerDelegationIds: footerState.footerDelegationIds,
-          footerCallIds: footerState.footerCallIds,
+          footerDelegationIds: footerSnap.footerDelegationIds,
+          footerCallIds: footerSnap.footerCallIds,
         });
       },
     });
   };
 
-  const delegationFooterController = createDelegationFooterStateController({
+  const delegationFooterSync = createDelegationFooterSyncSession({
+    getHostId: () => resolvedHostId,
     fetchFooterState:
       typeof client.rpc === "function"
         ? () => client.rpc(teamCollabBotsDelegationFooterStateRpc, {})
@@ -1045,11 +1051,6 @@ export default function contribute(client: PluginClientContext) {
               subOptions,
             )
         : undefined,
-    onHostId: (nextHostId) => {
-      if (nextHostId && !resolvedHostId) {
-        publishResolvedHostId(nextHostId);
-      }
-    },
     onStateChanged: () => {
       if (delegationFooterDisposed || typeof client.addTimelineTransformer !== "function") {
         return;
@@ -1058,13 +1059,37 @@ export default function contribute(client: PluginClientContext) {
       removeDelegationTransformer = registerDelegationTransformer();
     },
   });
-  const getDelegationFooterCutoffAtMs = (): number | null =>
-    delegationFooterController.getFooterCutoffAtMs();
+
+  const unsubscribeFooterHostChange = (() => {
+    let lastFooterHostId: string | null = resolvedHostId;
+    const listener = () => {
+      if (!delegationFooterDisposed && resolvedHostId && resolvedHostId !== lastFooterHostId) {
+        const previousHostId = lastFooterHostId;
+        lastFooterHostId = resolvedHostId;
+        if (previousHostId === null) {
+          if (
+            adoptLocalDelegationFooterState(resolvedHostId) &&
+            typeof client.addTimelineTransformer === "function"
+          ) {
+            removeDelegationTransformer?.();
+            removeDelegationTransformer = registerDelegationTransformer();
+          }
+        } else {
+          void delegationFooterSync.refresh();
+        }
+      }
+    };
+    hostIdListeners.add(listener);
+    return () => {
+      hostIdListeners.delete(listener);
+    };
+  })();
 
   removeDelegationTransformer = registerDelegationTransformer();
   cleanups.push(() => {
     delegationFooterDisposed = true;
-    delegationFooterController.dispose();
+    unsubscribeFooterHostChange();
+    delegationFooterSync.dispose();
     removeDelegationTransformer?.();
     removeDelegationTransformer = null;
   });
@@ -1084,9 +1109,8 @@ export default function contribute(client: PluginClientContext) {
         version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
         schema: DelegationCardTimelineDataSchema,
         Component: (props) => (
-          <GuardedBotDelegationTimelineCard
+          <BotDelegationTimelineCard
             {...props}
-            footerController={delegationFooterController}
             hostId={resolvedHostId}
             getBotTask={(input) => client.rpc(teamCollabBotsTaskGetRpc, input)}
             fetchDelegation={(input) => client.rpc(teamCollabBotsDelegationFetchRpc, input)}

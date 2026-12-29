@@ -32,6 +32,9 @@ export const DELEGATION_CALLBACK_FAILURE_THRESHOLD = 3;
 export const DelegationToolStatusSchema = z.enum(["running", "completed", "failed", "canceled"]);
 export type DelegationToolStatus = z.infer<typeof DelegationToolStatusSchema>;
 
+export const DelegationCardPlacementSchema = z.enum(["inline", "footer"]);
+export type DelegationCardPlacement = z.infer<typeof DelegationCardPlacementSchema>;
+
 export const DelegationCardTimelineDataSchema = z.object({
   callId: z.string().default(""),
   toolName: z.string().default(""),
@@ -49,24 +52,29 @@ export const DelegationCardTimelineDataSchema = z.object({
   verdict: z.string().nullable().default(null),
   resultSummary: z.string().nullable().default(null),
   isError: z.boolean().default(false),
-  isFooterCard: z.boolean().optional(),
+  placement: DelegationCardPlacementSchema.catch("inline").default("inline"),
   rawCallJson: z.string().default("{}"),
 });
-export type DelegationCardTimelineData = z.infer<typeof DelegationCardTimelineDataSchema>;
+export type DelegationCardTimelineData = Omit<
+  z.infer<typeof DelegationCardTimelineDataSchema>,
+  "placement"
+> & {
+  placement?: DelegationCardPlacement;
+};
 
-export function normalizeDelegationFooterCutoffAtMs(value: unknown): number | null {
+export function normalizeFooterCutoffAtMs(value: unknown): number | null {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
     return null;
   }
   return value < 1e11 ? Math.round(value * 1000) : Math.round(value);
 }
 
+export const normalizeDelegationFooterCutoffAtMs = normalizeFooterCutoffAtMs;
+
 export const DelegationFooterStateSnapshotSchema = z.object({
-  hostId: z.string().default("local"),
-  revision: z.number().int().nonnegative().default(0),
-  footerCutoffAtMs: z.number().nullable().default(null),
-  footerDelegationIds: z.array(z.string()).max(DELEGATION_FOOTER_STATE_MAX_IDS).default([]),
-  footerCallIds: z.array(z.string()).max(DELEGATION_FOOTER_STATE_MAX_IDS).default([]),
+  cutoffAtMs: z.number().nullable().default(null),
+  delegationIds: z.array(z.string()).max(DELEGATION_FOOTER_STATE_MAX_IDS).default([]),
+  callIds: z.array(z.string()).max(DELEGATION_FOOTER_STATE_MAX_IDS).default([]),
 });
 export type DelegationFooterStateSnapshot = z.infer<typeof DelegationFooterStateSnapshotSchema>;
 
@@ -288,8 +296,8 @@ const INITIAL_ABUSE_FIELD_BUDGET: FieldBudgetTier = {
   title: 1024,
   threadTitle: 1024,
   botName: 512,
-  toolName: 256,
-  enumBytes: 128,
+  toolName: 512,
+  enumBytes: 256,
   idBytes: 512,
 };
 
@@ -299,8 +307,8 @@ const FALLBACK_FIELD_BUDGET_TIERS: readonly FieldBudgetTier[] = [
     title: 256,
     threadTitle: 256,
     botName: 128,
-    toolName: 128,
-    enumBytes: 64,
+    toolName: 256,
+    enumBytes: 128,
     idBytes: 256,
   },
   {
@@ -308,17 +316,17 @@ const FALLBACK_FIELD_BUDGET_TIERS: readonly FieldBudgetTier[] = [
     title: 128,
     threadTitle: 128,
     botName: 64,
-    toolName: 64,
-    enumBytes: 32,
+    toolName: 128,
+    enumBytes: 64,
     idBytes: 128,
   },
   {
-    resultSummary: 64,
+    resultSummary: 0,
     title: 64,
     threadTitle: 64,
     botName: 32,
-    toolName: 32,
-    enumBytes: 16,
+    toolName: 64,
+    enumBytes: 32,
     idBytes: 64,
   },
   {
@@ -326,7 +334,7 @@ const FALLBACK_FIELD_BUDGET_TIERS: readonly FieldBudgetTier[] = [
     title: 0,
     threadTitle: 0,
     botName: 0,
-    toolName: 16,
+    toolName: 24,
     enumBytes: 0,
     idBytes: 24,
   },
@@ -446,7 +454,7 @@ export function fitRawCallJsonToTimelineBudget(
     verdict: null,
     resultSummary: null,
     isError: baseData.isError,
-    ...(baseData.isFooterCard ? { isFooterCard: true } : {}),
+    placement: baseData.placement ?? "inline",
     rawCallJson: "{}",
   };
 }
@@ -627,21 +635,26 @@ function parseDelegateTextFormat(text: string): ParsedDelegateTextOutput | null 
     return null;
   }
 
-  // Format 1: [Bot Result · <botName> (<botId>) · Task ID: <tid> · status=<status> · verdict=<verdict>]\n<summary>
+  // Format 1: [Bot Result · <botName> (<botId>) · Delegation ID: <did> · Task ID: <tid> · status=<status> · verdict=<verdict>]\n<summary>
   const resultMatch = trimmed.match(
-    /^\[Bot Result\s*·\s*(.+?)\s+\(([^)\s]+)\)(?:\s*·\s*Task ID:\s*([^\s·\]]+))?(?:\s*·\s*status=([^\s·\]]+))?(?:\s*·\s*verdict=([^\s·\]]+))?\]\s*(?:\n([\s\S]*))?$/,
+    /^\[Bot Result\s*·\s*(.+?)\s+\(([^)\s]+)\)((?:\s*·\s*(?:Task ID:\s*[^\s·\]]+|Delegation ID:\s*[^\s·\]]+|status=[^\s·\]]+|verdict=[^\s·\]]+))*)\]\s*(?:\n([\s\S]*))?$/,
   );
   if (resultMatch) {
+    const headerTail = resultMatch[3] ?? "";
+    const delMatch = headerTail.match(/(?:^|\s*·\s*)Delegation ID:\s*([^\s·\]]+)/);
+    const taskMatch = headerTail.match(/(?:^|\s*·\s*)Task ID:\s*([^\s·\]]+)/);
+    const statusMatch = headerTail.match(/(?:^|\s*·\s*)status=([^\s·\]]+)/);
+    const verdictMatch = headerTail.match(/(?:^|\s*·\s*)verdict=([^\s·\]]+)/);
     return {
-      delegationId: null,
+      delegationId: readNonEmptyString(delMatch?.[1]),
       botName: readNonEmptyString(resultMatch[1]),
       botId: readNonEmptyString(resultMatch[2]),
-      taskId: readNonEmptyString(resultMatch[3]),
+      taskId: readNonEmptyString(taskMatch?.[1]),
       threadTitle: null,
       intent: null,
-      status: readNonEmptyString(resultMatch[4])?.toLowerCase() ?? null,
-      verdict: readNonEmptyString(resultMatch[5])?.toLowerCase() ?? null,
-      resultSummary: truncateSingleLine(resultMatch[6], DELEGATION_CARD_LAST_NOTE_MAX_CHARS),
+      status: readNonEmptyString(statusMatch?.[1])?.toLowerCase() ?? null,
+      verdict: readNonEmptyString(verdictMatch?.[1])?.toLowerCase() ?? null,
+      resultSummary: truncateSingleLine(resultMatch[4], DELEGATION_CARD_LAST_NOTE_MAX_CHARS),
     };
   }
 
@@ -930,6 +943,7 @@ export function parseDelegationToolCall(
       verdict,
       resultSummary,
       isError,
+      placement: "inline",
       rawCallJson: safeJsonStringify(rawCallPayload, DELEGATION_CARD_RAW_JSON_MAX_CHARS),
     });
 
@@ -942,15 +956,10 @@ export function parseDelegationToolCall(
 
 function parseLooseTimestampMs(value: unknown): number | null {
   if (value instanceof Date) {
-    const ms = value.getTime();
-    return Number.isFinite(ms) && ms > 0 ? ms : null;
+    return normalizeFooterCutoffAtMs(value.getTime());
   }
   if (typeof value === "number") {
-    if (!Number.isFinite(value) || value <= 0) {
-      return null;
-    }
-    // Unix seconds (< 1e11) convert to ms; values >= 1e11 are already ms (post-1973).
-    return value < 1e11 ? value * 1000 : value;
+    return normalizeFooterCutoffAtMs(value);
   }
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -1097,7 +1106,7 @@ export function buildDelegationFooterCardItem(
       verdict: readNonEmptyString(input.verdict)?.toLowerCase() ?? null,
       resultSummary,
       isError,
-      isFooterCard: true,
+      placement: "footer",
       rawCallJson: rawCallSource,
     },
     DELEGATION_CARD_TIMELINE_MAX_BYTES,
@@ -1170,7 +1179,7 @@ export function transformDelegationToolCallItem(
   ) {
     return { items: [] };
   }
-  const cutoffMs = normalizeDelegationFooterCutoffAtMs(options?.footerCutoffAtMs);
+  const cutoffMs = normalizeFooterCutoffAtMs(options?.footerCutoffAtMs);
   if (rawItem && cutoffMs !== null) {
     const itemTimestampMs = extractToolCallTimestampMs(rawItem);
     if (itemTimestampMs !== null && itemTimestampMs > cutoffMs) {
@@ -1185,7 +1194,10 @@ export function transformDelegationToolCallItem(
         id: `delegation-card:${cardAnchor}`,
         kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
         version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
-        data,
+        data: {
+          ...data,
+          placement: "inline",
+        },
       },
     ],
   };

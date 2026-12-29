@@ -12,7 +12,6 @@ import { BOT_MEMORY_SCHEMA_VERSION, BotMemoryStore } from "../server/bot-memory.
 import { BotRuntime } from "../server/bot-runtime.js";
 import { BotScheduler } from "../server/bot-scheduler.js";
 import { BotStore } from "../server/bot-store.js";
-import { DelegationFooterCardStore } from "../server/delegation-footer-store.js";
 import { SecretStore } from "../server/secret-store.js";
 import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
@@ -280,7 +279,7 @@ function makeDelegateToolCallEntry(params: {
   };
 }
 
-describe("P1b-2 PR-B: server bottom delegation live card append & dedup state", () => {
+describe("P1b-2 PR-B: server bottom delegation live card queue, flush & dedup persistence", () => {
   let tmpDir: string;
   let botStore: BotStore;
   let memoryStore: BotMemoryStore;
@@ -339,7 +338,7 @@ describe("P1b-2 PR-B: server bottom delegation live card append & dedup state", 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("keeps RPC/subscription names strictly within ^[a-z][a-z0-9.-]*$ and performs zero DB schema migration", () => {
+  it("keeps RPC/subscription names strictly within ^[a-z][a-z0-9.-]*$ and performs zero DB schema migration", async () => {
     expect(STRICT_RPC_NAME_RE.test(teamCollabBotsDelegationFooterStateRpc.name)).toBe(true);
     expect(STRICT_RPC_NAME_RE.test(teamCollabBotsDelegationFooterEventsSubscription.name)).toBe(
       true,
@@ -363,17 +362,39 @@ describe("P1b-2 PR-B: server bottom delegation live card append & dedup state", 
     expect(BOT_MEMORY_SCHEMA_VERSION).toBe(17);
     expect(colsBefore).toHaveLength(33);
 
-    const store = new DelegationFooterCardStore(botStore.botsRootDir);
-    store.registerPendingDelegation({
-      delegationId: "del_nomig_1",
-      callerAgentId: "ag_caller_1",
-      rawTask: "## 目标\n验证零数据库迁移",
-      createdAtMs: 1_700_000_000_000,
+    const harness = createFooterTestPaseo();
+    const caller = harness.registerAgent({
+      id: "ag_nomig_caller",
+      workspaceId: "ws_main",
+      cwd: "/repos/paseo-team-collab",
+      title: "No Migration Check",
+      status: "idle",
+      labels: {},
+      metadata: { [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER },
     });
-    store.commitAppendedBatch(
-      [{ delegationId: "del_nomig_1", callId: "call_nomig_1", createdAtMs: 1_700_000_000_000 }],
-      "m4",
-    );
+    coordinator.enqueueCallerFooterCard(caller.id, {
+      delegationId: "del_nomig_1",
+      callId: "call_nomig_1",
+      taskId: null,
+      botId: "qa",
+      botName: "QA",
+      threadId: "thr_1",
+      threadTitle: "Check",
+      intent: "task",
+      mode: "async",
+      title: null,
+      rawTask: "## 目标\n验证零数据库迁移",
+      taskSummary: "验证零数据库迁移",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
+    });
+    const flushed = await coordinator.flushCallerTurnFooterCards(caller.id, harness.paseo);
+    expect(flushed).toEqual(["del_nomig_1"]);
+
+    const statePath = path.join(botStore.botsRootDir, "delegation-footer-state.json");
+    expect(fs.existsSync(statePath)).toBe(true);
 
     const dbAfter = new DatabaseSync(dbPath, { readOnly: true });
     const tablesAfter = (
@@ -393,7 +414,7 @@ describe("P1b-2 PR-B: server bottom delegation live card append & dedup state", 
     expect(colsAfter).toHaveLength(33);
   });
 
-  it("appends dcard_<delegationId> to Human/Dispatched caller timeline bottom (never to sub-bot) and broadcasts footer state", async () => {
+  it("enqueues footer cards across all 4 team_bot_delegate return paths (async, terminal, paused, async_fallback) and includes Delegation ID in terminal text", async () => {
     const harness = createFooterTestPaseo();
     const qaBot = makeBotDefinition({
       id: "qa-bot",
@@ -416,24 +437,10 @@ describe("P1b-2 PR-B: server bottom delegation live card append & dedup state", 
       },
     });
 
-    const pushedSnapshots: DelegationFooterStateSnapshot[] = [];
-    const subAbort = new AbortController();
-    coordinator.subscribeDelegationFooterState((snap) => {
-      pushedSnapshots.push(snap);
-    }, subAbort.signal);
-    await Promise.resolve();
-    expect(pushedSnapshots).toHaveLength(1);
-    expect(pushedSnapshots[0]?.footerCutoffAtMs).toBeNull();
-    expect(pushedSnapshots[0]?.footerDelegationIds).toEqual([]);
-
     const delegateTool = getDelegateTool(coordinator);
-    const toolRes = await delegateTool.execute(
-      {
-        botId: "qa-bot",
-        task: "## 目标\n验证普通会话底部委派卡追加\n\n## 背景\n不应追加到子 Bot。",
-        mode: "async",
-      },
-      {
+    const makeCtx = (callId?: string, signal?: AbortSignal) =>
+      ({
+        ...(callId ? { callId } : {}),
         agent: {
           id: caller.id,
           workspaceId: caller.workspaceId,
@@ -445,346 +452,362 @@ describe("P1b-2 PR-B: server bottom delegation live card append & dedup state", 
           metadata: caller.metadata as never,
         },
         paseo: harness.paseo,
-        signal: new AbortController().signal,
-      },
-    );
+        signal: signal ?? new AbortController().signal,
+      }) as Parameters<AgentToolDefinition["execute"]>[1];
 
-    const structured = toolRes.structuredContent as {
-      delegationId: string;
-      threadId: string;
-    };
-    expect(structured.delegationId).toMatch(/^del_/);
-    const delRecord = memoryStore.getDelegation(structured.delegationId)!;
-    expect(delRecord.callerAgentId).toBe("ag_human_caller");
-    expect(delRecord.botAgentId).not.toBe("ag_human_caller");
-
-    caller.timelineEntries = [
-      { turnId: "turn_h1", item: { type: "user_message", text: "请让 QA 跑一下验证" } },
-      makeDelegateToolCallEntry({
-        turnId: "turn_h1",
-        callId: "call_human_delegate_01",
-        delegationId: structured.delegationId,
+    // Path 1: async
+    const asyncRes = await delegateTool.execute(
+      {
         botId: "qa-bot",
-        botName: "QA Sentinel",
-        threadId: structured.threadId,
-        threadTitle: "验证普通会话底部委派卡追加",
-        task: "## 目标\n验证普通会话底部委派卡追加",
-      }),
-      { turnId: "turn_h1", item: { type: "assistant_message", text: "已委派给 QA Sentinel。" } },
-    ];
-
-    expect(caller.appendedItems).toHaveLength(0);
-
-    await coordinator.handleCallerTurnAfter(caller.id, harness.paseo, {
-      turnId: "turn_h1",
-      timelinePage: { entries: caller.timelineEntries },
-    });
-
-    expect(caller.appendedItems).toHaveLength(1);
-    const appended = caller.appendedItems[0]!;
-    expect(appended.id).toBe(`dcard_${structured.delegationId}`);
-    expect(appended.kind).toBe(TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND);
-    expect(appended.data.isFooterCard).toBe(true);
-    expect(appended.data.delegationId).toBe(structured.delegationId);
-    expect(appended.data.callId).toBe("call_human_delegate_01");
-    expect(appended.data.title).toBe("验证普通会话底部委派卡追加");
-
-    // Sub-bot timeline MUST have zero appended footer cards, even after sub-bot finishes its own turn!
-    const subBotAgent = harness.agents.get(delRecord.botAgentId)!;
-    expect(subBotAgent.appendedItems).toHaveLength(0);
-    await coordinator.handleBotTurnAfter({
-      botAgentId: delRecord.botAgentId,
-      outcomeKind: "completed",
-      stopKind: "completed",
-      asksUser: false,
-      resultText: "QA checks passed.",
-      turnId: "turn_sub_1",
-      paseo: harness.paseo,
-    });
-    expect(subBotAgent.appendedItems).toHaveLength(0);
-
-    const latestState = coordinator.getDelegationFooterState();
-    expect(latestState.revision).toBe(1);
-    expect(latestState.footerCutoffAtMs).toEqual(expect.any(Number));
-    expect(latestState.footerCutoffAtMs!).toBeGreaterThan(1e12);
-    expect(latestState.footerDelegationIds).toContain(structured.delegationId);
-    expect(latestState.footerCallIds).toContain("call_human_delegate_01");
-    expect(pushedSnapshots.at(-1)).toEqual(latestState);
-
-    subAbort.abort();
-  });
-
-  it("appends dcard_<delegationId> to Managed Bot-as-caller timeline bottom in handleBotTurnAfter (never to child bot)", async () => {
-    const harness = createFooterTestPaseo();
-    const ctoBot = makeBotDefinition({
-      id: "cto-bot",
-      name: "CTO",
-      ownerMemberId: "jerry",
-      scope: "personal",
-      isPrimaryPersonalBot: true,
-      primaryAgentId: "ag_cto_primary",
-      allowedDelegateBotIds: ["be-bot"],
-    });
-    const beBot = makeBotDefinition({
-      id: "be-bot",
-      name: "Backend Engineer",
-      ownerMemberId: "jerry",
-      scope: "personal",
-    });
-    botStore.upsertBot(ctoBot);
-    botStore.upsertBot(beBot);
-
-    const ctoAgent = harness.registerAgent({
-      id: "ag_cto_primary",
-      workspaceId: null,
-      cwd: path.join(botStore.botsRootDir, "cto-bot"),
-      title: "CTO Primary",
-      status: "idle",
-      labels: {},
-      metadata: {
-        [TEAM_COLLAB_BOT_ID_META_KEY]: "cto-bot",
-        [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_cto_primary",
-      },
-    });
-    memoryStore.upsertThread({
-      threadId: "thr_cto_primary",
-      botId: "cto-bot",
-      agentId: "ag_cto_primary",
-      title: "Main",
-      isPrimary: true,
-      createdByMemberId: "jerry",
-      createdAt: "2026-12-29T00:00:00.000Z",
-      lastActivityAt: "2026-12-29T00:00:00.000Z",
-    });
-
-    const delegateTool = getDelegateTool(coordinator);
-    const res = await delegateTool.execute(
-      {
-        botId: "be-bot",
-        task: "目标：实现订单幂等锁与单测",
+        task: "## 目标\n验证异步路径底部委派卡",
         mode: "async",
+        threadMode: "new_thread",
       },
-      {
-        agent: {
-          id: ctoAgent.id,
-          workspaceId: null,
-          parentAgentId: null,
-          provider: "claude",
-          cwd: ctoAgent.cwd,
-          title: ctoAgent.title,
-          background: false,
-          metadata: ctoAgent.metadata as never,
-        },
-        paseo: harness.paseo,
-        signal: new AbortController().signal,
-      },
+      makeCtx("call_path_async"),
     );
+    const delAsync = (asyncRes.structuredContent as { delegationId: string }).delegationId;
 
-    const structured = res.structuredContent as { delegationId: string; threadId: string };
-    const delRecord = memoryStore.getDelegation(structured.delegationId)!;
-
-    ctoAgent.timelineEntries = [
-      makeDelegateToolCallEntry({
-        turnId: "turn_cto_1",
-        callId: "call_cto_del_01",
-        delegationId: structured.delegationId,
-        botId: "be-bot",
-        botName: "Backend Engineer",
-        threadId: structured.threadId,
-        threadTitle: "实现订单幂等锁与单测",
-        task: "目标：实现订单幂等锁与单测",
-      }),
+    // Path 2: sync terminal (includes · Delegation ID: <id> in [Bot Result ...])
+    const termPromise = delegateTool.execute(
       {
-        turnId: "turn_cto_1",
-        item: { type: "assistant_message", text: "我已派发给 Backend Engineer 执行。" },
+        botId: "qa-bot",
+        task: "目标：验证同步完成路径",
+        mode: "sync",
+        timeoutSec: 10,
+        threadMode: "new_thread",
       },
-    ];
-
+      makeCtx("call_path_terminal"),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const activeTerm = memoryStore
+      .listDelegationsForCaller(caller.id, 10)
+      .find((d) => d.delegationId !== delAsync)!;
     await coordinator.handleBotTurnAfter({
-      botAgentId: ctoAgent.id,
+      botAgentId: activeTerm.botAgentId,
       outcomeKind: "completed",
       stopKind: "completed",
       asksUser: false,
-      resultText: "我已派发给 Backend Engineer 执行。",
-      turnId: "turn_cto_1",
-      timelinePage: { entries: ctoAgent.timelineEntries },
+      resultText: "Sync terminal passed.",
       paseo: harness.paseo,
     });
+    const termRes = await termPromise;
+    expect(termRes.text).toContain(`· Delegation ID: ${activeTerm.delegationId}`);
 
-    expect(ctoAgent.appendedItems).toHaveLength(1);
-    expect(ctoAgent.appendedItems[0]?.id).toBe(`dcard_${structured.delegationId}`);
-    expect(ctoAgent.appendedItems[0]?.data.callId).toBe("call_cto_del_01");
+    // Path 3: sync paused (waiting_permission)
+    const pausedPromise = delegateTool.execute(
+      {
+        botId: "qa-bot",
+        task: "目标：验证暂停审批路径",
+        mode: "sync",
+        timeoutSec: 10,
+        threadMode: "new_thread",
+      },
+      makeCtx("call_path_paused"),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const activePaused = memoryStore
+      .listDelegationsForCaller(caller.id, 10)
+      .find(
+        (d) =>
+          d.delegationId !== delAsync &&
+          d.delegationId !== activeTerm.delegationId &&
+          d.status === "running",
+      )!;
+    coordinator.handleBotPermissionRequested(activePaused.botAgentId);
+    const pausedRes = await pausedPromise;
+    expect(pausedRes.text).toContain("waiting for user approval");
 
-    const beAgent = harness.agents.get(delRecord.botAgentId)!;
-    expect(beAgent.appendedItems).toHaveLength(0);
+    // Path 4: sync -> async_fallback (signal aborted / timeout)
+    const fallbackAbort = new AbortController();
+    const fallbackPromise = delegateTool.execute(
+      {
+        botId: "qa-bot",
+        task: "目标：验证同步超时转异步路径",
+        mode: "sync",
+        timeoutSec: 10,
+        threadMode: "new_thread",
+      },
+      makeCtx("call_path_fallback", fallbackAbort.signal),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    fallbackAbort.abort();
+    const fallbackRes = await fallbackPromise;
+    const delFallback = (fallbackRes.structuredContent as { delegationId: string }).delegationId;
+    expect((fallbackRes.structuredContent as { mode: string }).mode).toBe("async_fallback");
+
+    // Flush caller turn footer cards -> all 4 appended to caller (0 appended to any sub-bot!)
+    const flushedIds = await coordinator.flushCallerTurnFooterCards(caller.id, harness.paseo);
+    expect(flushedIds).toEqual([
+      delAsync,
+      activeTerm.delegationId,
+      activePaused.delegationId,
+      delFallback,
+    ]);
+    expect(caller.appendedItems.map((it) => it.id)).toEqual([
+      `dcard_${delAsync}`,
+      `dcard_${activeTerm.delegationId}`,
+      `dcard_${activePaused.delegationId}`,
+      `dcard_${delFallback}`,
+    ]);
+    for (const item of caller.appendedItems) {
+      expect(item.kind).toBe(TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND);
+      expect(item.data.placement).toBe("footer");
+    }
+
+    for (const [id, ag] of harness.agents.entries()) {
+      if (id !== caller.id) {
+        expect(ag.appendedItems).toHaveLength(0);
+      }
+    }
+
+    const state = coordinator.getDelegationFooterState();
+    expect(state.cutoffAtMs).toEqual(expect.any(Number));
+    expect(state.cutoffAtMs!).toBeGreaterThan(1e12);
+    expect(state.delegationIds).toEqual(flushedIds);
+    expect(state.callIds).toEqual([
+      "call_path_async",
+      "call_path_terminal",
+      "call_path_paused",
+      "call_path_fallback",
+    ]);
   });
 
-  it("enforces idempotency across turn-after replays, concurrent calls, daemon restarts, transient errors, and closed/archived callers", async () => {
+  it("bounds per-agent queue at 32 with delegationId dedup, clears on releaseAgentRuntimeState, and enforces idempotency across concurrency/restart/errors", async () => {
     const harness = createFooterTestPaseo();
-    const workerBot = makeBotDefinition({
-      id: "worker-bot",
-      name: "Worker",
-      ownerMemberId: "jerry",
-      scope: "personal",
-    });
-    botStore.upsertBot(workerBot);
-
     const caller = harness.registerAgent({
-      id: "ag_idem_caller",
+      id: "ag_queue_caller",
       workspaceId: "ws_main",
       cwd: "/repos/paseo-team-collab",
-      title: "Idempotency Session",
-      status: "closed",
+      title: "Queue Session",
+      status: "idle",
       labels: {},
-      metadata: {
-        [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER,
-        [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["worker-bot"],
-      },
+      metadata: { [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER },
     });
 
-    const delegateTool = getDelegateTool(coordinator);
-    const res = await delegateTool.execute(
-      {
-        botId: "worker-bot",
-        task: "修复并发与重启幂等测试",
+    // 1. Cap at 32 + dedup on same delegationId
+    for (let i = 0; i < 36; i += 1) {
+      coordinator.enqueueCallerFooterCard(caller.id, {
+        delegationId: `del_q_${i}`,
+        callId: `call_q_${i}`,
+        taskId: null,
+        botId: "qa",
+        botName: "QA",
+        threadId: "thr_q",
+        threadTitle: "Q",
+        intent: "task",
         mode: "async",
-      },
-      {
-        agent: {
-          id: caller.id,
-          workspaceId: caller.workspaceId,
-          parentAgentId: null,
-          provider: "claude",
-          cwd: caller.cwd,
-          title: caller.title,
-          background: false,
-          metadata: caller.metadata as never,
-        },
-        paseo: harness.paseo,
-        signal: new AbortController().signal,
-      },
-    );
-    const { delegationId, threadId } = res.structuredContent as {
-      delegationId: string;
-      threadId: string;
-    };
-
-    const timelineEntries = [
-      makeDelegateToolCallEntry({
-        turnId: "turn_idem_1",
-        callId: "call_idem_01",
-        delegationId,
-        botId: "worker-bot",
-        botName: "Worker",
-        threadId,
-        threadTitle: "修复并发与重启幂等测试",
-        task: "修复并发与重启幂等测试",
-      }),
-    ];
-
-    // 0. Closed caller agent: skipped safely without appending or marking footerDelegationIds
-    await coordinator.handleCallerTurnAfter(caller.id, harness.paseo, {
-      turnId: "turn_idem_1",
-      timelinePage: { entries: timelineEntries },
+        title: `Title ${i}`,
+        rawTask: `Task ${i}`,
+        taskSummary: `Task ${i}`,
+        initialStatus: "running",
+        verdict: null,
+        resultSummary: null,
+        isError: false,
+      });
+    }
+    // Re-enqueue del_q_10 with updated callId -> deduplicated in-place
+    coordinator.enqueueCallerFooterCard(caller.id, {
+      delegationId: "del_q_10",
+      callId: "call_q_10_updated",
+      taskId: null,
+      botId: "qa",
+      botName: "QA",
+      threadId: "thr_q",
+      threadTitle: "Q",
+      intent: "task",
+      mode: "async",
+      title: "Title 10 Updated",
+      rawTask: "Task 10",
+      taskSummary: "Task 10",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
     });
-    expect(caller.appendedItems).toHaveLength(0);
-    expect(coordinator.hasAppendedDelegationFooterCard(delegationId)).toBe(false);
 
-    // Reopen caller agent, test archived guard too
+    const flushed32 = await coordinator.flushCallerTurnFooterCards(caller.id, harness.paseo);
+    expect(flushed32).toHaveLength(32);
+    expect(flushed32[0]).toBe("del_q_4");
+    expect(coordinator.getDelegationFooterState().callIds).toContain("call_q_10_updated");
+
+    // 2. releaseAgentRuntimeState clears pending queue
+    coordinator.enqueueCallerFooterCard(caller.id, {
+      delegationId: "del_released",
+      callId: "call_released",
+      taskId: null,
+      botId: "qa",
+      botName: "QA",
+      threadId: "thr_q",
+      threadTitle: "Q",
+      intent: "task",
+      mode: "async",
+      title: null,
+      rawTask: "Task",
+      taskSummary: "Task",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
+    });
+    coordinator.releaseAgentRuntimeState(caller.id);
+    expect(await coordinator.flushCallerTurnFooterCards(caller.id, harness.paseo)).toEqual([]);
+
+    // 3. Closed / archived / transient append error do NOT persist idempotency marker
+    caller.appendedItems.length = 0;
+    caller.status = "closed";
+    coordinator.enqueueCallerFooterCard(caller.id, {
+      delegationId: "del_closed_skip",
+      callId: "call_closed_skip",
+      taskId: null,
+      botId: "qa",
+      botName: "QA",
+      threadId: "thr_q",
+      threadTitle: "Q",
+      intent: "task",
+      mode: "async",
+      title: null,
+      rawTask: "Task",
+      taskSummary: "Task",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
+    });
+    expect(await coordinator.flushCallerTurnFooterCards(caller.id, harness.paseo)).toEqual([]);
+    expect(coordinator.hasAppendedDelegationFooterCard("del_closed_skip")).toBe(false);
+
     caller.status = "idle";
-    caller.archivedAt = "2026-12-29T01:00:00.000Z";
-    await coordinator.handleCallerTurnAfter(caller.id, harness.paseo, {
-      turnId: "turn_idem_1",
-      timelinePage: { entries: timelineEntries },
-    });
-    expect(caller.appendedItems).toHaveLength(0);
-    expect(coordinator.hasAppendedDelegationFooterCard(delegationId)).toBe(false);
-    caller.archivedAt = null;
-
-    // 1. Transient append error on attempt 1: must NOT throw, must NOT persist idempotency marker!
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     caller.appendBehavior = async () => {
-      throw new Error("transient timeline write timeout");
+      throw new Error("transient append failure");
     };
-    await expect(
-      coordinator.handleCallerTurnAfter(caller.id, harness.paseo, {
-        turnId: "turn_idem_1",
-        timelinePage: { entries: timelineEntries },
-      }),
-    ).resolves.toBeUndefined();
+    coordinator.enqueueCallerFooterCard(caller.id, {
+      delegationId: "del_err_retry",
+      callId: "call_err_retry",
+      taskId: null,
+      botId: "qa",
+      botName: "QA",
+      threadId: "thr_q",
+      threadTitle: "Q",
+      intent: "task",
+      mode: "async",
+      title: null,
+      rawTask: "Task",
+      taskSummary: "Task",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
+    });
+    expect(await coordinator.flushCallerTurnFooterCards(caller.id, harness.paseo)).toEqual([]);
+    expect(coordinator.hasAppendedDelegationFooterCard("del_err_retry")).toBe(false);
 
-    expect(caller.appendedItems).toHaveLength(0);
-    expect(coordinator.hasAppendedDelegationFooterCard(delegationId)).toBe(false);
-    expect(coordinator.getDelegationFooterState().footerDelegationIds).toEqual([]);
-    expect(coordinator.getDelegationFooterState().footerCallIds).toEqual([]);
-
-    // 2. Concurrent turn-after calls once append recovers: slow append runs ONLY ONCE!
-    let appendInvocations = 0;
+    // 4. Recovery + concurrent in-flight lock + daemon restart persistence
+    let slowAppends = 0;
     caller.appendBehavior = async () => {
-      appendInvocations += 1;
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      slowAppends += 1;
+      await new Promise((r) => setTimeout(r, 25));
     };
-
-    await Promise.all([
-      coordinator.handleCallerTurnAfter(caller.id, harness.paseo, {
-        turnId: "turn_idem_1",
-        timelinePage: { entries: timelineEntries },
-      }),
-      coordinator.handleCallerTurnAfter(caller.id, harness.paseo, {
-        turnId: "turn_idem_1",
-        timelinePage: { entries: timelineEntries },
-      }),
-    ]);
-
-    expect(appendInvocations).toBe(1);
-    expect(caller.appendedItems).toHaveLength(1);
-    expect(coordinator.hasAppendedDelegationFooterCard(delegationId)).toBe(true);
-
-    // 3. Same-process replay: still 1
-    await coordinator.handleCallerTurnAfter(caller.id, harness.paseo, {
-      turnId: "turn_idem_1",
-      timelinePage: { entries: timelineEntries },
+    coordinator.enqueueCallerFooterCard(caller.id, {
+      delegationId: "del_err_retry",
+      callId: "call_err_retry",
+      taskId: null,
+      botId: "qa",
+      botName: "QA",
+      threadId: "thr_q",
+      threadTitle: "Q",
+      intent: "task",
+      mode: "async",
+      title: null,
+      rawTask: "Task",
+      taskSummary: "Task",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
     });
-    expect(appendInvocations).toBe(1);
-
-    // 4. Simulated daemon restart (brand-new coordinator reading persisted delegation-footer-cards.json): still 1!
-    const restartedCoordinator = buildCoordinator();
-    expect(restartedCoordinator.hasAppendedDelegationFooterCard(delegationId)).toBe(true);
-    expect(restartedCoordinator.getDelegationFooterState().footerDelegationIds).toEqual([
-      delegationId,
-    ]);
-    expect(restartedCoordinator.getDelegationFooterState().footerCallIds).toEqual(["call_idem_01"]);
-
-    await restartedCoordinator.handleCallerTurnAfter(caller.id, harness.paseo, {
-      turnId: "turn_idem_1",
-      timelinePage: { entries: timelineEntries },
+    const flush1 = coordinator.flushCallerTurnFooterCards(caller.id, harness.paseo);
+    // Re-enqueue same ID while flush1 is still awaiting timeline.append
+    coordinator.enqueueCallerFooterCard(caller.id, {
+      delegationId: "del_err_retry",
+      callId: "call_err_retry",
+      taskId: null,
+      botId: "qa",
+      botName: "QA",
+      threadId: "thr_q",
+      threadTitle: "Q",
+      intent: "task",
+      mode: "async",
+      title: null,
+      rawTask: "Task",
+      taskSummary: "Task",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
     });
-    expect(appendInvocations).toBe(1);
-    expect(caller.appendedItems).toHaveLength(1);
+    const flush2 = coordinator.flushCallerTurnFooterCards(caller.id, harness.paseo);
+    const [r1, r2] = await Promise.all([flush1, flush2]);
+    expect(r1).toEqual(["del_err_retry"]);
+    expect(r2).toEqual([]);
+    expect(slowAppends).toBe(1);
+
+    // Daemon restart: new coordinator reads <dataDir>/bots/delegation-footer-state.json
+    const restarted = buildCoordinator();
+    expect(restarted.hasAppendedDelegationFooterCard("del_err_retry")).toBe(true);
+    restarted.enqueueCallerFooterCard(caller.id, {
+      delegationId: "del_err_retry",
+      callId: "call_err_retry",
+      taskId: null,
+      botId: "qa",
+      botName: "QA",
+      threadId: "thr_q",
+      threadTitle: "Q",
+      intent: "task",
+      mode: "async",
+      title: null,
+      rawTask: "Task",
+      taskSummary: "Task",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
+    });
+    expect(await restarted.flushCallerTurnFooterCards(caller.id, harness.paseo)).toEqual([]);
+    expect(slowAppends).toBe(1);
     warnSpy.mockRestore();
   });
 
-  it("caps persisted footerDelegationIds and footerCallIds at DELEGATION_FOOTER_STATE_MAX_IDS", () => {
-    const store = new DelegationFooterCardStore(botStore.botsRootDir);
-    const batch = Array.from({ length: DELEGATION_FOOTER_STATE_MAX_IDS + 25 }, (_, idx) => ({
-      delegationId: `del_cap_${idx}`,
-      callId: `call_cap_${idx}`,
-      createdAtMs: 1_700_000_000_000 + idx,
-      appendedAtMs: 1_700_000_001_000 + idx,
-    }));
-    const snap = store.commitAppendedBatch(batch, "m4")!;
-    expect(snap.footerDelegationIds).toHaveLength(DELEGATION_FOOTER_STATE_MAX_IDS);
-    expect(snap.footerCallIds).toHaveLength(DELEGATION_FOOTER_STATE_MAX_IDS);
-    expect(snap.footerDelegationIds[0]).toBe("del_cap_25");
-    expect(snap.footerDelegationIds.at(-1)).toBe(`del_cap_${DELEGATION_FOOTER_STATE_MAX_IDS + 24}`);
+  it("caps persisted delegationIds and callIds at 2000 FIFO in delegation-footer-state.json", () => {
+    const statePath = path.join(botStore.botsRootDir, "delegation-footer-state.json");
+    const overIds = Array.from(
+      { length: DELEGATION_FOOTER_STATE_MAX_IDS + 20 },
+      (_, idx) => `del_fifo_${idx}`,
+    );
+    const overCalls = Array.from(
+      { length: DELEGATION_FOOTER_STATE_MAX_IDS + 20 },
+      (_, idx) => `call_fifo_${idx}`,
+    );
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        cutoffAtMs: 1_700_000_000, // seconds -> normalized to ms
+        delegationIds: overIds,
+        callIds: overCalls,
+      }),
+    );
 
-    const reloaded = new DelegationFooterCardStore(botStore.botsRootDir).getSnapshot("m4");
-    expect(reloaded.footerDelegationIds).toHaveLength(DELEGATION_FOOTER_STATE_MAX_IDS);
-    expect(reloaded.footerCallIds).toHaveLength(DELEGATION_FOOTER_STATE_MAX_IDS);
+    const reloaded = buildCoordinator().getDelegationFooterState();
+    expect(reloaded.cutoffAtMs).toBe(1_700_000_000_000);
+    expect(reloaded.delegationIds).toHaveLength(DELEGATION_FOOTER_STATE_MAX_IDS);
+    expect(reloaded.callIds).toHaveLength(DELEGATION_FOOTER_STATE_MAX_IDS);
+    expect(reloaded.delegationIds[0]).toBe("del_fifo_20");
+    expect(reloaded.callIds[0]).toBe("call_fifo_20");
   });
 
-  it("wires index.server.ts RPC, subscription, and agent.turn.after hook end-to-end", async () => {
-    const serverDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-prb-entry-"));
+  it("flushes footer cards in index.server.ts agent.turn.after for BOTH Human-as-caller and Managed-Bot-as-caller (COO -> CTO)", async () => {
+    const serverDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-prb-e2e-"));
     const harness = createFooterTestPaseo();
     const rpcHandlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
     const subHandlers = new Map<
@@ -793,13 +816,50 @@ describe("P1b-2 PR-B: server bottom delegation live card append & dedup state", 
     >();
     const hooks = new Map<string, Array<(payload: unknown, ctx: unknown) => Promise<unknown>>>();
 
+    // Pre-seed COO and CTO bots in serverDir before starting server
+    const seedStore = new BotStore({ dataDir: serverDir });
+    seedStore.upsertBot(
+      makeBotDefinition({
+        id: "coo-bot",
+        name: "COO",
+        ownerMemberId: "jerry",
+        scope: "personal",
+        isPrimaryPersonalBot: true,
+        primaryAgentId: "ag_coo_primary",
+        allowedDelegateBotIds: ["cto-bot"],
+      }),
+    );
+    seedStore.upsertBot(
+      makeBotDefinition({
+        id: "cto-bot",
+        name: "CTO",
+        ownerMemberId: "jerry",
+        scope: "personal",
+      }),
+    );
+    const seedMem = new BotMemoryStore(seedStore);
+    seedMem.upsertThread({
+      threadId: "thr_coo_primary",
+      botId: "coo-bot",
+      agentId: "ag_coo_primary",
+      title: "COO Main",
+      isPrimary: true,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-29T00:00:00.000Z",
+      lastActivityAt: "2026-12-29T00:00:00.000Z",
+    });
+    seedMem.close();
+
     const serverCleanup: PluginCleanup = contributeServer(
       {
         registerSettings: (def) => ({
           read: async () => ({
             status: "ready" as const,
             revision: "r1",
-            values: def.schema.parse(DEFAULT_TEAM_COLLAB_SETTINGS),
+            values: def.schema.parse({
+              ...DEFAULT_TEAM_COLLAB_SETTINGS,
+              members: ROSTER,
+            }),
           }),
           subscribe: () => () => {},
         }),
@@ -817,7 +877,12 @@ describe("P1b-2 PR-B: server bottom delegation live card append & dedup state", 
           return () => {};
         },
         on: () => () => {},
-        before: () => () => {},
+        before: (name, handler) => {
+          const arr = hooks.get(name) ?? [];
+          arr.push(handler as never);
+          hooks.set(name, arr);
+          return () => {};
+        },
         registerProvider: () => {},
         registerUsageSource: () => {},
         registerWorktreeManager: () => () => {},
@@ -828,84 +893,185 @@ describe("P1b-2 PR-B: server bottom delegation live card append & dedup state", 
     );
 
     try {
-      const footerRpc = rpcHandlers.get(teamCollabBotsDelegationFooterStateRpc.name)!;
-      expect(footerRpc).toBeTypeOf("function");
-      const initialRpcState = (await footerRpc(
-        {},
-        { paseo: harness.paseo },
-      )) as DelegationFooterStateSnapshot;
-      expect(initialRpcState.revision).toBe(0);
-      expect(initialRpcState.footerDelegationIds).toEqual([]);
+      const openBeforeHook = hooks.get("agent.open.before")?.[0];
+      const turnAfterHook = hooks.get("agent.turn.after")?.[0];
+      expect(openBeforeHook).toBeTypeOf("function");
+      expect(turnAfterHook).toBeTypeOf("function");
 
-      const footerSub = subHandlers.get(teamCollabBotsDelegationFooterEventsSubscription.name)!;
-      expect(footerSub).toBeTypeOf("function");
-      const pushedFromServer: DelegationFooterStateSnapshot[] = [];
-      const serverSubAbort = new AbortController();
-      footerSub(
-        {},
-        { push: (ev) => pushedFromServer.push(ev as never), signal: serverSubAbort.signal },
-      );
-      await Promise.resolve();
-      expect(pushedFromServer).toHaveLength(1);
-
-      // Trigger real agent.turn.after hook on human caller whose turn timeline contains a team_bot_delegate tool_call
-      const caller = harness.registerAgent({
-        id: "ag_e2e_caller",
-        workspaceId: "ws_main",
-        cwd: serverDir,
-        title: "E2E Caller",
+      // 1. Managed Bot-as-caller (COO -> CTO)
+      const cooAgent = harness.registerAgent({
+        id: "ag_coo_primary",
+        workspaceId: null,
+        cwd: path.join(seedStore.botsRootDir, "coo-bot"),
+        title: "COO Primary",
         status: "idle",
         labels: {},
-        metadata: { [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER },
-        timelineEntries: [
-          makeDelegateToolCallEntry({
-            turnId: "turn_e2e_1",
-            callId: "call_e2e_1",
-            delegationId: "del_e2e_1",
-            botId: "qa-bot",
-            botName: "QA",
-            threadId: "thr_e2e_1",
-            threadTitle: "E2E Delegation",
-            task: "Run E2E verification",
-          }),
-          { turnId: "turn_e2e_1", item: { type: "assistant_message", text: "Delegated to QA." } },
-        ],
+        metadata: {
+          [TEAM_COLLAB_BOT_ID_META_KEY]: "coo-bot",
+          [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_coo_primary",
+        },
       });
+      const openRes = (await openBeforeHook!(
+        {
+          request: {
+            agentId: cooAgent.id,
+            workspaceId: null,
+            cwd: cooAgent.cwd,
+            metadata: cooAgent.metadata,
+            tools: [],
+          },
+        },
+        { paseo: harness.paseo },
+      )) as { tools?: AgentToolDefinition[] };
+      const liveDelegateTool = openRes?.tools?.find((t) => t.name === "team_bot_delegate");
+      expect(liveDelegateTool).toBeDefined();
 
-      const turnAfterHook = hooks.get("agent.turn.after")?.[0];
-      expect(turnAfterHook).toBeTypeOf("function");
+      const cooDelOut = await liveDelegateTool!.execute(
+        {
+          botId: "cto-bot",
+          task: "请 CTO 审核 P1b-2 PR-B 方案",
+          mode: "async",
+        },
+        {
+          agent: {
+            id: cooAgent.id,
+            workspaceId: null,
+            parentAgentId: null,
+            provider: "claude",
+            cwd: cooAgent.cwd,
+            title: cooAgent.title,
+            background: false,
+            metadata: cooAgent.metadata as never,
+          },
+          paseo: harness.paseo,
+          signal: new AbortController().signal,
+        },
+      );
+      const cooDelStruct = cooDelOut.structuredContent as {
+        delegationId: string;
+        threadId: string;
+      };
+      cooAgent.timelineEntries = [
+        makeDelegateToolCallEntry({
+          turnId: "turn_coo_1",
+          callId: "call_coo_to_cto_1",
+          delegationId: cooDelStruct.delegationId,
+          botId: "cto-bot",
+          botName: "CTO",
+          threadId: cooDelStruct.threadId,
+          threadTitle: "审核方案",
+          task: "请 CTO 审核 P1b-2 PR-B 方案",
+        }),
+        { turnId: "turn_coo_1", item: { type: "assistant_message", text: "已转交 CTO 审核。" } },
+      ];
+
       await turnAfterHook!(
         {
           agent: {
-            id: caller.id,
-            workspaceId: "ws_main",
+            id: cooAgent.id,
+            workspaceId: null,
             parentAgentId: null,
             provider: "claude",
-            cwd: serverDir,
-            title: "E2E Caller",
+            cwd: cooAgent.cwd,
+            title: cooAgent.title,
             background: false,
-            metadata: caller.metadata as never,
+            metadata: cooAgent.metadata,
           },
-          turnId: "turn_e2e_1",
+          turnId: "turn_coo_1",
           outcome: { kind: "completed" },
         },
         { paseo: harness.paseo },
       );
 
-      expect(caller.appendedItems).toHaveLength(1);
-      expect(caller.appendedItems[0]?.id).toBe("dcard_del_e2e_1");
-      expect(pushedFromServer.at(-1)?.footerDelegationIds).toEqual(["del_e2e_1"]);
-      expect(pushedFromServer.at(-1)?.footerCallIds).toEqual(["call_e2e_1"]);
+      expect(cooAgent.appendedItems).toHaveLength(1);
+      expect(cooAgent.appendedItems[0]?.id).toBe(`dcard_${cooDelStruct.delegationId}`);
+      expect(cooAgent.appendedItems[0]?.data.callId).toBe("call_coo_to_cto_1");
 
-      const afterRpcState = (await footerRpc(
+      // 2. Human-as-caller -> CTO
+      const humanCaller = harness.registerAgent({
+        id: "ag_human_e2e",
+        workspaceId: "ws_main",
+        cwd: serverDir,
+        title: "Human Caller",
+        status: "idle",
+        labels: {},
+        metadata: {
+          [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER,
+          [TEAM_COLLAB_ATTACHED_BOTS_META_KEY]: ["cto-bot"],
+        },
+      });
+      const humanDelOut = await liveDelegateTool!.execute(
+        {
+          botId: "cto-bot",
+          task: "检查人类会话底部活卡",
+          mode: "async",
+          threadMode: "new_thread",
+        },
+        {
+          agent: {
+            id: humanCaller.id,
+            workspaceId: "ws_main",
+            parentAgentId: null,
+            provider: "claude",
+            cwd: serverDir,
+            title: "Human Caller",
+            background: false,
+            metadata: humanCaller.metadata as never,
+          },
+          paseo: harness.paseo,
+          signal: new AbortController().signal,
+        },
+      );
+      const humanDelStruct = humanDelOut.structuredContent as {
+        delegationId: string;
+        threadId: string;
+      };
+      humanCaller.timelineEntries = [
+        makeDelegateToolCallEntry({
+          turnId: "turn_human_1",
+          callId: "call_human_to_cto_1",
+          delegationId: humanDelStruct.delegationId,
+          botId: "cto-bot",
+          botName: "CTO",
+          threadId: humanDelStruct.threadId,
+          threadTitle: "检查人类会话底部活卡",
+          task: "检查人类会话底部活卡",
+        }),
+        { turnId: "turn_human_1", item: { type: "assistant_message", text: "已委派 CTO。" } },
+      ];
+
+      await turnAfterHook!(
+        {
+          agent: {
+            id: humanCaller.id,
+            workspaceId: "ws_main",
+            parentAgentId: null,
+            provider: "claude",
+            cwd: serverDir,
+            title: "Human Caller",
+            background: false,
+            metadata: humanCaller.metadata,
+          },
+          turnId: "turn_human_1",
+          outcome: { kind: "completed" },
+        },
+        { paseo: harness.paseo },
+      );
+
+      expect(humanCaller.appendedItems).toHaveLength(1);
+      expect(humanCaller.appendedItems[0]?.id).toBe(`dcard_${humanDelStruct.delegationId}`);
+
+      const footerRpc = rpcHandlers.get(teamCollabBotsDelegationFooterStateRpc.name)!;
+      const rpcState = (await footerRpc(
         {},
         { paseo: harness.paseo },
       )) as DelegationFooterStateSnapshot;
-      expect(afterRpcState.revision).toBe(1);
-      expect(afterRpcState.footerDelegationIds).toEqual(["del_e2e_1"]);
-      expect(afterRpcState.footerCallIds).toEqual(["call_e2e_1"]);
-
-      serverSubAbort.abort();
+      expect(rpcState.cutoffAtMs).toEqual(expect.any(Number));
+      expect(rpcState.delegationIds).toEqual([
+        cooDelStruct.delegationId,
+        humanDelStruct.delegationId,
+      ]);
+      expect(rpcState.callIds).toEqual(["call_coo_to_cto_1", "call_human_to_cto_1"]);
     } finally {
       await serverCleanup();
       fs.rmSync(serverDir, { recursive: true, force: true });
