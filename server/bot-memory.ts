@@ -5212,6 +5212,129 @@ export class BotMemoryStore {
     return Boolean(row?.hit);
   }
 
+  hasActiveDelegationForCallerTask(callerTaskId: string): boolean {
+    if (this.closed || !callerTaskId.trim()) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit
+         FROM bot_delegations
+         WHERE caller_task_id = ? AND status IN ('running', 'waiting_permission', 'needs_input')
+         LIMIT 1`,
+      )
+      .get(callerTaskId.trim()) as { hit?: number } | undefined;
+    return Boolean(row?.hit);
+  }
+
+  isAutoBackfilledEmptyCallerTask(taskId: string): boolean {
+    const cleanTaskId = taskId.trim();
+    if (this.closed || !cleanTaskId) return false;
+    const row = this.db
+      .prepare(
+        `SELECT detail_json
+         FROM bot_task_events
+         WHERE task_id = ?
+           AND event_kind = 'auto_created'
+           AND detail_json IS NOT NULL
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT 1`,
+      )
+      .get(cleanTaskId) as { detail_json: string } | undefined;
+    if (!row?.detail_json) return false;
+    try {
+      const parsed = JSON.parse(row.detail_json) as { callerTaskResolution?: unknown } | null;
+      return Boolean(
+        parsed &&
+        typeof parsed === "object" &&
+        parsed.callerTaskResolution === "auto_backfilled_empty",
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  listOrphanEmptyBackfillCallerTasks(options: {
+    cutoffCompletedAtIso: string;
+    limit?: number;
+  }): Array<{ task: BotTaskDbRow; triggerDelegationId: string | null; latestCompletedAt: string }> {
+    const cutoff = options.cutoffCompletedAtIso.trim();
+    if (this.closed || !cutoff) return [];
+    const rawLimit = options.limit ?? 50;
+    const safeLimit = Number.isFinite(rawLimit) ? rawLimit : 50;
+    const bounded = Math.max(1, Math.min(200, Math.floor(safeLimit)));
+    const rows = this.db
+      .prepare(
+        `SELECT
+           t.task_id AS task_id,
+           MAX(COALESCE(d.completed_at, d.updated_at)) AS latest_completed_at,
+           (
+             SELECT d2.delegation_id
+             FROM bot_delegations d2
+             WHERE d2.caller_task_id = t.task_id
+               AND d2.status = 'completed'
+             ORDER BY COALESCE(d2.completed_at, d2.updated_at, d2.created_at) DESC, d2.rowid DESC
+             LIMIT 1
+           ) AS trigger_delegation_id
+         FROM bot_tasks t
+         INNER JOIN bot_delegations d
+           ON d.caller_task_id = t.task_id
+         WHERE t.status = 'in_progress'
+           AND t.auto_created = 1
+           AND t.auto_create_source = 'delegation_caller_backfill'
+           AND (t.blocked_reason IS NULL OR TRIM(t.blocked_reason) = '')
+           AND EXISTS (
+             SELECT 1 FROM bot_task_events e
+             WHERE e.task_id = t.task_id
+               AND e.event_kind = 'auto_created'
+               AND e.detail_json LIKE '%auto_backfilled_empty%'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM bot_delegations ad
+             WHERE (ad.task_id = t.task_id OR ad.caller_task_id = t.task_id)
+               AND ad.status IN ('running', 'waiting_permission', 'needs_input')
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM bot_delegations fd
+             WHERE fd.caller_task_id = t.task_id
+               AND (
+                 fd.status IN ('failed', 'canceled')
+                 OR fd.verdict IN ('revise', 'escalate_to_user')
+                 OR COALESCE(fd.outcome_kind, '') = 'timeout'
+                 OR (fd.outcome_kind IS NULL AND COALESCE(fd.result_summary, '') LIKE 'TIMEOUT: still in progress%')
+               )
+           )
+         GROUP BY t.task_id
+         HAVING SUM(CASE WHEN d.status = 'completed' AND d.completed_at IS NOT NULL AND TRIM(d.completed_at) != '' THEN 1 ELSE 0 END) > 0
+            AND MAX(COALESCE(d.completed_at, d.updated_at)) <= ?
+         ORDER BY latest_completed_at ASC, t.task_id ASC
+         LIMIT ?`,
+      )
+      .all(cutoff, bounded) as Array<{
+      task_id: string;
+      latest_completed_at: string;
+      trigger_delegation_id: string | null;
+    }>;
+    if (rows.length === 0) return [];
+    const tasksById = new Map<string, BotTaskDbRow>();
+    for (const task of this.getTasksByIds(rows.map((r) => r.task_id))) {
+      tasksById.set(task.taskId, task);
+    }
+    const out: Array<{
+      task: BotTaskDbRow;
+      triggerDelegationId: string | null;
+      latestCompletedAt: string;
+    }> = [];
+    for (const row of rows) {
+      const task = tasksById.get(row.task_id);
+      if (!task || !this.isAutoBackfilledEmptyCallerTask(task.taskId)) continue;
+      out.push({
+        task,
+        triggerDelegationId: row.trigger_delegation_id ?? null,
+        latestCompletedAt: row.latest_completed_at,
+      });
+    }
+    return out;
+  }
+
   getLatestSettledDelegationForTask(taskId: string): BotDelegationRecord | null {
     if (this.closed || !taskId.trim()) return null;
     const row = this.db

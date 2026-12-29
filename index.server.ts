@@ -492,6 +492,7 @@ export default function contribute(
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     getPaseo: () => latestPaseo,
     getHostTaskAutoArchiveHours: () => cachedSettings.botThreadTaskAutoArchiveHours,
+    getRemoteUrlsForCwd: (cwd) => gitConfigurator.listRemoteUrls(cwd),
     excludeDataDir: secretStore.dataDir,
     hostSnapshotService,
   });

@@ -4293,6 +4293,22 @@ export class BotDelegationCoordinator {
           `[TeamCollab] Failed to auto-complete wrapper task for delegation ${del.delegationId}: ${msg}`,
         );
       }
+      if (updatedDel.callerTaskId) {
+        try {
+          await this.botTaskService.maybeAutoCompleteEmptyBackfillCallerTask({
+            callerTaskId: updatedDel.callerTaskId,
+            triggerDelegation: updatedDel,
+            source: "delegation_settlement",
+            nowIso,
+            paseo: params.paseo,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[TeamCollab] Failed to auto-complete empty backfill caller task ${updatedDel.callerTaskId} for delegation ${del.delegationId}: ${msg}`,
+          );
+        }
+      }
     }
     this.stampSettledTaskStatusIfMilestone(updatedDel);
     this.markThreadSettledIfIdle(del.botThreadId, del.botAgentId, nowIso);
