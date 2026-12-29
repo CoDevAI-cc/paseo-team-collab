@@ -951,6 +951,7 @@ export class DispatchExecutor {
               softMaxToolCalls: attemptDecision.softMaxToolCalls,
               maxTurns: attemptDecision.maxTurns,
               readonly: resolveAttemptReadonly(attemptDecision, session.labels),
+              presetId: attemptDecision.presetId,
             },
           );
           const attemptMetadata = buildDispatchAttemptMetadata({
@@ -1349,6 +1350,7 @@ export class DispatchExecutor {
                   softMaxToolCalls: attemptDecision.softMaxToolCalls,
                   maxTurns: attemptDecision.maxTurns,
                   readonly: resolveAttemptReadonly(attemptDecision, session.labels),
+                  presetId: attemptDecision.presetId,
                 },
               );
               const nextLabels = mergeDispatchLabels(session.labels, attemptDecision);

@@ -1931,4 +1931,201 @@ describe("server/agent-turn-after.ts", () => {
       }),
     );
   });
+
+  it("decouples readonly preset=scout budget exceeded from review hard-breaker and NO_APPROVE while preserving write protection and review <=25 breaker", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "tc-budget-scout-vs-review-"));
+    const ledger = new UsageLedger({ dataDir: tmpDir });
+    const scoutAgentId = "ag_scout_over_30";
+    const reviewAgentId = "ag_review_over_25";
+    try {
+      clearDispatchToolCallBudget(scoutAgentId);
+      clearDispatchToolCallBudget(reviewAgentId);
+      const router = new ModelRouter();
+
+      const scoutMeta = {
+        [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify({
+          presetId: "scout",
+          tier: "fast",
+          plannedProvider: "glm-acp-agent/glm-5.3-flash",
+          actualProvider: "glm-acp-agent/glm-5.3-flash",
+          providerFamily: "zhipu",
+          readonly: true,
+          leaf: true,
+          heterogeneous: false,
+          heterogeneousDegraded: false,
+          fallbackUsed: false,
+          reason: "preset:scout",
+          triggerSource: "dispatch",
+          risk: "normal",
+          softMaxToolCalls: 25,
+          maxToolCalls: 30,
+          decidedAt: "2026-12-30T00:00:00.000Z",
+        }),
+      };
+      const scoutStopSpy = vi.fn().mockResolvedValue(undefined);
+      const scoutDispatchAfterSpy = vi.fn().mockResolvedValue(undefined);
+      const scoutHarness = createDepsHarness({
+        resolveServicePaseo: vi.fn(
+          () =>
+            ({
+              agents: { ref: vi.fn(() => ({ stop: scoutStopSpy })) },
+            }) as unknown as AgentTurnAfterContext["paseo"],
+        ),
+        usageLedger: ledger,
+        recordObservedTurnToolCalls,
+        fetchTimelineForTurn: vi.fn(async (_h, turnId) => ({
+          entries: [
+            { turnId: turnId ?? "t_scout", item: { type: "user_message", text: "Explore repo" } },
+            ...Array.from({ length: 35 }, (_, i) => ({
+              turnId: turnId ?? "t_scout",
+              item: { type: "tool_call", name: "read_file", status: "completed", id: `sc_${i}` },
+            })),
+            {
+              turnId: turnId ?? "t_scout",
+              item: { type: "assistant_message", text: "SCOUT_DONE" },
+            },
+          ],
+          hasOlder: false,
+        })),
+        botRuntime: {
+          handleDispatchedAgentTurnAfter: scoutDispatchAfterSpy,
+        } as unknown as AgentTurnAfterDeps["botRuntime"],
+      });
+
+      await handleAgentTurnAfter(
+        makePayload({
+          agent: { ...makePayload().agent!, id: scoutAgentId, metadata: scoutMeta },
+          turnId: "t_scout",
+        }),
+        { paseo: scoutHarness.contextPaseo, signal: new AbortController().signal },
+        scoutHarness.deps,
+      );
+
+      expect(scoutStopSpy).not.toHaveBeenCalled();
+      expect(scoutDispatchAfterSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentId: scoutAgentId,
+          outcomeKind: "completed",
+        }),
+      );
+      expect(scoutDispatchAfterSpy.mock.calls[0]?.[0]?.resultSummary ?? "").not.toContain(
+        "NO_APPROVE",
+      );
+      const scoutEvents = ledger
+        .queryAuditEvents({ category: "policy_guard", limit: 50 })
+        .events.filter((e) => e.agentId === scoutAgentId);
+      expect(scoutEvents.some((e) => e.action === "bot.dispatch.readonly_blocked")).toBe(false);
+      expect(
+        scoutEvents.some(
+          (e) =>
+            e.action === "bot.dispatch.budget_exceeded" &&
+            !e.summary.includes("NO_APPROVE") &&
+            (e.detail ?? "").includes('"presetId":"scout"'),
+        ),
+      ).toBe(true);
+
+      // Scout over maxToolCalls still allows read tools (soft-limit only) but blocks write/edit tools
+      const scoutReadDecision = evaluateReadonlyDispatchPermissionGuard({
+        payload: {
+          agent: { id: scoutAgentId, workspaceId: "ws_1", metadata: scoutMeta },
+          request: { id: "req_scout_36", kind: "read", name: "read_file" },
+        } as never,
+        modelRouter: router,
+        usageLedger: ledger,
+        agentMetadata: scoutMeta,
+        observedToolCallCount: 36,
+      });
+      expect(scoutReadDecision).toBeUndefined();
+
+      const scoutWriteDecision = evaluateReadonlyDispatchPermissionGuard({
+        payload: {
+          agent: { id: scoutAgentId, workspaceId: "ws_1", metadata: scoutMeta },
+          request: { id: "req_scout_write", kind: "edit", name: "edit_file" },
+        } as never,
+        modelRouter: router,
+        usageLedger: ledger,
+        agentMetadata: scoutMeta,
+      });
+      expect(scoutWriteDecision?.type).toBe("deny");
+
+      // Review preset keeps <=25 hard breaker, abort, readonly_blocked, and NO_APPROVE
+      const reviewMeta = {
+        [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify({
+          presetId: "review",
+          tier: "review",
+          plannedProvider: "antigravity/gemini-4-neon",
+          actualProvider: "antigravity/gemini-4-neon",
+          providerFamily: "google",
+          readonly: true,
+          leaf: true,
+          heterogeneous: true,
+          heterogeneousDegraded: false,
+          fallbackUsed: false,
+          reason: "preset:review",
+          triggerSource: "dispatch",
+          risk: "normal",
+          softMaxToolCalls: 15,
+          maxToolCalls: 25,
+          decidedAt: "2026-12-30T00:00:00.000Z",
+        }),
+      };
+      const reviewStopSpy = vi.fn().mockResolvedValue(undefined);
+      const reviewDispatchAfterSpy = vi.fn().mockResolvedValue(undefined);
+      const reviewHarness = createDepsHarness({
+        resolveServicePaseo: vi.fn(
+          () =>
+            ({
+              agents: { ref: vi.fn(() => ({ stop: reviewStopSpy })) },
+            }) as unknown as AgentTurnAfterContext["paseo"],
+        ),
+        usageLedger: ledger,
+        recordObservedTurnToolCalls,
+        fetchTimelineForTurn: vi.fn(async (_h, turnId) => ({
+          entries: [
+            { turnId: turnId ?? "t_rev", item: { type: "user_message", text: "Review PR" } },
+            ...Array.from({ length: 26 }, (_, i) => ({
+              turnId: turnId ?? "t_rev",
+              item: { type: "tool_call", name: "read_file", status: "completed", id: `rv_${i}` },
+            })),
+            {
+              turnId: turnId ?? "t_rev",
+              item: { type: "assistant_message", text: "APPROVE" },
+            },
+          ],
+          hasOlder: false,
+        })),
+        botRuntime: {
+          handleDispatchedAgentTurnAfter: reviewDispatchAfterSpy,
+        } as unknown as AgentTurnAfterDeps["botRuntime"],
+      });
+
+      await handleAgentTurnAfter(
+        makePayload({
+          agent: { ...makePayload().agent!, id: reviewAgentId, metadata: reviewMeta },
+          turnId: "t_rev",
+        }),
+        { paseo: reviewHarness.contextPaseo, signal: new AbortController().signal },
+        reviewHarness.deps,
+      );
+
+      expect(reviewStopSpy).toHaveBeenCalledTimes(1);
+      expect(reviewDispatchAfterSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentId: reviewAgentId,
+          outcomeKind: "canceled",
+          errorMessage: expect.stringContaining("NO_APPROVE"),
+        }),
+      );
+      const reviewEvents = ledger
+        .queryAuditEvents({ category: "policy_guard", limit: 50 })
+        .events.filter((e) => e.agentId === reviewAgentId);
+      expect(reviewEvents.some((e) => e.action === "bot.dispatch.readonly_blocked")).toBe(true);
+      expect(reviewEvents.some((e) => e.summary.includes("NO_APPROVE"))).toBe(true);
+    } finally {
+      clearDispatchToolCallBudget(scoutAgentId);
+      clearDispatchToolCallBudget(reviewAgentId);
+      ledger.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

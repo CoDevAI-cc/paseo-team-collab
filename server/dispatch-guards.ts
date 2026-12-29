@@ -166,6 +166,11 @@ export interface ToolCallBudgetOptions {
   softMaxToolCalls?: number | null;
   maxTurns?: number | null;
   readonly?: boolean;
+  presetId?: string | null;
+}
+
+function isScoutBudgetPreset(presetId: string | null | undefined): boolean {
+  return presetId?.trim().toLowerCase() === "scout";
 }
 
 function normalizePositiveBudgetInt(raw: number | null | undefined): number | null {
@@ -186,6 +191,7 @@ export function formatToolCallBudgetGuidance(
   if (cap === null && softCap === null && maxTurns === null) {
     return null;
   }
+  const isScout = isScoutBudgetPreset(options?.presetId);
   const lines: string[] = ["[Tool Call Budget]"];
   if (softCap !== null) {
     lines.push(
@@ -194,14 +200,18 @@ export function formatToolCallBudgetGuidance(
   }
   if (cap !== null) {
     lines.push(
-      `Hard limit: at most ${cap} tool calls total in this session (maxToolCalls=${cap}). Prioritize targeted reads/diffs and deliver your final verdict before reaching ${cap} tool calls.`,
+      isScout
+        ? `Soft-limited budget: ${cap} tool calls total in this session (maxToolCalls=${cap}) for scout preset. Exceeding this logs a warning without aborting.`
+        : `Hard limit: at most ${cap} tool calls total in this session (maxToolCalls=${cap}). Prioritize targeted reads/diffs and deliver your final verdict before reaching ${cap} tool calls.`,
     );
   }
   if (maxTurns !== null) {
     lines.push(
-      options?.readonly === false
-        ? `Max turns: at most ${maxTurns} turns in this session (maxTurns=${maxTurns}). Exceeding hard limits stops further tool calls (budget exceeded).`
-        : `Max turns: at most ${maxTurns} turns in this session (maxTurns=${maxTurns}). Exceeding hard limits triggers an abort (NO_APPROVE / budget exceeded).`,
+      isScout
+        ? `Soft-limited turns: ${maxTurns} turns in this session (maxTurns=${maxTurns}) for scout preset. Exceeding this logs a warning without aborting.`
+        : options?.readonly === false
+          ? `Max turns: at most ${maxTurns} turns in this session (maxTurns=${maxTurns}). Exceeding hard limits stops further tool calls (budget exceeded).`
+          : `Max turns: at most ${maxTurns} turns in this session (maxTurns=${maxTurns}). Exceeding hard limits triggers an abort (NO_APPROVE / budget exceeded).`,
     );
   }
   return lines.join("\n");
@@ -347,6 +357,7 @@ export function recordObservedTurnToolCalls(params: {
   softMaxToolCalls?: number | null;
   maxTurns?: number | null;
   readonly?: boolean;
+  presetId?: string | null;
   workspaceId?: string | null;
   usageLedger?: Pick<UsageLedger, "recordAuditEvent">;
 }): RecordObservedTurnToolCallsResult {
@@ -405,7 +416,9 @@ export function recordObservedTurnToolCalls(params: {
   const softCap = rawSoftCap !== null && (cap === null || rawSoftCap <= cap) ? rawSoftCap : null;
   const maxTurns = normalizePositiveBudgetInt(params.maxTurns);
   const isReadonly = params.readonly !== false;
-  const budgetAuditAction = isReadonly
+  const isScout = isScoutBudgetPreset(params.presetId);
+  const useReviewHardBreaker = isReadonly && !isScout;
+  const budgetAuditAction = useReviewHardBreaker
     ? "bot.dispatch.readonly_blocked"
     : "bot.dispatch.budget_exceeded";
 
@@ -429,12 +442,13 @@ export function recordObservedTurnToolCalls(params: {
         softMaxToolCalls: softCap,
         maxToolCalls: cap,
         readonly: isReadonly,
+        ...(isScout ? { presetId: "scout" } : {}),
         source: "turn_after_soft_limit",
       }),
     });
   }
 
-  if (exceeded && !isReadonly && !tracker.overBudgetAudited) {
+  if (exceeded && !useReviewHardBreaker && !tracker.overBudgetAudited) {
     tracker.overBudgetAudited = true;
     const triggers: string[] = [];
     if (toolHardExceeded) {
@@ -443,10 +457,12 @@ export function recordObservedTurnToolCalls(params: {
     if (turnHardExceeded) {
       triggers.push(`turns ${tracker.turnCount}/${maxTurns}`);
     }
-    const reason = `Tool call budget exceeded (${triggers.join(", ")}) on non-readonly dispatch; completed work preserved.`;
+    const reason = isScout
+      ? `Scout budget threshold exceeded (${triggers.join(", ")}); soft-limit warning only, completed work preserved.`
+      : `Tool call budget exceeded (${triggers.join(", ")}) on non-readonly dispatch; completed work preserved.`;
     recordGuardAudit(params.usageLedger, {
       action: "bot.dispatch.budget_exceeded",
-      riskLevel: "high",
+      riskLevel: isScout ? "medium" : "high",
       agentId: cleanAgentId,
       workspaceId: params.workspaceId ?? null,
       summary: reason,
@@ -459,7 +475,8 @@ export function recordObservedTurnToolCalls(params: {
         maxTurns,
         toolHardExceeded,
         turnHardExceeded,
-        readonly: false,
+        readonly: isReadonly,
+        ...(isScout ? { presetId: "scout", softLimitOnly: true } : {}),
         source: "turn_after_budget_exceeded",
       }),
     });
@@ -472,7 +489,7 @@ export function recordObservedTurnToolCalls(params: {
     };
   }
 
-  if (exceeded && isReadonly && !tracker.hardBreakerTriggered) {
+  if (exceeded && useReviewHardBreaker && !tracker.hardBreakerTriggered) {
     // Mark synchronously before emitting audit / returning abort signal to prevent duplicate concurrent aborts.
     tracker.hardBreakerTriggered = true;
     tracker.overBudgetAudited = true;
@@ -669,6 +686,7 @@ export function applyDispatchOpenBeforeGuard<T extends DispatchOpenBeforeRequest
       softMaxToolCalls: routingMeta?.softMaxToolCalls,
       maxTurns: routingMeta?.maxTurns,
       readonly: isReadonly,
+      presetId: routingMeta?.presetId ?? null,
     });
     if (budgetBlock) {
       guidanceBlocks.push(budgetBlock);
@@ -748,6 +766,8 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
   const registryRouting = agentId ? modelRouter.getActiveRouting(agentId) : null;
   const effectiveMaxToolCalls = metaRouting?.maxToolCalls ?? registryRouting?.maxToolCalls;
   const effectiveMaxTurns = metaRouting?.maxTurns ?? registryRouting?.maxTurns;
+  const effectivePresetId = metaRouting?.presetId ?? registryRouting?.presetId ?? null;
+  const isScout = isScoutBudgetPreset(effectivePresetId);
   const isReadonly =
     metaRouting?.readonly === true ||
     registryRouting?.readonly === true ||
@@ -834,19 +854,40 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
     ) {
       const turnCap = Math.trunc(effectiveMaxTurns);
       if (tracker.turnCount >= turnCap) {
-        tracker.overBudgetAudited = true;
-        return deny(
-          isReadonly
-            ? `Turn budget exceeded (${tracker.turnCount}/${turnCap} max turns). Review incomplete — NO_APPROVE / budget exceeded. Stop invoking tools and deliver your final verdict now.`
-            : `Turn budget exceeded (${tracker.turnCount}/${turnCap} max turns). Stop invoking tools and deliver your final summary now.`,
-          JSON.stringify({
-            toolName,
-            turnCount: tracker.turnCount,
-            maxTurns: turnCap,
-            readonly: isReadonly,
-          }),
-          isReadonly ? "bot.dispatch.readonly_blocked" : "bot.dispatch.budget_exceeded",
-        );
+        if (isScout) {
+          if (!tracker.overBudgetAudited) {
+            tracker.overBudgetAudited = true;
+            recordGuardAudit(usageLedger, {
+              action: "bot.dispatch.budget_exceeded",
+              riskLevel: "medium",
+              agentId,
+              workspaceId: payload.agent?.workspaceId ?? null,
+              summary: `Scout turn budget exceeded (${tracker.turnCount}/${turnCap} max turns); soft-limit warning only (no abort).`,
+              detail: JSON.stringify({
+                toolName,
+                turnCount: tracker.turnCount,
+                maxTurns: turnCap,
+                readonly: isReadonly,
+                presetId: "scout",
+                softLimitOnly: true,
+              }),
+            });
+          }
+        } else {
+          tracker.overBudgetAudited = true;
+          return deny(
+            isReadonly
+              ? `Turn budget exceeded (${tracker.turnCount}/${turnCap} max turns). Review incomplete — NO_APPROVE / budget exceeded. Stop invoking tools and deliver your final verdict now.`
+              : `Turn budget exceeded (${tracker.turnCount}/${turnCap} max turns). Stop invoking tools and deliver your final summary now.`,
+            JSON.stringify({
+              toolName,
+              turnCount: tracker.turnCount,
+              maxTurns: turnCap,
+              readonly: isReadonly,
+            }),
+            isReadonly ? "bot.dispatch.readonly_blocked" : "bot.dispatch.budget_exceeded",
+          );
+        }
       }
     }
     if (
@@ -865,19 +906,40 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
       const alreadySeen = Boolean(reqId && tracker.seenRequestIds.has(reqId));
       if (!alreadySeen) {
         if (baselineCount >= cap) {
-          tracker.overBudgetAudited = true;
-          return deny(
-            isReadonly
-              ? `Tool call budget exceeded (${baselineCount}/${cap} max tool calls). Review incomplete — NO_APPROVE / budget exceeded. Stop invoking tools and deliver your final verdict now.`
-              : `Tool call budget exceeded (${baselineCount}/${cap} max tool calls). Stop invoking tools and deliver your final summary now.`,
-            JSON.stringify({
-              toolName,
-              count: baselineCount,
-              maxToolCalls: cap,
-              readonly: isReadonly,
-            }),
-            isReadonly ? "bot.dispatch.readonly_blocked" : "bot.dispatch.budget_exceeded",
-          );
+          if (isScout) {
+            if (!tracker.overBudgetAudited) {
+              tracker.overBudgetAudited = true;
+              recordGuardAudit(usageLedger, {
+                action: "bot.dispatch.budget_exceeded",
+                riskLevel: "medium",
+                agentId,
+                workspaceId: payload.agent?.workspaceId ?? null,
+                summary: `Scout tool call budget exceeded (${baselineCount}/${cap} max tool calls); soft-limit warning only (no abort).`,
+                detail: JSON.stringify({
+                  toolName,
+                  count: baselineCount,
+                  maxToolCalls: cap,
+                  readonly: isReadonly,
+                  presetId: "scout",
+                  softLimitOnly: true,
+                }),
+              });
+            }
+          } else {
+            tracker.overBudgetAudited = true;
+            return deny(
+              isReadonly
+                ? `Tool call budget exceeded (${baselineCount}/${cap} max tool calls). Review incomplete — NO_APPROVE / budget exceeded. Stop invoking tools and deliver your final verdict now.`
+                : `Tool call budget exceeded (${baselineCount}/${cap} max tool calls). Stop invoking tools and deliver your final summary now.`,
+              JSON.stringify({
+                toolName,
+                count: baselineCount,
+                maxToolCalls: cap,
+                readonly: isReadonly,
+              }),
+              isReadonly ? "bot.dispatch.readonly_blocked" : "bot.dispatch.budget_exceeded",
+            );
+          }
         }
         const jump = Math.max(0, baselineCount - tracker.count);
         tracker.unpromptedObservedJumpInCurrentTurn += jump;
