@@ -746,6 +746,42 @@ export class GiteaUdsServer {
     set.add(cleanId);
   }
 
+  /**
+   * Tracks a scoped lease/approval handle if the session is still live; if the session
+   * was already forgotten while the Hub request was in flight, revokes immediately.
+   */
+  trackOrRevokeScopedHandle(agentId: string, leaseOrApprovalId: string): boolean {
+    const cleanAgentId = agentId.trim();
+    const cleanId = leaseOrApprovalId.trim();
+    if (!cleanAgentId || !cleanId) {
+      return false;
+    }
+    const token = this.tokenByAgentId.get(cleanAgentId);
+    const record = token ? this.sessionsByToken.get(token) : undefined;
+    if (!record) {
+      this.emitAuditLog({
+        event: "revoke",
+        leaseKind: "git_gitea",
+        leaseId: cleanId,
+        sessionMode: "bot_main_scoped",
+        code: "SCOPED_SESSION_REVOKED_LATE",
+        source: "uds_server",
+      });
+      void this.hubLeaseBroker.revokeGitLease(cleanId).catch(() => {});
+      return false;
+    }
+    if (record.sessionMode !== "bot_main_scoped") {
+      return false;
+    }
+    let set = this.scopedLeaseIdsByAgentId.get(cleanAgentId);
+    if (!set) {
+      set = new Set<string>();
+      this.scopedLeaseIdsByAgentId.set(cleanAgentId, set);
+    }
+    set.add(cleanId);
+    return true;
+  }
+
   forgetAgent(agentId: string): void {
     const cleanAgentId = agentId.trim();
     if (!cleanAgentId) {
@@ -1413,9 +1449,9 @@ export class GiteaUdsServer {
 
     if (reopened.status === "pending_approval") {
       if (params.session.sessionMode === "bot_main_scoped") {
-        this.trackScopedLeaseForAgent(params.session.agentId, reopened.approvalId);
+        this.trackOrRevokeScopedHandle(params.session.agentId, reopened.approvalId);
         if (reopened.leaseId) {
-          this.trackScopedLeaseForAgent(params.session.agentId, reopened.leaseId);
+          this.trackOrRevokeScopedHandle(params.session.agentId, reopened.leaseId);
         }
       }
       const otherActive =
@@ -1444,21 +1480,34 @@ export class GiteaUdsServer {
     }
 
     if (reopened.status === "active") {
+      if (
+        params.session.sessionMode === "bot_main_scoped" &&
+        scopedTtlSec !== undefined &&
+        (reopened.botId !== botId ||
+          reopened.repoScopes.length !== 1 ||
+          typeof reopened.ttlSec !== "number" ||
+          reopened.ttlSec > scopedTtlSec)
+      ) {
+        const prompt = formatGiteaLeaseAuthPrompt({
+          code: "REPO_SCOPE_DENIED",
+          memberId: params.memberId,
+          repoSlug: params.repoSlug,
+          allowedRepoSlugs: reopened.repoScopes,
+          targetHost: params.normalizedHost,
+          hubUrl: reopened.hubUrl ?? params.hubUrlFallback,
+          ttlSec: scopedTtlSec,
+          detail: "返回的租约不符合 bot_main_scoped 单仓短 TTL 约束",
+        });
+        return { ok: false, ...prompt };
+      }
       const redeemed = await this.hubLeaseBroker.redeemGitCredential({
         leaseId: reopened.leaseId,
         repoSlug: params.repoSlug,
         operation: params.operation,
       });
       if (redeemed.ok) {
-        if (
-          params.session.sessionMode === "bot_main_scoped" &&
-          scopedTtlSec !== undefined &&
-          reopened.botId === botId &&
-          reopened.repoScopes.length === 1 &&
-          typeof reopened.ttlSec === "number" &&
-          reopened.ttlSec <= scopedTtlSec
-        ) {
-          this.trackScopedLeaseForAgent(params.session.agentId, reopened.leaseId);
+        if (params.session.sessionMode === "bot_main_scoped") {
+          this.trackOrRevokeScopedHandle(params.session.agentId, reopened.leaseId);
         }
         return {
           ok: true,

@@ -731,6 +731,25 @@ export async function handleScopedLeaseMissing(
         leaseMemberUserId: active.memberUserId,
       };
     }
+    // Always observe late settlement so pending/active handles are tracked or immediately revoked.
+    void resolvePromise.then((lateResult) => {
+      if (lateResult.status === "pending_approval") {
+        deps.trackScopedHandle(input.session.agentId, lateResult.approvalId);
+        if (lateResult.leaseId) {
+          deps.trackScopedHandle(input.session.agentId, lateResult.leaseId);
+        }
+        return;
+      }
+      if (
+        lateResult.status === "active" &&
+        lateResult.botId === botId &&
+        lateResult.repoScopes.length === 1 &&
+        typeof lateResult.ttlSec === "number" &&
+        lateResult.ttlSec <= ttlSec
+      ) {
+        deps.trackScopedHandle(input.session.agentId, lateResult.leaseId);
+      }
+    });
     const latest = deps.hubLeaseBroker.getLatestGitLeaseStatus({
       memberUserId: input.memberUserId,
       repoSlug: input.repoSlug,

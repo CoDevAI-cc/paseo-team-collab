@@ -3376,5 +3376,295 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
     );
     expect(pendingRes.ok).toBe(false);
     expect(tracked).toEqual(["apr_track_1", "lse_track_1"]);
+
+    // MEDIUM-R2-1: late resolution after timeout still tracks/revokes handle; forgotten session revokes immediately
+    const lateRevoked: string[] = [];
+    const lateBroker = trackBroker(
+      new HubLeaseBroker({
+        loadCredentials: () => ({
+          ok: true,
+          hub: {
+            hubUrl: "https://hub.ezcloud.cc",
+            envId: 1,
+            envSlug: "dev-1",
+            envCredential: "cdah_env_late",
+          },
+        }),
+        fetchImpl: (async (url, init) => {
+          if (init?.method === "DELETE") {
+            lateRevoked.push(decodeURIComponent(String(url).split("/").pop() ?? ""));
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }) as typeof fetch,
+      }),
+    );
+    const lateUds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: lateBroker,
+        getRoster: () => [],
+        giteaStrictHosts: ["git.ezcloud.cc"],
+        getHubUrl: () => "https://hub.ezcloud.cc",
+        getHostId: () => "host-1",
+      }),
+    );
+    lateUds.registerSession({
+      agentId: "ag_late_alive",
+      workspaceId: null,
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+      botId: "bot-ops",
+      botScope: "team",
+      sessionMode: "bot_main_scoped",
+      maxTtlSec: 1800,
+      repoSlugs: ["acme/app"],
+    });
+    lateUds.registerSession({
+      agentId: "ag_late_gone",
+      workspaceId: null,
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+      botId: "bot-ops",
+      botScope: "team",
+      sessionMode: "bot_main_scoped",
+      maxTtlSec: 1800,
+      repoSlugs: ["acme/app"],
+    });
+
+    let resolveLateAlive!: (res: Awaited<ReturnType<HubLeaseBroker["resolveGitLease"]>>) => void;
+    const lateAlivePromise = handleScopedLeaseMissing(
+      {
+        hubLeaseBroker: {
+          resolveGitLease: () =>
+            new Promise((resolve) => {
+              resolveLateAlive = resolve;
+            }),
+          getActiveGitLease: () => null,
+          getLatestGitLeaseStatus: () => null,
+        },
+        trackScopedHandle: (agentId, handleId) =>
+          lateUds.trackOrRevokeScopedHandle(agentId, handleId),
+        getHostId: () => "host-1",
+        openTimeoutMs: 50,
+      },
+      {
+        session: { ...baseSession, agentId: "ag_late_alive" },
+        memberId: "alice",
+        memberUserId: 42,
+        repoSlug: "acme/app",
+        targetHost: "git.ezcloud.cc",
+        hubUrlFallback: "https://hub.ezcloud.cc",
+      },
+    );
+    const lateAliveOut = await lateAlivePromise;
+    expect(lateAliveOut.ok).toBe(false);
+    resolveLateAlive({
+      status: "pending_approval",
+      approvalId: "apr_late_alive",
+      expiresAt: new Date(Date.now() + 1800_000).toISOString(),
+      provider: "builtin_web",
+      hubUrl: "https://hub.ezcloud.cc",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    // Still alive when late result arrived -> tracked, then revoked on forgetAgent
+    const revokeSpy = vi.spyOn(lateBroker, "revokeGitLease");
+    lateUds.forgetAgent("ag_late_alive");
+    expect(revokeSpy).toHaveBeenCalledWith("apr_late_alive");
+
+    // Forgotten BEFORE late result arrives -> revoked immediately by trackOrRevokeScopedHandle
+    let resolveLateGone!: (res: Awaited<ReturnType<HubLeaseBroker["resolveGitLease"]>>) => void;
+    const lateGonePromise = handleScopedLeaseMissing(
+      {
+        hubLeaseBroker: {
+          resolveGitLease: () =>
+            new Promise((resolve) => {
+              resolveLateGone = resolve;
+            }),
+          getActiveGitLease: () => null,
+          getLatestGitLeaseStatus: () => null,
+        },
+        trackScopedHandle: (agentId, handleId) =>
+          lateUds.trackOrRevokeScopedHandle(agentId, handleId),
+        getHostId: () => "host-1",
+        openTimeoutMs: 50,
+      },
+      {
+        session: { ...baseSession, agentId: "ag_late_gone" },
+        memberId: "alice",
+        memberUserId: 42,
+        repoSlug: "acme/app",
+        targetHost: "git.ezcloud.cc",
+        hubUrlFallback: "https://hub.ezcloud.cc",
+      },
+    );
+    lateUds.forgetAgent("ag_late_gone");
+    await lateGonePromise;
+    revokeSpy.mockClear();
+    resolveLateGone({
+      status: "pending_approval",
+      approvalId: "apr_late_gone",
+      expiresAt: new Date(Date.now() + 1800_000).toISOString(),
+      provider: "builtin_web",
+      hubUrl: "https://hub.ezcloud.cc",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(revokeSpy).toHaveBeenCalledWith("apr_late_gone");
+    void lateRevoked;
+  });
+
+  it("isolates concurrent in-flight human 4h leases from bot_main_scoped and guards tryReopenExpiredGitLease before redeem (HIGH-R2-1)", async () => {
+    const mockNow = 1_760_200_000_000;
+    const postBotIds: string[] = [];
+    let redeemCount = 0;
+    let releaseHuman!: () => void;
+    const humanGate = new Promise<void>((resolve) => {
+      releaseHuman = resolve;
+    });
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        now: () => mockNow,
+        loadCredentials: () => ({
+          ok: true,
+          hub: {
+            hubUrl: "https://hub.ezcloud.cc",
+            envId: 1,
+            envSlug: "dev-1",
+            envCredential: "cdah_env_inflight",
+          },
+        }),
+        fetchImpl: (async (url, init) => {
+          const urlStr = String(url);
+          if (init?.method === "POST" && urlStr.endsWith("/ephemeral-keys")) {
+            const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+            const bid = String(body.bot_id ?? "");
+            postBotIds.push(bid);
+            if (bid === "workspace:ws_human_inflight") {
+              await humanGate;
+              return new Response(
+                JSON.stringify({
+                  status: "active",
+                  lease_id: "lse_human_inflight",
+                  redeem_token: "rt_human_inflight",
+                  expires_at: new Date(mockNow + 14_400_000).toISOString(),
+                  repo_scopes: ["acme/app"],
+                }),
+                { status: 200 },
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                status: "active",
+                lease_id: "lse_ops_inflight",
+                redeem_token: "rt_ops_inflight",
+                expires_at: new Date(mockNow + 1800_000).toISOString(),
+                repo_scopes: ["acme/app"],
+              }),
+              { status: 200 },
+            );
+          }
+          if (init?.method === "POST" && urlStr.includes("/redeem")) {
+            redeemCount += 1;
+            return new Response(
+              JSON.stringify({
+                username: "alice",
+                token: "gta_tok",
+                expires_at: new Date(mockNow + 600_000).toISOString(),
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response("{}", { status: 200 });
+        }) as typeof fetch,
+      }),
+    );
+
+    const humanInFlight = broker.resolveGitLease({
+      botId: "workspace:ws_human_inflight",
+      memberUserId: 42,
+      hostId: "host-dev",
+      repoSlugs: ["acme/app"],
+      ttlSec: 14_400,
+      purpose: "human inflight",
+    });
+    const opsIsolated = await broker.resolveGitLease({
+      botId: "bot-ops",
+      memberUserId: 42,
+      hostId: "host-dev",
+      repoSlugs: ["acme/app"],
+      ttlSec: 1800,
+      disableCrossSessionReuse: true,
+      purpose: "ops isolated",
+    });
+    releaseHuman();
+    const humanDone = await humanInFlight;
+    expect(postBotIds).toEqual(["workspace:ws_human_inflight", "bot-ops"]);
+    expect(humanDone.status === "active" && humanDone.leaseId).toBe("lse_human_inflight");
+    expect(opsIsolated.status === "active" && opsIsolated.leaseId).toBe("lse_ops_inflight");
+
+    // tryReopenExpiredGitLease refuses to redeem mismatched botId / oversized TTL returned by broker
+    const fakeMismatchBroker = {
+      getActiveGitLease: () => null,
+      getPendingGitApproval: () => null,
+      getLatestGitLeaseStatus: () => null,
+      resolveGitLease: async () => ({
+        status: "active" as const,
+        leaseId: "lse_foreign_4h",
+        expiresAt: new Date(mockNow + 14_400_000).toISOString(),
+        expiresAtMs: mockNow + 14_400_000,
+        ttlSec: 14_400,
+        repoScopes: ["acme/app"],
+        memberUserId: 42,
+        botId: "workspace:ws_other",
+        hubUrl: "https://hub.ezcloud.cc",
+        envId: 1,
+      }),
+      redeemGitCredential: async () => {
+        redeemCount += 1;
+        return { ok: true as const, username: "alice", token: "should_not_redeem", expiresAt: "" };
+      },
+      revokeGitLease: async () => {},
+    } as unknown as HubLeaseBroker;
+    const alice = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@ezcloud.cc",
+      enabled: true,
+      hubUserId: 42,
+    };
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: fakeMismatchBroker,
+        getRoster: () => [alice],
+        giteaStrictHosts: ["git.ezcloud.cc"],
+        getHubUrl: () => "https://hub.ezcloud.cc",
+        getHostId: () => "host-dev",
+        now: () => mockNow,
+      }),
+    );
+    const opsReg = uds.registerSession({
+      agentId: "ag_ops_guard",
+      workspaceId: null,
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+      botId: "bot-ops",
+      botScope: "team",
+      sessionMode: "bot_main_scoped",
+      maxTtlSec: 1800,
+      repoSlugs: ["acme/app"],
+    });
+    const deniedResp = await uds.handleRequest({
+      ipcToken: opsReg.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/app",
+    });
+    expect(deniedResp.ok).toBe(false);
+    if (!deniedResp.ok) {
+      expect(deniedResp.code).toBe("REPO_SCOPE_DENIED");
+    }
+    expect(redeemCount).toBe(0);
   });
 });

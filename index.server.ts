@@ -1013,7 +1013,7 @@ export default function contribute(
         {
           hubLeaseBroker,
           trackScopedHandle: (agentId, handleId) =>
-            giteaUdsServer.trackScopedLeaseForAgent(agentId, handleId),
+            giteaUdsServer.trackOrRevokeScopedHandle(agentId, handleId),
           getHostId: () => cachedHostId ?? "local",
         },
         ctx,

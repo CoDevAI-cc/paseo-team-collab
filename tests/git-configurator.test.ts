@@ -1530,6 +1530,72 @@ describe("GitConfigurator (real git init + git worktree)", () => {
       expect(JSON.parse(teaRes.stdout)).toEqual({ repo: null });
       expect(seenPayloads[1]?.repoSlug).toBeUndefined();
 
+      // HIGH-R2-2: --repo / GITEA_CLI_REPO URLs without --host must also pass HTTPS + port whitelist
+      for (const [args, envExtra, label] of [
+        [["pr", "list", "--repo", "http://git.ezcloud.cc/acme/app"], {}, "repo http downgrade"],
+        [["pr", "list", "--repo", "https://git.ezcloud.cc:9999/acme/app"], {}, "repo non-443 port"],
+        [
+          ["pr", "list"],
+          { GITEA_CLI_REPO: "http://git.ezcloud.cc/acme/app" },
+          "env http downgrade",
+        ],
+      ] as Array<[string[], Record<string, string>, string]>) {
+        const res = spawnSync(process.execPath, [giteaCliUdsPath, "gt", "", "", ...args], {
+          env: {
+            PATH: process.env.PATH ?? "",
+            TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc",
+            ...envExtra,
+          },
+          encoding: "utf8",
+        });
+        expect(res.status, label).toBe(1);
+        expect(res.stderr, label).toContain("HOST_NOT_ALLOWED");
+      }
+
+      // HIGH-R2-2: valid ssh:// remote URL still normalizes cleanly to https://<hostname>
+      const fakeUrlBin = path.join(tmpRoot, "fake-url-cli.mjs");
+      fs.writeFileSync(
+        fakeUrlBin,
+        `#!/usr/bin/env node\nprocess.stdout.write(process.env.GITEA_INSTANCE_URL || "");\n`,
+        { mode: 0o755 },
+      );
+      const sshSockPath = path.join(tmpRoot, "ssh-ok.sock");
+      const sshSrv = net.createServer((socket) => {
+        socket.on("data", () => {
+          socket.write(JSON.stringify({ ok: true, username: "alice", token: "tok_ssh" }) + "\n");
+          socket.end();
+        });
+      });
+      await new Promise<void>((resolve) => sshSrv.listen(sshSockPath, resolve));
+      try {
+        const { execFile } = await import("node:child_process");
+        const { promisify } = await import("node:util");
+        const sshOk = await promisify(execFile)(
+          process.execPath,
+          [
+            giteaCliUdsPath,
+            "gt",
+            fakeUrlBin,
+            path.join(tmpRoot, "xdg"),
+            "pr",
+            "list",
+            "--repo",
+            "ssh://git@git.ezcloud.cc/acme/app.git",
+          ],
+          {
+            env: {
+              PATH: process.env.PATH ?? "",
+              TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc",
+              TEAM_COLLAB_CRED_SOCK: sshSockPath,
+              TEAM_COLLAB_CRED_IPC_TOKEN: "ipc_tok",
+            },
+          },
+        );
+        expect(sshOk.stdout).toBe("https://git.ezcloud.cc");
+      } finally {
+        await new Promise<void>((resolve) => sshSrv.close(() => resolve()));
+      }
+
       // LOW-1: oversized UDS response > 64KB fails closed with RESPONSE_TOO_LARGE
       sendOversized = true;
       let oversizeErr = "";

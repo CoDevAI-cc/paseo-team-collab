@@ -215,8 +215,6 @@ export interface HubLeaseRequest {
   workspaceName?: string;
   taskTitle?: string;
   replacesLeaseId?: string;
-  /** When true (e.g. `bot_main_scoped`), never reuse another session's active/pending git lease. */
-  disableCrossSessionReuse?: boolean;
 }
 
 export type HubLeaseResult =
@@ -280,7 +278,7 @@ export interface GitLeaseRequest {
   workspaceName?: string;
   taskTitle?: string;
   replacesLeaseId?: string;
-  /** When true (e.g. `bot_main_scoped`), never reuse another session's active/pending git lease. */
+  /** When true (e.g. `bot_main_scoped`), never reuse another session's active/pending/in-flight git lease. */
   disableCrossSessionReuse?: boolean;
 }
 
@@ -1952,16 +1950,18 @@ export class HubLeaseBroker {
       return existingInFlight;
     }
 
-    for (const [inFlightKey, inFlightMeta] of this.gitInFlightMeta.entries()) {
-      if (
-        inFlightMeta.hubUrl === credHubUrl &&
-        inFlightMeta.envId === credResult.hub.envId &&
-        inFlightMeta.memberUserId === request.memberUserId &&
-        repoSlugs.every((slug) => inFlightMeta.repoSlugs.includes(slug))
-      ) {
-        const sharedInFlight = this.gitInFlight.get(inFlightKey);
-        if (sharedInFlight) {
-          return sharedInFlight;
+    if (!request.disableCrossSessionReuse) {
+      for (const [inFlightKey, inFlightMeta] of this.gitInFlightMeta.entries()) {
+        if (
+          inFlightMeta.hubUrl === credHubUrl &&
+          inFlightMeta.envId === credResult.hub.envId &&
+          inFlightMeta.memberUserId === request.memberUserId &&
+          repoSlugs.every((slug) => inFlightMeta.repoSlugs.includes(slug))
+        ) {
+          const sharedInFlight = this.gitInFlight.get(inFlightKey);
+          if (sharedInFlight) {
+            return sharedInFlight;
+          }
         }
       }
     }

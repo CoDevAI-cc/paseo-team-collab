@@ -691,6 +691,15 @@ const resolvedInstanceUrl =
   (parsedRemote && parsedRemote.host === resolvedHost ? parsedRemote.instanceUrl : null) ||
   \`https://\${resolvedHost}\`;
 
+const validatedInstance = parseHostSpec(resolvedInstanceUrl, strictHostRawSet);
+if (!validatedInstance) {
+  failWithPrompt(
+    "HOST_NOT_ALLOWED",
+    "最终解析的 Gitea 实例地址不满足 HTTPS 或端口白名单要求，已按 fail-closed 策略拒绝执行。",
+  );
+}
+const finalInstanceUrl = validatedInstance.instanceUrl;
+
 const resolvedRepoSlug =
   (parsedRepo && parsedRepo.repoSlug) ||
   (parsedRemote && parsedRemote.repoSlug) ||
@@ -784,7 +793,7 @@ sendUdsRequest(sockPath, reqPayload, (resp) => {
   childEnv.XDG_CONFIG_HOME = isolatedDir;
   childEnv.GITEA_CLI_CONFIG_DIR = isolatedDir;
   childEnv.GITEA_TOKEN = resp.token;
-  childEnv.GITEA_INSTANCE_URL = resolvedInstanceUrl;
+  childEnv.GITEA_INSTANCE_URL = finalInstanceUrl;
   if (cliName === "gt" && repoCameFromEnv && resolvedRepoSlug) {
     childEnv.GITEA_CLI_REPO = resolvedRepoSlug;
   }
