@@ -817,10 +817,13 @@ export class BotDelegationCoordinator {
     return waiter;
   }
 
+  // Pure delegation audit rows never carry settlement_status or settle later; use "completed"
+  // so they stay distinct from unsettled queued runs. countAutoRunsSince and cooldown queries
+  // treat "queued" and "completed" identically, while live delegation state lives in bot_delegations.
   private recordTriggerAudit(params: {
     botId: string;
     callerAgentId: string;
-    status: "queued" | "blocked_paused" | "blocked_budget" | "blocked_rate_limit" | "failed";
+    status: "completed" | "blocked_paused" | "blocked_budget" | "blocked_rate_limit" | "failed";
     summary: string;
   }): void {
     try {
@@ -2118,8 +2121,8 @@ export class BotDelegationCoordinator {
           this.recordTriggerAudit({
             botId: bot.id,
             callerAgentId: context.agent.id,
-            status: "queued",
-            summary: `Delegated by agent '${callerTitle || context.agent.id}': ${taskSummary}`,
+            status: "completed",
+            summary: `[audit:dispatched] Delegated by agent '${callerTitle || context.agent.id}': ${taskSummary}`,
           });
           this.recordDelegationAudit({
             bot,
@@ -4809,8 +4812,8 @@ export class BotDelegationCoordinator {
       this.recordTriggerAudit({
         botId: approverBot.id,
         callerAgentId: params.agent.id,
-        status: "queued",
-        summary: `Plan gate review dispatched for request ${requestId}`,
+        status: "completed",
+        summary: `[audit:dispatched] Plan gate review dispatched for request ${requestId}`,
       });
     } catch (err) {
       this.clearPendingIfMatches(thread.agentId, delegationId);

@@ -1639,6 +1639,12 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
     );
     expect(validAsync.isError).not.toBe(true);
     expect(memoryStore.countAutoRunsSince("ops-guard", hourAgo)).toBe(1);
+    const dispatchAuditRows = memoryStore
+      .listTriggerRuns("ops-guard", 10)
+      .filter((r) => r.source === "delegation" && r.status !== "failed");
+    expect(dispatchAuditRows).toHaveLength(1);
+    expect(dispatchAuditRows[0]?.status).toBe("completed");
+    expect(dispatchAuditRows[0]?.summary).toMatch(/^\[audit:dispatched\] /);
 
     const activeDel = memoryStore.listDelegationsForCaller(callerAgent.id)[0]!;
     await coordinator.handleBotTurnAfter({

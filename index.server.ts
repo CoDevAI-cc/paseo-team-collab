@@ -530,13 +530,16 @@ export default function contribute(
     }
   };
 
+  // Invariant: bots.list / bots.get / bots.brain_read do not embed unmanaged non-task-linked agent state, so !isManaged && !isTaskLinked only invalidates SNAPSHOT_CACHE_BUCKETS.
   const invalidateAgentLifecycleCaches = (isManaged: boolean, isTaskLinked: boolean): void => {
     if (isManaged || isTaskLinked) {
       botTaskService.invalidateTaskCountsCache();
+      invalidateRpcReadCache(
+        isManaged ? PROFILE_AND_SNAPSHOT_CACHE_BUCKETS : BOT_AND_SNAPSHOT_CACHE_BUCKETS,
+      );
+      return;
     }
-    invalidateRpcReadCache(
-      isManaged ? PROFILE_AND_SNAPSHOT_CACHE_BUCKETS : BOT_AND_SNAPSHOT_CACHE_BUCKETS,
-    );
+    invalidateRpcReadCache(SNAPSHOT_CACHE_BUCKETS);
   };
 
   botTaskService.addSubscriber(() => {
