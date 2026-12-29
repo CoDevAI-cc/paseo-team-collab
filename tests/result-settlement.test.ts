@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotDelegationCoordinator } from "../server/bot-delegation.js";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotRuntime } from "../server/bot-runtime.js";
@@ -10,6 +10,8 @@ import { BotScheduler } from "../server/bot-scheduler.js";
 import { BotStore } from "../server/bot-store.js";
 import {
   buildSafeOverflowFileName,
+  cleanupResultOverflowDir,
+  DEFAULT_RESULT_OVERFLOW_MAX_AGE_MS,
   readResultOverflow,
   resolveResultOverflowDir,
   settleDelegationResultWithOverflow,
@@ -457,6 +459,114 @@ describe("result-settlement pipeline", () => {
       expect(recovered).not.toContain("sk-proj-1234567890abcdef1234");
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans up expired and over-limit overflow files safely while skipping symlinks, subdirs, and missing dirs", () => {
+    const gcRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tc-overflow-gc-"));
+    try {
+      // Nonexistent dir returns silently
+      const missingDir = path.join(gcRoot, "does-not-exist");
+      expect(cleanupResultOverflowDir({ overflowDir: missingDir })).toEqual({
+        scanned: 0,
+        deletedExpired: 0,
+        deletedOverLimit: 0,
+        skippedUnsafe: 0,
+        errors: 0,
+        freedBytes: 0,
+      });
+
+      // Symlinked root dir is skipped safely without deleting target files
+      const realTargetDir = path.join(gcRoot, "real-target");
+      fs.mkdirSync(realTargetDir, { recursive: true });
+      const targetOldFile = path.join(realTargetDir, "keep-me.md");
+      fs.writeFileSync(targetOldFile, "old", "utf8");
+      const nowMs = Date.parse("2026-12-30T00:00:00.000Z");
+      const eightDaysAgo = new Date(nowMs - DEFAULT_RESULT_OVERFLOW_MAX_AGE_MS - 86_400_000);
+      fs.utimesSync(targetOldFile, eightDaysAgo, eightDaysAgo);
+      const symlinkRoot = path.join(gcRoot, "symlink-overflow");
+      fs.symlinkSync(realTargetDir, symlinkRoot);
+      const symRootRes = cleanupResultOverflowDir({ overflowDir: symlinkRoot, nowMs });
+      expect(symRootRes.skippedUnsafe).toBe(1);
+      expect(fs.existsSync(targetOldFile)).toBe(true);
+
+      // Populate isolated overflow dir with expired, fresh, subdir, and symlink
+      const overflowDir = path.join(gcRoot, "overflow");
+      fs.mkdirSync(overflowDir, { recursive: true });
+      const makeFile = (name: string, content: string, ageMs: number) => {
+        const p = path.join(overflowDir, name);
+        fs.writeFileSync(p, content, "utf8");
+        const mtime = new Date(nowMs - ageMs);
+        fs.utimesSync(p, mtime, mtime);
+        return p;
+      };
+
+      const expiredPath = makeFile("expired-11111111.md", "expired", 8 * 86_400_000);
+      const oldestFresh = makeFile("fresh-oldest-22222222.md", "aaaa", 3 * 86_400_000);
+      const middleFresh = makeFile("fresh-mid-33333333.md", "bbbb", 2 * 86_400_000);
+      const newestFresh = makeFile("fresh-new-44444444.md", "cccc", 1 * 86_400_000);
+      const subDir = path.join(overflowDir, "nested-dir");
+      fs.mkdirSync(subDir);
+      const outsideFile = path.join(gcRoot, "outside.md");
+      fs.writeFileSync(outsideFile, "outside", "utf8");
+      const symLink = path.join(overflowDir, "link-55555555.md");
+      fs.symlinkSync(outsideFile, symLink);
+
+      // 1. TTL + maxFiles=2 evicts expired + oldest fresh, keeps 2 newest, skips subdir & symlink
+      const gcRes = cleanupResultOverflowDir({
+        overflowDir,
+        nowMs,
+        maxAgeMs: DEFAULT_RESULT_OVERFLOW_MAX_AGE_MS,
+        maxFiles: 2,
+        maxTotalBytes: 1024 * 1024,
+      });
+      expect(gcRes.deletedExpired).toBe(1);
+      expect(gcRes.deletedOverLimit).toBe(1);
+      expect(gcRes.skippedUnsafe).toBe(2);
+      expect(gcRes.errors).toBe(0);
+      expect(fs.existsSync(expiredPath)).toBe(false);
+      expect(fs.existsSync(oldestFresh)).toBe(false);
+      expect(fs.existsSync(middleFresh)).toBe(true);
+      expect(fs.existsSync(newestFresh)).toBe(true);
+      expect(fs.existsSync(subDir)).toBe(true);
+      expect(fs.existsSync(symLink)).toBe(true);
+      expect(fs.existsSync(outsideFile)).toBe(true);
+
+      // 2. maxTotalBytes=5 evicts older survivor while retaining newest (4 bytes <= 5)
+      const bytesRes = cleanupResultOverflowDir({
+        overflowDir,
+        nowMs,
+        maxAgeMs: DEFAULT_RESULT_OVERFLOW_MAX_AGE_MS,
+        maxFiles: 100,
+        maxTotalBytes: 5,
+      });
+      expect(bytesRes.deletedOverLimit).toBe(1);
+      expect(fs.existsSync(middleFresh)).toBe(false);
+      expect(fs.existsSync(newestFresh)).toBe(true);
+
+      // 3. Per-file unlink failure is swallowed and does not abort cleanup of other eligible files
+      const extraOld = makeFile("extra-old-66666666.md", "dddd", 9 * 86_400_000);
+      const origUnlink = fs.unlinkSync.bind(fs);
+      let failOnce = true;
+      const unlinkSpy = vi.spyOn(fs, "unlinkSync").mockImplementation((target) => {
+        if (failOnce && String(target) === extraOld) {
+          failOnce = false;
+          throw new Error("EPERM simulated");
+        }
+        return origUnlink(target);
+      });
+      try {
+        const anotherOld = makeFile("another-old-77777777.md", "eeee", 9 * 86_400_000);
+        const errRes = cleanupResultOverflowDir({ overflowDir, nowMs });
+        expect(errRes.errors).toBe(1);
+        expect(errRes.deletedExpired).toBe(1);
+        expect(fs.existsSync(anotherOld)).toBe(false);
+        expect(fs.existsSync(extraOld)).toBe(true);
+      } finally {
+        unlinkSpy.mockRestore();
+      }
+    } finally {
+      fs.rmSync(gcRoot, { recursive: true, force: true });
     }
   });
 });

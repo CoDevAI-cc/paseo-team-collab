@@ -64,7 +64,10 @@ import {
 import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
 import { NamingManager } from "./server/naming-manager.js";
 import { readBotProgressReport } from "./server/progress-report.js";
-import { resolveResultOverflowDir } from "./server/result-overflow-store.js";
+import {
+  cleanupResultOverflowDir,
+  resolveResultOverflowDir,
+} from "./server/result-overflow-store.js";
 import {
   buildCanonicalRpcCacheKey,
   normalizeSortedUniqueStrings,
@@ -1331,16 +1334,20 @@ export default function contribute(
   const WAITING_PR_RECONCILE_INITIAL_DELAY_MS = 2 * 60_000;
   const ORPHAN_DELEGATION_RECONCILE_INTERVAL_MS = 15 * 60_000;
   const ORPHAN_DELEGATION_RECONCILE_INITIAL_DELAY_MS = 2 * 60_000;
+  const RESULT_OVERFLOW_GC_INTERVAL_MS = 60 * 60_000;
+  const RESULT_OVERFLOW_GC_INITIAL_DELAY_MS = 2 * 60_000;
   let lastStaleSweepMs = 0;
   let lastTaskCompletedSweepMs = 0;
   let lastHostArchiveSyncMs = 0;
   let lastWaitingPrReconcileMs = 0;
   let lastOrphanDelegationReconcileMs = 0;
+  let lastResultOverflowGcMs = 0;
   let staleDelegationSweepInFlight = false;
   let taskCompletedSweepInFlight = false;
   let hostArchiveSyncInFlight = false;
   let waitingPrReconcileInFlight = false;
   let orphanDelegationReconcileInFlight = false;
+  let resultOverflowGcInFlight = false;
   botScheduler = new BotScheduler({
     botStore,
     memoryStore: botMemoryStore,
@@ -1444,6 +1451,24 @@ export default function contribute(
           console.warn("[TeamCollab] Orphan delegation task reconciliation failed:", err);
         } finally {
           orphanDelegationReconcileInFlight = false;
+        }
+      }
+      const resultOverflowGcDue =
+        lastResultOverflowGcMs === 0
+          ? nowMs - daemonStartedAtMs >= RESULT_OVERFLOW_GC_INITIAL_DELAY_MS
+          : nowMs - lastResultOverflowGcMs >= RESULT_OVERFLOW_GC_INTERVAL_MS;
+      if (!resultOverflowGcInFlight && resultOverflowGcDue) {
+        resultOverflowGcInFlight = true;
+        lastResultOverflowGcMs = nowMs;
+        try {
+          cleanupResultOverflowDir({
+            overflowDir: resolveResultOverflowDir(botStore.botsRootDir),
+            nowMs,
+          });
+        } catch (err) {
+          console.warn("[TeamCollab] Result overflow GC failed:", err);
+        } finally {
+          resultOverflowGcInFlight = false;
         }
       }
     },

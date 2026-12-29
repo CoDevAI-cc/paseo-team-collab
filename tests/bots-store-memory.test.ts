@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotStore, normalizeArchiveMemoryRelPath } from "../server/bot-store.js";
 import { BotThreadSummarySchema, DEFAULT_BOT_MEMORY_POLICY } from "../shared/contracts.js";
+import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
 describe("BotStore and BotMemoryStore", () => {
   let tmpDir: string;
@@ -3602,6 +3603,75 @@ describe("BotStore and BotMemoryStore", () => {
       mem2.close();
     } finally {
       fs.rmSync(migDir, { recursive: true, force: true });
+    }
+  });
+
+  it("sets host_archive_pending=1 when archiving threads with reason='user' unless already host-archived", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-user-host-archive-"));
+    try {
+      const store = new BotStore({ dataDir: dir });
+      const mem = new BotMemoryStore(store);
+      try {
+        store.upsertBot(
+          makeBotDefinition({
+            id: "bot-ua",
+            name: "UA Bot",
+            scope: "personal",
+            ownerMemberId: "jerry",
+          }),
+        );
+        const now = "2026-12-30T00:00:00.000Z";
+        for (const id of ["thr_ua_set", "thr_ua_fallback", "thr_ua_batch", "thr_ua_done"]) {
+          mem.upsertThread({
+            threadId: id,
+            botId: "bot-ua",
+            agentId: `ag_${id}`,
+            title: id,
+            isPrimary: false,
+            createdByMemberId: "jerry",
+            createdAt: now,
+            lastActivityAt: now,
+          });
+        }
+
+        mem.setThreadArchived("thr_ua_set", true, "user", now);
+        expect(mem.getThreadHostArchivePending("thr_ua_set")).toBe(true);
+
+        mem.archiveThreadWithPrimaryFallback({
+          botId: "bot-ua",
+          threadId: "thr_ua_fallback",
+          reason: "user",
+          timestamp: now,
+        });
+        expect(mem.getThreadHostArchivePending("thr_ua_fallback")).toBe(true);
+
+        const batchRes = mem.archiveThreadsBatch({
+          botId: "bot-ua",
+          threadIds: ["thr_ua_batch"],
+          reason: "user",
+          timestamp: now,
+        });
+        expect(batchRes.archivedThreadIds).toEqual(["thr_ua_batch"]);
+        expect(mem.getThreadHostArchivePending("thr_ua_batch")).toBe(true);
+
+        expect(
+          mem
+            .listThreadsPendingHostArchive({ limit: 20, nowIso: "2026-12-30T01:00:00.000Z" })
+            .map((t) => t.threadId)
+            .sort(),
+        ).toEqual(["thr_ua_batch", "thr_ua_fallback", "thr_ua_set"]);
+
+        // Already host-archived thread must stay host_archive_pending=0 on repeated user archive
+        mem.setThreadArchived("thr_ua_done", true, "user", now);
+        expect(mem.markThreadHostArchived("thr_ua_done", now)).toBe(true);
+        expect(mem.getThreadHostArchivePending("thr_ua_done")).toBe(false);
+        mem.setThreadArchived("thr_ua_done", true, "user", "2026-12-30T00:05:00.000Z");
+        expect(mem.getThreadHostArchivePending("thr_ua_done")).toBe(false);
+      } finally {
+        mem.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

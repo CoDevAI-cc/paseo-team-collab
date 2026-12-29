@@ -18,6 +18,154 @@ export function resolveResultOverflowDir(botsRootDir: string): string {
   return path.join(botsRootDir, OVERFLOW_DIR_NAME);
 }
 
+export const DEFAULT_RESULT_OVERFLOW_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const DEFAULT_RESULT_OVERFLOW_MAX_FILES = 500;
+export const DEFAULT_RESULT_OVERFLOW_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+
+export interface CleanupResultOverflowResult {
+  scanned: number;
+  deletedExpired: number;
+  deletedOverLimit: number;
+  skippedUnsafe: number;
+  errors: number;
+  freedBytes: number;
+}
+
+export function cleanupResultOverflowDir(params: {
+  overflowDir: string;
+  nowMs?: number;
+  maxAgeMs?: number;
+  maxFiles?: number;
+  maxTotalBytes?: number;
+}): CleanupResultOverflowResult {
+  const result: CleanupResultOverflowResult = {
+    scanned: 0,
+    deletedExpired: 0,
+    deletedOverLimit: 0,
+    skippedUnsafe: 0,
+    errors: 0,
+    freedBytes: 0,
+  };
+  if (typeof params.overflowDir !== "string" || !params.overflowDir.trim()) {
+    return result;
+  }
+  const nowMs = params.nowMs ?? Date.now();
+  const maxAgeMs =
+    typeof params.maxAgeMs === "number" && Number.isFinite(params.maxAgeMs) && params.maxAgeMs >= 0
+      ? params.maxAgeMs
+      : DEFAULT_RESULT_OVERFLOW_MAX_AGE_MS;
+  const maxFiles =
+    typeof params.maxFiles === "number" && Number.isFinite(params.maxFiles) && params.maxFiles >= 0
+      ? Math.floor(params.maxFiles)
+      : DEFAULT_RESULT_OVERFLOW_MAX_FILES;
+  const maxTotalBytes =
+    typeof params.maxTotalBytes === "number" &&
+    Number.isFinite(params.maxTotalBytes) &&
+    params.maxTotalBytes >= 0
+      ? Math.floor(params.maxTotalBytes)
+      : DEFAULT_RESULT_OVERFLOW_MAX_TOTAL_BYTES;
+
+  const resolvedRoot = path.resolve(params.overflowDir);
+  let rootStat: fs.Stats;
+  try {
+    rootStat = fs.lstatSync(resolvedRoot);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return result;
+    }
+    result.errors += 1;
+    return result;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    result.skippedUnsafe += 1;
+    return result;
+  }
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(resolvedRoot, { withFileTypes: true });
+  } catch {
+    result.errors += 1;
+    return result;
+  }
+
+  const rootPrefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
+  const survivors: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
+  let totalBytes = 0;
+
+  for (const entry of entries) {
+    const name = entry.name;
+    if (
+      !name ||
+      name === "." ||
+      name === ".." ||
+      name.includes("/") ||
+      name.includes("\\") ||
+      name.includes("\0")
+    ) {
+      result.skippedUnsafe += 1;
+      continue;
+    }
+    if (entry.isSymbolicLink() || !entry.isFile()) {
+      result.skippedUnsafe += 1;
+      continue;
+    }
+    const candidatePath = path.resolve(resolvedRoot, name);
+    if (!candidatePath.startsWith(rootPrefix)) {
+      result.skippedUnsafe += 1;
+      continue;
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(candidatePath);
+    } catch {
+      result.errors += 1;
+      continue;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      result.skippedUnsafe += 1;
+      continue;
+    }
+    result.scanned += 1;
+
+    if (nowMs - stat.mtimeMs > maxAgeMs) {
+      try {
+        fs.unlinkSync(candidatePath);
+        result.deletedExpired += 1;
+        result.freedBytes += stat.size;
+      } catch {
+        result.errors += 1;
+      }
+      continue;
+    }
+
+    survivors.push({ filePath: candidatePath, mtimeMs: stat.mtimeMs, size: stat.size });
+    totalBytes += stat.size;
+  }
+
+  if (survivors.length > maxFiles || totalBytes > maxTotalBytes) {
+    survivors.sort((a, b) => a.mtimeMs - b.mtimeMs || a.filePath.localeCompare(b.filePath));
+    let remainingCount = survivors.length;
+    for (const file of survivors) {
+      if (remainingCount <= maxFiles && totalBytes <= maxTotalBytes) {
+        break;
+      }
+      remainingCount -= 1;
+      try {
+        fs.unlinkSync(file.filePath);
+        result.deletedOverLimit += 1;
+        result.freedBytes += file.size;
+        totalBytes = Math.max(0, totalBytes - file.size);
+      } catch {
+        result.errors += 1;
+      }
+    }
+  }
+
+  return result;
+}
+
 export function buildSafeOverflowFileName(scopeKey: string, redactedContent: string): string {
   const cleaned = scopeKey
     .replace(SAFE_SCOPE_KEY_RE, "_")

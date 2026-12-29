@@ -962,15 +962,21 @@ export class BotScheduler {
             botId: batch.bot.id,
             source: "event",
             triggerId,
-            status: "queued",
-            summary: `Sent idle reconciliation reminder for ${claimed.length} task(s)`.slice(
-              0,
-              240,
-            ),
+            status: "completed",
+            summary:
+              `[audit:reconciled] Sent idle reconciliation reminder for ${claimed.length} task(s)`.slice(
+                0,
+                240,
+              ),
+            threadId: batch.targetThreadId,
             taskId: claimed[0]!.taskId,
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec);
+          this.memoryStore.recordTriggerRun(rec, {
+            threadId: batch.targetThreadId,
+            settlementStatus: "completed",
+            settledAt: nowIso,
+          });
           runs.push(rec);
         } catch (err) {
           // Fail-closed: keep fingerprint claimed so transient failures do not cause a retry storm.
@@ -985,10 +991,15 @@ export class BotScheduler {
             triggerId,
             status: "failed",
             summary: settleResultText(msg, { surface: "triggerEventSummary" }) ?? "",
+            threadId: batch.targetThreadId,
             taskId: claimed[0]!.taskId,
             createdAt: nowIso,
           };
-          this.memoryStore.recordTriggerRun(rec);
+          this.memoryStore.recordTriggerRun(rec, {
+            threadId: batch.targetThreadId,
+            settlementStatus: "failed",
+            settledAt: nowIso,
+          });
           runs.push(rec);
         }
       } finally {

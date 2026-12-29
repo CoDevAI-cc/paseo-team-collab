@@ -111,6 +111,7 @@ export interface AgentTurnAfterDeps {
     softMaxToolCalls?: number | null;
     maxTurns?: number | null;
     readonly?: boolean;
+    presetId?: string | null;
     workspaceId?: string | null;
     usageLedger?: Pick<UsageLedger, "recordAuditEvent">;
   }) => ReturnType<typeof RecordObservedTurnToolCallsFn>;
@@ -1130,6 +1131,7 @@ export async function handleAgentTurnAfter(
         softMaxToolCalls: effectiveTurnRoutingMeta.softMaxToolCalls,
         maxTurns: effectiveTurnRoutingMeta.maxTurns,
         readonly: effectiveReadonly,
+        presetId: effectiveTurnRoutingMeta.presetId ?? null,
         workspaceId: ownership.effectiveWorkspaceId ?? null,
         usageLedger: deps.usageLedger,
       });

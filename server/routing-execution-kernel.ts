@@ -1895,6 +1895,7 @@ export class RoutingExecutionKernel {
               softMaxToolCalls: attempt.decision.softMaxToolCalls,
               maxTurns: attempt.decision.maxTurns,
               readonly: attemptReadonly,
+              presetId: attempt.decision.presetId,
             },
           );
           const nextLabels: Record<string, string> = {
