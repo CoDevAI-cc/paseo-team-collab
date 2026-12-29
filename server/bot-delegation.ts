@@ -24,6 +24,7 @@ import {
   BotIdSchema,
   BotTaskIdSchema,
   canBotDelegateToTarget,
+  canMemberEditBot,
   canMemberViewBot,
   isBotTaskActiveStatus,
   isManagedBotDirectory,
@@ -67,6 +68,12 @@ import {
   type TeamCollabAgentBotsGetOutput,
   type TeamCollabAgentBotsSetInput,
   type TeamCollabAgentBotsSetOutput,
+  type TeamCollabBotsDelegationCancelInput,
+  type TeamCollabBotsDelegationCancelOutput,
+  type TeamCollabBotsDelegationFetchInput,
+  type TeamCollabBotsDelegationFetchOutput,
+  type TeamCollabBotsDelegationNudgeInput,
+  type TeamCollabBotsDelegationNudgeOutput,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import type { PermissionRequestLike } from "../shared/permission-view.js";
@@ -84,7 +91,10 @@ import {
 import type { BotScheduler } from "./bot-scheduler.js";
 import type { BotStore } from "./bot-store.js";
 import {
+  BoundedNotificationDeduper,
+  CALLBACK_EXPIRED_TTL_ERROR,
   CallbackDeliveryChannel,
+  classifyCallbackFailureCategory,
   createPaseoCallbackDeliveryAdapter,
   type CallbackTimerAdapter,
 } from "./callback-delivery-channel.js";
@@ -155,6 +165,8 @@ const DEFAULT_PLAN_GATE_TIMEOUT_MS = 120_000;
 const MAX_RESPONDED_PLAN_GATE_HISTORY = 500;
 const DELEGATION_SUSPEND_STALL_TTL_MS = 45 * 60_000;
 const DELEGATION_MAX_LIFETIME_MS = 2 * 60 * 60_000;
+const DELEGATION_NUDGE_COOLDOWN_MS = 30_000;
+const MAX_DELEGATION_NUDGE_COOLDOWN_ENTRIES = 512;
 const DELEGATION_MILESTONE_STATUSES = new Set<string>(["waiting", "blocked", "done"]);
 
 function hasDispatchedByBotMetadata(metadata: unknown): boolean {
@@ -251,6 +263,9 @@ export class BotDelegationCoordinator {
   private readonly daemonStartedAtMs: number;
   private readonly callbackChannel: CallbackDeliveryChannel;
   private readonly hostSnapshotService: HostSnapshotService;
+  private readonly failureAlertDeduper = new BoundedNotificationDeduper(512);
+  private readonly nudgeCooldownByDelegationId = new Map<string, number>();
+  private readonly nudgeInFlightIds = new Set<string>();
   private delegationSweepInFlight = false;
 
   constructor(options: BotDelegationCoordinatorOptions) {
@@ -323,8 +338,9 @@ export class BotDelegationCoordinator {
             }
           }
         },
-        onPermanentOrExhaustedFailure: async ({ delegation, nowIso, paseo, visited }) => {
+        onPermanentOrExhaustedFailure: async ({ delegation, reason, nowIso, paseo, visited }) => {
           await this.failDeferredParentOnCallbackFailure(delegation, nowIso, paseo, visited);
+          await this.notifyPermanentDelegationCallbackFailure(delegation, reason);
         },
       });
     this.botTaskService?.setBotTaskTurnMutatedHook((agentId, taskId) => {
@@ -3850,7 +3866,7 @@ export class BotDelegationCoordinator {
     paseo?: PaseoApi | null,
     suppressCallback = false,
     visited: Set<string> = new Set(),
-  ): void {
+  ): BotDelegationRecord | null {
     visited.add(record.delegationId);
     this.cascadeCancelChildDelegations(
       record.botAgentId,
@@ -3866,6 +3882,7 @@ export class BotDelegationCoordinator {
       completedAt: nowIso,
       updatedAt: nowIso,
     });
+    const terminalSnapshot = this.memoryStore.getDelegation(record.delegationId);
     this.clearTurnOwnershipForDelegation(record.botAgentId, record.delegationId);
     this.botTaskService?.notifyDelegationUpdated({ ...record, status: "canceled" }, nowIso);
     this.markThreadSettledIfIdle(record.botThreadId, record.botAgentId, nowIso);
@@ -3883,7 +3900,7 @@ export class BotDelegationCoordinator {
           resultSummary: cancelSummary,
         });
       }
-      return;
+      return terminalSnapshot;
     }
     const waiter = this.consumeSyncWaiterForTerminal(record.delegationId, nowIso);
     if (waiter) {
@@ -3893,7 +3910,7 @@ export class BotDelegationCoordinator {
         verdict: null,
         resultSummary: cancelSummary,
       });
-      return;
+      return terminalSnapshot;
     }
     if (paseo) {
       void this.deliverTerminalDelegationCallback(
@@ -3905,6 +3922,7 @@ export class BotDelegationCoordinator {
         paseo,
       ).catch(() => {});
     }
+    return terminalSnapshot;
   }
 
   cancelDelegationsForBot(botId: string, paseo?: PaseoApi | null): void {
@@ -4624,6 +4642,324 @@ export class BotDelegationCoordinator {
     this.pendingDispatchByAgentId.clear();
     this.turnOwnerByAgentId.clear();
     this.activeTurnMutatedTaskIdsByAgent.clear();
+    this.failureAlertDeduper.clear();
+    this.nudgeCooldownByDelegationId.clear();
+    this.nudgeInFlightIds.clear();
+  }
+
+  private async notifyPermanentDelegationCallbackFailure(
+    delegation: BotDelegationRecord,
+    reason?: string,
+  ): Promise<void> {
+    if (!this.botNotifier) {
+      return;
+    }
+    const cleanReason = (reason ?? "").trim() || "Callback delivery permanently failed";
+    if (cleanReason === CALLBACK_EXPIRED_TTL_ERROR) {
+      if (this.failureAlertDeduper.claim("ttl_storm_suppressed:delegation")) {
+        console.warn(
+          `[TeamCollab] Suppressing per-row delegation callback TTL expiry notifications (first delegationId=${delegation.delegationId}).`,
+        );
+      }
+      return;
+    }
+    const category = classifyCallbackFailureCategory(cleanReason);
+    if (!this.failureAlertDeduper.claim(`delegation:${delegation.delegationId}:${category}`)) {
+      return;
+    }
+    const bot =
+      (delegation.callerBotId ? this.botStore.getBot(delegation.callerBotId) : null) ??
+      this.botStore.getBot(delegation.botId);
+    if (!bot) {
+      return;
+    }
+    const targetMemberIds = Array.from(
+      new Set(
+        [bot.ownerMemberId, delegation.actorMemberId]
+          .map((id) => (typeof id === "string" ? id.trim() : ""))
+          .filter(Boolean),
+      ),
+    );
+    try {
+      await this.botNotifier.notifyTeammates({
+        bot,
+        hostId: this.getHostId(),
+        title: `委派回调「${delegation.delegationId}」永久失败`,
+        body: redactSecrets(cleanReason).slice(0, 500),
+        severity: "warning",
+        targetMemberIds,
+        threadId: delegation.callerThreadId ?? delegation.botThreadId,
+      });
+    } catch (notifyErr) {
+      console.warn(
+        `[TeamCollab] Failed to notify teammates for permanent delegation callback failure '${delegation.delegationId}':`,
+        notifyErr,
+      );
+    }
+  }
+
+  private sanitizeDelegationForRpc(del: BotDelegationRecord): BotDelegationRecord {
+    return {
+      ...del,
+      taskSummary: redactSecrets(del.taskSummary),
+      resultSummary: del.resultSummary !== null ? redactSecrets(del.resultSummary) : null,
+      callbackLastError:
+        del.callbackLastError != null ? redactSecrets(del.callbackLastError) : null,
+    };
+  }
+
+  private resolveDelegationRpcAccess(
+    del: BotDelegationRecord,
+    actorMemberId: string | null | undefined,
+  ): {
+    targetBot: BotDefinition | null;
+    callerBot: BotDefinition | null;
+    canView: boolean;
+    canEdit: boolean;
+  } {
+    const actor = typeof actorMemberId === "string" ? actorMemberId.trim() : "";
+    const actorLower = actor.toLowerCase();
+    const memberTeams = this.getMemberTeams(actor || null);
+    const targetBot = this.botStore.getBot(del.botId) ?? null;
+    const callerBot = del.callerBotId ? (this.botStore.getBot(del.callerBotId) ?? null) : null;
+    const matchesDelegationActor = Boolean(
+      actorLower && del.actorMemberId && del.actorMemberId.trim().toLowerCase() === actorLower,
+    );
+    const canViewTarget = targetBot
+      ? canMemberViewBot(targetBot, actor || null, memberTeams)
+      : matchesDelegationActor;
+    const canViewCaller =
+      !del.callerBotId ||
+      (callerBot ? canMemberViewBot(callerBot, actor || null, memberTeams) : canViewTarget);
+    const canView = canViewTarget && canViewCaller;
+    const canEdit =
+      Boolean(actor) &&
+      canView &&
+      ((targetBot ? canMemberEditBot(targetBot, actor) : false) ||
+        (callerBot ? canMemberEditBot(callerBot, actor) : false));
+    return { targetBot, callerBot, canView, canEdit };
+  }
+
+  private recordNudgeCooldown(delegationId: string, nowMs: number): void {
+    if (
+      this.nudgeCooldownByDelegationId.size >= MAX_DELEGATION_NUDGE_COOLDOWN_ENTRIES &&
+      !this.nudgeCooldownByDelegationId.has(delegationId)
+    ) {
+      const oldest = this.nudgeCooldownByDelegationId.keys().next().value;
+      if (oldest !== undefined) {
+        this.nudgeCooldownByDelegationId.delete(oldest);
+      }
+    }
+    this.nudgeCooldownByDelegationId.set(delegationId, nowMs);
+  }
+
+  fetchDelegationForMember(
+    input: TeamCollabBotsDelegationFetchInput,
+  ): TeamCollabBotsDelegationFetchOutput {
+    const del = this.memoryStore.getDelegation(input.delegationId);
+    if (!del) {
+      return {
+        found: false,
+        delegation: null,
+        task: null,
+        canEdit: false,
+        canCancel: false,
+        canNudge: false,
+      };
+    }
+    const access = this.resolveDelegationRpcAccess(del, input.actorMemberId ?? null);
+    if (!access.canView) {
+      throw new Error(`Permission denied: member cannot view delegation '${input.delegationId}'`);
+    }
+    const isActive = this.isActiveDelegationStatus(del.status);
+    let taskSummary: TeamCollabBotsDelegationFetchOutput["task"] = null;
+    if (del.taskId) {
+      const rawTask = this.memoryStore.getTask(del.taskId);
+      if (rawTask) {
+        const taskOwnerBot = this.botStore.getBot(rawTask.ownerBotId);
+        const memberTeams = this.getMemberTeams(input.actorMemberId ?? null);
+        if (
+          taskOwnerBot &&
+          canMemberViewBot(taskOwnerBot, input.actorMemberId ?? null, memberTeams)
+        ) {
+          taskSummary = {
+            taskId: rawTask.taskId,
+            title: rawTask.title,
+            status: rawTask.status,
+            ownerBotId: rawTask.ownerBotId,
+            updatedAt: rawTask.updatedAt,
+          };
+        }
+      }
+    }
+    return {
+      found: true,
+      delegation: this.sanitizeDelegationForRpc(del),
+      task: taskSummary,
+      canEdit: access.canEdit,
+      canCancel: access.canEdit && isActive,
+      canNudge: access.canEdit && isActive,
+    };
+  }
+
+  cancelDelegationForMember(
+    input: TeamCollabBotsDelegationCancelInput,
+    paseo: PaseoApi | null | undefined,
+  ): TeamCollabBotsDelegationCancelOutput {
+    const del = this.memoryStore.getDelegation(input.delegationId);
+    if (!del) {
+      return {
+        ok: false,
+        found: false,
+        delegation: null,
+        canceled: false,
+        alreadyTerminal: false,
+      };
+    }
+    const access = this.resolveDelegationRpcAccess(del, input.actorMemberId);
+    if (!access.canEdit) {
+      throw new Error(`Permission denied: member cannot cancel delegation '${input.delegationId}'`);
+    }
+    if (!this.isActiveDelegationStatus(del.status)) {
+      return {
+        ok: true,
+        found: true,
+        delegation: this.sanitizeDelegationForRpc(del),
+        canceled: false,
+        alreadyTerminal: true,
+      };
+    }
+    const reasonText = input.reason?.trim();
+    const safeReason = reasonText ? redactSecrets(reasonText) : "";
+    const cancelSummary = safeReason
+      ? `Canceled by ${input.actorMemberId}: ${safeReason}`
+      : `Canceled by ${input.actorMemberId}.`;
+    const terminalSnapshot = this.cancelDelegationRecord(del, cancelSummary, paseo);
+    const auditBot = access.targetBot ?? access.callerBot;
+    if (auditBot) {
+      this.recordDelegationAudit({
+        bot: auditBot,
+        callerAgentId: del.callerAgentId,
+        actorMemberId: input.actorMemberId,
+        actorSource: "plugin_rpc",
+        action: "bot.delegation.canceled",
+        riskLevel: "medium",
+        summary: `Canceled delegation ${del.delegationId}`,
+        detail: safeReason ? safeReason.slice(0, 500) : null,
+      });
+    }
+    const updated = terminalSnapshot ?? this.memoryStore.getDelegation(del.delegationId) ?? del;
+    return {
+      ok: true,
+      found: true,
+      delegation: this.sanitizeDelegationForRpc(updated),
+      canceled: true,
+      alreadyTerminal: false,
+    };
+  }
+
+  async nudgeDelegationForMember(
+    input: TeamCollabBotsDelegationNudgeInput,
+    paseo: PaseoApi | null | undefined,
+    nowMs: number = Date.now(),
+  ): Promise<TeamCollabBotsDelegationNudgeOutput> {
+    const del = this.memoryStore.getDelegation(input.delegationId);
+    if (!del) {
+      return {
+        ok: false,
+        found: false,
+        delegation: null,
+        action: "not_found",
+      };
+    }
+    const access = this.resolveDelegationRpcAccess(del, input.actorMemberId);
+    if (!access.canEdit) {
+      throw new Error(`Permission denied: member cannot nudge delegation '${input.delegationId}'`);
+    }
+    if (!this.isActiveDelegationStatus(del.status)) {
+      return {
+        ok: false,
+        found: true,
+        delegation: this.sanitizeDelegationForRpc(del),
+        action: "already_terminal",
+        error: "Delegation is already in a terminal state",
+      };
+    }
+    const lastNudgeMs = this.nudgeCooldownByDelegationId.get(del.delegationId) ?? 0;
+    const elapsedMs = nowMs - lastNudgeMs;
+    if (lastNudgeMs > 0 && elapsedMs < DELEGATION_NUDGE_COOLDOWN_MS) {
+      return {
+        ok: false,
+        found: true,
+        delegation: this.sanitizeDelegationForRpc(del),
+        action: "cooldown",
+        retryAfterMs: Math.max(0, DELEGATION_NUDGE_COOLDOWN_MS - elapsedMs),
+      };
+    }
+    if (this.nudgeInFlightIds.has(del.delegationId)) {
+      return {
+        ok: false,
+        found: true,
+        delegation: this.sanitizeDelegationForRpc(del),
+        action: "cooldown",
+        retryAfterMs: DELEGATION_NUDGE_COOLDOWN_MS,
+      };
+    }
+    const customMessage = input.message?.trim();
+    const header = `[Delegation Nudge · delegationId=${del.delegationId}${del.taskId ? ` · taskId=${del.taskId}` : ""}]`;
+    const body =
+      customMessage ||
+      "Please share a brief status update on this delegation and proceed toward completion.";
+    this.nudgeInFlightIds.add(del.delegationId);
+    try {
+      await this.botRuntime.sendMessage(
+        {
+          botId: del.botId,
+          threadId: del.botThreadId,
+          actorMemberId: input.actorMemberId,
+          text: `${header}\n${body}`,
+          strictThreadId: true,
+          allowArchivedFallback: false,
+          reopenSoftArchived: false,
+        },
+        paseo,
+      );
+      this.recordNudgeCooldown(del.delegationId, nowMs);
+      const auditBot = access.targetBot ?? access.callerBot;
+      if (auditBot) {
+        this.recordDelegationAudit({
+          bot: auditBot,
+          callerAgentId: del.callerAgentId,
+          actorMemberId: input.actorMemberId,
+          actorSource: "plugin_rpc",
+          action: "bot.delegation.nudged",
+          riskLevel: "info",
+          summary: `Nudged delegation ${del.delegationId}`,
+          detail: customMessage ? redactSecrets(customMessage).slice(0, 500) : null,
+        });
+      }
+      const latest = this.memoryStore.getDelegation(del.delegationId) ?? del;
+      return {
+        ok: true,
+        found: true,
+        delegation: this.sanitizeDelegationForRpc(latest),
+        action: "nudged",
+        delivered: true,
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const latest = this.memoryStore.getDelegation(del.delegationId) ?? del;
+      return {
+        ok: false,
+        found: true,
+        delegation: this.sanitizeDelegationForRpc(latest),
+        action: "failed",
+        delivered: false,
+        error: redactSecrets(errMsg).slice(0, 300),
+      };
+    } finally {
+      this.nudgeInFlightIds.delete(del.delegationId);
+    }
   }
 
   async getAgentBots(

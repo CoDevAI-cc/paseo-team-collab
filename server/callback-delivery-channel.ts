@@ -14,7 +14,50 @@ export const MAX_CALLBACK_DELIVERY_ATTEMPTS = 5;
 export const CALLBACK_RETRY_BACKOFF_MS = [30_000, 60_000, 180_000, 600_000] as const;
 export const DISPATCH_CALLBACK_RELOAD_INITIAL_DELAY_MS = 5_000;
 export const CALLBACK_DELIVERY_TTL_MS = 24 * 60 * 60_000;
+export const CALLBACK_EXPIRED_TTL_ERROR = "callback_expired_ttl" as const;
 export const DISABLE_DISPATCH_CALLBACK_RETRY_ENV = "TEAM_COLLAB_DISABLE_DISPATCH_CALLBACK_RETRY";
+
+export type CallbackFailureCategory = "expired_ttl" | "missing_thread" | "permanent";
+
+export function classifyCallbackFailureCategory(
+  reason: string | undefined,
+): CallbackFailureCategory {
+  if (!reason) return "permanent";
+  if (reason === CALLBACK_EXPIRED_TTL_ERROR) return "expired_ttl";
+  const lower = reason.toLowerCase();
+  if (lower.includes("missing") || lower.includes("archived") || lower.includes("not found")) {
+    return "missing_thread";
+  }
+  return "permanent";
+}
+
+export class BoundedNotificationDeduper {
+  private readonly maxEntries: number;
+  private readonly seen = new Set<string>();
+
+  constructor(maxEntries = 512) {
+    this.maxEntries = Math.max(16, maxEntries);
+  }
+
+  /** Returns true when the key is seen for the first time; false for duplicates. */
+  claim(key: string): boolean {
+    if (this.seen.has(key)) {
+      return false;
+    }
+    if (this.seen.size >= this.maxEntries) {
+      const oldest = this.seen.values().next().value;
+      if (oldest !== undefined) {
+        this.seen.delete(oldest);
+      }
+    }
+    this.seen.add(key);
+    return true;
+  }
+
+  clear(): void {
+    this.seen.clear();
+  }
+}
 export const MIN_CALLBACK_RETRY_TIMER_DELAY_MS = 10;
 export const MAX_CALLBACK_RETRY_TIMER_DELAY_MS = 60 * 60_000;
 const PASEO_REFRESH_CHECK_TIMEOUT_MS = 2_000;
@@ -177,6 +220,7 @@ export interface CallbackDeliveryChannelOptions {
   recordFailureAudit?: (event: CallbackFailureAuditEvent) => void;
   onPermanentOrExhaustedFailure?: (params: {
     delegation: BotDelegationRecord;
+    reason?: string;
     nowIso: string;
     paseo: PaseoApi | null | undefined;
     visited?: Set<string>;
@@ -700,7 +744,7 @@ export class CallbackDeliveryChannel {
           latest,
           nextAttempts: latest.callbackAttempts ?? 0,
           retryability: "permanent",
-          errorReason: "callback_expired_ttl",
+          errorReason: CALLBACK_EXPIRED_TTL_ERROR,
           nowIso,
           paseo,
           visited,
@@ -857,10 +901,11 @@ export class CallbackDeliveryChannel {
       if (this.retryTimer !== null) {
         this.scheduleNextRetry(paseo);
       }
-      if (latest.callerBotId && this.onPermanentOrExhaustedFailure) {
+      if (this.onPermanentOrExhaustedFailure) {
         try {
           await this.onPermanentOrExhaustedFailure({
             delegation: latest,
+            reason: errorReason,
             nowIso,
             paseo,
             visited,
@@ -1222,7 +1267,7 @@ export class DispatchCallbackDeliveryChannel {
         callbackThreadId: latest.sourceThreadId,
         nextAttempts: latest.callbackAttempts ?? 0,
         retryability: "permanent",
-        errorReason: "callback_expired_ttl",
+        errorReason: CALLBACK_EXPIRED_TTL_ERROR,
         nowIso,
         paseo,
         phaseLabel: "expired past callback TTL; stopping retries",

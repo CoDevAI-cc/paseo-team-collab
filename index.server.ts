@@ -115,6 +115,9 @@ import {
   teamCollabBotsBrainReadRpc,
   teamCollabBotsBrainSaveRpc,
   teamCollabBotsCreateRpc,
+  teamCollabBotsDelegationCancelRpc,
+  teamCollabBotsDelegationFetchRpc,
+  teamCollabBotsDelegationNudgeRpc,
   teamCollabBotsDeleteRpc,
   teamCollabBotsEnsurePrimaryRpc,
   teamCollabBotsEvolutionBatchAcceptRpc,
@@ -3391,6 +3394,32 @@ export default function contribute(
       fileName: input.fileName,
       getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     });
+  });
+  server.handle(teamCollabBotsDelegationFetchRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(servicePaseo);
+    return botDelegation.fetchDelegationForMember(input);
+  });
+  server.handle(teamCollabBotsDelegationCancelRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(servicePaseo);
+    const res = botDelegation.cancelDelegationForMember(input, servicePaseo);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
+    return res;
+  });
+  server.handle(teamCollabBotsDelegationNudgeRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(servicePaseo);
+    const res = await botDelegation.nudgeDelegationForMember(input, servicePaseo);
+    invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsTasksEventsSubscription, (input, { push, signal }) => {
     botTaskService.addSubscriber(push, signal, input?.botId);
