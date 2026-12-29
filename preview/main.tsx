@@ -17,6 +17,7 @@ import { BotWorkbenchScreen } from "../client/bot-workbench-screen";
 import { HandoffPanel } from "../client/handoff-panel";
 import { ProgressReportCard } from "../client/progress-report-card";
 import { getCachedBotName, setActiveTeamCollabBot } from "../client/host-registry";
+import { getSharedNavHistory } from "../client/sidebar-history";
 import { TeamCollabSettingsScreen } from "../client/settings-screen";
 import { TeamCollabSidebar } from "../client/sidebar-view";
 import { TeamUsageScreen } from "../client/usage-screen";
@@ -44,6 +45,7 @@ import {
   SHOWCASE_DELEGATION_CARD_SCENARIOS,
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_MEMBERS,
+  SHOWCASE_NAV_HISTORY_ENTRIES,
   SHOWCASE_PROGRESS_REPORT_CARD_DATA,
 } from "./showcase";
 import { Icon } from "./ui";
@@ -112,6 +114,16 @@ const hostIdParam = search.get("hostId")?.trim() || null;
 const proposalIdParam = search.get("proposalId")?.trim() || null;
 const learningModeParam = search.get("mode")?.trim() === "history" ? "history" : null;
 const groupByParam = search.get("groupBy")?.trim() || null;
+const seedNavHistoryParam = search.get("seedNavHistory") === "1";
+if (seedNavHistoryParam) {
+  const nav = getSharedNavHistory();
+  nav.clear();
+  SHOWCASE_NAV_HISTORY_ENTRIES.forEach((entry) => {
+    nav.visit(entry);
+  });
+  // Step back once so both Back (with source pill) and Forward buttons are active in screenshots.
+  nav.back();
+}
 if (view === "sidebar") {
   updateSidebarPreferences({ groupBy: groupByParam === "bot" ? "bot" : "owner" });
   updateBotWorkbenchShowHiddenBots(showHiddenBotsParam);

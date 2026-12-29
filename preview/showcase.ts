@@ -10127,3 +10127,31 @@ export const SHOWCASE_DELEGATION_CARD_SCENARIOS: ShowcaseDelegationCardScenario[
     defaultShowRawCall: true,
   },
 ];
+
+export const SHOWCASE_NAV_HISTORY_ENTRIES = [
+  {
+    kind: "workspace" as const,
+    key: "mac-studio-01:ws-apple-pay",
+    hostId: "mac-studio-01",
+    workspaceId: "ws-apple-pay",
+    label: "Add Apple Pay checkout express flow",
+  },
+  {
+    kind: "bot-thread" as const,
+    hostId: "linux-runner-eu",
+    botId: "qa-sentinel",
+    botName: "QA Sentinel",
+    threadId: "thr-qa-pay-del",
+    title: "Payment webhook retry verification",
+    archived: true,
+  },
+  {
+    kind: "bot-thread" as const,
+    hostId: "mac-studio-01",
+    botId: "release-conductor",
+    botName: "Release Conductor",
+    threadId: "thr-conductor-apple-pay",
+    title: "Apple Pay rollout checklist",
+    archived: false,
+  },
+];
