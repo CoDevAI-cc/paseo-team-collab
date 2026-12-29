@@ -166,6 +166,7 @@ describe("NavHistoryControls overlay, host labels & prefix dedup", () => {
       ["srv_xZ0OKidilshH", "m4"],
       ["srv_ezdev1", "ez-dev1"],
       ["srv_mapped_raw", "srv_still_raw"],
+      ["linux-runner-eu", "linux-runner-eu"],
     ]);
 
     expect(
@@ -195,15 +196,28 @@ describe("NavHistoryControls overlay, host labels & prefix dedup", () => {
     expect(
       resolveNavHistoryHostLabel("linux-runner-eu", {
         currentHostId: "mac-studio-01",
+        hostLabels,
       }),
     ).toBe("linux-runner-eu");
+    expect(
+      resolveNavHistoryHostLabel("unmapped-host-id", {
+        currentHostId: "mac-studio-01",
+        hostLabels,
+      }),
+    ).toBeNull();
   });
 
-  it("strips duplicate current Bot prefix on same host while keeping cross-Bot/cross-Host prefixes", () => {
-    const t = ((key: string) =>
-      key === "sidebarView.navArchivedSuffix" ? " (archived)" : key) as Parameters<
-      typeof formatNavHistoryEntryLabel
-    >[1];
+  it("strips duplicate current Bot prefix and embedded prefixes, and falls back for bare internal IDs", () => {
+    const t = ((key: string) => {
+      const map: Record<string, string> = {
+        "sidebarView.navArchivedSuffix": " (archived)",
+        "sidebarView.navFallbackBotThread": "Bot thread",
+        "sidebarView.navFallbackAgent": "Agent session",
+        "sidebarView.navFallbackWorkspace": "Workspace",
+        "sidebarView.navFallbackScreen": "Page",
+      };
+      return map[key] ?? key;
+    }) as Parameters<typeof formatNavHistoryEntryLabel>[1];
 
     expect(
       formatNavHistoryEntryLabel(SAMPLE_ENTRIES[3], t, {
@@ -236,27 +250,141 @@ describe("NavHistoryControls overlay, host labels & prefix dedup", () => {
         currentHostId: "srv_xZ0OKidilshH",
       }),
     ).toBe("COO · Unknown host check");
+
+    // Embedded "<BotName> · #3" and "<BotName>: Webhook" titles
+    const embeddedHash: NavHistoryEntry = {
+      kind: "bot-thread",
+      key: "bot:srv_xZ0OKidilshH:bot-coo:thr-hash",
+      hostId: "srv_xZ0OKidilshH",
+      botId: "bot-coo",
+      botName: "COO",
+      threadId: "thr-hash",
+      title: "COO · #3",
+    };
+    const embeddedColon: NavHistoryEntry = {
+      kind: "bot-thread",
+      key: "bot:srv_xZ0OKidilshH:bot-coo:thr-colon",
+      hostId: "srv_xZ0OKidilshH",
+      botId: "bot-coo",
+      botName: "COO",
+      threadId: "thr-colon",
+      title: "COO: Webhook",
+    };
+    expect(
+      formatNavHistoryEntryLabel(embeddedHash, t, {
+        currentBotId: "bot-coo",
+        currentHostId: "srv_xZ0OKidilshH",
+      }),
+    ).toBe("#3");
+    expect(
+      formatNavHistoryEntryLabel(embeddedHash, t, {
+        currentBotId: "bot-other",
+        currentHostId: "srv_xZ0OKidilshH",
+      }),
+    ).toBe("COO · #3");
+    expect(
+      formatNavHistoryEntryLabel(embeddedColon, t, {
+        currentBotId: "bot-coo",
+        currentHostId: "srv_xZ0OKidilshH",
+      }),
+    ).toBe("Webhook");
+    expect(
+      formatNavHistoryEntryLabel(embeddedColon, t, {
+        currentBotId: "bot-other",
+        currentHostId: "srv_xZ0OKidilshH",
+      }),
+    ).toBe("COO · Webhook");
+
+    // Bare ID fallbacks never leak internal identifiers or entry.key
+    expect(
+      formatNavHistoryEntryLabel(
+        {
+          kind: "bot-thread",
+          key: "bot:srv_x:bot_1:thr_abc",
+          hostId: "srv_x",
+          botId: "bot_1",
+          threadId: "thr_abc",
+        },
+        t,
+      ),
+    ).toBe("Bot thread");
+    expect(
+      formatNavHistoryEntryLabel(
+        {
+          kind: "bot-thread",
+          key: "bot:srv_x:bot_1:thr_abc",
+          hostId: "srv_x",
+          botId: "bot_1",
+          botName: "COO",
+          threadId: "thr_abc",
+          title: "thr_abc",
+        },
+        t,
+      ),
+    ).toBe("COO");
+    expect(
+      formatNavHistoryEntryLabel(
+        { kind: "agent", key: "agent:srv_x:ag_999", hostId: "srv_x", agentId: "ag_999" },
+        t,
+      ),
+    ).toBe("Agent session");
+    expect(
+      formatNavHistoryEntryLabel(
+        {
+          kind: "workspace",
+          key: "ws:srv_x:wks_123",
+          hostId: "srv_x",
+          workspaceId: "wks_123",
+        },
+        t,
+      ),
+    ).toBe("Workspace");
+    expect(
+      formatNavHistoryEntryLabel(
+        {
+          kind: "workspace",
+          key: "ws:srv_x:550e8400-e29b-41d4-a716-446655440000",
+          hostId: "srv_x",
+          workspaceId: "550e8400-e29b-41d4-a716-446655440000",
+        },
+        t,
+      ),
+    ).toBe("Workspace");
+    expect(
+      formatNavHistoryEntryLabel(
+        { kind: "screen", key: "screen:srv_x:custom-id", screenId: "custom-id" },
+        t,
+      ),
+    ).toBe("Page");
   });
 
-  it("renders floating absolute overlay on web, hides srv_* IDs, strips same-bot prefix, and dismisses on Escape", async () => {
+  it("renders floating absolute overlay on web, sets DOM titles, dismisses on Escape/pointerdown, and cleans up listeners", async () => {
     setPlatformOs("web");
     hostsOverrideBox.current = [
       { serverId: "srv_xZ0OKidilshH", label: "m4" },
       { serverId: "srv_ezdev1", label: "ez-dev1" },
     ];
     const listeners = new Map<string, Array<(e: unknown) => void>>();
+    const mockBtnNode = {
+      setAttribute: vi.fn(),
+      removeAttribute: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      contains: () => false,
+    };
+    const removeSpy = vi.fn((type: string, fn: (e: unknown) => void) => {
+      const list = listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    });
     (globalThis as { window?: unknown }).window = {
       addEventListener: (type: string, fn: (e: unknown) => void) => {
         const list = listeners.get(type) ?? [];
         list.push(fn);
         listeners.set(type, list);
       },
-      removeEventListener: (type: string, fn: (e: unknown) => void) => {
-        const list = listeners.get(type);
-        if (!list) return;
-        const idx = list.indexOf(fn);
-        if (idx >= 0) list.splice(idx, 1);
-      },
+      removeEventListener: removeSpy,
     };
 
     let renderer!: TestRenderer.ReactTestRenderer;
@@ -280,10 +408,19 @@ describe("NavHistoryControls overlay, host labels & prefix dedup", () => {
           onForward={() => {}}
           onGoTo={() => {}}
         />,
+        {
+          createNodeMock: () => mockBtnNode,
+        },
       );
     });
 
     try {
+      // Web DOM title attribute is wired through setWebElementTitle.
+      expect(mockBtnNode.setAttribute).toHaveBeenCalledWith(
+        "title",
+        expect.stringContaining("Verify nav history overlay"),
+      );
+
       // Source pill strips duplicate "COO · " prefix.
       const sourcePill = renderer.root.find(
         (n) => n.type === Pressable && n.props?.testID === "bot-workbench-nav-source-pill",
@@ -296,9 +433,27 @@ describe("NavHistoryControls overlay, host labels & prefix dedup", () => {
       const menuBtn = renderer.root.find(
         (n) => n.type === Pressable && n.props?.testID === "bot-workbench-nav-menu-btn",
       );
+      const controlsRootClosed = renderer.root.find(
+        (n) => n.props?.testID === "bot-workbench-nav-controls",
+      );
+      const closedRootStyle = StyleSheet.flatten(controlsRootClosed.props.style as never) as Record<
+        string,
+        unknown
+      >;
+      expect(closedRootStyle.zIndex).toBeUndefined();
+
       await act(async () => {
         menuBtn.props.onPress();
       });
+
+      const controlsRootOpen = renderer.root.find(
+        (n) => n.props?.testID === "bot-workbench-nav-controls",
+      );
+      const openRootStyle = StyleSheet.flatten(controlsRootOpen.props.style as never) as Record<
+        string,
+        unknown
+      >;
+      expect(Number(openRootStyle.zIndex)).toBeGreaterThanOrEqual(40);
 
       const popover = renderer.root.find(
         (n) => n.props?.testID === "bot-workbench-nav-menu-popover",
@@ -308,6 +463,7 @@ describe("NavHistoryControls overlay, host labels & prefix dedup", () => {
         unknown
       >;
       expect(popoverStyle.position).toBe("absolute");
+      expect(Number(popoverStyle.top)).toBeGreaterThanOrEqual(44);
       expect(typeof popoverStyle.zIndex).toBe("number");
       expect(Number(popoverStyle.zIndex)).toBeGreaterThanOrEqual(40);
 
@@ -337,7 +493,24 @@ describe("NavHistoryControls overlay, host labels & prefix dedup", () => {
         ).join(""),
       ).toBe("ez-dev1");
 
-      // Escape dismisses the floating popover.
+      // Outside pointerdown dismisses popover and cleans up listeners.
+      expect((listeners.get("pointerdown") ?? []).length).toBeGreaterThan(0);
+      await act(async () => {
+        (listeners.get("pointerdown") ?? []).forEach((fn) => fn({ target: {} }));
+      });
+      expect(
+        renderer.root.findAll((n) => n.props?.testID === "bot-workbench-nav-menu-popover"),
+      ).toHaveLength(0);
+      expect(listeners.get("pointerdown") ?? []).toHaveLength(0);
+      expect(listeners.get("keydown") ?? []).toHaveLength(0);
+
+      // Re-open and dismiss with Escape.
+      await act(async () => {
+        menuBtn.props.onPress();
+      });
+      expect(
+        renderer.root.findAll((n) => n.props?.testID === "bot-workbench-nav-menu-popover"),
+      ).toHaveLength(1);
       await act(async () => {
         (listeners.get("keydown") ?? []).forEach((fn) =>
           fn({ key: "Escape", preventDefault: () => {}, stopPropagation: () => {} }),
@@ -346,11 +519,23 @@ describe("NavHistoryControls overlay, host labels & prefix dedup", () => {
       expect(
         renderer.root.findAll((n) => n.props?.testID === "bot-workbench-nav-menu-popover"),
       ).toHaveLength(0);
+      expect(listeners.get("pointerdown") ?? []).toHaveLength(0);
+      expect(listeners.get("keydown") ?? []).toHaveLength(0);
+
+      // Re-open and unmount -> listeners detach cleanly.
+      await act(async () => {
+        menuBtn.props.onPress();
+      });
+      expect((listeners.get("pointerdown") ?? []).length).toBeGreaterThan(0);
     } finally {
       await act(async () => {
         renderer.unmount();
       });
     }
+    expect(listeners.get("pointerdown") ?? []).toHaveLength(0);
+    expect(listeners.get("keydown") ?? []).toHaveLength(0);
+    expect(removeSpy).toHaveBeenCalledWith("pointerdown", expect.any(Function), true);
+    expect(removeSpy).toHaveBeenCalledWith("keydown", expect.any(Function), true);
   });
 
   it("wraps native history menu inside Modal.Content and keeps native-safe styles on iOS", async () => {

@@ -877,6 +877,7 @@ const styles = StyleSheet.create({
     gap: 8,
     flex: 1,
     minWidth: 0,
+    zIndex: 40,
   },
   screenTitleText: {
     fontSize: 15,

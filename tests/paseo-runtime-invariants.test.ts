@@ -206,4 +206,60 @@ describe("Paseo runtime safety invariants", () => {
 
     expect(violations).toEqual([]);
   });
+
+  it("wraps every <Modal> block in client TSX files inside <Modal.Content>", () => {
+    const violations: string[] = [];
+
+    for (const { rel, content } of collectClientFiles()) {
+      if (!rel.endsWith(".tsx")) {
+        continue;
+      }
+      let idx = 0;
+      while ((idx = content.indexOf("<Modal", idx)) !== -1) {
+        const next = content[idx + 6];
+        if (next && /[A-Za-z0-9_.]/.test(next)) {
+          idx += 6;
+          continue;
+        }
+        // Skip self-closing <Modal ... />
+        let cursor = idx + 6;
+        let braceDepth = 0;
+        let quote: string | null = null;
+        while (cursor < content.length) {
+          const ch = content[cursor];
+          if (quote) {
+            if (ch === "\\") {
+              cursor += 2;
+              continue;
+            }
+            if (ch === quote) quote = null;
+            cursor += 1;
+            continue;
+          }
+          if (ch === '"' || ch === "'" || ch === "`") {
+            quote = ch;
+            cursor += 1;
+            continue;
+          }
+          if (ch === "{") braceDepth += 1;
+          else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+          else if (ch === ">" && braceDepth === 0) break;
+          cursor += 1;
+        }
+        if (content[cursor - 1] === "/") {
+          idx = cursor + 1;
+          continue;
+        }
+        const closeIdx = content.indexOf("</Modal>", cursor + 1);
+        const body = closeIdx >= 0 ? content.slice(cursor + 1, closeIdx) : "";
+        if (!body.includes("<Modal.Content")) {
+          const line = content.slice(0, idx).split("\n").length;
+          violations.push(`${rel}:${line} <Modal> is missing <Modal.Content>`);
+        }
+        idx = closeIdx >= 0 ? closeIdx + "</Modal>".length : cursor + 1;
+      }
+    }
+
+    expect(violations).toEqual([]);
+  });
 });

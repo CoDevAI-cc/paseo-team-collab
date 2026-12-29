@@ -4705,6 +4705,7 @@ const styles = StyleSheet.create({
     gap: 8,
     minWidth: 0,
     flexShrink: 1,
+    zIndex: 40,
   },
   headerBarCompact: {
     flexDirection: "column",

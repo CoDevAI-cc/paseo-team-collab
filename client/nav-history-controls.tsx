@@ -16,11 +16,14 @@ import { getNavHistoryEntryLabel, useNavHistory, type NavHistoryEntry } from "./
 import { isNavHistoryEntryDispatchable, navigateToNavHistoryEntry } from "./host-registry.js";
 import {
   getHistoryShortcutLabels,
+  setWebElementTitle,
   subscribeNavHistoryShortcuts,
   subscribeWebOverlayDismiss,
 } from "./web.js";
 
 const RAW_SERVER_ID_RE = /^srv_[A-Za-z0-9_-]+$/;
+const RAW_INTERNAL_ID_RE =
+  /^(?:(?:srv|thr|wks|ws|ag|bot|dsp|tsk|mem)_[A-Za-z0-9_-]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
 function getWebNoOutlineStyle(): ViewStyle | undefined {
   return Platform.OS === "web" ? ({ outlineStyle: "none" } as unknown as ViewStyle) : undefined;
@@ -61,13 +64,39 @@ export function resolveNavHistoryHostLabel(
   if (mapped && !isRawServerId(mapped)) {
     return mapped;
   }
-  if (isRawServerId(cleanEntryHost)) {
-    return null;
-  }
-  return cleanEntryHost;
+  return null;
 }
 
 type TranslateFn = ReturnType<typeof useTeamCollabTranslation>["t"];
+
+function getNavHistoryFallbackLabel(entry: NavHistoryEntry, t: TranslateFn): string {
+  switch (entry.kind) {
+    case "bot-thread":
+      return t("sidebarView.navFallbackBotThread");
+    case "agent":
+      return t("sidebarView.navFallbackAgent");
+    case "workspace":
+      return t("sidebarView.navFallbackWorkspace");
+    case "screen":
+      return t("sidebarView.navFallbackScreen");
+  }
+}
+
+function isBareNavHistoryId(value: string, entry: NavHistoryEntry): boolean {
+  const clean = value.trim();
+  if (!clean) return true;
+  if (
+    clean === entry.key ||
+    (entry.agentId && clean === entry.agentId) ||
+    (entry.threadId && clean === entry.threadId) ||
+    (entry.workspaceId && clean === entry.workspaceId) ||
+    (entry.screenId && clean === entry.screenId) ||
+    (entry.botId && clean === entry.botId && !entry.botName)
+  ) {
+    return true;
+  }
+  return RAW_INTERNAL_ID_RE.test(clean);
+}
 
 export function formatNavHistoryEntryLabel(
   entry: NavHistoryEntry | null,
@@ -110,10 +139,19 @@ export function formatNavHistoryEntryLabel(
       default:
         base = getNavHistoryEntryLabel(entry, { omitBotPrefix });
     }
+  } else if (
+    entry.kind === "bot-thread" &&
+    entry.title?.trim() &&
+    isBareNavHistoryId(entry.title, entry) &&
+    !entry.label?.trim()
+  ) {
+    base = entry.botName?.trim() || getNavHistoryFallbackLabel(entry, t);
   } else {
     base = getNavHistoryEntryLabel(entry, { omitBotPrefix });
   }
-  if (!base) return null;
+  if (!base || isBareNavHistoryId(base, entry)) {
+    base = getNavHistoryFallbackLabel(entry, t);
+  }
   if (options?.includeArchivedSuffix !== false && entry.kind === "bot-thread" && entry.archived) {
     return `${base}${t("sidebarView.navArchivedSuffix")}`;
   }
@@ -157,9 +195,19 @@ const NavHistoryIconButton = memo(function NavHistoryIconButton({
   onPress(): void;
 }) {
   const [hovered, setHovered] = useState(false);
+  const buttonRef = useRef<unknown>(null);
+
+  useEffect(() => {
+    if (!isWeb) return;
+    setWebElementTitle(buttonRef.current, label);
+    return () => {
+      setWebElementTitle(buttonRef.current, undefined);
+    };
+  }, [isWeb, label]);
 
   return (
     <Pressable
+      ref={buttonRef as never}
       testID={testID}
       accessibilityRole="button"
       accessibilityLabel={label}
@@ -184,7 +232,6 @@ const NavHistoryIconButton = memo(function NavHistoryIconButton({
           },
         ];
       }}
-      {...(isWeb ? ({ title: label } as Record<string, string>) : {})}
     >
       <Icon
         name={icon}
@@ -215,9 +262,19 @@ const NavHistorySourcePill = memo(function NavHistorySourcePill({
   onPress(): void;
 }) {
   const [hovered, setHovered] = useState(false);
+  const pillRef = useRef<unknown>(null);
+
+  useEffect(() => {
+    if (!isWeb) return;
+    setWebElementTitle(pillRef.current, label);
+    return () => {
+      setWebElementTitle(pillRef.current, undefined);
+    };
+  }, [isWeb, label]);
 
   return (
     <Pressable
+      ref={pillRef as never}
       testID={testID}
       accessibilityRole="button"
       accessibilityLabel={label}
@@ -235,7 +292,6 @@ const NavHistorySourcePill = memo(function NavHistorySourcePill({
           opacity: pressed ? 0.76 : 1,
         },
       ]}
-      {...(isWeb ? ({ title: label } as Record<string, string>) : {})}
     >
       <Icon
         name="CornerUpLeft"
@@ -552,7 +608,7 @@ export const NavHistoryControls = memo(function NavHistoryControls({
                 includeArchivedSuffix: false,
                 currentBotId,
                 currentHostId,
-              }) ?? entry.key
+              }) ?? getNavHistoryFallbackLabel(entry, t)
             }
             hostLabel={hostLabel}
             archivedTag={archivedTag}
@@ -826,7 +882,7 @@ const styles = StyleSheet.create({
   },
   menuPopover: {
     position: "absolute",
-    top: 32,
+    top: 48,
     left: 0,
     width: 320,
     borderRadius: 10,
