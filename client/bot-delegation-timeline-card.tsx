@@ -1376,20 +1376,16 @@ const BotDelegationTimelineCardInner = memo(function BotDelegationTimelineCardIn
 export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard(
   props: BotDelegationTimelineCardProps,
 ) {
-  const effectiveHostId = useMemo(() => {
-    const direct = props.hostId?.trim();
-    if (direct) return direct;
-    const active = getActiveTeamCollabBot();
-    if (active?.hostId) return active.hostId;
-    return getTeamCollabHosts()[0]?.hostId || "local";
-  }, [props.hostId]);
+  // Strictly match index.client.tsx's normalizeHostKey(resolvedHostId) ("local" when null)
+  // so first-frame renders never leak or read across sibling hosts in multi-host windows.
+  const footerRegistryHostId = props.hostId?.trim() || "local";
 
   const payload = props.item.data;
   const isFooterPlacement = payload.placement === "footer";
 
   const getHostSnap = useCallback(
-    () => getDelegationFooterRegistrySnapshot(effectiveHostId),
-    [effectiveHostId],
+    () => getDelegationFooterRegistrySnapshot(footerRegistryHostId),
+    [footerRegistryHostId],
   );
   useSyncExternalStore(subscribeDelegationFooterRegistry, getHostSnap, getHostSnap);
 
@@ -1398,14 +1394,14 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
       return;
     }
     registerMountedDelegationFooterCard({
-      hostId: effectiveHostId,
+      hostId: footerRegistryHostId,
       agentId: props.agentId,
       delegationId: payload.delegationId,
       callId: payload.callId,
       taskId: payload.taskId,
     });
   }, [
-    effectiveHostId,
+    footerRegistryHostId,
     isFooterPlacement,
     payload.callId,
     payload.delegationId,
@@ -1416,7 +1412,7 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
   if (
     !isFooterPlacement &&
     isInlineDelegationCardSuperseded({
-      hostId: effectiveHostId,
+      hostId: footerRegistryHostId,
       agentId: props.agentId,
       delegationId: payload.delegationId,
       callId: payload.callId,

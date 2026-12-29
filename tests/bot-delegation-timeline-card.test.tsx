@@ -67,7 +67,7 @@ import {
   getDelegationFooterRegistrySnapshot,
   resetDelegationFooterRegistryForTests,
 } from "../client/delegation-footer-registry.js";
-import { resetTeamCollabHostRegistry } from "../client/host-registry.js";
+import { resetTeamCollabHostRegistry, setActiveTeamCollabBot } from "../client/host-registry.js";
 import type { BotTaskChangeEvent, BotTaskDetail } from "../shared/bot-tasks.js";
 import {
   buildDelegationCardViewModel,
@@ -706,7 +706,7 @@ describe("shared/delegation-card-model", () => {
     );
   });
 
-  it("hides tool_call rows strictly newer than footerCutoffAtMs and preserves history", () => {
+  it("retains unconfirmed inline tool_call rows even when itemTimestampMs > footerCutoffAtMs and hides only confirmed IDs (HIGH-2)", () => {
     const cutoffMs = Date.parse("2026-12-29T10:00:00.000Z");
     const makeItem = (extra?: Record<string, unknown>) => ({
       type: "tool_call",
@@ -729,27 +729,42 @@ describe("shared/delegation-card-model", () => {
       ...extra,
     });
 
-    // Strictly newer (ISO, ms epoch, seconds epoch, metadata.createdAt) => hidden
+    // Unconfirmed (not in footerDelegationIds / footerCallIds) => retained in place even if timestamp > cutoffMs
+    // so mid-turn streaming or append fallback never loses the card (0-card regression guard).
     expect(
       transformDelegationToolCallItem(makeItem({ timestamp: "2026-12-29T10:00:00.001Z" }), {
         footerCutoffAtMs: cutoffMs,
-      }),
-    ).toEqual({ items: [] });
+      })?.items,
+    ).toHaveLength(1);
     expect(
       transformDelegationToolCallItem(makeItem({ createdAt: cutoffMs + 5_000 }), {
         footerCutoffAtMs: cutoffMs,
-      }),
-    ).toEqual({ items: [] });
+      })?.items,
+    ).toHaveLength(1);
     expect(
       transformDelegationToolCallItem(makeItem({ startedAt: Math.floor(cutoffMs / 1000) + 10 }), {
         footerCutoffAtMs: cutoffMs,
-      }),
-    ).toEqual({ items: [] });
+      })?.items,
+    ).toHaveLength(1);
     expect(
       transformDelegationToolCallItem(
         makeItem({ metadata: { createdAt: "2026-12-29T10:05:00.000Z" } }),
         { footerCutoffAtMs: cutoffMs },
-      ),
+      )?.items,
+    ).toHaveLength(1);
+
+    // Confirmed via footerDelegationIds or footerCallIds => hidden ({ items: [] })
+    expect(
+      transformDelegationToolCallItem(makeItem({ timestamp: "2026-12-29T10:00:00.001Z" }), {
+        footerCutoffAtMs: cutoffMs,
+        footerDelegationIds: ["del_cut_1"],
+      }),
+    ).toEqual({ items: [] });
+    expect(
+      transformDelegationToolCallItem(makeItem({ timestamp: "2026-12-29T10:00:00.001Z" }), {
+        footerCutoffAtMs: cutoffMs,
+        footerCallIds: ["call_cut_1"],
+      }),
     ).toEqual({ items: [] });
 
     // Older, equal, missing/invalid timestamp, or disabled cutoff => rendered in place
@@ -950,10 +965,16 @@ describe("shared/delegation-card-model", () => {
       },
     });
 
-    // Seconds-level footerCutoffAtMs (1_700_000_000) normalizes to 1_700_000_000_000 ms
+    // Seconds-level footerCutoffAtMs (1_700_000_000) normalizes cleanly without hiding unconfirmed items (HIGH-2)
     expect(
       transformDelegationToolCallItem(makeTimedItem(1_700_000_001_000), {
         footerCutoffAtMs: 1_700_000_000,
+      })?.items,
+    ).toHaveLength(1);
+    expect(
+      transformDelegationToolCallItem(makeTimedItem(1_700_000_001_000), {
+        footerCutoffAtMs: 1_700_000_000,
+        footerDelegationIds: ["del_timed"],
       }),
     ).toEqual({ items: [] });
     expect(
@@ -2404,6 +2425,102 @@ describe("BotDelegationTimelineCard", () => {
     });
     expect(fetchFooterState).toHaveBeenCalledTimes(2);
     vi.useRealTimers();
+  });
+
+  it("isolates first-frame hostId=null cards into the 'local' footer registry bucket even when another active host exists (MEDIUM-2)", async () => {
+    setActiveTeamCollabBot({ hostId: "remote-host-2", botId: "cto", threadId: null });
+    applyDelegationFooterServerState("remote-host-2", {
+      delegationIds: ["del_shared_collision"],
+      callIds: ["call_shared_collision"],
+    });
+
+    const inlineOnUnresolvedHost: DelegationCardTimelineData = {
+      callId: "call_shared_collision",
+      toolName: "team_bot_delegate",
+      delegationId: "del_shared_collision",
+      taskId: null,
+      botId: "cto",
+      botName: "CTO",
+      threadId: "thr_local_1",
+      threadTitle: "Local First Frame",
+      intent: "task",
+      mode: "async",
+      title: "多 Host 首帧隔离测试",
+      toolStatus: "completed",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
+      placement: "inline",
+      rawCallJson: "{}",
+    };
+
+    let inlineRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      inlineRenderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          hostId={null}
+          agentId="ag-local-first-frame"
+          timestamp={new Date()}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: inlineOnUnresolvedHost,
+          }}
+        />,
+      );
+    });
+
+    // Must NOT read "remote-host-2" bucket when hostId is null
+    expect(
+      inlineRenderer.root.findAllByProps({ testID: "bot-delegation-card-del_shared_collision" }),
+    ).toHaveLength(1);
+
+    // Mounting a footer card with hostId=null writes to "local" bucket, not "remote-host-2"
+    const localFooter = buildDelegationFooterCardItem({
+      delegationId: "del_local_only_1",
+      callId: "call_local_only_1",
+      botId: "cto",
+      botName: "CTO",
+      title: "本地首帧底部卡",
+    }).data;
+    let footerRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      footerRenderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          hostId={null}
+          agentId="ag-local-first-frame"
+          timestamp={new Date()}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: localFooter,
+          }}
+        />,
+      );
+    });
+
+    expect(
+      getDelegationFooterRegistrySnapshot("local").footerDelegationIds.has("del_local_only_1"),
+    ).toBe(true);
+    expect(
+      getDelegationFooterRegistrySnapshot("remote-host-2").footerDelegationIds.has(
+        "del_local_only_1",
+      ),
+    ).toBe(false);
+
+    await act(async () => {
+      inlineRenderer.unmount();
+      footerRenderer.unmount();
+    });
   });
 });
 

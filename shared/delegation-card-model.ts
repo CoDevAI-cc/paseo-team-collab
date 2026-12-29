@@ -954,7 +954,7 @@ export function parseDelegationToolCall(
   }
 }
 
-function parseLooseTimestampMs(value: unknown): number | null {
+export function parseLooseTimestampMs(value: unknown): number | null {
   if (value instanceof Date) {
     return normalizeFooterCutoffAtMs(value.getTime());
   }
@@ -973,25 +973,6 @@ function parseLooseTimestampMs(value: unknown): number | null {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
   }
   return null;
-}
-
-function extractToolCallTimestampMs(rawItem: ToolCallItemLike): number | null {
-  const metaRec = asRecord(rawItem.metadata);
-  const candidates = [
-    rawItem.timestamp,
-    rawItem.createdAt,
-    rawItem.startedAt,
-    metaRec?.timestamp,
-    metaRec?.createdAt,
-    metaRec?.startedAt,
-  ];
-  let resolved: number | null = null;
-  candidates.forEach((candidate) => {
-    if (resolved === null) {
-      resolved = parseLooseTimestampMs(candidate);
-    }
-  });
-  return resolved;
 }
 
 function inferToolStatusFromInitialStatus(
@@ -1179,13 +1160,9 @@ export function transformDelegationToolCallItem(
   ) {
     return { items: [] };
   }
-  const cutoffMs = normalizeFooterCutoffAtMs(options?.footerCutoffAtMs);
-  if (rawItem && cutoffMs !== null) {
-    const itemTimestampMs = extractToolCallTimestampMs(rawItem);
-    if (itemTimestampMs !== null && itemTimestampMs > cutoffMs) {
-      return { items: [] };
-    }
-  }
+  // Normalize footerCutoffAtMs for callers/metadata, but never hide unconfirmed inline cards
+  // solely by itemTimestampMs > cutoffMs (prevents 0-card loss mid-turn or on append fallback).
+  void normalizeFooterCutoffAtMs(options?.footerCutoffAtMs);
   const cardAnchor = data.callId || data.delegationId || data.taskId || "unknown";
   return {
     items: [

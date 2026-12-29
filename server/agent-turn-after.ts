@@ -624,11 +624,20 @@ async function settleManagedBotTurnAfter(params: {
     } catch {
       // Ignore provider sync / auto-extract failure
     }
+    // When relayedAfterTurn === true, defer pending footer cards until the relay continuation
+    // turn settles (or releaseAgentRuntimeState cleans them up if the agent closes).
     if (!relayedAfterTurn) {
-      await deps.botDelegation.flushCallerTurnFooterCards?.(agent.id, servicePaseo, {
-        timelinePage: snapshot.timelinePage,
-        turnId: turnId ?? null,
-      });
+      try {
+        await deps.botDelegation.flushCallerTurnFooterCards?.(agent.id, servicePaseo, {
+          timelinePage: snapshot.timelinePage,
+          turnId: turnId ?? null,
+        });
+      } catch (err) {
+        console.warn(
+          `[TeamCollab] Failed to flush delegation footer cards for managed bot '${agent.id}':`,
+          err,
+        );
+      }
       await deps.botDelegation.handleBotTurnAfter({
         botAgentId: agent.id,
         outcomeKind,
@@ -694,11 +703,20 @@ async function settleHumanOrDispatchedTurnAfter(params: {
   } = params;
 
   await deps.botDelegation.handleCallerTurnAfter(agent.id, servicePaseo);
+  // When relayedAfterTurn === true, defer pending footer cards until the relay continuation
+  // turn settles (or releaseAgentRuntimeState cleans them up if the agent closes).
   if (!relayedAfterTurn) {
-    await deps.botDelegation.flushCallerTurnFooterCards?.(agent.id, servicePaseo, {
-      timelinePage: snapshot.timelinePage,
-      turnId: turnId ?? null,
-    });
+    try {
+      await deps.botDelegation.flushCallerTurnFooterCards?.(agent.id, servicePaseo, {
+        timelinePage: snapshot.timelinePage,
+        turnId: turnId ?? null,
+      });
+    } catch (err) {
+      console.warn(
+        `[TeamCollab] Failed to flush delegation footer cards for caller '${agent.id}':`,
+        err,
+      );
+    }
   }
 
   // Async budget threshold evaluation (non-blocking)

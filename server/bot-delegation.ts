@@ -3902,14 +3902,24 @@ export class BotDelegationCoordinator {
       if (!paseo?.agents?.ref) {
         return [];
       }
-      const handle = paseo.agents.ref(cleanCaller) as
+      let handle:
         | {
             current?: () => { status?: unknown; archivedAt?: unknown } | null | undefined;
             timeline?: { append?: (item: unknown) => Promise<unknown> };
           }
         | null
         | undefined;
-      const snap = handle?.current?.();
+      let snap: { status?: unknown; archivedAt?: unknown } | null | undefined;
+      try {
+        handle = paseo.agents.ref(cleanCaller) as typeof handle;
+        snap = handle?.current?.();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[TeamCollab] Failed to inspect caller agent '${cleanCaller}' before flushing delegation footer cards: ${msg}`,
+        );
+        return [];
+      }
       if (snap && (snap.status === "closed" || Boolean(snap.archivedAt))) {
         return [];
       }
@@ -3918,52 +3928,68 @@ export class BotDelegationCoordinator {
         return [];
       }
 
-      const timelineToolCalls =
-        options?.timelinePage !== undefined
-          ? this.extractTimelineDelegationToolCalls(options.timelinePage)
-          : null;
+      let timelineToolCalls: Map<
+        string,
+        { rawCallId: string | null; parsed: DelegationCardTimelineData }
+      > | null = null;
+      if (options?.timelinePage !== undefined) {
+        try {
+          timelineToolCalls = this.extractTimelineDelegationToolCalls(options.timelinePage);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[TeamCollab] Failed to extract delegation tool calls from timeline for caller '${cleanCaller}': ${msg}`,
+          );
+          timelineToolCalls = null;
+        }
+      }
 
       for (const entry of claimedEntries) {
-        const latest = this.memoryStore.getDelegation(entry.delegationId);
-        if (latest && (latest.callerAgentId !== cleanCaller || latest.botAgentId === cleanCaller)) {
-          continue;
-        }
-        const toolMatch = timelineToolCalls?.get(entry.delegationId) ?? null;
-        const parsedTool = toolMatch?.parsed ?? null;
-        const resolvedCallId =
-          entry.callId ||
-          toolMatch?.rawCallId ||
-          (parsedTool?.callId && parsedTool.callId !== "unknown-call" ? parsedTool.callId : "");
-        const threadRecord = latest?.botThreadId
-          ? this.memoryStore.getThread(latest.botThreadId)
-          : null;
-        const liveBot = latest?.botId ? this.botStore.getBot(latest.botId) : null;
-
-        const cardItem = buildDelegationFooterCardItem({
-          delegationId: entry.delegationId,
-          callId: resolvedCallId,
-          toolName: entry.toolName ?? parsedTool?.toolName ?? "team_bot_delegate",
-          taskId: latest?.taskId ?? entry.taskId ?? parsedTool?.taskId ?? null,
-          botId: latest?.botId ?? entry.botId ?? parsedTool?.botId ?? null,
-          botName: liveBot?.name ?? latest?.botName ?? entry.botName ?? parsedTool?.botName ?? null,
-          threadId: latest?.botThreadId ?? entry.threadId ?? parsedTool?.threadId ?? null,
-          threadTitle: threadRecord?.title ?? entry.threadTitle ?? parsedTool?.threadTitle ?? null,
-          intent: latest?.intent ?? entry.intent ?? parsedTool?.intent ?? null,
-          mode: latest?.mode ?? entry.mode ?? parsedTool?.mode ?? null,
-          title: entry.title ?? parsedTool?.title ?? null,
-          rawTask: entry.rawTask ?? null,
-          taskSummary: latest?.taskSummary ?? entry.taskSummary ?? null,
-          initialStatus:
-            latest?.status ?? entry.initialStatus ?? parsedTool?.initialStatus ?? "running",
-          verdict: latest?.verdict ?? entry.verdict ?? parsedTool?.verdict ?? null,
-          resultSummary:
-            latest?.resultSummary ?? entry.resultSummary ?? parsedTool?.resultSummary ?? null,
-          isError: entry.isError || Boolean(parsedTool?.isError) || latest?.status === "failed",
-          rawCall: entry.rawCall,
-          rawCallJson: parsedTool?.rawCallJson ?? null,
-        });
-
         try {
+          const latest = this.memoryStore.getDelegation(entry.delegationId);
+          if (
+            latest &&
+            (latest.callerAgentId !== cleanCaller || latest.botAgentId === cleanCaller)
+          ) {
+            continue;
+          }
+          const toolMatch = timelineToolCalls?.get(entry.delegationId) ?? null;
+          const parsedTool = toolMatch?.parsed ?? null;
+          const resolvedCallId =
+            entry.callId ||
+            toolMatch?.rawCallId ||
+            (parsedTool?.callId && parsedTool.callId !== "unknown-call" ? parsedTool.callId : "");
+          const threadRecord = latest?.botThreadId
+            ? this.memoryStore.getThread(latest.botThreadId)
+            : null;
+          const liveBot = latest?.botId ? this.botStore.getBot(latest.botId) : null;
+
+          const cardItem = buildDelegationFooterCardItem({
+            delegationId: entry.delegationId,
+            callId: resolvedCallId,
+            toolName: entry.toolName ?? parsedTool?.toolName ?? "team_bot_delegate",
+            taskId: latest?.taskId ?? entry.taskId ?? parsedTool?.taskId ?? null,
+            botId: latest?.botId ?? entry.botId ?? parsedTool?.botId ?? null,
+            botName:
+              liveBot?.name ?? latest?.botName ?? entry.botName ?? parsedTool?.botName ?? null,
+            threadId: latest?.botThreadId ?? entry.threadId ?? parsedTool?.threadId ?? null,
+            threadTitle:
+              threadRecord?.title ?? entry.threadTitle ?? parsedTool?.threadTitle ?? null,
+            intent: latest?.intent ?? entry.intent ?? parsedTool?.intent ?? null,
+            mode: latest?.mode ?? entry.mode ?? parsedTool?.mode ?? null,
+            title: entry.title ?? parsedTool?.title ?? null,
+            rawTask: entry.rawTask ?? null,
+            taskSummary: latest?.taskSummary ?? entry.taskSummary ?? null,
+            initialStatus:
+              latest?.status ?? entry.initialStatus ?? parsedTool?.initialStatus ?? "running",
+            verdict: latest?.verdict ?? entry.verdict ?? parsedTool?.verdict ?? null,
+            resultSummary:
+              latest?.resultSummary ?? entry.resultSummary ?? parsedTool?.resultSummary ?? null,
+            isError: entry.isError || Boolean(parsedTool?.isError) || latest?.status === "failed",
+            rawCall: entry.rawCall,
+            rawCallJson: parsedTool?.rawCallJson ?? null,
+          });
+
           await timeline.append(cardItem);
           appendedIds.push(entry.delegationId);
           if (resolvedCallId && resolvedCallId !== "unknown-call") {
@@ -5167,6 +5193,8 @@ export class BotDelegationCoordinator {
     this.failureAlertDeduper.clear();
     this.nudgeCooldownByDelegationId.clear();
     this.nudgeInFlightIds.clear();
+    this.footerStateSubscribers.clear();
+    this.pendingFooterCardsByCallerAgentId.clear();
   }
 
   private async notifyPermanentDelegationCallbackFailure(

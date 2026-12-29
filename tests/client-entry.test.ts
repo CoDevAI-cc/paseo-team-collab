@@ -1370,4 +1370,55 @@ describe("strict PluginClientContext contribution ID validation", () => {
     ).not.toThrow();
     strict.cleanupAll();
   });
+
+  it("handles synchronous subscribeFooterEvents callback after initial registration without leaking or colliding transformer handles (MEDIUM-1)", () => {
+    const strict = createStrictPluginClientContext({
+      rpc: createTeamCollabRpcMock(),
+      subscribe: ((
+        contract: { name?: string },
+        _input: unknown,
+        onEvent: (ev: unknown) => void,
+      ) => {
+        if (contract.name === teamCollabBotsDelegationFooterEventsSubscription.name) {
+          // Synchronous emission inside subscribe() during contributeClient()
+          onEvent({
+            cutoffAtMs: 1_700_000_000_000,
+            delegationIds: ["del_sync_init_1"],
+            callIds: ["call_sync_init_1"],
+          });
+        }
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      }) as never,
+    });
+
+    // Strict context throws on duplicate transformer ID if initial cleanup wasn't run before re-registering
+    const cleanup = contributeClient(strict.client);
+    expect(strict.spies.addTimelineTransformer).toHaveBeenCalledTimes(2);
+
+    const activeTransformer = strict.registered.timelineTransformers.get(
+      TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
+    )!;
+    expect(
+      activeTransformer.transform({
+        phase: "complete",
+        item: {
+          type: "tool_call",
+          callId: "call_sync_init_1",
+          name: "team_bot_delegate",
+          status: "completed",
+          detail: {
+            type: "unknown",
+            input: { botId: "cto", task: "Sync init" },
+            output: { structuredContent: { delegationId: "del_sync_init_1", botId: "cto" } },
+          },
+        } as never,
+      }),
+    ).toEqual({ items: [] });
+
+    cleanup();
+    expect(
+      strict.registered.timelineTransformers.has(TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID),
+    ).toBe(false);
+    strict.cleanupAll();
+  });
 });

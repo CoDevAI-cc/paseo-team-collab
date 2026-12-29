@@ -1077,4 +1077,143 @@ describe("P1b-2 PR-B: server bottom delegation live card queue, flush & dedup pe
       fs.rmSync(serverDir, { recursive: true, force: true });
     }
   });
+
+  it("isolates current()/getDelegation() exceptions per entry without blocking sibling cards (HIGH-1) and clears state on dispose() (MEDIUM-3)", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const harness = createFooterTestPaseo();
+    const caller = harness.registerAgent({
+      id: "ag_high1_caller",
+      workspaceId: "ws_main",
+      cwd: "/repos/paseo-team-collab",
+      title: "Isolation Session",
+      status: "idle",
+      labels: {},
+      metadata: { [TEAM_COLLAB_OWNER_META_KEY]: JERRY_OWNER },
+    });
+
+    // 1. handle.current() throwing resolves [] cleanly without persisting
+    const brokenRefPaseo = {
+      agents: {
+        ref: () => ({
+          current: () => {
+            throw new Error("current() exploded");
+          },
+          timeline: { append: async () => {} },
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+    coordinator.enqueueCallerFooterCard(caller.id, {
+      delegationId: "del_curr_boom",
+      callId: "call_curr_boom",
+      taskId: null,
+      botId: "qa",
+      botName: "QA",
+      threadId: "thr_1",
+      threadTitle: "T1",
+      intent: "task",
+      mode: "async",
+      title: null,
+      rawTask: "Task",
+      taskSummary: "Task",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
+    });
+    await expect(
+      coordinator.flushCallerTurnFooterCards(caller.id, brokenRefPaseo),
+    ).resolves.toEqual([]);
+    expect(coordinator.hasAppendedDelegationFooterCard("del_curr_boom")).toBe(false);
+
+    // 2. Per-entry getDelegation() throwing on entry #1 does NOT block entry #2 in the same turn
+    coordinator.enqueueCallerFooterCard(caller.id, {
+      delegationId: "del_bad_entry",
+      callId: "call_bad_entry",
+      taskId: null,
+      botId: "qa",
+      botName: "QA",
+      threadId: "thr_1",
+      threadTitle: "T1",
+      intent: "task",
+      mode: "async",
+      title: null,
+      rawTask: "Bad Task",
+      taskSummary: "Bad Task",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
+    });
+    coordinator.enqueueCallerFooterCard(caller.id, {
+      delegationId: "del_good_entry",
+      callId: "call_good_entry",
+      taskId: null,
+      botId: "qa",
+      botName: "QA",
+      threadId: "thr_1",
+      threadTitle: "T1",
+      intent: "task",
+      mode: "async",
+      title: "健康委派卡",
+      rawTask: "Good Task",
+      taskSummary: "Good Task",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
+    });
+
+    const origGetDel = memoryStore.getDelegation.bind(memoryStore);
+    const getDelSpy = vi.spyOn(memoryStore, "getDelegation").mockImplementation((id: string) => {
+      if (id === "del_bad_entry") {
+        throw new Error("sqlite transient read error on del_bad_entry");
+      }
+      return origGetDel(id);
+    });
+
+    const flushed = await coordinator.flushCallerTurnFooterCards(caller.id, harness.paseo);
+    expect(flushed).toEqual(["del_good_entry"]);
+    expect(caller.appendedItems.map((i) => i.id)).toEqual(["dcard_del_good_entry"]);
+    expect(coordinator.hasAppendedDelegationFooterCard("del_bad_entry")).toBe(false);
+    expect(coordinator.hasAppendedDelegationFooterCard("del_good_entry")).toBe(true);
+    getDelSpy.mockRestore();
+
+    // 3. dispose() clears footerStateSubscribers and pendingFooterCardsByCallerAgentId (MEDIUM-3)
+    const pushed: DelegationFooterStateSnapshot[] = [];
+    const subAbort = new AbortController();
+    coordinator.subscribeDelegationFooterState((snap) => pushed.push(snap), subAbort.signal);
+    await Promise.resolve();
+    expect(pushed).toHaveLength(1);
+
+    coordinator.enqueueCallerFooterCard(caller.id, {
+      delegationId: "del_disposed_pending",
+      callId: "call_disposed_pending",
+      taskId: null,
+      botId: "qa",
+      botName: "QA",
+      threadId: "thr_1",
+      threadTitle: "T1",
+      intent: "task",
+      mode: "async",
+      title: null,
+      rawTask: "Disposed",
+      taskSummary: "Disposed",
+      initialStatus: "running",
+      verdict: null,
+      resultSummary: null,
+      isError: false,
+    });
+    coordinator.dispose();
+
+    const internal = coordinator as unknown as {
+      footerStateSubscribers: Set<unknown>;
+      pendingFooterCardsByCallerAgentId: Map<string, unknown>;
+    };
+    expect(internal.footerStateSubscribers.size).toBe(0);
+    expect(internal.pendingFooterCardsByCallerAgentId.size).toBe(0);
+    expect(await coordinator.flushCallerTurnFooterCards(caller.id, harness.paseo)).toEqual([]);
+
+    subAbort.abort();
+    warnSpy.mockRestore();
+  });
 });

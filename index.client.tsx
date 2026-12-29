@@ -1035,6 +1035,20 @@ export default function contribute(client: PluginClientContext) {
     });
   };
 
+  const reregisterDelegationTransformer = (): void => {
+    const prevCleanup = removeDelegationTransformer;
+    removeDelegationTransformer = null;
+    prevCleanup?.();
+    if (delegationFooterDisposed || typeof client.addTimelineTransformer !== "function") {
+      return;
+    }
+    removeDelegationTransformer = registerDelegationTransformer();
+  };
+
+  // Register before starting sync session so synchronous initial subscription callbacks
+  // cleanly replace the initial handle without leaking or colliding on duplicate IDs.
+  reregisterDelegationTransformer();
+
   const delegationFooterSync = createDelegationFooterSyncSession({
     getHostId: () => resolvedHostId,
     fetchFooterState:
@@ -1052,11 +1066,7 @@ export default function contribute(client: PluginClientContext) {
             )
         : undefined,
     onStateChanged: () => {
-      if (delegationFooterDisposed || typeof client.addTimelineTransformer !== "function") {
-        return;
-      }
-      removeDelegationTransformer?.();
-      removeDelegationTransformer = registerDelegationTransformer();
+      reregisterDelegationTransformer();
     },
   });
 
@@ -1067,12 +1077,8 @@ export default function contribute(client: PluginClientContext) {
         const previousHostId = lastFooterHostId;
         lastFooterHostId = resolvedHostId;
         if (previousHostId === null) {
-          if (
-            adoptLocalDelegationFooterState(resolvedHostId) &&
-            typeof client.addTimelineTransformer === "function"
-          ) {
-            removeDelegationTransformer?.();
-            removeDelegationTransformer = registerDelegationTransformer();
+          if (adoptLocalDelegationFooterState(resolvedHostId)) {
+            reregisterDelegationTransformer();
           }
         } else {
           void delegationFooterSync.refresh();
@@ -1085,13 +1091,13 @@ export default function contribute(client: PluginClientContext) {
     };
   })();
 
-  removeDelegationTransformer = registerDelegationTransformer();
   cleanups.push(() => {
     delegationFooterDisposed = true;
     unsubscribeFooterHostChange();
     delegationFooterSync.dispose();
-    removeDelegationTransformer?.();
+    const prevCleanup = removeDelegationTransformer;
     removeDelegationTransformer = null;
+    prevCleanup?.();
   });
 
   if (typeof client.addTimelineRenderer === "function") {
