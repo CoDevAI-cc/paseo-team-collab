@@ -149,9 +149,17 @@ import {
 import { AgentBotComposerItem } from "./client/agent-bot-composer.js";
 import { AgentBotsPanel } from "./client/agent-bots-panel.js";
 import { AgentCarryoverCard } from "./client/agent-carryover-card.js";
+import {
+  DelegationCardTimelineDataSchema,
+  TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+  TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+  TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
+  transformDelegationToolCallItem,
+} from "./shared/delegation-card-model.js";
 import { BotTaskTimelineCard } from "./client/bot-task-timeline-card.js";
 import { ProgressReportCard } from "./client/progress-report-card.js";
 import { BotGraphScreen } from "./client/bot-graph-screen.js";
+import { BotDelegationTimelineCard } from "./client/bot-delegation-timeline-card.js";
 import { BotLearningTab } from "./client/bot-learning-tab.js";
 import { BotTasksScreen } from "./client/bot-tasks-screen.js";
 import { BotWorkbenchScreen } from "./client/bot-workbench-screen.js";
@@ -991,6 +999,16 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
+  if (typeof client.addTimelineTransformer === "function") {
+    cleanups.push(
+      client.addTimelineTransformer({
+        id: TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
+        query: { itemType: "tool_call" },
+        transform: ({ item }) => transformDelegationToolCallItem(item),
+      }),
+    );
+  }
+
   if (typeof client.addTimelineRenderer === "function") {
     cleanups.push(
       client.addTimelineRenderer({
@@ -998,6 +1016,45 @@ export default function contribute(client: PluginClientContext) {
         version: TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION,
         schema: CrossHostAgentCarryoverTimelineDataSchema,
         Component: (props) => <AgentCarryoverCard {...props} />,
+      }),
+    );
+    cleanups.push(
+      client.addTimelineRenderer({
+        kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+        version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+        schema: DelegationCardTimelineDataSchema,
+        Component: (props) => (
+          <BotDelegationTimelineCard
+            {...props}
+            hostId={resolvedHostId}
+            getBotTask={(input) => client.rpc(teamCollabBotsTaskGetRpc, input)}
+            subscribeTaskEvents={
+              typeof client.subscribe === "function"
+                ? (listener) => {
+                    try {
+                      const sub = client.subscribe(
+                        teamCollabBotsTasksEventsSubscription,
+                        {},
+                        (event) => {
+                          listener(event);
+                        },
+                      );
+                      void sub?.ready?.catch(() => {});
+                      return () => {
+                        try {
+                          sub?.();
+                        } catch {
+                          // Ignore unsubscribe error on closed stream
+                        }
+                      };
+                    } catch {
+                      return () => {};
+                    }
+                  }
+                : undefined
+            }
+          />
+        ),
       }),
     );
     cleanups.push(
