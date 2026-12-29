@@ -1311,6 +1311,9 @@ export class BotMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_bot_task_events_progress_note
         ON bot_task_events(task_id, created_at DESC)
         WHERE event_kind = 'progress_note';
+      CREATE INDEX IF NOT EXISTS idx_bot_tasks_auto_source_status
+        ON bot_tasks(auto_create_source, status, updated_at ASC)
+        WHERE auto_created = 1;
     `);
 
     const userVersionRow = this.db.prepare(`PRAGMA user_version`).get() as
@@ -5255,12 +5258,22 @@ export class BotMemoryStore {
   listOrphanEmptyBackfillCallerTasks(options: {
     cutoffCompletedAtIso: string;
     limit?: number;
+    cursor?: { latestCompletedAt: string; taskId: string } | null;
   }): Array<{ task: BotTaskDbRow; triggerDelegationId: string | null; latestCompletedAt: string }> {
     const cutoff = options.cutoffCompletedAtIso.trim();
     if (this.closed || !cutoff) return [];
     const rawLimit = options.limit ?? 50;
     const safeLimit = Number.isFinite(rawLimit) ? rawLimit : 50;
     const bounded = Math.max(1, Math.min(200, Math.floor(safeLimit)));
+    const cursorCompletedAt = options.cursor?.latestCompletedAt?.trim() || "";
+    const cursorTaskId = options.cursor?.taskId?.trim() || "";
+    const hasCursor = Boolean(cursorCompletedAt && cursorTaskId);
+    const havingCursorSql = hasCursor
+      ? `AND (MAX(COALESCE(d.completed_at, d.updated_at)) > ? OR (MAX(COALESCE(d.completed_at, d.updated_at)) = ? AND t.task_id > ?))`
+      : "";
+    const args: Array<string | number> = hasCursor
+      ? [cutoff, cursorCompletedAt, cursorCompletedAt, cursorTaskId, bounded]
+      : [cutoff, bounded];
     const rows = this.db
       .prepare(
         `SELECT
@@ -5273,7 +5286,16 @@ export class BotMemoryStore {
                AND d2.status = 'completed'
              ORDER BY COALESCE(d2.completed_at, d2.updated_at, d2.created_at) DESC, d2.rowid DESC
              LIMIT 1
-           ) AS trigger_delegation_id
+           ) AS trigger_delegation_id,
+           (
+             SELECT e.detail_json
+             FROM bot_task_events e
+             WHERE e.task_id = t.task_id
+               AND e.event_kind = 'auto_created'
+               AND e.detail_json IS NOT NULL
+             ORDER BY e.created_at ASC, e.rowid ASC
+             LIMIT 1
+           ) AS auto_created_detail_json
          FROM bot_tasks t
          INNER JOIN bot_delegations d
            ON d.caller_task_id = t.task_id
@@ -5296,7 +5318,7 @@ export class BotMemoryStore {
              SELECT 1 FROM bot_delegations fd
              WHERE fd.caller_task_id = t.task_id
                AND (
-                 fd.status IN ('failed', 'canceled')
+                 fd.status != 'completed'
                  OR fd.verdict IN ('revise', 'escalate_to_user')
                  OR COALESCE(fd.outcome_kind, '') = 'timeout'
                  OR (fd.outcome_kind IS NULL AND COALESCE(fd.result_summary, '') LIKE 'TIMEOUT: still in progress%')
@@ -5305,13 +5327,15 @@ export class BotMemoryStore {
          GROUP BY t.task_id
          HAVING SUM(CASE WHEN d.status = 'completed' AND d.completed_at IS NOT NULL AND TRIM(d.completed_at) != '' THEN 1 ELSE 0 END) > 0
             AND MAX(COALESCE(d.completed_at, d.updated_at)) <= ?
+            ${havingCursorSql}
          ORDER BY latest_completed_at ASC, t.task_id ASC
          LIMIT ?`,
       )
-      .all(cutoff, bounded) as Array<{
+      .all(...args) as Array<{
       task_id: string;
       latest_completed_at: string;
       trigger_delegation_id: string | null;
+      auto_created_detail_json: string | null;
     }>;
     if (rows.length === 0) return [];
     const tasksById = new Map<string, BotTaskDbRow>();
@@ -5325,7 +5349,21 @@ export class BotMemoryStore {
     }> = [];
     for (const row of rows) {
       const task = tasksById.get(row.task_id);
-      if (!task || !this.isAutoBackfilledEmptyCallerTask(task.taskId)) continue;
+      if (!task || !row.auto_created_detail_json) continue;
+      let isEmptyBackfill = false;
+      try {
+        const parsed = JSON.parse(row.auto_created_detail_json) as {
+          callerTaskResolution?: unknown;
+        } | null;
+        isEmptyBackfill = Boolean(
+          parsed &&
+          typeof parsed === "object" &&
+          parsed.callerTaskResolution === "auto_backfilled_empty",
+        );
+      } catch {
+        isEmptyBackfill = false;
+      }
+      if (!isEmptyBackfill) continue;
       out.push({
         task,
         triggerDelegationId: row.trigger_delegation_id ?? null,

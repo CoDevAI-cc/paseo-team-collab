@@ -848,6 +848,60 @@ describe("shared/turn-classifier", () => {
         expect(res.createdPrUrl, badUrl).toBeNull();
       }
     });
+
+    it("filters cross-repo and demo placeholder PR URLs in fallback extractFirstPrUrl when workspaceRemoteUrls are present", () => {
+      const timeline = {
+        entries: [
+          {
+            turnId: "t_fallback",
+            item: {
+              type: "tool_call",
+              callId: "c_log",
+              name: "bash",
+              status: "completed",
+              error: null,
+              detail: {
+                type: "shell",
+                command: "cat notes.txt",
+                output:
+                  "Example https://github.com/acme/billing-api/pull/189 and unrelated https://git.corp.io/team/checkout/pull/901",
+                exitCode: 0,
+              },
+            },
+          },
+          {
+            turnId: "t_fallback",
+            item: {
+              type: "assistant_message",
+              text: "Also checked https://git.corp.io/team/checkout/pull/901 before finishing.",
+            },
+          },
+        ],
+      };
+      expect(
+        extractTurnArtifacts(timeline, "t_fallback", "/ws", {
+          workspaceRemoteUrls: ["git@github.com:CoDevAI-cc/paseo-team-collab.git"],
+        }).prUrl,
+      ).toBeNull();
+
+      const withMatching = {
+        entries: [
+          ...timeline.entries,
+          {
+            turnId: "t_fallback",
+            item: {
+              type: "assistant_message",
+              text: "Opened https://github.com/CoDevAI-cc/paseo-team-collab/pull/220.",
+            },
+          },
+        ],
+      };
+      expect(
+        extractTurnArtifacts(withMatching, "t_fallback", "/ws", {
+          workspaceRemoteUrls: ["git@github.com:CoDevAI-cc/paseo-team-collab.git"],
+        }).prUrl,
+      ).toBe("https://github.com/CoDevAI-cc/paseo-team-collab/pull/220");
+    });
   });
 
   describe("buildStopIssueKey, escapeCsvCell & compareIsoTimestamps", () => {

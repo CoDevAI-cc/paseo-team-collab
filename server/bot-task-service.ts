@@ -98,12 +98,18 @@ import {
   type WorkspaceDispatchedBotMetadata,
   type WorkspaceDispatchedBotSource,
 } from "../shared/contracts.js";
-import { parseCanonicalPrUrl, type CanonicalPrUrl } from "../shared/forge-links.js";
+import {
+  extractRemoteRepoIdentity,
+  isPlaceholderPrUrl,
+  matchesWorkspaceGitRemote,
+  parseCanonicalPrUrl,
+  type CanonicalPrUrl,
+} from "../shared/forge-links.js";
+export { isPlaceholderPrUrl };
 import type { TriagePermissionSummary } from "../shared/permission-view.js";
 import { parseWorkspaceOwnerMetadata, type TeamMemberProfile } from "../shared/settings.js";
 import { BotMemoryStore, type BotDispatchRecord, type BotTaskDbRow } from "./bot-memory.js";
 import { BotStore } from "./bot-store.js";
-import { normalizeGitRemoteUrl } from "./cross-host-git.js";
 import { HostSnapshotService, toLiveAgentMeta } from "./host-snapshot-service.js";
 import {
   createPrStateProber,
@@ -504,143 +510,17 @@ function isSubagentOrReadOnlyReviewDerivative(params: {
   return false;
 }
 
-const RECONCILE_PLACEHOLDER_EXACT_HOSTS = new Set([
-  "example.com",
-  "example.org",
-  "example.net",
-  "example",
-  "invalid",
-  "local",
-  "localhost",
-  "host",
-  "hostname",
-  "your-host",
-  "your-domain",
-  "your-gitea",
-  "your-gitlab",
-  "ghe-host",
-]);
-
-const RECONCILE_PLACEHOLDER_HOST_SUFFIXES = [
-  ".example",
-  ".example.com",
-  ".example.org",
-  ".example.net",
-  ".local",
-  ".invalid",
-  ".localhost",
-];
-
-const RECONCILE_PLACEHOLDER_SEGMENTS = new Set([
-  "your-org",
-  "your_org",
-  "your-owner",
-  "your_owner",
-  "your-user",
-  "your_user",
-  "your-username",
-  "your_username",
-  "your-repo",
-  "your_repo",
-  "your-project",
-  "your_project",
-  "your-team",
-  "your_team",
-  "repo-owner",
-  "repo_owner",
-  "repo-name",
-  "repo_name",
-  "placeholder",
-  "example-org",
-  "example_org",
-  "example-repo",
-  "example_repo",
-  "my-org",
-  "my_org",
-  "my-repo",
-  "my_repo",
-  "demo-org",
-  "demo_org",
-  "demo-repo",
-  "demo_repo",
-  "sample-org",
-  "sample_org",
-  "sample-repo",
-  "sample_repo",
-  "acme-corp",
-  "acme_corp",
-  "acme-inc",
-  "acme_inc",
-  "acme-demo",
-  "acme_demo",
-]);
-
-// Exact fictional demo owner/repo pairs (e.g. preview/showcase.ts) so we block copied demo links
-// without breaking existing unit-test fixtures that use `acme/web`.
-const RECONCILE_PLACEHOLDER_OWNER_REPO_PAIRS = new Set([
-  "owner/repo",
-  "org/repo",
-  "user/repo",
-  "acme/billing-api",
-  "acme/storefront",
-  "acme/checkout",
-  "acme/auth-gateway",
-  "acme/mobile-app",
-  "acme/team-skills",
-]);
-
-export function isPlaceholderPrUrl(raw: string | null | undefined): boolean {
-  if (typeof raw !== "string") {
-    return false;
-  }
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return false;
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return false;
-  }
-  const hostname = parsed.hostname.trim().toLowerCase().replace(/\.+$/, "");
-  if (
-    RECONCILE_PLACEHOLDER_EXACT_HOSTS.has(hostname) ||
-    RECONCILE_PLACEHOLDER_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix))
-  ) {
+function matchesRemoteUrlsConservatively(
+  prUrl: string | CanonicalPrUrl,
+  remoteUrls: readonly string[] | null | undefined,
+): boolean {
+  if (!Array.isArray(remoteUrls) || remoteUrls.length === 0) return true;
+  if (!remoteUrls.some((remoteUrl) => extractRemoteRepoIdentity(remoteUrl) !== null)) {
     return true;
   }
-  const segments = parsed.pathname
-    .split("/")
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  if (segments.some((seg) => RECONCILE_PLACEHOLDER_SEGMENTS.has(seg))) {
-    return true;
-  }
-  if (
-    segments.length >= 2 &&
-    RECONCILE_PLACEHOLDER_OWNER_REPO_PAIRS.has(`${segments[0]}/${segments[1]}`)
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function doesPrUrlMatchAnyRemote(prUrl: string, remoteUrls: readonly string[]): boolean {
-  if (remoteUrls.length === 0) return true;
-  const parsedPr = parseCanonicalPrUrl(prUrl);
+  const parsedPr = typeof prUrl === "string" ? parseCanonicalPrUrl(prUrl) : prUrl;
   if (!parsedPr) return true;
-  const normalizedRemotes = new Set<string>();
-  for (const remote of remoteUrls) {
-    const norm = normalizeGitRemoteUrl(remote);
-    if (norm) normalizedRemotes.add(norm);
-  }
-  if (normalizedRemotes.size === 0) return true;
-  const prKey = `${parsedPr.host.toLowerCase()}/${parsedPr.repoPath.toLowerCase()}`;
-  return normalizedRemotes.has(prKey);
+  return matchesWorkspaceGitRemote(parsedPr, remoteUrls);
 }
 
 function isIgnorableHookPlaceholderPrDeliverable(deliverable: BotTaskDeliverable): boolean {
@@ -843,6 +723,8 @@ export class BotTaskService {
   private taskCountsInvalidationGen = 0;
   private prReconcileCursor: { updatedAt: string; taskId: string } | null = null;
   private orphanDelegationReconcileCursor: { completedAt: string; taskId: string } | null = null;
+  private orphanBackfillReconcileCursor: { latestCompletedAt: string; taskId: string } | null =
+    null;
   private readonly terminalAtByTargetId = new Map<string, string>();
   private readonly pendingPluginDispatchWorkspaces = new Map<string, number>();
   private readonly subscribers = new Set<SubscriberEntry>();
@@ -7814,10 +7696,20 @@ export class BotTaskService {
       try {
         const wsRef = activePaseo?.workspaces?.ref?.(params.workspaceId.trim());
         const snap = wsRef?.current?.() as
-          | { directory?: string | null; cwd?: string | null }
+          | {
+              workspaceDirectory?: string | null;
+              directory?: string | null;
+              cwd?: string | null;
+              projectRootPath?: string | null;
+            }
           | null
           | undefined;
-        cwd = snap?.directory?.trim() || snap?.cwd?.trim() || "";
+        cwd =
+          snap?.workspaceDirectory?.trim() ||
+          snap?.directory?.trim() ||
+          snap?.cwd?.trim() ||
+          snap?.projectRootPath?.trim() ||
+          "";
       } catch {
         cwd = "";
       }
@@ -7839,8 +7731,8 @@ export class BotTaskService {
     const eligible = tasks.filter(
       (task) => !isBotTaskTerminalStatus(task.status) && task.status !== "waiting",
     );
-    if (eligible.length <= 1) {
-      return new Set(eligible.map((t) => t.taskId));
+    if (eligible.length === 0) {
+      return new Set();
     }
 
     const eligibleIdSet = new Set(eligible.map((t) => t.taskId));
@@ -7868,80 +7760,59 @@ export class BotTaskService {
       dispatchIds.add(latestDispatch.dispatchId);
     }
 
+    // Even when only 1 eligible task remains, never write into it if the agent's active or
+    // latest dispatch explicitly belongs to another (e.g. waiting/done) task.
     if (dispatchIds.size === 0) {
-      return new Set();
+      return eligible.length === 1 ? new Set([eligible[0]!.taskId]) : new Set();
     }
 
     const dispatchMap = this.memoryStore.getBotDispatchesByIds(Array.from(dispatchIds));
-    const matchedDispatches = Array.from(dispatchMap.values())
-      .filter((dsp) => dsp.targetAgentId === agentId)
-      .map((dsp) => {
-        const matchedTaskIds = new Set<string>();
-        if (dsp.taskId && eligibleIdSet.has(dsp.taskId)) {
-          matchedTaskIds.add(dsp.taskId);
-        }
-        for (const tid of taskIdsByDispatchId.get(dsp.dispatchId) ?? []) {
-          if (eligibleIdSet.has(tid)) {
-            matchedTaskIds.add(tid);
-          }
-        }
-        return { dsp, matchedTaskIds };
-      })
-      .filter((entry) => entry.matchedTaskIds.size > 0);
-
-    if (matchedDispatches.length === 0) {
-      return new Set();
-    }
-
-    const sortByRecency = (
-      a: { dsp: BotDispatchRecord },
-      b: { dsp: BotDispatchRecord },
-    ): number => {
-      if (b.dsp.createdAt !== a.dsp.createdAt) {
-        return b.dsp.createdAt.localeCompare(a.dsp.createdAt);
+    const agentDispatches = Array.from(dispatchMap.values()).filter(
+      (dsp) => dsp.targetAgentId === agentId,
+    );
+    const sortByRecency = (a: BotDispatchRecord, b: BotDispatchRecord): number => {
+      if (b.createdAt !== a.createdAt) {
+        return b.createdAt.localeCompare(a.createdAt);
       }
-      if (b.dsp.updatedAt !== a.dsp.updatedAt) {
-        return b.dsp.updatedAt.localeCompare(a.dsp.updatedAt);
+      if (b.updatedAt !== a.updatedAt) {
+        return b.updatedAt.localeCompare(a.updatedAt);
       }
-      return b.dsp.dispatchId.localeCompare(a.dsp.dispatchId);
+      return b.dispatchId.localeCompare(a.dispatchId);
     };
 
-    const runningMatches = matchedDispatches
-      .filter((entry) => entry.dsp.status === "running")
+    const resolveTaskForDispatch = (dsp: BotDispatchRecord): string | null => {
+      if (dsp.taskId && eligibleIdSet.has(dsp.taskId)) {
+        return dsp.taskId;
+      }
+      for (const tid of taskIdsByDispatchId.get(dsp.dispatchId) ?? []) {
+        if (eligibleIdSet.has(tid)) {
+          return tid;
+        }
+      }
+      return null;
+    };
+
+    const runningDispatches = agentDispatches
+      .filter((dsp) => dsp.status === "running")
       .sort(sortByRecency);
-    if (runningMatches.length > 0) {
-      const winner = runningMatches[0]!;
-      return new Set([
-        winner.dsp.taskId && eligibleIdSet.has(winner.dsp.taskId)
-          ? winner.dsp.taskId
-          : Array.from(winner.matchedTaskIds)[0]!,
-      ]);
+    if (runningDispatches.length > 0) {
+      const winner = runningDispatches[0]!;
+      const targetTid = resolveTaskForDispatch(winner);
+      if (targetTid) return new Set([targetTid]);
+      if (winner.taskId) return new Set();
     }
 
     // `handleDispatchedAgentTurnAfter` runs before `handleLinkedAgentTurnAfter`, so the dispatch
     // for this turn may already be settled. Only follow the globally latest dispatch if it matches
     // an eligible task; never fall back to an unrelated older active task.
     if (latestDispatch) {
-      const latestMatch = matchedDispatches.find(
-        (entry) => entry.dsp.dispatchId === latestDispatch.dispatchId,
-      );
-      if (latestMatch) {
-        return new Set([
-          latestMatch.dsp.taskId && eligibleIdSet.has(latestMatch.dsp.taskId)
-            ? latestMatch.dsp.taskId
-            : Array.from(latestMatch.matchedTaskIds)[0]!,
-        ]);
-      }
-      return new Set();
+      const latestTarget = resolveTaskForDispatch(latestDispatch);
+      if (latestTarget) return new Set([latestTarget]);
+      if (latestDispatch.taskId) return new Set();
+      return eligible.length === 1 ? new Set([eligible[0]!.taskId]) : new Set();
     }
 
-    matchedDispatches.sort(sortByRecency);
-    const winner = matchedDispatches[0]!;
-    return new Set([
-      winner.dsp.taskId && eligibleIdSet.has(winner.dsp.taskId)
-        ? winner.dsp.taskId
-        : Array.from(winner.matchedTaskIds)[0]!,
-    ]);
+    return eligible.length === 1 ? new Set([eligible[0]!.taskId]) : new Set();
   }
 
   async handleLinkedAgentTurnAfter(params: {
@@ -7972,7 +7843,8 @@ export class BotTaskService {
       loadedTasks.push(task);
     }
 
-    let safePrUrl = params.prUrl?.trim() || "";
+    const skipPrForOutcome = params.outcomeKind === "failed" || params.outcomeKind === "canceled";
+    let safePrUrl = skipPrForOutcome ? "" : params.prUrl?.trim() || "";
     if (safePrUrl) {
       if (isPlaceholderPrUrl(safePrUrl)) {
         console.debug(
@@ -7986,7 +7858,7 @@ export class BotTaskService {
           workspaceRemoteUrls: params.workspaceRemoteUrls,
           paseo: params.paseo,
         });
-        if (!doesPrUrlMatchAnyRemote(safePrUrl, remoteUrls)) {
+        if (!matchesRemoteUrlsConservatively(safePrUrl, remoteUrls)) {
           console.debug(
             `[TeamCollab] Skipping mismatched-remote hook PR URL '${safePrUrl}' for agent '${params.agentId}'.`,
           );
@@ -8448,8 +8320,9 @@ export class BotTaskService {
   buildCallerPrLinkReminder(params: {
     delegation: BotDelegationRecord;
     resultSummary: string | null | undefined;
+    workspaceRemoteUrls?: readonly string[] | null;
   }): string | null {
-    const { delegation, resultSummary } = params;
+    const { delegation, resultSummary, workspaceRemoteUrls } = params;
     if (delegation.status !== "completed") return null;
     if (isDelegationTimeoutOutcome(delegation, resultSummary)) {
       return null;
@@ -8468,10 +8341,12 @@ export class BotTaskService {
       for (const [key, pr] of collectTaskCanonicalPrs(
         this.memoryStore.listTaskDeliverables(targetTaskId),
       )) {
+        if (!matchesRemoteUrlsConservatively(pr, workspaceRemoteUrls)) continue;
         if (!allPrByKey.has(key)) allPrByKey.set(key, pr);
       }
     }
     for (const pr of extractCanonicalPrUrlsFromTexts([resultSummary])) {
+      if (!matchesRemoteUrlsConservatively(pr, workspaceRemoteUrls)) continue;
       if (!allPrByKey.has(pr.canonicalKey)) {
         allPrByKey.set(pr.canonicalKey, pr);
       }
@@ -8491,9 +8366,10 @@ export class BotTaskService {
   recordAndRemindPrLinksOnDelegationCompleted(params: {
     delegation: BotDelegationRecord;
     resultSummary: string | null | undefined;
+    workspaceRemoteUrls?: readonly string[] | null;
     nowIso?: string;
   }): { addedPrUrls: string[]; prLinkReminder: string | null } {
-    const { delegation, resultSummary } = params;
+    const { delegation, resultSummary, workspaceRemoteUrls } = params;
     if (delegation.status !== "completed") {
       return { addedPrUrls: [], prLinkReminder: null };
     }
@@ -8501,7 +8377,9 @@ export class BotTaskService {
       return { addedPrUrls: [], prLinkReminder: null };
     }
     const nowIso = params.nowIso?.trim() || new Date().toISOString();
-    const summaryPrs = extractCanonicalPrUrlsFromTexts([resultSummary]);
+    const summaryPrs = extractCanonicalPrUrlsFromTexts([resultSummary]).filter((pr) =>
+      matchesRemoteUrlsConservatively(pr, workspaceRemoteUrls),
+    );
     const addedPrUrls: string[] = [];
     const targetTaskId = delegation.taskId?.trim() || null;
     const targetTask = targetTaskId ? this.memoryStore.getTask(targetTaskId) : null;
@@ -8549,8 +8427,140 @@ export class BotTaskService {
     const prLinkReminder = this.buildCallerPrLinkReminder({
       delegation,
       resultSummary,
+      workspaceRemoteUrls,
     });
     return { addedPrUrls, prLinkReminder };
+  }
+
+  private async runAutoCompleteTransition(params: {
+    taskId: string;
+    safeNowMs: number;
+    nowIso: string;
+    paseo?: PaseoApi | null;
+    preloadedLiveMap?: Map<string, LiveAgentMeta> | null;
+    checkTaskEligible: (row: BotTaskDbRow | null) => string | null;
+    requireLiveMap: (taskId: string) => boolean;
+    checkLiveState: (
+      targetRow: BotTaskDbRow,
+      currentLiveMap: Map<string, LiveAgentMeta>,
+    ) => { err: string | null; terminalCount?: number };
+    buildCommitMeta: (terminalCount: number) => {
+      actorId: string;
+      reason: string;
+      auditAction: string;
+      eventSummary: string;
+      eventDetailJson: string;
+      auditDetailJson: string;
+      emitBotIds: (updated: BotTaskDbRow) => string[];
+    };
+  }): Promise<{ completed: boolean; taskId: string | null; reason: string }> {
+    const { taskId, safeNowMs, nowIso } = params;
+    const task = this.memoryStore.getTask(taskId);
+    const initialErr = params.checkTaskEligible(task);
+    if (initialErr || !task) {
+      return { completed: false, taskId, reason: initialErr ?? "task_not_found" };
+    }
+
+    const activePaseo = params.paseo ?? this.getPaseo?.();
+    const hasLiveListCapability = typeof activePaseo?.agents?.list === "function";
+    let liveMap: Map<string, LiveAgentMeta> | null = null;
+    let didAwait = false;
+    if (params.preloadedLiveMap) {
+      liveMap = params.preloadedLiveMap;
+    } else if (hasLiveListCapability) {
+      liveMap = await this.fetchLiveAgentMetaMap(params.paseo, safeNowMs, { forceRefresh: true });
+      didAwait = true;
+    }
+
+    if (liveMap === null && (params.requireLiveMap(task.taskId) || hasLiveListCapability)) {
+      return { completed: false, taskId, reason: "live_map_unavailable" };
+    }
+
+    let terminalCount = 0;
+    if (liveMap !== null) {
+      const check = params.checkLiveState(task, liveMap);
+      if (check.err) {
+        return { completed: false, taskId, reason: check.err };
+      }
+      terminalCount = check.terminalCount ?? 0;
+    }
+
+    if (didAwait) {
+      const latestTask = this.memoryStore.getTask(taskId);
+      const latestErr = params.checkTaskEligible(latestTask);
+      if (latestErr || !latestTask) {
+        return { completed: false, taskId, reason: latestErr ?? "task_not_found" };
+      }
+      if (liveMap === null && params.requireLiveMap(latestTask.taskId)) {
+        return { completed: false, taskId, reason: "live_map_unavailable_toctou" };
+      }
+      if (liveMap !== null) {
+        const latestCheck = params.checkLiveState(latestTask, liveMap);
+        if (latestCheck.err) {
+          return { completed: false, taskId, reason: latestCheck.err };
+        }
+        terminalCount = latestCheck.terminalCount ?? 0;
+      }
+    }
+
+    const meta = params.buildCommitMeta(terminalCount);
+    const updateRes = this.memoryStore.updateTask(taskId, {
+      status: "done",
+      eventKind: "status_changed",
+      eventActorKind: "system",
+      eventActorId: meta.actorId,
+      eventSummary: meta.eventSummary,
+      eventDetailJson: meta.eventDetailJson,
+      nowIso,
+    });
+    const updated = updateRes.task;
+
+    try {
+      this.usageLedger?.recordAuditEvent({
+        category: "workspace_lifecycle",
+        action: meta.auditAction,
+        riskLevel: "info",
+        actorSource: "system",
+        actorId: meta.actorId,
+        targetOwnerId: `bot:${updated.ownerBotId}`,
+        summary: meta.eventSummary,
+        detail: meta.auditDetailJson,
+        timestamp: nowIso,
+        referenceNowMs: safeNowMs,
+      });
+    } catch {
+      // Ignore audit persistence failure
+    }
+
+    this.emitTaskChange({
+      botIds: meta.emitBotIds(updated),
+      taskId: updated.taskId,
+      eventKind: "status_changed",
+      updatedAt: updated.updatedAt,
+    });
+
+    if (updated.sourceThreadId) {
+      const srcThread = this.memoryStore.getThread(updated.sourceThreadId);
+      if (srcThread && !srcThread.archivedAt) {
+        const [hydratedUpdated] = this.hydrateTaskRecords({
+          rows: [updated],
+          liveMap,
+          nowMs: safeNowMs,
+        });
+        if (hydratedUpdated) {
+          await this.appendTimelineCardSafe({
+            threadId: updated.sourceThreadId,
+            task: hydratedUpdated,
+            action: "status_changed",
+            previousStatus: "in_progress",
+            summaryOverride: meta.eventSummary,
+            paseo: params.paseo,
+          });
+        }
+      }
+    }
+
+    return { completed: true, taskId: updated.taskId, reason: meta.reason };
   }
 
   async maybeAutoCompleteDelegationWrapperTask(params: {
@@ -8583,193 +8593,96 @@ export class BotTaskService {
       return { completed: false, taskId, reason: "blocking_verdict" };
     }
 
-    const checkTaskEligible = (row: BotTaskDbRow | null): string | null => {
-      if (!row) return "task_not_found";
-      if (row.ownerBotId !== delegation.botId) return "owner_mismatch";
-      if (!row.autoCreated || row.autoCreateSource !== "delegation") {
-        return "not_delegation_wrapper_task";
-      }
-      if (row.status !== "in_progress") return "task_status_not_in_progress";
-      if (this.memoryStore.hasActiveDelegationForTask(row.taskId)) {
-        return "active_delegation_exists";
-      }
-      if (this.hasActiveDescendantTask(row.taskId)) {
-        return "active_descendant_task";
-      }
-      if (
-        this.memoryStore.listRunningDispatchesBySourceThreadId(delegation.botThreadId).length > 0
-      ) {
-        return "running_dispatch_exists";
-      }
-      return null;
-    };
-
-    const task = this.memoryStore.getTask(taskId);
-    const initialErr = checkTaskEligible(task);
-    if (initialErr || !task) {
-      return { completed: false, taskId, reason: initialErr ?? "task_not_found" };
-    }
-
     const hasExecAgentOrDispatchLink = (tid: string): boolean =>
       this.memoryStore
         .listTaskLinks(tid)
         .some((l) => l.relation === "executes" && (l.kind === "agent" || l.kind === "dispatch"));
-    const activePaseo = params.paseo ?? this.getPaseo?.();
-    const hasLiveListCapability = typeof activePaseo?.agents?.list === "function";
 
-    let liveMap: Map<string, LiveAgentMeta> | null = null;
-    let didAwait = false;
-    if (params.preloadedLiveMap) {
-      liveMap = params.preloadedLiveMap;
-    } else if (hasLiveListCapability) {
-      liveMap = await this.fetchLiveAgentMetaMap(params.paseo, safeNowMs, { forceRefresh: true });
-      didAwait = true;
-    }
-
-    if (liveMap === null) {
-      if (
-        source === "orphan_reconciler" ||
-        hasExecAgentOrDispatchLink(task.taskId) ||
-        hasLiveListCapability
-      ) {
-        return { completed: false, taskId, reason: "live_map_unavailable" };
-      }
-    }
-
-    const checkLiveState = (
-      targetRow: BotTaskDbRow,
-      currentLiveMap: Map<string, LiveAgentMeta>,
-    ): string | null => {
-      const [hydrated] = this.hydrateTaskRecords({
-        rows: [targetRow],
-        liveMap: currentLiveMap,
-        nowMs: safeNowMs,
-      });
-      if (!hydrated) return "hydration_failed";
-      if (hydrated.executionSummary.activeCount > 0) return "active_execution_links";
-      if (hasBotTaskPendingPermission(hydrated)) return "pending_permission";
-      if (
-        source === "orphan_reconciler" &&
-        isLiveAgentMetaActive(currentLiveMap.get(delegation.botAgentId))
-      ) {
-        return "bot_agent_active";
-      }
-      return null;
-    };
-
-    if (liveMap !== null) {
-      const liveErr = checkLiveState(task, liveMap);
-      if (liveErr) {
-        return { completed: false, taskId, reason: liveErr };
-      }
-    }
-
-    // TOCTOU secondary check when an async fetch yielded before committing task status update.
-    if (didAwait) {
-      const latestTask = this.memoryStore.getTask(task.taskId);
-      const latestErr = checkTaskEligible(latestTask);
-      if (latestErr || !latestTask) {
-        return { completed: false, taskId, reason: latestErr ?? "task_not_found" };
-      }
-      if (
-        liveMap === null &&
-        (source === "orphan_reconciler" || hasExecAgentOrDispatchLink(latestTask.taskId))
-      ) {
-        return { completed: false, taskId, reason: "live_map_unavailable_toctou" };
-      }
-      if (liveMap !== null) {
-        const latestLiveErr = checkLiveState(latestTask, liveMap);
-        if (latestLiveErr) {
-          return { completed: false, taskId, reason: latestLiveErr };
-        }
-      }
-    }
-
-    const actorId =
-      source === "orphan_reconciler" ? "delegation-orphan-reconciler" : "delegation-settlement";
-    const detailKind =
-      source === "orphan_reconciler"
-        ? "delegation_orphan_auto_done"
-        : "delegation_completed_auto_done";
-    const auditAction =
-      source === "orphan_reconciler"
-        ? "bot.task.delegation_orphan_auto_done"
-        : "bot.task.delegation_auto_done";
-    const verdictPart = effectiveVerdict ? ` (verdict=${effectiveVerdict})` : "";
-    const eventSummary = (
-      source === "orphan_reconciler"
-        ? `Auto-completed orphaned delegation wrapper task after ${delegation.delegationId} settled${verdictPart}`
-        : `Auto-completed delegation wrapper task after ${delegation.delegationId} completed${verdictPart}`
-    ).slice(0, 500);
-    const eventDetailJson = JSON.stringify({
-      kind: detailKind,
-      delegationId: delegation.delegationId,
-      verdict: effectiveVerdict ?? null,
-    });
-
-    const updateRes = this.memoryStore.updateTask(taskId, {
-      status: "done",
-      eventKind: "status_changed",
-      eventActorKind: "system",
-      eventActorId: actorId,
-      eventSummary,
-      eventDetailJson,
+    return this.runAutoCompleteTransition({
+      taskId,
+      safeNowMs,
       nowIso,
-    });
-    const updated = updateRes.task;
-
-    try {
-      this.usageLedger?.recordAuditEvent({
-        category: "workspace_lifecycle",
-        action: auditAction,
-        riskLevel: "info",
-        actorSource: "system",
-        actorId,
-        targetOwnerId: `bot:${updated.ownerBotId}`,
-        summary: eventSummary,
-        detail: JSON.stringify({
-          taskId: updated.taskId,
-          ownerBotId: updated.ownerBotId,
-          delegationId: delegation.delegationId,
-          verdict: effectiveVerdict ?? null,
-          source,
-        }),
-        timestamp: nowIso,
-        referenceNowMs: safeNowMs,
-      });
-    } catch {
-      // Ignore audit persistence failure
-    }
-
-    this.emitTaskChange({
-      botIds: [updated.ownerBotId, ...(delegation.callerBotId ? [delegation.callerBotId] : [])],
-      taskId: updated.taskId,
-      eventKind: "status_changed",
-      updatedAt: updated.updatedAt,
-    });
-
-    if (updated.sourceThreadId) {
-      const srcThread = this.memoryStore.getThread(updated.sourceThreadId);
-      if (srcThread && !srcThread.archivedAt) {
-        const [hydratedUpdated] = this.hydrateTaskRecords({
-          rows: [updated],
-          liveMap,
+      paseo: params.paseo,
+      preloadedLiveMap: params.preloadedLiveMap,
+      checkTaskEligible: (row) => {
+        if (!row) return "task_not_found";
+        if (row.ownerBotId !== delegation.botId) return "owner_mismatch";
+        if (!row.autoCreated || row.autoCreateSource !== "delegation") {
+          return "not_delegation_wrapper_task";
+        }
+        if (row.status !== "in_progress") return "task_status_not_in_progress";
+        if (this.memoryStore.hasActiveDelegationForTask(row.taskId)) {
+          return "active_delegation_exists";
+        }
+        if (this.hasActiveDescendantTask(row.taskId)) {
+          return "active_descendant_task";
+        }
+        if (
+          this.memoryStore.listRunningDispatchesBySourceThreadId(delegation.botThreadId).length > 0
+        ) {
+          return "running_dispatch_exists";
+        }
+        return null;
+      },
+      requireLiveMap: (tid) => source === "orphan_reconciler" || hasExecAgentOrDispatchLink(tid),
+      checkLiveState: (targetRow, currentLiveMap) => {
+        const [hydrated] = this.hydrateTaskRecords({
+          rows: [targetRow],
+          liveMap: currentLiveMap,
           nowMs: safeNowMs,
         });
-        if (hydratedUpdated) {
-          await this.appendTimelineCardSafe({
-            threadId: updated.sourceThreadId,
-            task: hydratedUpdated,
-            action: "status_changed",
-            previousStatus: "in_progress",
-            summaryOverride: eventSummary,
-            paseo: params.paseo,
-          });
+        if (!hydrated) return { err: "hydration_failed" };
+        if (hydrated.executionSummary.activeCount > 0) return { err: "active_execution_links" };
+        if (hasBotTaskPendingPermission(hydrated)) return { err: "pending_permission" };
+        if (
+          source === "orphan_reconciler" &&
+          isLiveAgentMetaActive(currentLiveMap.get(delegation.botAgentId))
+        ) {
+          return { err: "bot_agent_active" };
         }
-      }
-    }
-
-    return { completed: true, taskId: updated.taskId, reason: detailKind };
+        return { err: null };
+      },
+      buildCommitMeta: () => {
+        const actorId =
+          source === "orphan_reconciler" ? "delegation-orphan-reconciler" : "delegation-settlement";
+        const detailKind =
+          source === "orphan_reconciler"
+            ? "delegation_orphan_auto_done"
+            : "delegation_completed_auto_done";
+        const auditAction =
+          source === "orphan_reconciler"
+            ? "bot.task.delegation_orphan_auto_done"
+            : "bot.task.delegation_auto_done";
+        const verdictPart = effectiveVerdict ? ` (verdict=${effectiveVerdict})` : "";
+        const eventSummary = (
+          source === "orphan_reconciler"
+            ? `Auto-completed orphaned delegation wrapper task after ${delegation.delegationId} settled${verdictPart}`
+            : `Auto-completed delegation wrapper task after ${delegation.delegationId} completed${verdictPart}`
+        ).slice(0, 500);
+        return {
+          actorId,
+          reason: detailKind,
+          auditAction,
+          eventSummary,
+          eventDetailJson: JSON.stringify({
+            kind: detailKind,
+            delegationId: delegation.delegationId,
+            verdict: effectiveVerdict ?? null,
+          }),
+          auditDetailJson: JSON.stringify({
+            taskId,
+            ownerBotId: delegation.botId,
+            delegationId: delegation.delegationId,
+            verdict: effectiveVerdict ?? null,
+            source,
+          }),
+          emitBotIds: (updated) => [
+            updated.ownerBotId,
+            ...(delegation.callerBotId ? [delegation.callerBotId] : []),
+          ],
+        };
+      },
+    });
   }
 
   async maybeAutoCompleteEmptyBackfillCallerTask(params: {
@@ -8804,178 +8717,100 @@ export class BotTaskService {
       }
     }
 
-    const checkTaskEligible = (row: BotTaskDbRow | null): string | null => {
-      if (!row) return "task_not_found";
-      if (!row.autoCreated || row.autoCreateSource !== "delegation_caller_backfill") {
-        return "not_caller_backfill_task";
-      }
-      if (!this.memoryStore.isAutoBackfilledEmptyCallerTask(row.taskId)) {
-        return "not_auto_backfilled_empty";
-      }
-      if (row.status !== "in_progress") return "task_status_not_in_progress";
-      if (row.blockedReason?.trim()) return "task_blocked";
-      if (this.memoryStore.hasActiveDelegationForTask(row.taskId)) {
-        return "active_delegation_exists";
-      }
-      if (this.memoryStore.hasActiveDelegationForCallerTask(row.taskId)) {
-        return "active_child_delegation_exists";
-      }
-      if (this.hasActiveDescendantTask(row.taskId)) {
-        return "active_descendant_task";
-      }
-      if (
-        row.sourceThreadId &&
-        this.memoryStore.listRunningDispatchesBySourceThreadId(row.sourceThreadId).length > 0
-      ) {
-        return "running_dispatch_exists";
-      }
-      return null;
-    };
-
-    const task = this.memoryStore.getTask(callerTaskId);
-    const initialErr = checkTaskEligible(task);
-    if (initialErr || !task) {
-      return { completed: false, taskId: callerTaskId, reason: initialErr ?? "task_not_found" };
-    }
-
-    const activePaseo = params.paseo ?? this.getPaseo?.();
-    const hasLiveListCapability = typeof activePaseo?.agents?.list === "function";
-    let liveMap: Map<string, LiveAgentMeta> | null = null;
-    let didAwait = false;
-    if (params.preloadedLiveMap) {
-      liveMap = params.preloadedLiveMap;
-    } else if (hasLiveListCapability) {
-      liveMap = await this.fetchLiveAgentMetaMap(params.paseo, safeNowMs, { forceRefresh: true });
-      didAwait = true;
-    }
-
-    if (liveMap === null) {
-      return { completed: false, taskId: callerTaskId, reason: "live_map_unavailable" };
-    }
-
-    const checkLiveState = (
-      targetRow: BotTaskDbRow,
-      currentLiveMap: Map<string, LiveAgentMeta>,
-    ): { err: string | null; terminalCount: number } => {
-      const [hydrated] = this.hydrateTaskRecords({
-        rows: [targetRow],
-        liveMap: currentLiveMap,
-        nowMs: safeNowMs,
-      });
-      if (!hydrated) return { err: "hydration_failed", terminalCount: 0 };
-      const { activeCount, terminalCount, failedCount } = hydrated.executionSummary;
-      if (activeCount > 0) return { err: "active_execution_links", terminalCount };
-      if (terminalCount === 0) return { err: "no_terminal_execution_links", terminalCount };
-      if (failedCount > 0) return { err: "failed_execution_links", terminalCount };
-      if (hasBotTaskPendingPermission(hydrated)) {
-        return { err: "pending_permission", terminalCount };
-      }
-      if (source === "orphan_reconciler" && targetRow.sourceThreadId) {
-        const srcThread = this.memoryStore.getThread(targetRow.sourceThreadId);
-        if (srcThread && isLiveAgentMetaActive(currentLiveMap.get(srcThread.agentId))) {
-          return { err: "caller_agent_active", terminalCount };
-        }
-      }
-      return { err: null, terminalCount };
-    };
-
-    let liveCheck = checkLiveState(task, liveMap);
-    if (liveCheck.err) {
-      return { completed: false, taskId: callerTaskId, reason: liveCheck.err };
-    }
-
-    if (didAwait) {
-      const latestTask = this.memoryStore.getTask(callerTaskId);
-      const latestErr = checkTaskEligible(latestTask);
-      if (latestErr || !latestTask) {
-        return { completed: false, taskId: callerTaskId, reason: latestErr ?? "task_not_found" };
-      }
-      liveCheck = checkLiveState(latestTask, liveMap);
-      if (liveCheck.err) {
-        return { completed: false, taskId: callerTaskId, reason: liveCheck.err };
-      }
-    }
-
     const triggerDelegationId =
       params.triggerDelegationId?.trim() || triggerDel?.delegationId || null;
-    const actorId =
-      source === "orphan_reconciler" ? "caller-backfill-reconciler" : "caller-backfill-settlement";
-    const auditAction = "bot.task.caller_backfill_auto_done";
-    const eventSummary = (
-      triggerDelegationId
-        ? `Auto-completed empty auto-backfilled caller task after all linked executions settled (trigger=${triggerDelegationId}, terminalCount=${liveCheck.terminalCount})`
-        : `Auto-completed empty auto-backfilled caller task after all linked executions settled (terminalCount=${liveCheck.terminalCount})`
-    ).slice(0, 500);
-    const eventDetailJson = JSON.stringify({
-      kind: "caller_backfill_auto_done",
-      source,
-      triggerDelegationId,
-      terminalCount: liveCheck.terminalCount,
-    });
 
-    const updateRes = this.memoryStore.updateTask(callerTaskId, {
-      status: "done",
-      eventKind: "status_changed",
-      eventActorKind: "system",
-      eventActorId: actorId,
-      eventSummary,
-      eventDetailJson,
+    return this.runAutoCompleteTransition({
+      taskId: callerTaskId,
+      safeNowMs,
       nowIso,
-    });
-    const updated = updateRes.task;
-
-    try {
-      this.usageLedger?.recordAuditEvent({
-        category: "workspace_lifecycle",
-        action: auditAction,
-        riskLevel: "info",
-        actorSource: "system",
-        actorId,
-        targetOwnerId: `bot:${updated.ownerBotId}`,
-        summary: eventSummary,
-        detail: JSON.stringify({
-          taskId: updated.taskId,
-          ownerBotId: updated.ownerBotId,
-          triggerDelegationId,
-          terminalCount: liveCheck.terminalCount,
-          source,
-        }),
-        timestamp: nowIso,
-        referenceNowMs: safeNowMs,
-      });
-    } catch {
-      // Ignore audit persistence failure
-    }
-
-    this.emitTaskChange({
-      botIds: [updated.ownerBotId],
-      taskId: updated.taskId,
-      eventKind: "status_changed",
-      updatedAt: updated.updatedAt,
-    });
-
-    if (updated.sourceThreadId) {
-      const srcThread = this.memoryStore.getThread(updated.sourceThreadId);
-      if (srcThread && !srcThread.archivedAt) {
-        const [hydratedUpdated] = this.hydrateTaskRecords({
-          rows: [updated],
-          liveMap,
+      paseo: params.paseo,
+      preloadedLiveMap: params.preloadedLiveMap,
+      checkTaskEligible: (row) => {
+        if (!row) return "task_not_found";
+        if (!row.autoCreated || row.autoCreateSource !== "delegation_caller_backfill") {
+          return "not_caller_backfill_task";
+        }
+        if (!this.memoryStore.isAutoBackfilledEmptyCallerTask(row.taskId)) {
+          return "not_auto_backfilled_empty";
+        }
+        if (row.status !== "in_progress") return "task_status_not_in_progress";
+        if (row.blockedReason?.trim()) return "task_blocked";
+        if (this.memoryStore.hasActiveDelegationForTask(row.taskId)) {
+          return "active_delegation_exists";
+        }
+        if (this.memoryStore.hasActiveDelegationForCallerTask(row.taskId)) {
+          return "active_child_delegation_exists";
+        }
+        if (this.hasActiveDescendantTask(row.taskId)) {
+          return "active_descendant_task";
+        }
+        if (
+          row.sourceThreadId &&
+          this.memoryStore.listRunningDispatchesBySourceThreadId(row.sourceThreadId).length > 0
+        ) {
+          return "running_dispatch_exists";
+        }
+        return null;
+      },
+      requireLiveMap: () => true,
+      checkLiveState: (targetRow, currentLiveMap) => {
+        const [hydrated] = this.hydrateTaskRecords({
+          rows: [targetRow],
+          liveMap: currentLiveMap,
           nowMs: safeNowMs,
         });
-        if (hydratedUpdated) {
-          await this.appendTimelineCardSafe({
-            threadId: updated.sourceThreadId,
-            task: hydratedUpdated,
-            action: "status_changed",
-            previousStatus: "in_progress",
-            summaryOverride: eventSummary,
-            paseo: params.paseo,
-          });
+        if (!hydrated) return { err: "hydration_failed", terminalCount: 0 };
+        const { activeCount, terminalCount, failedCount } = hydrated.executionSummary;
+        if (activeCount > 0) return { err: "active_execution_links", terminalCount };
+        if (terminalCount === 0) return { err: "no_terminal_execution_links", terminalCount };
+        if (failedCount > 0) return { err: "failed_execution_links", terminalCount };
+        if (hasBotTaskPendingPermission(hydrated)) {
+          return { err: "pending_permission", terminalCount };
         }
-      }
-    }
-
-    return { completed: true, taskId: updated.taskId, reason: "caller_backfill_auto_done" };
+        if (targetRow.sourceThreadId) {
+          const srcThread = this.memoryStore.getThread(targetRow.sourceThreadId);
+          const callerMeta = srcThread ? currentLiveMap.get(srcThread.agentId) : undefined;
+          if (callerMeta && callerMeta.pendingPermissions > 0) {
+            return { err: "caller_pending_permission", terminalCount };
+          }
+          if (isLiveAgentMetaActive(callerMeta)) {
+            return { err: "caller_agent_active", terminalCount };
+          }
+        }
+        return { err: null, terminalCount };
+      },
+      buildCommitMeta: (terminalCount) => {
+        const actorId =
+          source === "orphan_reconciler"
+            ? "caller-backfill-reconciler"
+            : "caller-backfill-settlement";
+        const eventSummary = (
+          triggerDelegationId
+            ? `Auto-completed empty auto-backfilled caller task after all linked executions settled (trigger=${triggerDelegationId}, terminalCount=${terminalCount})`
+            : `Auto-completed empty auto-backfilled caller task after all linked executions settled (terminalCount=${terminalCount})`
+        ).slice(0, 500);
+        return {
+          actorId,
+          reason: "caller_backfill_auto_done",
+          auditAction: "bot.task.caller_backfill_auto_done",
+          eventSummary,
+          eventDetailJson: JSON.stringify({
+            kind: "caller_backfill_auto_done",
+            source,
+            triggerDelegationId,
+            terminalCount,
+          }),
+          auditDetailJson: JSON.stringify({
+            taskId: callerTaskId,
+            triggerDelegationId,
+            terminalCount,
+            source,
+          }),
+          emitBotIds: (updated) => [updated.ownerBotId],
+        };
+      },
+    });
   }
 
   async reconcileOrphanDelegationTasks(params: {
@@ -9034,12 +8869,47 @@ export class BotTaskService {
       }
       coveredFullTable = reachedStartCursor;
     }
-    const backfillCandidates = this.memoryStore.listOrphanEmptyBackfillCallerTasks({
+    const startBackfillCursor = this.orphanBackfillReconcileCursor;
+    const backfillTailRows = this.memoryStore.listOrphanEmptyBackfillCallerTasks({
       cutoffCompletedAtIso,
       limit: batchLimit,
+      cursor: startBackfillCursor,
     });
+    const backfillCandidates = [...backfillTailRows];
+    const seenBackfillTaskIds = new Set(backfillTailRows.map((c) => c.task.taskId));
+    let coveredFullBackfillTable = false;
+    if (startBackfillCursor === null) {
+      coveredFullBackfillTable = backfillTailRows.length < batchLimit;
+    } else if (backfillTailRows.length < batchLimit) {
+      const remaining = batchLimit - backfillTailRows.length;
+      const backfillHeadRows = this.memoryStore.listOrphanEmptyBackfillCallerTasks({
+        cutoffCompletedAtIso,
+        limit: remaining,
+        cursor: null,
+      });
+      let reachedBackfillCursor = backfillHeadRows.length < remaining;
+      for (const row of backfillHeadRows) {
+        if (
+          compareOrphanReconcileCursor(
+            { completedAt: row.latestCompletedAt, taskId: row.task.taskId },
+            {
+              completedAt: startBackfillCursor.latestCompletedAt,
+              taskId: startBackfillCursor.taskId,
+            },
+          ) >= 0
+        ) {
+          reachedBackfillCursor = true;
+        }
+        if (!seenBackfillTaskIds.has(row.task.taskId)) {
+          seenBackfillTaskIds.add(row.task.taskId);
+          backfillCandidates.push(row);
+        }
+      }
+      coveredFullBackfillTable = reachedBackfillCursor;
+    }
     if (candidates.length === 0 && backfillCandidates.length === 0) {
       this.orphanDelegationReconcileCursor = null;
+      this.orphanBackfillReconcileCursor = null;
       return { scannedCount: 0, completedTaskIds: [], skippedTaskIds: [] };
     }
     let liveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs, { forceRefresh: true });
@@ -9057,6 +8927,7 @@ export class BotTaskService {
     let yieldedSinceLiveMapFetch = false;
     let abortedDueToLiveMap = false;
     let lastEvaluatedCursor: { completedAt: string; taskId: string } | null = null;
+    let lastEvaluatedBackfillCursor: { latestCompletedAt: string; taskId: string } | null = null;
     const completedTaskIds: string[] = [];
     const skippedTaskIds: string[] = [];
     for (let idx = 0; idx < candidates.length; idx += 1) {
@@ -9135,6 +9006,12 @@ export class BotTaskService {
           paseo: params.paseo,
           preloadedLiveMap: liveMap,
         });
+        if (bf.latestCompletedAt) {
+          lastEvaluatedBackfillCursor = {
+            latestCompletedAt: bf.latestCompletedAt,
+            taskId: bf.task.taskId,
+          };
+        }
         if (bfRes.completed && bfRes.taskId) {
           completedTaskIds.push(bfRes.taskId);
           yieldedSinceLiveMapFetch = true;
@@ -9150,8 +9027,18 @@ export class BotTaskService {
       } else if (lastEvaluatedCursor) {
         this.orphanDelegationReconcileCursor = lastEvaluatedCursor;
       }
-    } else if (lastEvaluatedCursor) {
-      this.orphanDelegationReconcileCursor = lastEvaluatedCursor;
+      if (coveredFullBackfillTable) {
+        this.orphanBackfillReconcileCursor = null;
+      } else if (lastEvaluatedBackfillCursor) {
+        this.orphanBackfillReconcileCursor = lastEvaluatedBackfillCursor;
+      }
+    } else {
+      if (lastEvaluatedCursor) {
+        this.orphanDelegationReconcileCursor = lastEvaluatedCursor;
+      }
+      if (lastEvaluatedBackfillCursor) {
+        this.orphanBackfillReconcileCursor = lastEvaluatedBackfillCursor;
+      }
     }
     return {
       scannedCount: completedTaskIds.length + skippedTaskIds.length,

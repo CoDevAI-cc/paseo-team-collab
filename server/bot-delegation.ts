@@ -4293,7 +4293,12 @@ export class BotDelegationCoordinator {
           `[TeamCollab] Failed to auto-complete wrapper task for delegation ${del.delegationId}: ${msg}`,
         );
       }
-      if (updatedDel.callerTaskId) {
+      // Only auto-complete empty backfill caller shadow tasks immediately when no sync waiter
+      // or callback will wake the caller; otherwise defer to `orphan_reconciler` so multi-step
+      // orchestrations never close prematurely between turns.
+      const willWakeCaller =
+        this.syncWaiters.has(del.delegationId) || Boolean(updatedDel.callerAgentId?.trim());
+      if (updatedDel.callerTaskId && !willWakeCaller) {
         try {
           await this.botTaskService.maybeAutoCompleteEmptyBackfillCallerTask({
             callerTaskId: updatedDel.callerTaskId,

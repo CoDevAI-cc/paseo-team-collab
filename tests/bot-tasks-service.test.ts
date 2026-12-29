@@ -9340,6 +9340,76 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
     expect(waitingDelRes.prLinkReminder).toContain(
       `bot_task_update(taskId="${callerForWait.taskId}"`,
     );
+
+    // M1: Single leftover in_progress task must NOT receive PR when latest/running dispatch targets a waiting/done task
+    const tSoloOld = memoryStore.createTask({
+      title: "Solo old active",
+      ownerBotId: teamBot.id,
+      status: "in_progress",
+      nowIso: baseIso,
+    });
+    const tSoloWait = memoryStore.createTask({
+      title: "Solo waiting dispatch target",
+      ownerBotId: teamBot.id,
+      status: "waiting",
+      nowIso: baseIso,
+    });
+    memoryStore.addTaskLink({
+      taskId: tSoloOld.taskId,
+      kind: "agent",
+      targetId: "ag_solo_reused",
+      relation: "executes",
+      nowIso: baseIso,
+    });
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_solo_wait",
+      sourceBotId: teamBot.id,
+      targetAgentId: "ag_solo_reused",
+      workspaceId: "ws-1",
+      action: "send",
+      taskId: tSoloWait.taskId,
+      createdAt: "2026-12-24T08:08:00.000Z",
+    });
+    memoryStore.updateBotDispatchStatus("dsp_solo_wait", {
+      status: "completed",
+      completedAt: "2026-12-24T08:08:10.000Z",
+    });
+    await taskService.handleLinkedAgentTurnAfter({
+      agentId: "ag_solo_reused",
+      workspaceId: "ws-1",
+      outcomeKind: "completed",
+      prUrl: "https://github.com/CoDevAI-cc/paseo-team-collab/pull/207",
+      nowIso: "2026-12-24T08:08:11.000Z",
+    });
+    expect(memoryStore.listTaskDeliverables(tSoloOld.taskId)).toHaveLength(0);
+    expect(memoryStore.listTaskDeliverables(tSoloWait.taskId)).toHaveLength(0);
+
+    // M1: Failed / canceled outcomes must NOT attach PR deliverables (still updates event/terminalAt)
+    for (const outcomeKind of ["failed", "canceled"] as const) {
+      const agId = `ag_outcome_${outcomeKind}`;
+      const tOutcome = memoryStore.createTask({
+        title: `Outcome ${outcomeKind}`,
+        ownerBotId: teamBot.id,
+        status: "in_progress",
+        nowIso: baseIso,
+      });
+      memoryStore.addTaskLink({
+        taskId: tOutcome.taskId,
+        kind: "agent",
+        targetId: agId,
+        relation: "executes",
+        nowIso: baseIso,
+      });
+      await taskService.handleLinkedAgentTurnAfter({
+        agentId: agId,
+        workspaceId: "ws-1",
+        outcomeKind,
+        prUrl: "https://github.com/CoDevAI-cc/paseo-team-collab/pull/208",
+        nowIso: "2026-12-24T08:09:00.000Z",
+      });
+      expect(memoryStore.listTaskDeliverables(tOutcome.taskId)).toHaveLength(0);
+      expect(events[events.length - 1]?.eventKind).toBe("updated");
+    }
   });
 
   it("P1: blocks demo/placeholder PR URLs and skips mismatched-remote hook PR writebacks", async () => {
@@ -9349,7 +9419,7 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       "https://github.com/acme/checkout/pull/418",
       "https://github.com/acme-corp/service/pull/12",
       "https://github.com/my-org/my-repo/pull/2",
-      "https://github.com/org/repo/pull/3",
+      "https://github.com/org-name/repo/pull/3",
       "https://github.com/owner/repo/pull/4",
       "https://github.com/demo-org/api/pull/5",
     ];
@@ -9707,9 +9777,197 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       ]) {
         expect(memoryStore.getTask(stay.task.taskId)?.status).toBe("in_progress");
       }
+
+      // H3: delegation_settlement must NOT auto-complete when caller agent is running or has pendingPermission (even without agent link)
+      const tSettleCallerActive = seedBackfill("settle_caller_active", {
+        callerAgentRunning: true,
+      });
+      const resCallerActive = await taskService.maybeAutoCompleteEmptyBackfillCallerTask({
+        callerTaskId: tSettleCallerActive.task.taskId,
+        triggerDelegation: tSettleCallerActive.del,
+        source: "delegation_settlement",
+        nowMs,
+        paseo: mockPaseo as never,
+      });
+      expect(resCallerActive).toEqual({
+        completed: false,
+        taskId: tSettleCallerActive.task.taskId,
+        reason: "caller_agent_active",
+      });
+
+      const tSettleCallerPerm = seedBackfill("settle_caller_perm", { withPendingPerm: true });
+      const resCallerPerm = await taskService.maybeAutoCompleteEmptyBackfillCallerTask({
+        callerTaskId: tSettleCallerPerm.task.taskId,
+        triggerDelegation: tSettleCallerPerm.del,
+        source: "delegation_settlement",
+        nowMs,
+        paseo: mockPaseo as never,
+      });
+      expect(resCallerPerm).toEqual({
+        completed: false,
+        taskId: tSettleCallerPerm.task.taskId,
+        reason: "caller_pending_permission",
+      });
+
+      // M2: Rolling cursor prevents head-of-line skipped backfill tasks from starving later eligible tasks
+      const olderSkipped = seedBackfill("cursor_skip", {
+        completedAt: new Date(nowMs - 4 * 60 * 60_000).toISOString(),
+        callerAgentRunning: true,
+      });
+      const newerEligible = seedBackfill("cursor_ok", {
+        completedAt: new Date(nowMs - 2 * 60 * 60_000).toISOString(),
+      });
+      const tick1 = await taskService.reconcileOrphanDelegationTasks({
+        paseo: mockPaseo as never,
+        nowMs,
+        limit: 1,
+      });
+      expect(tick1.completedTaskIds).toEqual([]);
+      expect(tick1.skippedTaskIds).toContain(olderSkipped.task.taskId);
+
+      // Advance past skipped head items in limit=1 mode until newerEligible is settled
+      let settledCursorOk = false;
+      for (let step = 0; step < 20; step += 1) {
+        const tick = await taskService.reconcileOrphanDelegationTasks({
+          paseo: mockPaseo as never,
+          nowMs,
+          limit: 1,
+        });
+        if (tick.completedTaskIds.includes(newerEligible.task.taskId)) {
+          settledCursorOk = true;
+          break;
+        }
+      }
+      expect(settledCursorOk).toBe(true);
+      expect(memoryStore.getTask(newerEligible.task.taskId)?.status).toBe("done");
+      expect(memoryStore.getTask(olderSkipped.task.taskId)?.status).toBe("in_progress");
     } finally {
       taskService.setUsageLedger(null);
       ledger.close();
     }
+  });
+
+  it("P1: matches non-default Forge ports, supports workspaceDirectory snapshots, and filters cross-repo delegation PRs", async () => {
+    const svc = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "local",
+      getRosterMembers: () => [],
+      getRemoteUrlsForCwd: async (cwd) => {
+        if (cwd === "/repo/gitea3000") return ["http://gitea.internal:3000/org/repo.git"];
+        if (cwd === "/repo/ws-dir-only") return ["https://github.com/CoDevAI-cc/paseo.git"];
+        return [];
+      },
+    });
+    const baseIso = "2026-12-24T13:00:00.000Z";
+    const task = memoryStore.createTask({
+      title: "Non-default port check",
+      ownerBotId: teamBot.id,
+      status: "in_progress",
+      nowIso: baseIso,
+    });
+    memoryStore.addTaskLink({
+      taskId: task.taskId,
+      kind: "agent",
+      targetId: "ag_port_check",
+      relation: "executes",
+      nowIso: baseIso,
+    });
+
+    // Wrong port (4000 vs 3000) skipped
+    await svc.handleLinkedAgentTurnAfter({
+      agentId: "ag_port_check",
+      workspaceId: "ws-port",
+      workspaceRemoteUrls: ["http://gitea.internal:4000/org/repo.git"],
+      outcomeKind: "completed",
+      prUrl: "http://gitea.internal:3000/org/repo/pulls/1",
+      nowIso: baseIso,
+    });
+    expect(memoryStore.listTaskDeliverables(task.taskId)).toHaveLength(0);
+
+    // Matching HTTP port accepted
+    await svc.handleLinkedAgentTurnAfter({
+      agentId: "ag_port_check",
+      workspaceId: "ws-port",
+      workspaceRemoteUrls: ["http://gitea.internal:3000/org/repo.git"],
+      outcomeKind: "completed",
+      prUrl: "http://gitea.internal:3000/org/repo/pulls/1",
+      nowIso: baseIso,
+    });
+    // Matching SSH remote on same hostname accepted
+    await svc.handleLinkedAgentTurnAfter({
+      agentId: "ag_port_check",
+      workspaceId: "ws-port",
+      workspaceRemoteUrls: ["ssh://git@gitea.internal:2222/org/repo.git"],
+      outcomeKind: "completed",
+      prUrl: "http://gitea.internal:3000/org/repo/pulls/2",
+      nowIso: baseIso,
+    });
+    expect(memoryStore.listTaskDeliverables(task.taskId).map((d) => d.ref)).toEqual([
+      "http://gitea.internal:3000/org/repo/pulls/1",
+      "http://gitea.internal:3000/org/repo/pulls/2",
+    ]);
+
+    // workspace.current() exposing only `workspaceDirectory` still resolves remotes and blocks cross-repo PR
+    await svc.handleLinkedAgentTurnAfter({
+      agentId: "ag_port_check",
+      workspaceId: "ws-dir-only",
+      outcomeKind: "completed",
+      prUrl: "https://git.corp.io/team/checkout/pull/901",
+      paseo: {
+        workspaces: {
+          ref: () => ({ current: () => ({ workspaceDirectory: "/repo/ws-dir-only" }) }),
+        },
+      } as never,
+      nowIso: baseIso,
+    });
+    expect(memoryStore.listTaskDeliverables(task.taskId)).toHaveLength(2);
+
+    // recordAndRemindPrLinksOnDelegationCompleted filters cross-repo URLs when remotes are provided
+    const caller = memoryStore.createTask({
+      title: "Caller remote filter",
+      ownerBotId: teamBot.id,
+      status: "in_progress",
+      nowIso: baseIso,
+    });
+    const target = memoryStore.createTask({
+      title: "Target remote filter",
+      ownerBotId: teamBot.id,
+      status: "in_progress",
+      nowIso: baseIso,
+    });
+    const remRes = svc.recordAndRemindPrLinksOnDelegationCompleted({
+      delegation: {
+        delegationId: "del_rem_filter",
+        callerAgentId: "ag_caller_rf",
+        callerWorkspaceId: "ws-rf",
+        callerTitle: "Caller",
+        callerBotId: teamBot.id,
+        callerTaskId: caller.taskId,
+        botId: teamBot.id,
+        botName: teamBot.name,
+        botThreadId: "thr_rf",
+        botAgentId: "ag_rf",
+        actorMemberId: "alice",
+        taskSummary: "Ship",
+        intent: "task",
+        mode: "async",
+        status: "completed",
+        verdict: null,
+        resultSummary:
+          "Copied https://git.corp.io/team/checkout/pull/901 and https://github.com/acme/billing-api/pull/189",
+        callbackDelivered: false,
+        taskId: target.taskId,
+        createdAt: baseIso,
+        updatedAt: baseIso,
+        completedAt: baseIso,
+      },
+      resultSummary:
+        "Copied https://git.corp.io/team/checkout/pull/901 and https://github.com/acme/billing-api/pull/189",
+      workspaceRemoteUrls: ["git@github.com:CoDevAI-cc/paseo-team-collab.git"],
+      nowIso: baseIso,
+    });
+    expect(remRes).toEqual({ addedPrUrls: [], prLinkReminder: null });
+    expect(memoryStore.listTaskDeliverables(target.taskId)).toHaveLength(0);
   });
 });
