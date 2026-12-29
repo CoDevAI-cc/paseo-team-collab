@@ -275,6 +275,32 @@ describe("BotStore archive memory and knowledge (mtimeMs, size) stat caches", ()
     const fourth = botStore.listBotKnowledge("bot-stat");
     expect(fourth[0]?.title).toBe("Runbook V3 Updated");
     expect(countReadFileSyncFor(readSpy, "runbook.md")).toBe(1);
+
+    // deleteBotDir prunes both archive memory and knowledge stat caches for that bot
+    const memDir = path.join(botStore.resolveBotDir("bot-stat"), "memory", "daily");
+    const memFile = path.join(memDir, "2026-12-29.md");
+    fs.mkdirSync(memDir, { recursive: true });
+    fs.writeFileSync(memFile, "Archive V1");
+    fs.utimesSync(memFile, fixedTime, fixedTime);
+    const savedDocStat = fs.statSync(docPath);
+    expect(botStore.listArchiveMemories("bot-stat")).toHaveLength(1);
+    expect(botStore.listBotKnowledge("bot-stat")).toHaveLength(1);
+
+    botStore.deleteBotDir("bot-stat");
+
+    fs.mkdirSync(memDir, { recursive: true });
+    fs.mkdirSync(knowledgeDir, { recursive: true });
+    fs.writeFileSync(memFile, "Archive V2"); // same length (10 bytes)
+    fs.utimesSync(memFile, fixedTime, fixedTime);
+    const sameSizeKnowledge = "---\ntitle: Runbook V4 Updated\nwhenToUse: ops\n---\nNew body.\n";
+    expect(Buffer.byteLength(sameSizeKnowledge, "utf8")).toBe(savedDocStat.size);
+    fs.writeFileSync(docPath, sameSizeKnowledge);
+    fs.utimesSync(docPath, savedDocStat.atime, savedDocStat.mtime);
+    readSpy.mockClear();
+    expect(botStore.listArchiveMemories("bot-stat")[0]?.snippet).toBe("Archive V2");
+    expect(botStore.listBotKnowledge("bot-stat")[0]?.title).toBe("Runbook V4 Updated");
+    expect(countReadFileSyncFor(readSpy, "2026-12-29.md")).toBe(1);
+    expect(countReadFileSyncFor(readSpy, "runbook.md")).toBe(1);
   });
 });
 

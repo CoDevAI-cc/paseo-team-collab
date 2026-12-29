@@ -3440,6 +3440,9 @@ export class BotRuntime {
     this.memoryStore.deleteBotData(existing.id, existing);
     this.botStore.deleteBotDir(existing.id);
     this.botStore.removeBotRecord(existing.id);
+    this.reconcileProbeCooldownUntilByBot.delete(existing.id);
+    this.reconcileProbeCursorByBot.delete(existing.id);
+    this.reconcileProbeInFlightByBot.delete(existing.id);
     if (existing.scope === "personal" && existing.isPrimaryPersonalBot === true) {
       this.onPrimaryPersonalBotChanged?.({
         memberId: existing.ownerMemberId,
@@ -3729,12 +3732,17 @@ export class BotRuntime {
     const nowMs = options?.nowMs ?? Date.now();
     const { map: liveMap, complete } = await this.fetchLiveAgentStatusSnapshot(paseo);
     const missingThreads: BotThreadSummary[] = [];
+    let syncChanged = false;
 
     for (const thread of candidates) {
       const listedState = liveMap.get(thread.agentId);
       if (listedState) {
         if (listedState.archivedAt) {
-          this.markManagedAgentArchivedAndCheckChanged(thread.agentId, listedState.archivedAt);
+          if (
+            this.markManagedAgentArchivedAndCheckChanged(thread.agentId, listedState.archivedAt)
+          ) {
+            syncChanged = true;
+          }
         }
         continue;
       }
@@ -3747,11 +3755,25 @@ export class BotRuntime {
       }
       const refreshState = await this.inspectManagedAgentRefreshState(thread.agentId, paseo);
       if (refreshState.deleted) {
-        this.markManagedAgentArchivedAndCheckChanged(thread.agentId, new Date().toISOString());
+        if (
+          this.markManagedAgentArchivedAndCheckChanged(thread.agentId, new Date().toISOString())
+        ) {
+          syncChanged = true;
+        }
         continue;
       }
       if (refreshState.archivedAt) {
-        this.markManagedAgentArchivedAndCheckChanged(thread.agentId, refreshState.archivedAt);
+        if (this.markManagedAgentArchivedAndCheckChanged(thread.agentId, refreshState.archivedAt)) {
+          syncChanged = true;
+        }
+      }
+    }
+
+    if (syncChanged && !this.disposed) {
+      try {
+        this.onBrainStateChanged?.(botId);
+      } catch {
+        // Swallow cache invalidation callback failures.
       }
     }
 

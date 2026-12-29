@@ -1621,6 +1621,8 @@ export class BotStore {
     if (fs.existsSync(botDir)) {
       fs.rmSync(botDir, { recursive: true, force: true });
     }
+    pruneStatCacheForDir(this.archiveMemoryStatCache, botDir);
+    pruneStatCacheForDir(this.knowledgeFileStatCache, botDir);
   }
 
   listPrivateSkills(botId: string): Array<{ id: string; filePath: string; markdown: string }> {

@@ -628,6 +628,7 @@ export default function contribute(
         hasBaselineSettings = true;
       }
       invalidateSnapshotCache();
+      rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
     }
   });
 

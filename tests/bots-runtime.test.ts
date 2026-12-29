@@ -9031,6 +9031,7 @@ describe("BotRuntime reconcileArchivedThreads throttled background mode", () => 
   it("keeps default sync mode blocking until missing threads finish refreshing", async () => {
     seedBotWithThreads("sync-bot", 2);
     let refreshResolved = false;
+    const syncBrainChanges: string[] = [];
     const runtime = new BotRuntime({
       botStore,
       memoryStore,
@@ -9040,6 +9041,9 @@ describe("BotRuntime reconcileArchivedThreads throttled background mode", () => 
       getRosterMembers: () => [
         { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
       ],
+      onBrainStateChanged: (botId) => {
+        syncBrainChanges.push(botId);
+      },
     });
     const mockPaseo = {
       agents: {
@@ -9067,6 +9071,7 @@ describe("BotRuntime reconcileArchivedThreads throttled background mode", () => 
       expect(refreshResolved).toBe(true);
       expect(memoryStore.getThread("sync-bot_thr_0")?.archivedReason).toBe("paseo_archived");
       expect(memoryStore.getThread("sync-bot_thr_1")?.archivedAt).toBeNull();
+      expect(syncBrainChanges).toEqual(["sync-bot"]);
     } finally {
       runtime.dispose();
     }
@@ -9188,8 +9193,8 @@ describe("BotRuntime reconcileArchivedThreads throttled background mode", () => 
       expect(refreshCallsByBot.get("bot-1")?.length).toBe(5);
       expect(refreshCallsByBot.get("bot-2")?.length).toBe(5);
 
-      // Only bot-1 flipped state -> only bot-1 triggered onBrainStateChanged
-      expect(brainChanges).toEqual(["bot-1"]);
+      // Only bot-1 flipped state (once synchronously via listed archivedAt, once via background probe)
+      expect(brainChanges).toEqual(["bot-1", "bot-1"]);
 
       // Within 30s cooldown: calling bot-2 again triggers 0 additional probes
       await runtime.reconcileArchivedThreads("bot-2", mockPaseo, {
@@ -9213,7 +9218,7 @@ describe("BotRuntime reconcileArchivedThreads throttled background mode", () => 
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
       expect(refreshCallsByBot.get("bot-2")?.length).toBe(10);
-      expect(brainChanges).toEqual(["bot-1"]);
+      expect(brainChanges).toEqual(["bot-1", "bot-1"]);
     } finally {
       runtime.dispose();
     }
