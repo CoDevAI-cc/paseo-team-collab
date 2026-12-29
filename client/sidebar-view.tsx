@@ -736,6 +736,9 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
         navigation,
         openScreen: onOpenScreen,
         canNavigateWorkspace: (target) => {
+          if (typeof navigation.openWorkspace !== "function") {
+            return false;
+          }
           if (target.hostId && target.workspaceId) {
             const tupleKey = makeWorkspaceKey(target.hostId, target.workspaceId);
             if (workspaceRefsByKey.has(tupleKey)) {

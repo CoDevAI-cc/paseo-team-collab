@@ -715,6 +715,62 @@ describe("nav-history unified stack", () => {
     expect(h2.peekForward()?.workspaceId).toBe("ws-end");
   });
 
+  it("returns true on void openHostBot* dispatch and records history", () => {
+    const openBotWorkbench = vi.fn(() => undefined);
+    const openBotGraph = vi.fn(() => undefined);
+    const openBotLearning = vi.fn(() => undefined);
+    const openBotTasks = vi.fn(() => undefined);
+
+    registerTeamCollabHost({
+      hostId: "h1",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      openBotWorkbench,
+      openBotGraph,
+      openBotLearning,
+      openBotTasks,
+    });
+
+    const nav = getSharedNavHistory();
+    expect(nav.getSnapshot().entries).toHaveLength(0);
+
+    expect(openHostBotWorkbench({ hostId: "h1", botId: "b1", threadId: "t1" })).toBe(true);
+    expect(openHostBotGraph({ hostId: "h1", tab: "task_flow" })).toBe(true);
+    expect(openHostBotLearning({ hostId: "h1", botId: "b1" })).toBe(true);
+    expect(openHostBotTasks({ hostId: "h1", botId: "b1" })).toBe(true);
+
+    expect(openBotWorkbench).toHaveBeenCalledTimes(1);
+    expect(openBotGraph).toHaveBeenCalledTimes(1);
+    expect(openBotLearning).toHaveBeenCalledTimes(1);
+    expect(openBotTasks).toHaveBeenCalledTimes(1);
+
+    const entries = nav.getSnapshot().entries;
+    expect(entries).toHaveLength(4);
+    expect(entries.map((e) => e.kind)).toEqual(["bot-thread", "screen", "screen", "screen"]);
+    expect(entries.slice(1).map((e) => e.screenId)).toEqual([
+      TEAM_BOT_GRAPH_SCREEN_ID,
+      TEAM_BOT_LEARNING_SCREEN_ID,
+      TEAM_BOT_TASKS_SCREEN_ID,
+    ]);
+
+    // navigateToNavHistoryEntry returns true for each void-opener branch without appending history.
+    for (const entry of entries) {
+      expect(navigateToNavHistoryEntry(entry)).toBe(true);
+    }
+    expect(nav.getSnapshot().entries).toHaveLength(4);
+    expect(openBotWorkbench).toHaveBeenCalledTimes(2);
+    expect(openBotGraph).toHaveBeenCalledTimes(2);
+    expect(openBotLearning).toHaveBeenCalledTimes(2);
+    expect(openBotTasks).toHaveBeenCalledTimes(2);
+  });
+
   it("does not push to history stack when openHostBot* lacks an opener", () => {
     const nav = getSharedNavHistory();
     expect(nav.getSnapshot().entries).toHaveLength(0);
@@ -819,6 +875,8 @@ describe("nav-history unified stack", () => {
     expect(isNavHistoryEntryDispatchable(linksEntry, { openScreen })).toBe(true);
     expect(isNavHistoryEntryDispatchable(agentEntry, { navigation: { openAgent } })).toBe(true);
     expect(isNavHistoryEntryDispatchable(wsEntry, { navigation: { openWorkspace } })).toBe(true);
+    expect(isNavHistoryEntryDispatchable(wsEntry, { navigation: {} })).toBe(false);
+    expect(navigateToNavHistoryEntry(wsEntry, { navigation: {} })).toBe(false);
     expect(
       isNavHistoryEntryDispatchable(wsEntry, {
         navigation: { openWorkspace },
