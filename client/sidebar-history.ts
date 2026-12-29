@@ -282,17 +282,46 @@ function stripUndefinedFields(entry: NavHistoryEntry): NavHistoryEntry {
   return Object.freeze(out as unknown as NavHistoryEntry);
 }
 
-export function getNavHistoryEntryLabel(entry: NavHistoryEntry | null): string | null {
+export function stripBotPrefix(title: string, botName: string): string {
+  const cleanBot = botName.trim();
+  let result = title.trim();
+  if (!result || !cleanBot) {
+    return result;
+  }
+  const escapedBot = cleanBot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const prefixRe = new RegExp(`^${escapedBot}\\s*[·:：—\\-/]\\s*`, "i");
+  while (prefixRe.test(result)) {
+    const next = result.replace(prefixRe, "").trim();
+    if (!next || next === result) {
+      return next;
+    }
+    result = next;
+  }
+  return result;
+}
+
+export function getNavHistoryEntryLabel(
+  entry: NavHistoryEntry | null,
+  options?: { omitBotPrefix?: boolean },
+): string | null {
   if (!entry) return null;
   const title = cleanOptionalString(entry.title);
   const label = cleanOptionalString(entry.label);
   const botName = cleanOptionalString(entry.botName);
 
   if (entry.kind === "bot-thread") {
-    if (botName && title && title !== botName) {
-      return `${botName} · ${title}`;
+    const cleanedTitle = title && botName ? stripBotPrefix(title, botName) : title;
+    const effectiveTitle = cleanedTitle ? cleanedTitle : undefined;
+    if (options?.omitBotPrefix) {
+      return effectiveTitle ?? label ?? botName ?? entry.threadId ?? entry.botId ?? null;
     }
-    return title ?? label ?? botName ?? entry.threadId ?? entry.botId ?? null;
+    if (botName && effectiveTitle && effectiveTitle !== botName) {
+      return `${botName} · ${effectiveTitle}`;
+    }
+    if (botName && !effectiveTitle) {
+      return label ?? botName;
+    }
+    return effectiveTitle ?? label ?? botName ?? entry.threadId ?? entry.botId ?? null;
   }
   return label ?? title ?? botName ?? entry.workspaceId ?? entry.agentId ?? entry.screenId ?? null;
 }

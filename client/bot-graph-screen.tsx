@@ -916,6 +916,8 @@ export function BotGraphScreen({
                 compact={false}
                 showSourcePill={false}
                 showHistoryMenu
+                currentHostId={resolvedHostId || host.id}
+                currentHostLabel={host.label}
                 testIDPrefix="bot-graph-nav"
                 navigation={navigation}
                 openScreen={effectiveOpenScreen}
@@ -1118,6 +1120,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 10,
     borderBottomWidth: 1,
+    zIndex: 30,
   },
   topBarCompact: {
     flexDirection: "column",
@@ -1146,6 +1149,7 @@ const styles = StyleSheet.create({
     gap: 8,
     flex: 1,
     minWidth: 0,
+    zIndex: 40,
   },
   screenTitleText: {
     fontSize: 15,

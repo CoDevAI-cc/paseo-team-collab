@@ -118,6 +118,7 @@ function formatShortTime(iso: string): string {
 
 export function BotLearningTab({
   theme,
+  host,
   layout,
   params,
   navigation,
@@ -3239,6 +3240,8 @@ export function BotLearningTab({
             compact={layout.compact}
             showSourcePill={false}
             showHistoryMenu={!layout.compact}
+            currentHostId={scopeHostId || paramHostId || host?.id}
+            currentHostLabel={host?.label}
             testIDPrefix="bot-learning-nav"
             navigation={navigation}
             openScreen={effectiveOpenScreen}
@@ -3595,6 +3598,7 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 8,
+    zIndex: 30,
   },
   titleRow: {
     flexDirection: "row",
@@ -3603,6 +3607,7 @@ const styles = StyleSheet.create({
     gap: 8,
     flex: 1,
     minWidth: 0,
+    zIndex: 40,
   },
   title: {
     fontSize: 15,

@@ -10408,6 +10408,15 @@ export const SHOWCASE_NAV_HISTORY_ENTRIES = [
   },
   {
     kind: "bot-thread" as const,
+    hostId: "linux-runner-eu",
+    botId: "ops-sentinel",
+    botName: "Ops Sentinel",
+    threadId: "thr-ops-main",
+    title: "Webhook retry queue alert",
+    archived: false,
+  },
+  {
+    kind: "bot-thread" as const,
     hostId: "mac-studio-01",
     botId: "release-conductor",
     botName: "Release Conductor",

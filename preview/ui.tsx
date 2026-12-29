@@ -1,4 +1,4 @@
-import { createElement, type ReactNode } from "react";
+import { Children, createElement, isValidElement, type ReactNode } from "react";
 import { findSvgIconProblem } from "@getpaseo/plugin";
 import {
   Modal as RNModal,
@@ -85,6 +85,14 @@ function PreviewModalRoot({
 }) {
   const isVisible = open ?? visible ?? false;
   if (!isVisible) return null;
+  const hasModalContent = Children.toArray(children).some(
+    (child) => isValidElement(child) && child.type === PreviewModalContent,
+  );
+  if (!hasModalContent) {
+    console.error(
+      "[PreviewModal] Modal children must be wrapped in <Modal.Content> to match Paseo host dialog rendering.",
+    );
+  }
   const theme = getPreviewTheme();
   return (
     <RNModal

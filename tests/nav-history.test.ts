@@ -1,5 +1,10 @@
 // @vitest-environment node
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import enLocale from "../client/locales/en.json";
+import zhCNLocale from "../client/locales/zh-CN.json";
 import {
   isNavHistoryEntryDispatchable,
   navigateToNavHistoryEntry,
@@ -30,6 +35,7 @@ import {
   makeNavHistoryKey,
   NAV_HISTORY_MAX_ENTRIES,
   resetSharedNavHistoryForTests,
+  stripBotPrefix,
   withNavHistorySuppression,
   type NavHistoryEntry,
   type NavHistoryStorageAdapter,
@@ -1018,6 +1024,126 @@ describe("nav-history unified stack", () => {
     } finally {
       g.window = prevWindow;
       g.document = prevDocument;
+    }
+  });
+
+  it("supports omitBotPrefix option in getNavHistoryEntryLabel without altering cross-bot labels", () => {
+    const entry: NavHistoryEntry = {
+      kind: "bot-thread",
+      key: "bot:srv_m4:bot-coo:thr-1",
+      hostId: "srv_m4",
+      botId: "bot-coo",
+      botName: "COO",
+      threadId: "thr-1",
+      title: "Release checklist",
+    };
+    expect(getNavHistoryEntryLabel(entry)).toBe("COO · Release checklist");
+    expect(getNavHistoryEntryLabel(entry, { omitBotPrefix: true })).toBe("Release checklist");
+    expect(getNavHistoryEntryLabel(entry, { omitBotPrefix: false })).toBe(
+      "COO · Release checklist",
+    );
+
+    const titlelessEntry: NavHistoryEntry = {
+      kind: "bot-thread",
+      key: "bot:srv_m4:bot-coo:thr-2",
+      hostId: "srv_m4",
+      botId: "bot-coo",
+      botName: "COO",
+      threadId: "thr-2",
+    };
+    expect(getNavHistoryEntryLabel(titlelessEntry, { omitBotPrefix: true })).toBe("COO");
+
+    // Embedded "<BotName> · #N" and "<BotName>: ..." titles must strip cleanly without double prefix.
+    expect(stripBotPrefix("COO · #3", "COO")).toBe("#3");
+    expect(stripBotPrefix("COO: Webhook", "COO")).toBe("Webhook");
+    expect(stripBotPrefix("coo：日报", "COO")).toBe("日报");
+    expect(stripBotPrefix("Ops Sentinel · Ops Sentinel · #3", "Ops Sentinel")).toBe("#3");
+
+    const embeddedHash: NavHistoryEntry = {
+      kind: "bot-thread",
+      key: "bot:srv_m4:bot-coo:thr-3",
+      hostId: "srv_m4",
+      botId: "bot-coo",
+      botName: "COO",
+      threadId: "thr-3",
+      title: "COO · #3",
+    };
+    const embeddedColon: NavHistoryEntry = {
+      kind: "bot-thread",
+      key: "bot:srv_m4:bot-coo:thr-4",
+      hostId: "srv_m4",
+      botId: "bot-coo",
+      botName: "COO",
+      threadId: "thr-4",
+      title: "COO: Webhook",
+    };
+    expect(getNavHistoryEntryLabel(embeddedHash, { omitBotPrefix: true })).toBe("#3");
+    expect(getNavHistoryEntryLabel(embeddedHash, { omitBotPrefix: false })).toBe("COO · #3");
+    expect(getNavHistoryEntryLabel(embeddedColon, { omitBotPrefix: true })).toBe("Webhook");
+    expect(getNavHistoryEntryLabel(embeddedColon, { omitBotPrefix: false })).toBe("COO · Webhook");
+  });
+
+  it("defines required nav history and linked tasks i18n keys in both en and zh-CN locales", () => {
+    const sidebarKeys = [
+      "navBack",
+      "navBackPlain",
+      "navForward",
+      "navForwardPlain",
+      "navBackTo",
+      "navBackToPlain",
+      "navForwardTo",
+      "navForwardToPlain",
+      "navReturnToSource",
+      "navReturnShort",
+      "navArchivedSuffix",
+      "navHistoryListLabel",
+      "navHistoryTitle",
+      "navHistoryCurrent",
+      "navHistoryArchived",
+      "navHistoryEmpty",
+      "navFallbackBotThread",
+      "navFallbackAgent",
+      "navFallbackWorkspace",
+      "navFallbackScreen",
+      "navScreenBotGraph",
+      "navScreenTaskFlow",
+      "navScreenBotLearning",
+      "navScreenBotTasks",
+      "navScreenUsage",
+      "navScreenLinks",
+    ] as const;
+    sidebarKeys.forEach((key) => {
+      expect(enLocale.sidebarView[key], `Missing en sidebarView.${key}`).toBeTruthy();
+      expect(zhCNLocale.sidebarView[key], `Missing zh-CN sidebarView.${key}`).toBeTruthy();
+    });
+    expect(enLocale.bots.threadLinkedTasksLabel).toBeTruthy();
+    expect(zhCNLocale.bots.threadLinkedTasksLabel).toBeTruthy();
+  });
+
+  it("keeps header bars stacked above content and wraps Modal children in Modal.Content", () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const controlsSrc = readFileSync(
+      path.join(repoRoot, "client/nav-history-controls.tsx"),
+      "utf8",
+    );
+    const modalIdx = controlsSrc.indexOf("<Modal ");
+    expect(modalIdx).toBeGreaterThan(-1);
+    const modalCloseIdx = controlsSrc.indexOf("</Modal>", modalIdx);
+    expect(controlsSrc.slice(modalIdx, modalCloseIdx)).toContain("<Modal.Content");
+    expect(controlsSrc).toMatch(/menuPopover:\s*\{[\s\S]*?position:\s*"absolute"/);
+
+    for (const [file, styleRe] of [
+      ["client/bot-workbench-screen.tsx", /headerBar:\s*\{[\s\S]*?zIndex:\s*\d+/],
+      ["client/bot-workbench-screen.tsx", /headerLeftCluster:\s*\{[\s\S]*?zIndex:\s*\d+/],
+      ["client/bot-graph-screen.tsx", /topBar:\s*\{[\s\S]*?zIndex:\s*\d+/],
+      ["client/bot-graph-screen.tsx", /titleBlock:\s*\{[\s\S]*?zIndex:\s*\d+/],
+      ["client/bot-tasks-screen.tsx", /topBar:\s*\{[\s\S]*?zIndex:\s*\d+/],
+      ["client/bot-tasks-screen.tsx", /titleBlock:\s*\{[\s\S]*?zIndex:\s*\d+/],
+      ["client/bot-learning-tab.tsx", /header:\s*\{[\s\S]*?zIndex:\s*\d+/],
+      ["client/bot-learning-tab.tsx", /titleRow:\s*\{[\s\S]*?zIndex:\s*\d+/],
+    ] as const) {
+      const src = readFileSync(path.join(repoRoot, file), "utf8");
+      expect(src, `${file} header style must declare numeric zIndex`).toMatch(styleRe);
     }
   });
 });

@@ -1,4 +1,4 @@
-import { Component, createElement, useState, type ReactNode } from "react";
+import { Component, createElement, useEffect, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Keyboard, Pressable, ScrollView, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -115,6 +115,7 @@ const proposalIdParam = search.get("proposalId")?.trim() || null;
 const learningModeParam = search.get("mode")?.trim() === "history" ? "history" : null;
 const groupByParam = search.get("groupBy")?.trim() || null;
 const seedNavHistoryParam = search.get("seedNavHistory") === "1";
+const openNavHistoryParam = search.get("openNavHistory") === "1";
 if (seedNavHistoryParam) {
   const nav = getSharedNavHistory();
   nav.clear();
@@ -636,6 +637,31 @@ const DEMO_TABS = [
 
 function PreviewApp() {
   const [tab, setTab] = useState<string>(view ?? "board");
+  useEffect(() => {
+    if (!openNavHistoryParam) return;
+    const g = globalThis as {
+      document?: { querySelector(selector: string): { click?(): void } | null };
+    };
+    let attempts = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const tryOpen = () => {
+      const btn = g.document?.querySelector('[data-testid="bot-workbench-nav-menu-btn"]');
+      if (btn?.click) {
+        btn.click();
+        return;
+      }
+      attempts += 1;
+      if (attempts < 15) {
+        timer = setTimeout(tryOpen, 40);
+      }
+    };
+    timer = setTimeout(tryOpen, 40);
+    return () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    };
+  }, []);
   const [botTarget, setBotTarget] = useState<{
     hostId: string;
     botId: string;
