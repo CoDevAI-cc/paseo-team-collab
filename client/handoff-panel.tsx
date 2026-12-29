@@ -76,6 +76,7 @@ import {
   getTeamCollabHosts,
   isHandoffRpcUnsupportedError,
   openHostHandoffPanel,
+  openWorkspaceWithHistory,
   probeHostCrossHost,
   refreshHostSnapshot,
   useHostCrossHostCapabilities,
@@ -1467,7 +1468,7 @@ export const HandoffPanel = memo(function HandoffPanel({
   const handleOpenTargetWorkspace = useCallback(
     (targetHostId: string, targetWorkspaceId: string) => {
       if (navigation?.openWorkspace) {
-        navigation.openWorkspace({
+        openWorkspaceWithHistory(navigation, {
           serverId: targetHostId,
           workspaceId: targetWorkspaceId,
           focusHost: true,
@@ -1616,7 +1617,7 @@ export const HandoffPanel = memo(function HandoffPanel({
         }
 
         if (res.sourceArchived && navigation?.openWorkspace) {
-          navigation.openWorkspace({
+          openWorkspaceWithHistory(navigation, {
             serverId: res.targetHostId,
             workspaceId: res.targetWorkspaceId,
             focusHost: true,

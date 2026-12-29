@@ -50,7 +50,13 @@ import {
   getBotTaskStatusTone,
   getGraphEdgeItemKindLabelKey,
 } from "./bot-task-timeline-card.js";
-import { getCachedBotName, getTeamCollabHostEntry, openHostBotWorkbench } from "./host-registry.js";
+import {
+  getCachedBotName,
+  getTeamCollabHostEntry,
+  openAgentWithHistory,
+  openHostBotWorkbench,
+  openWorkspaceWithHistory,
+} from "./host-registry.js";
 import { InPlacePermissionPanel } from "./in-place-actions.js";
 import { translateCount, useTeamCollabTranslation } from "./messages.js";
 
@@ -1097,7 +1103,11 @@ export function BotGraphDetailDrawer({
               <Pressable
                 accessibilityRole="button"
                 onPress={() =>
-                  navigation.openAgent?.({ agentId: b.primaryAgentId!, serverId: hostId })
+                  openAgentWithHistory(navigation, {
+                    agentId: b.primaryAgentId!,
+                    serverId: hostId,
+                    ...(b.name?.trim() ? { label: b.name.trim() } : {}),
+                  })
                 }
                 style={[
                   styles.btn,
@@ -1365,7 +1375,13 @@ export function BotGraphDetailDrawer({
             {navigation?.openAgent ? (
               <Pressable
                 accessibilityRole="button"
-                onPress={() => navigation.openAgent?.({ agentId: ag.agentId, serverId: hostId })}
+                onPress={() =>
+                  openAgentWithHistory(navigation, {
+                    agentId: ag.agentId,
+                    serverId: hostId,
+                    ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
+                  })
+                }
                 style={[
                   styles.btn,
                   { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
@@ -1380,9 +1396,16 @@ export function BotGraphDetailDrawer({
             {ag.workspaceId && navigation?.openWorkspace ? (
               <Pressable
                 accessibilityRole="button"
-                onPress={() =>
-                  navigation.openWorkspace?.({ workspaceId: ag.workspaceId!, serverId: hostId })
-                }
+                onPress={() => {
+                  const wsName = topology?.workspaceGroups
+                    .find((w) => w.workspaceId === ag.workspaceId)
+                    ?.name?.trim();
+                  openWorkspaceWithHistory(navigation, {
+                    workspaceId: ag.workspaceId!,
+                    serverId: hostId,
+                    ...(wsName ? { label: wsName } : {}),
+                  });
+                }}
                 style={[
                   styles.btn,
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -1429,7 +1452,11 @@ export function BotGraphDetailDrawer({
               <Pressable
                 accessibilityRole="button"
                 onPress={() =>
-                  navigation.openWorkspace?.({ workspaceId: wg.workspaceId!, serverId: hostId })
+                  openWorkspaceWithHistory(navigation, {
+                    workspaceId: wg.workspaceId!,
+                    serverId: hostId,
+                    ...(wg.name?.trim() ? { label: wg.name.trim() } : {}),
+                  })
                 }
                 style={[
                   styles.btn,
@@ -1468,7 +1495,11 @@ export function BotGraphDetailDrawer({
                       <Pressable
                         accessibilityRole="button"
                         onPress={() =>
-                          navigation.openAgent?.({ agentId: ag.agentId, serverId: hostId })
+                          openAgentWithHistory(navigation, {
+                            agentId: ag.agentId,
+                            serverId: hostId,
+                            ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
+                          })
                         }
                         style={[
                           styles.smallBtn,
@@ -1511,7 +1542,11 @@ export function BotGraphDetailDrawer({
                       <Pressable
                         accessibilityRole="button"
                         onPress={() =>
-                          navigation.openAgent?.({ agentId: ag.agentId, serverId: hostId })
+                          openAgentWithHistory(navigation, {
+                            agentId: ag.agentId,
+                            serverId: hostId,
+                            ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
+                          })
                         }
                         style={[
                           styles.smallBtn,
@@ -1660,7 +1695,13 @@ export function BotGraphDetailDrawer({
             {thr.agentId && navigation?.openAgent ? (
               <Pressable
                 accessibilityRole="button"
-                onPress={() => navigation.openAgent?.({ agentId: thr.agentId, serverId: hostId })}
+                onPress={() =>
+                  openAgentWithHistory(navigation, {
+                    agentId: thr.agentId,
+                    serverId: hostId,
+                    ...(thr.title?.trim() ? { label: thr.title.trim() } : {}),
+                  })
+                }
                 style={[
                   styles.btn,
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -2217,9 +2258,10 @@ export function BotGraphDetailDrawer({
                         testID={`bot-graph-drawer-handoff-ws-${wg.workspaceId}`}
                         accessibilityRole="button"
                         onPress={() =>
-                          navigation.openWorkspace?.({
+                          openWorkspaceWithHistory(navigation, {
                             workspaceId: wg.workspaceId!,
                             serverId: hostId,
+                            ...(wg.name?.trim() ? { label: wg.name.trim() } : {}),
                           })
                         }
                         style={[
@@ -2785,7 +2827,11 @@ export function BotGraphDetailDrawer({
                   <Pressable
                     accessibilityRole="button"
                     onPress={() =>
-                      navigation.openAgent?.({ agentId: ag.agentId, serverId: hostId })
+                      openAgentWithHistory(navigation, {
+                        agentId: ag.agentId,
+                        serverId: hostId,
+                        ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
+                      })
                     }
                     style={[
                       styles.smallBtn,

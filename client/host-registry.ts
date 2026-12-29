@@ -1,4 +1,19 @@
 import { useSyncExternalStore } from "react";
+import {
+  getSharedNavHistory,
+  isNavHistorySuppressed,
+  resetSharedNavHistoryForTests,
+  withNavHistorySuppression,
+  type NavHistoryEntry,
+  type NavHistoryEntryInput,
+} from "./sidebar-history.js";
+
+// Keep canonical screen ID literals local so host-registry stays free of client/messages.ts
+// (@getpaseo/plugin/client defineTranslations) side effects in lightweight Node tests.
+const NAV_BOT_GRAPH_SCREEN_ID = "team-collab-bot-graph" as const;
+const NAV_BOT_LEARNING_SCREEN_ID = "team-collab-bot-learning" as const;
+const NAV_BOT_TASKS_SCREEN_ID = "team-collab-bot-tasks" as const;
+const NAV_USAGE_SCREEN_ID = "team-usage" as const;
 import type {
   ClientNotificationFilter,
   ClientNotificationFilterResponse,
@@ -864,6 +879,7 @@ export interface ActiveTeamCollabBot {
   readonly hostId: string;
   readonly botId: string;
   readonly threadId: string | null;
+  readonly archived?: boolean;
 }
 
 export interface NamingCommandFeedbackEvent {
@@ -2804,42 +2820,413 @@ export function refreshSharedBotSummaries(options?: {
   return task;
 }
 
+export function ensureNavSourceRecorded(source?: NavHistoryEntryInput | null): void {
+  if (isNavHistorySuppressed()) {
+    return;
+  }
+  const history = getSharedNavHistory();
+  if (source) {
+    history.visit(source);
+    return;
+  }
+  if (history.getCurrent()) {
+    return;
+  }
+  const activeBot = getActiveTeamCollabBot();
+  if (activeBot) {
+    const botName = getCachedBotName(activeBot.hostId, activeBot.botId) ?? undefined;
+    history.visit({
+      kind: "bot-thread",
+      hostId: activeBot.hostId,
+      botId: activeBot.botId,
+      ...(botName ? { botName } : {}),
+      ...(activeBot.threadId ? { threadId: activeBot.threadId } : {}),
+      ...(activeBot.archived !== undefined ? { archived: activeBot.archived } : {}),
+    });
+    return;
+  }
+  const activeWs = getActiveTeamCollabWorkspace();
+  if (activeWs) {
+    history.visit({
+      kind: "workspace",
+      hostId: activeWs.hostId,
+      workspaceId: activeWs.workspaceId,
+    });
+  }
+}
+
+export function recordNavHistoryEntry(
+  target: NavHistoryEntryInput,
+  options?: { source?: NavHistoryEntryInput | null; skipHistory?: boolean },
+): void {
+  if (options?.skipHistory || isNavHistorySuppressed()) {
+    return;
+  }
+  ensureNavSourceRecorded(options?.source);
+  getSharedNavHistory().visit(target);
+}
+
+export function openWorkspaceWithHistory(
+  navigation:
+    | {
+        openWorkspace(
+          ref:
+            | {
+                kind: "workspace";
+                key: string;
+                hostId: string;
+                id: string;
+              }
+            | { workspaceId: string; serverId?: string; focusHost?: boolean },
+        ): void;
+      }
+    | null
+    | undefined,
+  params:
+    | {
+        kind: "workspace";
+        key: string;
+        hostId: string;
+        id: string;
+        label?: string;
+      }
+    | {
+        kind?: undefined;
+        workspaceId: string;
+        serverId?: string;
+        focusHost?: boolean;
+        label?: string;
+      },
+  options?: { source?: NavHistoryEntryInput | null; skipHistory?: boolean },
+): void {
+  if (!navigation?.openWorkspace) {
+    return;
+  }
+  if ("kind" in params && params.kind === "workspace") {
+    recordNavHistoryEntry(
+      {
+        kind: "workspace",
+        key: params.key,
+        hostId: params.hostId,
+        workspaceId: params.id,
+        ...(params.label ? { label: params.label } : {}),
+      },
+      options,
+    );
+    navigation.openWorkspace({
+      kind: "workspace",
+      key: params.key,
+      hostId: params.hostId,
+      id: params.id,
+    });
+  } else {
+    recordNavHistoryEntry(
+      {
+        kind: "workspace",
+        ...(params.serverId ? { hostId: params.serverId } : {}),
+        workspaceId: params.workspaceId,
+        ...(params.label ? { label: params.label } : {}),
+      },
+      options,
+    );
+    navigation.openWorkspace({
+      workspaceId: params.workspaceId,
+      ...(params.serverId ? { serverId: params.serverId } : {}),
+      ...(params.focusHost ? { focusHost: true } : {}),
+    });
+  }
+}
+
+export function openAgentWithHistory(
+  navigation:
+    | {
+        openAgent(ref: { agentId: string; serverId?: string }): void;
+      }
+    | null
+    | undefined,
+  params: { agentId: string; serverId?: string; label?: string },
+  options?: { source?: NavHistoryEntryInput | null; skipHistory?: boolean },
+): void {
+  if (!navigation?.openAgent) {
+    return;
+  }
+  recordNavHistoryEntry(
+    {
+      kind: "agent",
+      ...(params.serverId ? { hostId: params.serverId } : {}),
+      agentId: params.agentId,
+      ...(params.label ? { label: params.label } : {}),
+    },
+    options,
+  );
+  navigation.openAgent({
+    agentId: params.agentId,
+    ...(params.serverId ? { serverId: params.serverId } : {}),
+  });
+}
+
+export function openScreenWithHistory(
+  openScreen:
+    | ((target: { screenId: string; params?: Record<string, string> }) => void)
+    | null
+    | undefined,
+  target: {
+    screenId: string;
+    params?: Record<string, string>;
+    hostId?: string;
+    label?: string;
+  },
+  options?: { source?: NavHistoryEntryInput | null; skipHistory?: boolean },
+): void {
+  if (!openScreen) {
+    return;
+  }
+  const hostId = target.hostId ?? target.params?.hostId;
+  recordNavHistoryEntry(
+    {
+      kind: "screen",
+      screenId: target.screenId,
+      ...(hostId ? { hostId } : {}),
+      ...(target.label ? { label: target.label } : {}),
+      ...(target.params ? { params: target.params } : {}),
+    },
+    options,
+  );
+  openScreen({
+    screenId: target.screenId,
+    ...(target.params ? { params: target.params } : {}),
+  });
+}
+
+export function isNavHistoryEntryDispatchable(
+  entry: NavHistoryEntry,
+  options?: {
+    navigation?: {
+      openWorkspace?: unknown;
+      openAgent?: unknown;
+    } | null;
+    openScreen?: unknown;
+    canNavigateBotThread?(entry: NavHistoryEntry): boolean;
+    canNavigateWorkspace?(entry: NavHistoryEntry): boolean;
+  },
+): boolean {
+  switch (entry.kind) {
+    case "bot-thread": {
+      if (!entry.botId) return false;
+      if (options?.canNavigateBotThread?.(entry)) {
+        return true;
+      }
+      const entryHost = entry.hostId ? getTeamCollabHostEntry(entry.hostId) : null;
+      if (entryHost?.openBotWorkbench) return true;
+      return getTeamCollabHosts().some((h) => typeof h.openBotWorkbench === "function");
+    }
+    case "agent": {
+      return Boolean(entry.agentId && typeof options?.navigation?.openAgent === "function");
+    }
+    case "workspace": {
+      if (options?.canNavigateWorkspace) {
+        return options.canNavigateWorkspace(entry);
+      }
+      return Boolean(entry.workspaceId && typeof options?.navigation?.openWorkspace === "function");
+    }
+    case "screen": {
+      if (!entry.screenId) return false;
+      if (entry.screenId === NAV_BOT_GRAPH_SCREEN_ID) {
+        const entryHost = entry.hostId
+          ? getTeamCollabHostEntry(entry.hostId)
+          : (getTeamCollabHosts()[0] ?? null);
+        if (entryHost?.openBotGraph) return true;
+        return getTeamCollabHosts().some((h) => typeof h.openBotGraph === "function");
+      }
+      if (entry.screenId === NAV_BOT_LEARNING_SCREEN_ID) {
+        const entryHost = entry.hostId
+          ? getTeamCollabHostEntry(entry.hostId)
+          : (getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function") ?? null);
+        if (entryHost?.openBotLearning) return true;
+        return getTeamCollabHosts().some((h) => typeof h.openBotLearning === "function");
+      }
+      if (entry.screenId === NAV_BOT_TASKS_SCREEN_ID) {
+        const entryHost = entry.hostId
+          ? getTeamCollabHostEntry(entry.hostId)
+          : (getTeamCollabHosts().find((h) => typeof h.openBotTasks === "function") ?? null);
+        if (entryHost?.openBotTasks) return true;
+        return getTeamCollabHosts().some((h) => typeof h.openBotTasks === "function");
+      }
+      if (typeof options?.openScreen === "function") {
+        return true;
+      }
+      if (entry.screenId === NAV_USAGE_SCREEN_ID) {
+        const hostEntry =
+          (entry.hostId ? getTeamCollabHostEntry(entry.hostId) : null) ??
+          getTeamCollabHosts()[0] ??
+          null;
+        return Boolean(hostEntry?.openUsageScreen);
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+export function navigateToNavHistoryEntry(
+  entry: NavHistoryEntry,
+  options?: {
+    navigation?: {
+      openWorkspace?(params: unknown): void;
+      openAgent?(params: { agentId: string; serverId?: string }): void;
+    } | null;
+    openScreen?(target: { screenId: string; params?: Record<string, string> }): void;
+    resolveWorkspaceRef?(entry: NavHistoryEntry): unknown | null;
+    onNavigateBotThread?(entry: NavHistoryEntry): boolean | void;
+  },
+): boolean {
+  return withNavHistorySuppression(() => {
+    switch (entry.kind) {
+      case "bot-thread": {
+        if (!entry.botId) return false;
+        if (options?.onNavigateBotThread?.(entry) === true) {
+          return true;
+        }
+        return openHostBotWorkbench({
+          hostId: entry.hostId ?? "",
+          botId: entry.botId,
+          ...(entry.botName ? { botName: entry.botName } : {}),
+          ...(entry.threadId ? { threadId: entry.threadId } : {}),
+          ...(entry.title ? { threadTitle: entry.title } : {}),
+          ...(entry.archived !== undefined ? { archived: entry.archived } : {}),
+          skipHistory: true,
+        });
+      }
+      case "workspace": {
+        if (!options?.navigation?.openWorkspace) return false;
+        const resolvedRef = options.resolveWorkspaceRef?.(entry);
+        if (resolvedRef) {
+          options.navigation.openWorkspace(resolvedRef);
+          return true;
+        }
+        if (!entry.workspaceId) return false;
+        options.navigation.openWorkspace({
+          workspaceId: entry.workspaceId,
+          ...(entry.hostId ? { serverId: entry.hostId, focusHost: true } : {}),
+        });
+        return true;
+      }
+      case "agent": {
+        if (!entry.agentId || !options?.navigation?.openAgent) return false;
+        options.navigation.openAgent({
+          agentId: entry.agentId,
+          ...(entry.hostId ? { serverId: entry.hostId } : {}),
+        });
+        return true;
+      }
+      case "screen": {
+        if (!entry.screenId) return false;
+        if (entry.screenId === NAV_BOT_GRAPH_SCREEN_ID) {
+          return openHostBotGraph({
+            hostId: entry.hostId,
+            tab: entry.params?.tab as BotGraphViewMode | undefined,
+            rootTaskId: entry.params?.rootTaskId,
+            taskId: entry.params?.taskId,
+            focusBotId: entry.params?.focusBotId,
+            actorMemberId: entry.params?.actorMemberId,
+            skipHistory: true,
+          });
+        }
+        if (entry.screenId === NAV_BOT_LEARNING_SCREEN_ID) {
+          return openHostBotLearning({
+            hostId: entry.hostId,
+            botId: entry.params?.botId,
+            actorMemberId: entry.params?.actorMemberId,
+            target: entry.params?.target as BotEvolutionTarget | undefined,
+            proposalId: entry.params?.proposalId,
+            mode:
+              entry.params?.mode === "history" || entry.params?.mode === "pending"
+                ? entry.params.mode
+                : undefined,
+            skipHistory: true,
+          });
+        }
+        if (entry.screenId === NAV_BOT_TASKS_SCREEN_ID) {
+          return openHostBotTasks({
+            hostId: entry.hostId,
+            botId: entry.params?.botId,
+            direction: entry.params?.direction as BotTaskListDirection | undefined,
+            focusTaskId: entry.params?.focusTaskId,
+            actorMemberId: entry.params?.actorMemberId,
+            skipHistory: true,
+          });
+        }
+        if (options?.openScreen) {
+          options.openScreen({
+            screenId: entry.screenId,
+            ...(entry.params ? { params: { ...entry.params } } : {}),
+          });
+          return true;
+        }
+        const hostEntry =
+          (entry.hostId ? getTeamCollabHostEntry(entry.hostId) : null) ??
+          getTeamCollabHosts()[0] ??
+          null;
+        if (entry.screenId === NAV_USAGE_SCREEN_ID && hostEntry?.openUsageScreen) {
+          hostEntry.openUsageScreen(entry.params ? { ...entry.params } : undefined);
+          return true;
+        }
+        return false;
+      }
+    }
+  });
+}
+
 export function openHostBotWorkbench(params: {
   hostId: string;
   botId: string;
   botName?: string;
   threadId?: string;
+  threadTitle?: string;
+  archived?: boolean;
   actorMemberId?: string;
   inspectorTab?: BotWorkbenchInspectorTab;
   tasksDirection?: BotTaskListDirection;
   focusTaskId?: string;
+  source?: NavHistoryEntryInput | null;
+  skipHistory?: boolean;
 }): boolean {
-  if (params.botName?.trim()) {
-    cacheBotName(params.hostId, params.botId, params.botName);
-  }
-  notifyBotWorkbenchNavigation(params);
   const entry = getTeamCollabHostEntry(params.hostId);
-  const bridgeFocusTask = () => {
-    const cleanTaskId = params.focusTaskId?.trim();
-    if (!cleanTaskId) return;
+  const opener =
+    entry?.openBotWorkbench ??
+    getTeamCollabHosts().find((h) => typeof h.openBotWorkbench === "function")?.openBotWorkbench;
+  if (!opener) {
+    return false;
+  }
+  const resolvedBotName =
+    params.botName?.trim() || getCachedBotName(params.hostId, params.botId) || undefined;
+  if (resolvedBotName) {
+    cacheBotName(params.hostId, params.botId, resolvedBotName);
+  }
+  recordNavHistoryEntry(
+    {
+      kind: "bot-thread",
+      hostId: params.hostId,
+      botId: params.botId,
+      ...(resolvedBotName ? { botName: resolvedBotName } : {}),
+      ...(params.threadId ? { threadId: params.threadId } : {}),
+      ...(params.threadTitle ? { title: params.threadTitle } : {}),
+      ...(params.archived !== undefined ? { archived: params.archived } : {}),
+    },
+    { source: params.source, skipHistory: params.skipHistory },
+  );
+  notifyBotWorkbenchNavigation(params);
+  const cleanTaskId = params.focusTaskId?.trim();
+  if (cleanTaskId) {
     requestFocusBotTask({
       hostId: params.hostId,
       botId: params.botId,
       taskId: cleanTaskId,
       ...(params.tasksDirection ? { direction: params.tasksDirection } : {}),
     });
-  };
-  if (entry?.openBotWorkbench) {
-    bridgeFocusTask();
-    entry.openBotWorkbench(params);
-    return true;
   }
-  const fallback = getTeamCollabHosts().find((h) => typeof h.openBotWorkbench === "function");
-  if (!fallback?.openBotWorkbench) {
-    return false;
-  }
-  bridgeFocusTask();
-  fallback.openBotWorkbench(params);
+  opener(params);
   return true;
 }
 
@@ -2851,19 +3238,38 @@ export function openHostBotGraph(params: {
   taskId?: string;
   focusBotId?: string;
   actorMemberId?: string;
+  label?: string;
+  source?: NavHistoryEntryInput | null;
+  skipHistory?: boolean;
 }): boolean {
   const entry = params.hostId
     ? getTeamCollabHostEntry(params.hostId)
     : (getTeamCollabHosts()[0] ?? null);
-  if (entry?.openBotGraph) {
-    entry.openBotGraph(params);
-    return true;
-  }
-  const fallback = getTeamCollabHosts().find((h) => typeof h.openBotGraph === "function");
-  if (!fallback?.openBotGraph) {
+  const opener =
+    entry?.openBotGraph ??
+    getTeamCollabHosts().find((h) => typeof h.openBotGraph === "function")?.openBotGraph;
+  if (!opener) {
     return false;
   }
-  fallback.openBotGraph(params);
+  const screenParams: Record<string, string> = {
+    ...(params.hostId ? { hostId: params.hostId } : {}),
+    ...(params.tab ? { tab: params.tab } : {}),
+    ...(params.rootTaskId ? { rootTaskId: params.rootTaskId } : {}),
+    ...(params.taskId ? { taskId: params.taskId } : {}),
+    ...(params.focusBotId ? { focusBotId: params.focusBotId } : {}),
+    ...(params.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
+  };
+  recordNavHistoryEntry(
+    {
+      kind: "screen",
+      screenId: NAV_BOT_GRAPH_SCREEN_ID,
+      ...(params.hostId ? { hostId: params.hostId } : {}),
+      ...(params.label ? { label: params.label } : {}),
+      ...(Object.keys(screenParams).length > 0 ? { params: screenParams } : {}),
+    },
+    { source: params.source, skipHistory: params.skipHistory },
+  );
+  opener(params);
   return true;
 }
 
@@ -2874,20 +3280,39 @@ export function openHostBotLearning(params?: {
   target?: BotEvolutionTarget;
   proposalId?: string | null;
   mode?: "pending" | "history";
+  label?: string;
+  source?: NavHistoryEntryInput | null;
+  skipHistory?: boolean;
 }): boolean {
-  notifyBotLearningNavigation(params);
   const entry = params?.hostId
     ? getTeamCollabHostEntry(params.hostId)
     : (getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function") ?? null);
-  if (entry?.openBotLearning) {
-    entry.openBotLearning(params);
-    return true;
-  }
-  const fallback = getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function");
-  if (!fallback?.openBotLearning) {
+  const opener =
+    entry?.openBotLearning ??
+    getTeamCollabHosts().find((h) => typeof h.openBotLearning === "function")?.openBotLearning;
+  if (!opener) {
     return false;
   }
-  fallback.openBotLearning(params);
+  const screenParams: Record<string, string> = {
+    ...(params?.hostId ? { hostId: params.hostId } : {}),
+    ...(params?.botId ? { botId: params.botId } : {}),
+    ...(params?.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
+    ...(params?.target ? { target: params.target } : {}),
+    ...(params?.proposalId ? { proposalId: params.proposalId } : {}),
+    ...(params?.mode ? { mode: params.mode } : {}),
+  };
+  recordNavHistoryEntry(
+    {
+      kind: "screen",
+      screenId: NAV_BOT_LEARNING_SCREEN_ID,
+      ...(params?.hostId ? { hostId: params.hostId } : {}),
+      ...(params?.label ? { label: params.label } : {}),
+      ...(Object.keys(screenParams).length > 0 ? { params: screenParams } : {}),
+    },
+    { source: params?.source, skipHistory: params?.skipHistory },
+  );
+  notifyBotLearningNavigation(params);
+  opener(params);
   return true;
 }
 
@@ -2897,19 +3322,37 @@ export function openHostBotTasks(params?: {
   direction?: BotTaskListDirection;
   focusTaskId?: string | null;
   actorMemberId?: string | null;
+  label?: string;
+  source?: NavHistoryEntryInput | null;
+  skipHistory?: boolean;
 }): boolean {
   const entry = params?.hostId
     ? getTeamCollabHostEntry(params.hostId)
     : (getTeamCollabHosts().find((h) => typeof h.openBotTasks === "function") ?? null);
-  if (entry?.openBotTasks) {
-    entry.openBotTasks(params);
-    return true;
-  }
-  const fallback = getTeamCollabHosts().find((h) => typeof h.openBotTasks === "function");
-  if (!fallback?.openBotTasks) {
+  const opener =
+    entry?.openBotTasks ??
+    getTeamCollabHosts().find((h) => typeof h.openBotTasks === "function")?.openBotTasks;
+  if (!opener) {
     return false;
   }
-  fallback.openBotTasks(params);
+  const screenParams: Record<string, string> = {
+    ...(params?.hostId ? { hostId: params.hostId } : {}),
+    ...(params?.botId ? { botId: params.botId } : {}),
+    ...(params?.direction ? { direction: params.direction } : {}),
+    ...(params?.focusTaskId ? { focusTaskId: params.focusTaskId } : {}),
+    ...(params?.actorMemberId ? { actorMemberId: params.actorMemberId } : {}),
+  };
+  recordNavHistoryEntry(
+    {
+      kind: "screen",
+      screenId: NAV_BOT_TASKS_SCREEN_ID,
+      ...(params?.hostId ? { hostId: params.hostId } : {}),
+      ...(params?.label ? { label: params.label } : {}),
+      ...(Object.keys(screenParams).length > 0 ? { params: screenParams } : {}),
+    },
+    { source: params?.source, skipHistory: params?.skipHistory },
+  );
+  opener(params);
   return true;
 }
 
@@ -3192,6 +3635,7 @@ export function setActiveTeamCollabBot(target: ActiveTeamCollabBot | null): void
             typeof target.threadId === "string" && target.threadId.trim()
               ? target.threadId.trim()
               : null,
+          ...(target.archived ? { archived: true } : {}),
         })
       : null;
 
@@ -3199,7 +3643,8 @@ export function setActiveTeamCollabBot(target: ActiveTeamCollabBot | null): void
   if (
     prev?.hostId === next?.hostId &&
     prev?.botId === next?.botId &&
-    prev?.threadId === next?.threadId
+    prev?.threadId === next?.threadId &&
+    Boolean(prev?.archived) === Boolean(next?.archived)
   ) {
     return;
   }
@@ -3313,6 +3758,7 @@ export function resetTeamCollabHostRegistry(): void {
     state.sharedBotSummariesInFlight = null;
     state.sharedBotSummariesListeners?.clear();
     state.preferredSnapshotActorMemberId = null;
+    resetSharedNavHistoryForTests();
     clearCachedBotNames();
     if (state.crossHostCapabilities.size > 0) {
       state.crossHostCapabilities.clear();

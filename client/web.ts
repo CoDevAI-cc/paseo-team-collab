@@ -51,6 +51,7 @@ import {
 export const DEFAULT_MEMBER_STORAGE_KEY = "team-collab.default-member-id" as const;
 export const SIDEBAR_PREFS_STORAGE_KEY = "team-collab.sidebar-prefs.v1" as const;
 export const DEVICE_READER_ID_STORAGE_KEY = "team-collab.device-reader-id.v1" as const;
+export const NAV_HISTORY_STORAGE_KEY = "team-collab.nav-history.v1" as const;
 
 const PASEO_DAEMON_REGISTRY_STORAGE_KEY = "@paseo:daemon-registry";
 
@@ -300,6 +301,59 @@ function getWebLocalStorage(): MinimalWebStorage | null {
     return candidate && typeof candidate.getItem === "function" ? candidate : null;
   } catch {
     return null;
+  }
+}
+
+export function getWebSessionStorage(): MinimalWebStorage | null {
+  if (Platform.OS !== "web") {
+    return null;
+  }
+  try {
+    const candidate = (globalThis as { sessionStorage?: MinimalWebStorage }).sessionStorage;
+    return candidate &&
+      typeof candidate.getItem === "function" &&
+      typeof candidate.setItem === "function"
+      ? candidate
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readSessionStorageItem(key: string): string | null {
+  const storage = getWebSessionStorage();
+  if (!storage) {
+    return null;
+  }
+  try {
+    return storage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function writeSessionStorageItem(key: string, value: string): boolean {
+  const storage = getWebSessionStorage();
+  if (!storage) {
+    return false;
+  }
+  try {
+    storage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function removeSessionStorageItem(key: string): void {
+  const storage = getWebSessionStorage();
+  if (!storage) {
+    return;
+  }
+  try {
+    storage.removeItem(key);
+  } catch {
+    // Ignore storage removal errors in restricted webviews/sandboxes
   }
 }
 
@@ -2481,6 +2535,9 @@ export function isMacWebPlatform(): boolean {
   return /Mac|iPhone|iPad/i.test(nav?.platform || nav?.userAgent || "");
 }
 
+const EDITABLE_ANCESTOR_SELECTOR =
+  "input, textarea, select, [contenteditable='true'], [contenteditable=''], [contenteditable='plaintext-only'], [role='textbox'], .cm-editor, .monaco-editor, .ProseMirror";
+
 export function isEditableEventTarget(target: unknown): boolean {
   if (!target || typeof target !== "object") {
     return false;
@@ -2489,6 +2546,7 @@ export function isEditableEventTarget(target: unknown): boolean {
     tagName?: string;
     isContentEditable?: boolean;
     getAttribute?: (attr: string) => string | null;
+    closest?: (selector: string) => unknown;
   };
   if (el.isContentEditable) {
     return true;
@@ -2497,7 +2555,188 @@ export function isEditableEventTarget(target: unknown): boolean {
   if (role === "textbox") {
     return true;
   }
-  return /^(INPUT|TEXTAREA|SELECT)$/i.test(el.tagName ?? "");
+  if (/^(INPUT|TEXTAREA|SELECT)$/i.test(el.tagName ?? "")) {
+    return true;
+  }
+  const contentEditable = el.getAttribute?.("contenteditable");
+  if (
+    contentEditable === "" ||
+    contentEditable === "true" ||
+    contentEditable === "plaintext-only"
+  ) {
+    return true;
+  }
+  if (typeof el.closest === "function") {
+    try {
+      if (el.closest(EDITABLE_ANCESTOR_SELECTOR)) {
+        return true;
+      }
+    } catch {
+      // Ignore invalid selector engine implementations in lightweight stubs
+    }
+  }
+  return false;
+}
+
+export function resolveNavHistoryShortcutDirection(
+  event: Omit<MinimalKeyboardOrMouseEvent, "preventDefault"> & { preventDefault?: () => void },
+  options: {
+    mac?: boolean;
+    useBracketShortcuts?: boolean;
+    allowArrowShortcuts?: boolean;
+    activeElement?: unknown;
+  } = {},
+): -1 | 1 | null {
+  if (event.isComposing || event.defaultPrevented) {
+    return null;
+  }
+  if (isEditableEventTarget(event.target) || isEditableEventTarget(options.activeElement)) {
+    return null;
+  }
+  const mac = options.mac ?? isMacWebPlatform();
+  const useBrackets = options.useBracketShortcuts ?? true;
+  const allowArrows = options.allowArrowShortcuts ?? true;
+
+  if (useBrackets) {
+    const isLeftBracket = event.code === "BracketLeft" || event.key === "[";
+    const isRightBracket = event.code === "BracketRight" || event.key === "]";
+    const bracketMod = mac
+      ? Boolean(event.metaKey) && !event.ctrlKey
+      : Boolean(event.ctrlKey) && !event.metaKey;
+    if ((isLeftBracket || isRightBracket) && !event.shiftKey && !event.altKey && bracketMod) {
+      return isLeftBracket ? -1 : 1;
+    }
+  }
+
+  if (allowArrows && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+    const historyMod = mac
+      ? Boolean(event.metaKey) && !event.ctrlKey && !event.altKey
+      : Boolean(event.altKey) && !event.ctrlKey && !event.metaKey;
+    if (historyMod && !event.shiftKey) {
+      return event.key === "ArrowLeft" ? -1 : 1;
+    }
+  }
+
+  return null;
+}
+
+interface NavHistoryShortcutEntry {
+  id: number;
+  priority: number;
+  useBracketShortcuts: boolean;
+  onNavigateHistory(direction: -1 | 1): void;
+}
+
+const NAV_SHORTCUT_DISPATCHER_KEY = "__TEAM_COLLAB_NAV_SHORTCUT_DISPATCHER_V1__";
+
+interface NavShortcutDispatcherState {
+  nextId: number;
+  entries: NavHistoryShortcutEntry[];
+  detach: (() => void) | null;
+}
+
+function getNavShortcutDispatcher(): NavShortcutDispatcherState {
+  const g = globalThis as Record<string, unknown>;
+  const existing = g[NAV_SHORTCUT_DISPATCHER_KEY] as NavShortcutDispatcherState | undefined;
+  if (existing && Array.isArray(existing.entries)) {
+    return existing;
+  }
+  const created: NavShortcutDispatcherState = {
+    nextId: 1,
+    entries: [],
+    detach: null,
+  };
+  g[NAV_SHORTCUT_DISPATCHER_KEY] = created;
+  return created;
+}
+
+function ensureNavShortcutListenersAttached(dispatcher: NavShortcutDispatcherState): void {
+  if (dispatcher.detach || Platform.OS !== "web") {
+    return;
+  }
+  const win = (globalThis as { window?: MinimalWindow }).window;
+  if (!win || typeof win.addEventListener !== "function") {
+    return;
+  }
+  const doc = (globalThis as { document?: { activeElement?: unknown } }).document;
+
+  const getActiveHandler = (): NavHistoryShortcutEntry | null => {
+    if (dispatcher.entries.length === 0) return null;
+    let best = dispatcher.entries[0];
+    dispatcher.entries.forEach((entry) => {
+      if (
+        entry.priority > best.priority ||
+        (entry.priority === best.priority && entry.id > best.id)
+      ) {
+        best = entry;
+      }
+    });
+    return best;
+  };
+
+  const onKeyDown = (event: MinimalKeyboardOrMouseEvent) => {
+    const active = getActiveHandler();
+    if (!active) return;
+    const direction = resolveNavHistoryShortcutDirection(event, {
+      useBracketShortcuts: active.useBracketShortcuts,
+      allowArrowShortcuts: true,
+      activeElement: doc?.activeElement,
+    });
+    if (direction === null) return;
+    event.preventDefault();
+    event.stopPropagation?.();
+    active.onNavigateHistory(direction);
+  };
+
+  const onMouseUp = (event: MinimalKeyboardOrMouseEvent) => {
+    if (event.button !== 3 && event.button !== 4) {
+      return;
+    }
+    const active = getActiveHandler();
+    if (!active) return;
+    event.preventDefault();
+    active.onNavigateHistory(event.button === 3 ? -1 : 1);
+  };
+
+  win.addEventListener("keydown", onKeyDown, true);
+  win.addEventListener("mouseup", onMouseUp, true);
+  dispatcher.detach = () => {
+    win.removeEventListener("keydown", onKeyDown, true);
+    win.removeEventListener("mouseup", onMouseUp, true);
+  };
+}
+
+export function subscribeNavHistoryShortcuts(options: {
+  useBracketShortcuts?: boolean;
+  priority?: number;
+  onNavigateHistory(direction: -1 | 1): void;
+}): () => void {
+  if (Platform.OS !== "web") {
+    return () => {};
+  }
+  const win = (globalThis as { window?: MinimalWindow }).window;
+  if (!win || typeof win.addEventListener !== "function") {
+    return () => {};
+  }
+  const dispatcher = getNavShortcutDispatcher();
+  const entry: NavHistoryShortcutEntry = {
+    id: dispatcher.nextId++,
+    priority: options.priority ?? 10,
+    useBracketShortcuts: options.useBracketShortcuts ?? true,
+    onNavigateHistory: options.onNavigateHistory,
+  };
+  dispatcher.entries.push(entry);
+  ensureNavShortcutListenersAttached(dispatcher);
+  return () => {
+    const idx = dispatcher.entries.indexOf(entry);
+    if (idx >= 0) {
+      dispatcher.entries.splice(idx, 1);
+    }
+    if (dispatcher.entries.length === 0 && dispatcher.detach) {
+      dispatcher.detach();
+      dispatcher.detach = null;
+    }
+  };
 }
 
 export function getHistoryShortcutLabels(
@@ -2558,61 +2797,18 @@ export function subscribeSidebarKeyboardShortcuts(options: {
     ) {
       event.preventDefault();
       options.onTriggerArchive();
-      return;
     }
-
-    // Optional bracket shortcuts: Cmd+[ / Cmd+] (or Ctrl+[ / Ctrl+])
-    if (options.useBracketShortcuts) {
-      const isLeftBracket = event.code === "BracketLeft" || event.key === "[";
-      const isRightBracket = event.code === "BracketRight" || event.key === "]";
-      if (
-        (isLeftBracket || isRightBracket) &&
-        !event.shiftKey &&
-        !event.altKey &&
-        primaryMod &&
-        !event.defaultPrevented
-      ) {
-        const targetWithClosest = event.target as { closest?: (sel: string) => unknown } | null;
-        if (targetWithClosest?.closest?.(".cm-editor")) {
-          return;
-        }
-        event.preventDefault();
-        event.stopPropagation?.();
-        options.onNavigateHistory(isLeftBracket ? -1 : 1);
-        return;
-      }
-    }
-
-    // Standard history navigation: Cmd+Left / Cmd+Right on macOS, Alt+Left / Alt+Right elsewhere
-    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-      const historyMod = mac
-        ? Boolean(event.metaKey) && !event.ctrlKey && !event.altKey
-        : Boolean(event.altKey) && !event.ctrlKey && !event.metaKey;
-      if (
-        historyMod &&
-        !event.shiftKey &&
-        !event.defaultPrevented &&
-        !isEditableEventTarget(event.target)
-      ) {
-        event.preventDefault();
-        options.onNavigateHistory(event.key === "ArrowLeft" ? -1 : 1);
-      }
-    }
-  };
-
-  const onMouseUp = (event: MinimalKeyboardOrMouseEvent) => {
-    if (event.button !== 3 && event.button !== 4) {
-      return;
-    }
-    event.preventDefault();
-    options.onNavigateHistory(event.button === 3 ? -1 : 1);
   };
 
   win.addEventListener("keydown", onKeyDown, true);
-  win.addEventListener("mouseup", onMouseUp, true);
+  const detachNav = subscribeNavHistoryShortcuts({
+    useBracketShortcuts: options.useBracketShortcuts,
+    priority: 10,
+    onNavigateHistory: options.onNavigateHistory,
+  });
   return () => {
     win.removeEventListener("keydown", onKeyDown, true);
-    win.removeEventListener("mouseup", onMouseUp, true);
+    detachNav();
   };
 }
 

@@ -58,6 +58,7 @@ import {
   type LearningNavigationRequest,
 } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
+import { BoundNavHistoryControls } from "./nav-history-controls.js";
 import { subscribeEvolutionCenterShortcuts, useDefaultMemberId } from "./web.js";
 
 const SPLIT_LAYOUT_MIN_WIDTH = 820;
@@ -115,7 +116,16 @@ function formatShortTime(iso: string): string {
   return `${hh}:${mm}`;
 }
 
-export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
+export function BotLearningTab({
+  theme,
+  layout,
+  params,
+  navigation,
+  onOpenScreen,
+}: PluginScreenProps & {
+  onOpenScreen?: (target: { screenId: string; params?: Record<string, string> }) => void;
+}) {
+  const effectiveOpenScreen = onOpenScreen;
   const { t } = useTeamCollabTranslation();
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const dangerFg = pickReadableForeground(theme.colors.statusDanger);
@@ -3224,6 +3234,15 @@ export function BotLearningTab({ theme, layout, params }: PluginScreenProps) {
         ]}
       >
         <View style={styles.titleRow}>
+          <BoundNavHistoryControls
+            theme={theme}
+            compact={layout.compact}
+            showSourcePill={false}
+            showHistoryMenu={!layout.compact}
+            testIDPrefix="bot-learning-nav"
+            navigation={navigation}
+            openScreen={effectiveOpenScreen}
+          />
           <Icon name="Sparkles" size={16} color={theme.colors.accent} />
           <Text numberOfLines={1} style={[styles.title, { color: theme.colors.foreground }]}>
             {t("bots.learningTabTitle")}

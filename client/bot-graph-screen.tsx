@@ -22,6 +22,7 @@ import {
   useTeamCollabHosts,
 } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
+import { BoundNavHistoryControls } from "./nav-history-controls.js";
 import { ActionButton, SegmentedTabs } from "./ui-primitives.js";
 import {
   getSidebarPreferences,
@@ -133,7 +134,17 @@ function getSelectionKey(selection: BotGraphSelection | null): string | null {
   return selection.agent.nodeKey;
 }
 
-export function BotGraphScreen({ theme, host, layout, params, navigation }: PluginScreenProps) {
+export function BotGraphScreen({
+  theme,
+  host,
+  layout,
+  params,
+  navigation,
+  onOpenScreen,
+}: PluginScreenProps & {
+  onOpenScreen?: (target: { screenId: string; params?: Record<string, string> }) => void;
+}) {
+  const effectiveOpenScreen = onOpenScreen;
   const { t } = useTeamCollabTranslation();
   const hosts = useTeamCollabHosts();
   const paseoHosts = useHosts();
@@ -808,6 +819,15 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
           <>
             <View style={styles.compactTitleRow}>
               <View style={styles.titleBlock}>
+                <BoundNavHistoryControls
+                  theme={theme}
+                  compact
+                  showSourcePill={false}
+                  showHistoryMenu={false}
+                  testIDPrefix="bot-graph-compact-nav"
+                  navigation={navigation}
+                  openScreen={effectiveOpenScreen}
+                />
                 <Icon name="GitMerge" size={16} color={theme.colors.accent} />
                 <Text
                   numberOfLines={1}
@@ -891,6 +911,15 @@ export function BotGraphScreen({ theme, host, layout, params, navigation }: Plug
         ) : (
           <>
             <View style={styles.titleBlock}>
+              <BoundNavHistoryControls
+                theme={theme}
+                compact={false}
+                showSourcePill={false}
+                showHistoryMenu
+                testIDPrefix="bot-graph-nav"
+                navigation={navigation}
+                openScreen={effectiveOpenScreen}
+              />
               <Icon name="GitMerge" size={16} color={theme.colors.accent} />
               <Text
                 numberOfLines={1}
