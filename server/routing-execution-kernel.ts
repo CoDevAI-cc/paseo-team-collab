@@ -695,12 +695,15 @@ export class RoutingExecutionKernel {
       let modeErr: unknown = null;
       let lastAttemptDecision: AgentRoutingMetadata | null = null;
       const wsId = input.beforeCreateWorkspaceId?.trim() || "";
-      const trackDispatchCreate = Boolean(wsId && this.botTaskService);
-      if (trackDispatchCreate) {
-        this.botTaskService?.beginPluginDispatchCreate(wsId);
-      }
+      let taskService: RoutingExecutionKernelDeps["botTaskService"] | undefined;
+      let beganDispatchCreate = false;
 
       try {
+        taskService = wsId ? this.botTaskService : undefined;
+        if (taskService) {
+          taskService.beginPluginDispatchCreate(wsId);
+          beganDispatchCreate = true;
+        }
         const attemptBase: RoutedCreateAttemptContext = {
           hop,
           plannedProvider,
@@ -751,8 +754,8 @@ export class RoutingExecutionKernel {
         if (acquiredSlot && reservationKey && this.routingFailover) {
           this.routingFailover.releaseConcurrencySlot(reservationKey);
         }
-        if (trackDispatchCreate) {
-          this.botTaskService?.endPluginDispatchCreate(wsId);
+        if (beganDispatchCreate && taskService) {
+          taskService.endPluginDispatchCreate(wsId);
         }
       }
 
@@ -1457,18 +1460,11 @@ export class RoutingExecutionKernel {
         for (const entry of patchedRuns) {
           try {
             this.memoryStore.patchTriggerRunDispatch(entry.runId, {
-              threadId: entry.prev.threadId ?? undefined,
-              threadTitle: entry.prev.threadTitle ?? undefined,
-              agentId: entry.prev.agentId ?? undefined,
-              fallbackReason: entry.prev.fallbackReason ?? undefined,
+              threadId: entry.prev.threadId ?? null,
+              threadTitle: entry.prev.threadTitle ?? null,
+              agentId: entry.prev.agentId ?? null,
+              fallbackReason: entry.prev.fallbackReason ?? null,
             });
-          } catch {
-            // Best-effort rollback
-          }
-        }
-        if (primarySynced) {
-          try {
-            this.syncBotPrimaryAgentId(bot.id, prevPrimaryAgentId, nowIso);
           } catch {
             // Best-effort rollback
           }
@@ -1480,9 +1476,23 @@ export class RoutingExecutionKernel {
             // Best-effort rollback
           }
         }
-        if (oldThreadArchivedInDb) {
+        if (oldThreadArchivedInDb && !sourceThread.archivedAt) {
           try {
             this.memoryStore.setThreadArchived(sourceThread.threadId, false, undefined, nowIso);
+          } catch {
+            // Best-effort rollback
+          }
+        }
+        if (sourceThread.isPrimary && !sourceThread.archivedAt) {
+          try {
+            this.memoryStore.setPrimaryThread(bot.id, sourceThread.threadId);
+          } catch {
+            // Best-effort rollback
+          }
+        }
+        if (primarySynced) {
+          try {
+            this.syncBotPrimaryAgentId(bot.id, prevPrimaryAgentId, nowIso);
           } catch {
             // Best-effort rollback
           }
@@ -1491,7 +1501,12 @@ export class RoutingExecutionKernel {
           | { archive?: () => Promise<unknown> }
           | undefined;
         if (typeof newRef?.archive === "function") {
-          await newRef.archive().catch(() => {});
+          this.rolloverArchivingAgentIds.add(newAgentId);
+          try {
+            await newRef.archive().catch(() => {});
+          } finally {
+            this.rolloverArchivingAgentIds.delete(newAgentId);
+          }
         }
         this.routingFailover?.releaseConcurrencySlot(newAgentId);
         clearDispatchToolCallBudget(newAgentId);
@@ -1584,10 +1599,29 @@ export class RoutingExecutionKernel {
         recentTurns,
         headlineOverride: headline,
       });
-      if (input.sendRelayPrompt) {
-        await input.sendRelayPrompt(newAgentId, relayPrompt, input.paseo);
-      } else {
-        await input.paseo.agents.ref(newAgentId).send(relayPrompt);
+      try {
+        if (input.sendRelayPrompt) {
+          await input.sendRelayPrompt(newAgentId, relayPrompt, input.paseo);
+        } else {
+          await input.paseo.agents.ref(newAgentId).send(relayPrompt);
+        }
+      } catch (err) {
+        this.routingFailover?.releaseConcurrencySlot(newAgentId);
+        console.warn(
+          `[TeamCollab] Failed to send relay prompt to continuation agent '${newAgentId}':`,
+          err,
+        );
+        return {
+          relayed: false,
+          reason: "send_failed",
+          newThreadId,
+          newAgentId,
+          plannedProvider,
+          actualProvider: nextDecision.actualProvider,
+          relayDepth: nextRelayDepth,
+          headline,
+          decision: nextDecision,
+        };
       }
 
       try {
@@ -1863,6 +1897,9 @@ export class RoutingExecutionKernel {
           };
           if (hasExplicitProfile && !attempt.decision.readonly) {
             delete nextLabels[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY];
+          }
+          if (hasExplicitProfile && !attempt.decision.leaf) {
+            delete nextLabels[TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY];
           }
           return wsRef.agents!.create!({
             config: {
@@ -2216,12 +2253,17 @@ export class RoutingExecutionKernel {
     const normalizedBotSpec = normalizeBotProviderSpec(bot);
     const hasExplicitProfile = Boolean(input.profile?.trim());
     const isManagedBotThread = Boolean(threadByAgent || managedMeta);
+    const effectiveReadonly = resolveEffectiveReadonlyFlag({
+      metaReadonly: parseAgentRoutingMetadata(targetMeta)?.readonly,
+      registryReadonly: this.modelRouter.getActiveRouting(targetAgentId)?.readonly,
+      labels: targetSnap?.labels,
+    });
     const preservedMetaOverrides =
-      !hasExplicitProfile && existingMeta
+      !hasExplicitProfile && (existingMeta || effectiveReadonly !== undefined)
         ? {
-            readonly: existingMeta.readonly,
-            ...(isManagedBotThread ? {} : { leaf: existingMeta.leaf }),
-            lazyToolConfig: existingMeta.lazyToolConfig ?? null,
+            ...(effectiveReadonly !== undefined ? { readonly: effectiveReadonly } : {}),
+            ...(existingMeta && !isManagedBotThread ? { leaf: existingMeta.leaf } : {}),
+            ...(existingMeta ? { lazyToolConfig: existingMeta.lazyToolConfig ?? null } : {}),
           }
         : {};
     const routeRes = await this.modelRouter.resolve({

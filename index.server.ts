@@ -29,6 +29,7 @@ import {
   extractObservedToolCallCountFromSnapshot,
   recordObservedTurnToolCalls,
 } from "./server/dispatch-guards.js";
+import { createDispatchSettlementGuard } from "./server/dispatch-settlement-guard.js";
 import { GitConfigurator } from "./server/git-configurator.js";
 import {
   cleanupLegacyGiteaWorktrees,
@@ -1207,6 +1208,7 @@ export default function contribute(
     getHostId: () => cachedHostId ?? "local",
   });
   routingEscalationRef = routingEscalation;
+  const settlementGuard = createDispatchSettlementGuard();
   const routingKernel = new RoutingExecutionKernel({
     botStore,
     memoryStore: botMemoryStore,
@@ -1214,6 +1216,7 @@ export default function contribute(
     routingFailover,
     usageLedger,
     botTaskService,
+    settlementGuard,
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
     getHostId: () => cachedHostId ?? "local",
   });
@@ -1229,6 +1232,7 @@ export default function contribute(
     routingFailover,
     routingEscalation,
     routingKernel,
+    settlementGuard,
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
