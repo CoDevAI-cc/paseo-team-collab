@@ -1180,7 +1180,8 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
       },
     };
 
-    // Rollover automated/human primary thread (HIGH-2 verifies archive runs before create & hooks don't fail active run)
+    // Rollover automated/human primary thread: create idle continuation agent BEFORE archiving old agent
+    // (atomic rollback if creation fails; archive runs before relay prompt send so no dual runs; hooks suppressed)
     const relay1 = await runtime.rolloverThreadForProviderRelay({
       botId: bot.id,
       sourceThreadId: "thr_pri_1",
@@ -1191,8 +1192,8 @@ describe("model routing failover, circuit breaker & cross-provider relay (PR-2)"
       paseo: paseo as never,
     });
     expect(relay1.relayed).toBe(true);
-    expect(lifecycleOrder[0]).toBe("archive:ag_pri_1");
-    expect(lifecycleOrder[1]).toBe(`create:${relay1.newAgentId}`);
+    expect(lifecycleOrder[0]).toBe(`create:${relay1.newAgentId}`);
+    expect(lifecycleOrder[1]).toBe("archive:ag_pri_1");
     expect(memoryStore.getTriggerRunTracking("run_sched_1")?.settledAt).toBeNull();
     expect(relay1.plannedProvider).toBe("claude/sonnet");
     expect(relay1.actualProvider).toBe("codex/gpt-5");
