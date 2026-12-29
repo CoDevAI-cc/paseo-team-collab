@@ -574,6 +574,15 @@ export class BotMemoryStore {
   private readonly botStore: BotStore;
   private ftsEnabled = false;
   private closed = false;
+  private taskWriteGen = 0;
+
+  getTaskWriteGeneration(): number {
+    return this.taskWriteGen;
+  }
+
+  private bumpTaskWriteGen(): void {
+    this.taskWriteGen += 1;
+  }
 
   constructor(botStore: BotStore) {
     this.botStore = botStore;
@@ -1247,6 +1256,12 @@ export class BotMemoryStore {
         ON bot_tasks(requester_id, status, updated_at DESC) WHERE requester_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_bot_task_links_relation_target_bot
         ON bot_task_links(relation, target_bot_id, task_id) WHERE target_bot_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_task_links_exec_task
+        ON bot_task_links(task_id)
+        WHERE relation IN ('executes', 'delegates') AND kind IN ('agent', 'dispatch', 'delegation');
+      CREATE INDEX IF NOT EXISTS idx_bot_task_events_progress_note
+        ON bot_task_events(task_id, created_at DESC)
+        WHERE event_kind = 'progress_note';
     `);
 
     const userVersionRow = this.db.prepare(`PRAGMA user_version`).get() as
@@ -3630,6 +3645,7 @@ export class BotMemoryStore {
         this.db.prepare(`DELETE FROM bot_memory_fts WHERE bot_id = ?`).run(botId);
       }
     });
+    this.bumpTaskWriteGen();
   }
 
   private mapBotDispatchRow(row: Record<string, unknown>): BotDispatchRecord {
@@ -3734,6 +3750,7 @@ export class BotMemoryStore {
         record.createdAt,
         record.updatedAt,
       );
+    this.bumpTaskWriteGen();
     return this.getBotDispatch(record.dispatchId) ?? record;
   }
 
@@ -3742,6 +3759,7 @@ export class BotMemoryStore {
     this.db
       .prepare(`UPDATE bot_dispatches SET task_id = ?, updated_at = ? WHERE dispatch_id = ?`)
       .run(taskId?.trim() || null, new Date().toISOString(), dispatchId.trim());
+    this.bumpTaskWriteGen();
   }
 
   listDispatchesByTargetAgentId(targetAgentId: string, limit = 10): BotDispatchRecord[] {
@@ -3815,6 +3833,26 @@ export class BotMemoryStore {
     return row ? this.mapBotDispatchRow(row) : null;
   }
 
+  getBotDispatchesByIds(dispatchIds: readonly string[]): Map<string, BotDispatchRecord> {
+    const out = new Map<string, BotDispatchRecord>();
+    if (this.closed || dispatchIds.length === 0) return out;
+    const unique = Array.from(new Set(dispatchIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const chunkSize = 400;
+    for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const chunk = unique.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(`SELECT * FROM bot_dispatches WHERE dispatch_id IN (${placeholders})`)
+        .all(...chunk) as Record<string, unknown>[];
+      for (const row of rows) {
+        const mapped = this.mapBotDispatchRow(row);
+        out.set(mapped.dispatchId, mapped);
+      }
+    }
+    return out;
+  }
+
   listActiveDispatchesByTargetAgentId(targetAgentId: string): BotDispatchRecord[] {
     if (this.closed || !targetAgentId.trim()) return [];
     const rows = this.db
@@ -3879,6 +3917,7 @@ export class BotMemoryStore {
            WHERE dispatch_id = ? AND status = 'running' AND turn_id IS NULL`,
         )
         .run(cleanTurnId, updatedAt, next.dispatch_id);
+      this.bumpTaskWriteGen();
       return this.getBotDispatch(next.dispatch_id);
     });
   }
@@ -3937,6 +3976,7 @@ export class BotMemoryStore {
     this.db
       .prepare(`UPDATE bot_dispatches SET ${sets.join(", ")} WHERE dispatch_id = ?`)
       .run(...args);
+    this.bumpTaskWriteGen();
     return this.getBotDispatch(dispatchId);
   }
 
@@ -4718,6 +4758,7 @@ export class BotMemoryStore {
         record.updatedAt,
         record.completedAt ?? null,
       );
+    this.bumpTaskWriteGen();
     return this.getDelegation(record.delegationId)!;
   }
 
@@ -4726,6 +4767,7 @@ export class BotMemoryStore {
     this.db
       .prepare(`UPDATE bot_delegations SET task_id = ?, updated_at = ? WHERE delegation_id = ?`)
       .run(taskId?.trim() || null, new Date().toISOString(), delegationId.trim());
+    this.bumpTaskWriteGen();
   }
 
   setDelegationCallerTaskId(delegationId: string, callerTaskId: string | null): void {
@@ -4735,6 +4777,7 @@ export class BotMemoryStore {
         `UPDATE bot_delegations SET caller_task_id = ?, updated_at = ? WHERE delegation_id = ?`,
       )
       .run(callerTaskId?.trim() || null, new Date().toISOString(), delegationId.trim());
+    this.bumpTaskWriteGen();
   }
 
   listDelegationsByTaskIds(taskIds: readonly string[]): Map<string, BotDelegationRecord[]> {
@@ -4895,6 +4938,83 @@ export class BotMemoryStore {
       )
       .get(delegationId) as BotDelegationRow | undefined;
     return row ? this.mapDelegationRow(row) : null;
+  }
+
+  getDelegationsByIds(delegationIds: readonly string[]): Map<string, BotDelegationRecord> {
+    const out = new Map<string, BotDelegationRecord>();
+    if (this.closed || delegationIds.length === 0) return out;
+    const unique = Array.from(new Set(delegationIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const chunkSize = 400;
+    for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const chunk = unique.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT ${DELEGATION_SELECT_COLS}
+           FROM bot_delegations
+           WHERE delegation_id IN (${placeholders})`,
+        )
+        .all(...chunk) as BotDelegationRow[];
+      for (const row of rows) {
+        const mapped = this.mapDelegationRow(row);
+        out.set(mapped.delegationId, mapped);
+      }
+    }
+    return out;
+  }
+
+  listCrossBotDelegationTaskIds(
+    callerBotIds: readonly string[],
+    options?: { activeOnly?: boolean; limit?: number },
+  ): Map<string, Set<string>> {
+    const out = new Map<string, Set<string>>();
+    if (this.closed || callerBotIds.length === 0) return out;
+    const unique = Array.from(new Set(callerBotIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const bounded = Math.max(1, Math.min(2000, Math.floor(options?.limit ?? 500)));
+    const activeClause = options?.activeOnly
+      ? `AND t.status IN ('pending', 'in_progress', 'waiting', 'blocked')`
+      : "";
+    const chunkSize = 400;
+    for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const remaining = bounded - out.size;
+      if (remaining <= 0) {
+        break;
+      }
+      const chunk = unique.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT DISTINCT d.task_id, d.caller_bot_id
+           FROM bot_delegations d
+           INNER JOIN bot_tasks t ON t.task_id = d.task_id
+           WHERE d.caller_bot_id IN (${placeholders})
+             AND d.task_id IS NOT NULL
+             AND t.parent_task_id IS NULL
+             AND t.owner_bot_id != d.caller_bot_id
+             ${activeClause}
+           ORDER BY t.updated_at DESC, d.task_id ASC
+           LIMIT ?`,
+        )
+        .all(...chunk, remaining) as Array<{ task_id: string; caller_bot_id: string }>;
+      for (const row of rows) {
+        if (!row.task_id || !row.caller_bot_id) continue;
+        let callers = out.get(row.task_id);
+        if (!callers) {
+          if (out.size >= bounded) {
+            break;
+          }
+          callers = new Set<string>();
+          out.set(row.task_id, callers);
+        }
+        callers.add(row.caller_bot_id);
+      }
+      if (out.size >= bounded) {
+        break;
+      }
+    }
+    return out;
   }
 
   listDelegationsForCaller(callerAgentId: string, limit = 20): BotDelegationRecord[] {
@@ -5106,6 +5226,7 @@ export class BotMemoryStore {
     this.db
       .prepare(`UPDATE bot_delegations SET last_notified_task_status = ? WHERE delegation_id = ?`)
       .run(status, delegationId.trim());
+    this.bumpTaskWriteGen();
   }
 
   touchActiveDelegationUpdatedAtByThread(
@@ -5157,6 +5278,7 @@ export class BotMemoryStore {
     this.db
       .prepare(`UPDATE bot_delegations SET ${sets.join(", ")} WHERE delegation_id = ?`)
       .run(...args);
+    this.bumpTaskWriteGen();
     return this.getDelegation(delegationId);
   }
 
@@ -5169,7 +5291,11 @@ export class BotMemoryStore {
          WHERE delegation_id = ? AND sync_fallback = 0`,
       )
       .run(delegationId.trim());
-    return Number(res.changes) > 0;
+    const changed = Number(res.changes) > 0;
+    if (changed) {
+      this.bumpTaskWriteGen();
+    }
+    return changed;
   }
 
   listUndeliveredTerminalDelegations(options?: {
@@ -5953,6 +6079,7 @@ export class BotMemoryStore {
         input.detailJson ?? null,
         input.createdAt,
       );
+    this.bumpTaskWriteGen();
     return {
       eventId,
       taskId: input.taskId,
@@ -6007,6 +6134,7 @@ export class BotMemoryStore {
         input.label ? input.label.slice(0, 160) : null,
         input.createdAt,
       );
+    this.bumpTaskWriteGen();
     const created = this.db
       .prepare(`SELECT * FROM bot_task_links WHERE link_id = ?`)
       .get(linkId) as Record<string, unknown>;
@@ -6043,6 +6171,7 @@ export class BotMemoryStore {
         item.createdBy?.trim() || null,
         createdAt,
       );
+    this.bumpTaskWriteGen();
     const created = this.db
       .prepare(`SELECT * FROM bot_task_deliverables WHERE deliverable_id = ?`)
       .get(deliverableId) as Record<string, unknown>;
@@ -6379,6 +6508,7 @@ export class BotMemoryStore {
   listTasks(filters: {
     ownerBotIds?: readonly string[];
     requesterId?: string;
+    requesterIds?: readonly string[];
     statuses?: readonly BotTaskStatus[];
     rootTaskId?: string;
     sourceThreadId?: string;
@@ -6402,6 +6532,16 @@ export class BotMemoryStore {
     if (filters.requesterId?.trim()) {
       where.push(`requester_id = ?`);
       args.push(filters.requesterId.trim());
+    }
+    if (filters.requesterIds !== undefined) {
+      const uniqueRequesterIds = Array.from(
+        new Set(filters.requesterIds.map((id) => id.trim()).filter(Boolean)),
+      );
+      if (uniqueRequesterIds.length === 0) {
+        return { rows: [], totalCount: 0, hasMore: false };
+      }
+      where.push(`requester_id IN (${uniqueRequesterIds.map(() => "?").join(", ")})`);
+      args.push(...uniqueRequesterIds);
     }
     if (filters.statuses && filters.statuses.length > 0) {
       where.push(`status IN (${filters.statuses.map(() => "?").join(", ")})`);
@@ -6819,6 +6959,7 @@ export class BotMemoryStore {
           delStmt.run(taskId, delId);
         }
       }
+      this.bumpTaskWriteGen();
 
       let defaultEventKind: BotTaskEventKind = "updated";
       if (patch.eventKind) {
@@ -7144,12 +7285,53 @@ export class BotMemoryStore {
     return rows.map((r) => r.task_id);
   }
 
+  hasTaskAssociationForAgent(agentId: string): boolean {
+    if (this.closed || !agentId.trim()) return false;
+    const cleanAgentId = agentId.trim();
+    const linkRow = this.db
+      .prepare(`SELECT 1 AS hit FROM bot_task_links WHERE kind = 'agent' AND target_id = ? LIMIT 1`)
+      .get(cleanAgentId) as { hit?: number } | undefined;
+    if (linkRow?.hit) return true;
+    const dispatchRow = this.db
+      .prepare(
+        `SELECT 1 AS hit FROM bot_dispatches WHERE target_agent_id = ? AND task_id IS NOT NULL LIMIT 1`,
+      )
+      .get(cleanAgentId) as { hit?: number } | undefined;
+    if (dispatchRow?.hit) return true;
+    const delegationRow = this.db
+      .prepare(
+        `SELECT 1 AS hit FROM bot_delegations WHERE bot_agent_id = ? AND task_id IS NOT NULL LIMIT 1`,
+      )
+      .get(cleanAgentId) as { hit?: number } | undefined;
+    if (delegationRow?.hit) return true;
+    const threadTaskRow = this.db
+      .prepare(
+        `SELECT 1 AS hit
+         FROM bot_threads th
+         WHERE th.agent_id = ?
+           AND (
+             EXISTS (SELECT 1 FROM bot_tasks t WHERE t.source_thread_id = th.thread_id)
+             OR EXISTS (
+               SELECT 1 FROM bot_task_links l
+               WHERE l.kind = 'thread' AND l.target_id = th.thread_id
+             )
+           )
+         LIMIT 1`,
+      )
+      .get(cleanAgentId) as { hit?: number } | undefined;
+    return Boolean(threadTaskRow?.hit);
+  }
+
   markTaskLinksTerminalAt(kind: BotTaskLinkKind, targetId: string, terminalAtIso: string): number {
     if (this.closed || !targetId.trim() || !terminalAtIso.trim()) return 0;
     const res = this.db
       .prepare(`UPDATE bot_task_links SET last_terminal_at = ? WHERE kind = ? AND target_id = ?`)
       .run(terminalAtIso.trim(), kind, targetId.trim());
-    return Number(res.changes ?? 0);
+    const changed = Number(res.changes ?? 0);
+    if (changed > 0) {
+      this.bumpTaskWriteGen();
+    }
+    return changed;
   }
 
   appendTaskEvent(input: {
@@ -7957,6 +8139,7 @@ export class BotMemoryStore {
           createdAt: record.createdAt,
         });
       }
+      this.bumpTaskWriteGen();
     });
 
     return record;
@@ -8044,6 +8227,7 @@ export class BotMemoryStore {
       const updatedRow = this.db
         .prepare(`SELECT * FROM bot_task_decisions WHERE decision_id = ?`)
         .get(cleanId) as Record<string, unknown>;
+      this.bumpTaskWriteGen();
       return {
         decision: this.mapTaskDecisionRow(updatedRow),
         alreadyConfirmed: false,
@@ -8185,6 +8369,7 @@ export class BotMemoryStore {
       const updatedRow = this.db
         .prepare(`SELECT * FROM bot_task_decisions WHERE decision_id = ?`)
         .get(cleanId) as Record<string, unknown>;
+      this.bumpTaskWriteGen();
       return {
         decision: this.mapTaskDecisionRow(updatedRow),
         precedent,
