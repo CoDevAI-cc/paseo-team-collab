@@ -4495,6 +4495,49 @@ export class BotMemoryStore {
     }));
   }
 
+  findLatestCompletedScheduleRunSince(params: {
+    botId: string;
+    threadId: string;
+    source: "schedule" | "manual" | "event";
+    triggerId: string;
+    createdAfterOrAt: string;
+  }): { runId: string; settledAt: string } | null {
+    if (
+      this.closed ||
+      !params.botId.trim() ||
+      !params.threadId.trim() ||
+      !params.triggerId.trim() ||
+      !params.createdAfterOrAt.trim()
+    ) {
+      return null;
+    }
+    const row = this.db
+      .prepare(
+        `SELECT run_id, settled_at
+         FROM bot_trigger_runs
+         WHERE bot_id = ?
+           AND thread_id = ?
+           AND source = ?
+           AND trigger_id = ?
+           AND settlement_status = 'completed'
+           AND settled_at IS NOT NULL
+           AND settled_at >= ?
+         ORDER BY settled_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(
+        params.botId.trim(),
+        params.threadId.trim(),
+        params.source,
+        params.triggerId.trim(),
+        params.createdAfterOrAt.trim(),
+      ) as { run_id?: string; settled_at?: string } | undefined;
+    if (!row?.run_id || !row?.settled_at) {
+      return null;
+    }
+    return { runId: row.run_id, settledAt: row.settled_at };
+  }
+
   hasActiveScheduleRunForThread(threadId: string, sinceIso: string): boolean {
     if (this.closed || !threadId.trim()) return false;
     const row = this.db

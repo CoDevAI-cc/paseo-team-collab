@@ -9308,6 +9308,7 @@ export class BotRuntime {
     } else if (params.outcomeKind === "canceled") {
       status = "canceled";
     }
+    const settledThreadId = trimmedThreadId || matched.threadId?.trim() || "";
     const res = await this.settleScheduledRun({
       runId: matched.runId,
       botId: matched.botId,
@@ -9317,11 +9318,48 @@ export class BotRuntime {
       status,
       resultSummary: params.resultSummary,
       errorMessage: params.errorMessage,
-      threadId: trimmedThreadId || matched.threadId,
+      threadId: settledThreadId || null,
       threadTitle: matched.threadTitle,
       agentId: params.botAgentId,
       nowMs,
     });
+    if (
+      status === "completed" &&
+      settledThreadId &&
+      (matched.source === "schedule" || matched.source === "manual" || matched.source === "event")
+    ) {
+      const nowIso = new Date(nowMs).toISOString();
+      const siblings = this.memoryStore.listActiveScheduleRunsByThreadId(
+        settledThreadId,
+        sinceIso,
+        matched.source,
+      );
+      for (const sibling of siblings) {
+        if (
+          sibling.runId === matched.runId ||
+          sibling.botId !== matched.botId ||
+          sibling.threadId !== settledThreadId ||
+          sibling.source !== matched.source ||
+          sibling.triggerId !== matched.triggerId ||
+          sibling.settlementStatus !== "queued" ||
+          sibling.settledAt !== null ||
+          sibling.createdAt > nowIso
+        ) {
+          continue;
+        }
+        this.memoryStore.updateTriggerRunSettlement(sibling.runId, {
+          settlementStatus: "completed",
+          summary: formatSettledTriggerRunSummary(
+            matchedScheduleName || matched.triggerId,
+            "completed",
+            `Coalesced into settled run '${matched.runId}'.`,
+            matched.source,
+          ),
+          settledAt: nowIso,
+        });
+        this.refreshActiveRunTarget(sibling.threadId, sibling.agentId ?? params.botAgentId, nowMs);
+      }
+    }
     return { settledRunId: matched.runId, notified: res.notified };
   }
 
@@ -9555,7 +9593,25 @@ export class BotRuntime {
       this.refreshActiveRunTarget(null, trimmedAgentId, nowMs);
       return;
     }
+    const nowIso = new Date(nowMs).toISOString();
+    const groupedByKey = new Map<string, BotTrackedTriggerRunRow[]>();
+    const ungrouped: BotTrackedTriggerRunRow[] = [];
     for (const run of activeRuns) {
+      if (!run.triggerId) {
+        continue;
+      }
+      const threadId = run.threadId?.trim() || "";
+      if (!threadId) {
+        ungrouped.push(run);
+        continue;
+      }
+      const groupKey = `${run.botId}\0${threadId}\0${run.source}\0${run.triggerId}`;
+      const list = groupedByKey.get(groupKey) ?? [];
+      list.push(run);
+      groupedByKey.set(groupKey, list);
+    }
+
+    for (const run of ungrouped) {
       if (!run.triggerId) {
         continue;
       }
@@ -9568,6 +9624,103 @@ export class BotRuntime {
         errorMessage: "Bot agent closed or archived before scheduled run completed.",
         threadId: run.threadId,
         threadTitle: run.threadTitle,
+        agentId: trimmedAgentId,
+        nowMs,
+      });
+    }
+
+    for (const group of groupedByKey.values()) {
+      const sample = group[0]!;
+      const threadId = sample.threadId!.trim();
+      const canCheckCompleted =
+        sample.triggerId !== null &&
+        (sample.source === "schedule" || sample.source === "manual" || sample.source === "event");
+      // Snapshot the latest pre-close completed run once per group before writing any coalesced
+      // settlements so newly coalesced rows never masquerade as fresh turn completions.
+      const completed =
+        canCheckCompleted && sample.triggerId
+          ? this.memoryStore.findLatestCompletedScheduleRunSince({
+              botId: sample.botId,
+              threadId,
+              source: sample.source as "schedule" | "manual" | "event",
+              triggerId: sample.triggerId,
+              createdAfterOrAt: sample.createdAt,
+            })
+          : null;
+
+      const remaining: BotTrackedTriggerRunRow[] = [];
+      for (const run of group) {
+        if (
+          completed &&
+          run.triggerId &&
+          run.settlementStatus === "queued" &&
+          completed.settledAt >= run.createdAt
+        ) {
+          this.memoryStore.updateTriggerRunSettlement(run.runId, {
+            settlementStatus: "completed",
+            summary: formatSettledTriggerRunSummary(
+              run.triggerId,
+              "completed",
+              `Coalesced with completed run '${completed.runId}' before agent closed or archived.`,
+              run.source,
+            ),
+            settledAt: nowIso,
+          });
+          this.refreshActiveRunTarget(run.threadId, run.agentId ?? trimmedAgentId, nowMs);
+          continue;
+        }
+        remaining.push(run);
+      }
+
+      if (remaining.length === 0) {
+        continue;
+      }
+
+      const latest = remaining[remaining.length - 1]!;
+      for (let i = 0; i < remaining.length - 1; i += 1) {
+        const earlier = remaining[i]!;
+        if (!earlier.triggerId) {
+          continue;
+        }
+        if (earlier.settlementStatus !== "queued") {
+          await this.settleScheduledRun({
+            runId: earlier.runId,
+            botId: earlier.botId,
+            scheduleId: earlier.triggerId,
+            source: earlier.source,
+            status: "failed",
+            errorMessage: "Bot agent closed or archived before scheduled run completed.",
+            threadId: earlier.threadId,
+            threadTitle: earlier.threadTitle,
+            agentId: trimmedAgentId,
+            nowMs,
+          });
+          continue;
+        }
+        this.memoryStore.updateTriggerRunSettlement(earlier.runId, {
+          settlementStatus: "canceled",
+          summary: formatSettledTriggerRunSummary(
+            earlier.triggerId,
+            "canceled",
+            `Coalesced with newer queued run '${latest.runId}' before agent closed or archived.`,
+            earlier.source,
+          ),
+          settledAt: nowIso,
+        });
+        this.refreshActiveRunTarget(earlier.threadId, earlier.agentId ?? trimmedAgentId, nowMs);
+      }
+      if (!latest.triggerId) {
+        continue;
+      }
+      await this.settleScheduledRun({
+        runId: latest.runId,
+        botId: latest.botId,
+        scheduleId: latest.triggerId,
+        source: latest.source,
+        status: "failed",
+        errorMessage: "Bot agent closed or archived before scheduled run completed.",
+        threadId: latest.threadId,
+        threadTitle: latest.threadTitle,
         agentId: trimmedAgentId,
         nowMs,
       });

@@ -6476,4 +6476,123 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(sentMessages.filter((m) => m.agentId === initPrimary.agentId)).toHaveLength(0);
     expect(sentMessages.length).toBe(sentCountBeforeFail + 2); // sched-ded + evt-ded only
   });
+
+  it("coalesces same-thread queued trigger runs on completion and idle close without masking genuine failures", async () => {
+    const notifySpy = vi.spyOn(botNotifier, "notifyTeammates");
+    await runtime.createBot(
+      {
+        id: "ci-watch-bot",
+        name: "CI Watch Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+        schedules: [
+          {
+            id: "ci-watch",
+            name: "CI Watch",
+            kind: "interval",
+            intervalMinutes: 15,
+            prompt: "Check CI status",
+            notifyMemberIds: ["jerry"],
+            enabled: true,
+          },
+          {
+            id: "other-watch",
+            name: "Other Watch",
+            kind: "interval",
+            intervalMinutes: 60,
+            prompt: "Check other status",
+            notifyMemberIds: ["jerry"],
+            enabled: true,
+          },
+        ],
+      },
+      mockPaseo,
+    );
+
+    const threadId = "thr_sched_3e9dc0b38178";
+    const agentId = "ag_ci_watch_idle";
+    const t0 = Date.parse("2026-12-30T00:00:00.000Z");
+    memoryStore.upsertThread({
+      threadId,
+      botId: "ci-watch-bot",
+      agentId,
+      title: "Auto · CI Watch",
+      kind: "schedule",
+      isPrimary: false,
+      createdByMemberId: null,
+      createdAt: new Date(t0).toISOString(),
+      lastActivityAt: new Date(t0).toISOString(),
+    });
+
+    const recordQueued = (runId: string, triggerId: string, offsetMs: number) => {
+      memoryStore.recordTriggerRun(
+        {
+          runId,
+          botId: "ci-watch-bot",
+          source: "schedule",
+          triggerId,
+          status: "queued",
+          summary: `Queued '${triggerId}'`,
+          delivery: "dedicated",
+          threadId,
+          createdAt: new Date(t0 + offsetMs).toISOString(),
+        },
+        {
+          threadId,
+          threadTitle: "Auto · CI Watch",
+          agentId,
+          delivery: "dedicated",
+          settlementStatus: "queued",
+          settledAt: null,
+        },
+      );
+      runtime.registerActiveRunTarget(threadId, agentId);
+    };
+
+    // Case A: 3 queued ci-watch runs + 1 different trigger on the same thread; completing ci-watch
+    // coalesces only the ci-watch siblings and notifies once.
+    recordQueued("run_cw_1", "ci-watch", 0);
+    recordQueued("run_cw_2", "ci-watch", 60_000);
+    recordQueued("run_cw_3", "ci-watch", 120_000);
+    recordQueued("run_other_1", "other-watch", 60_000);
+
+    const settled = await runtime.handleScheduledRunTurnAfter({
+      botId: "ci-watch-bot",
+      botAgentId: agentId,
+      threadId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      promptText: "[Scheduled: CI Watch] Check CI status",
+      resultSummary: "All green",
+      nowMs: t0 + 180_000,
+    });
+    expect(settled.settledRunId).toBe("run_cw_1");
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(memoryStore.getTriggerRunTracking("run_cw_1")?.settlementStatus).toBe("completed");
+    expect(memoryStore.getTriggerRunTracking("run_cw_2")?.settlementStatus).toBe("completed");
+    expect(memoryStore.getTriggerRunTracking("run_cw_3")?.settlementStatus).toBe("completed");
+    expect(memoryStore.getTriggerRunTracking("run_other_1")?.settlementStatus).toBe("queued");
+
+    // Case B: a queued ci-watch run created before an already-completed run is settled as completed
+    // on 60m idle close rather than failed.
+    recordQueued("run_cw_leftover", "ci-watch", 150_000);
+    // Case C: multiple queued runs with no subsequent completion -> earlier coalesces to canceled,
+    // latest stays failed (single notification).
+    const tLater = t0 + 300_000;
+    recordQueued("run_cw_unsettled_1", "ci-watch", 300_000);
+    recordQueued("run_cw_unsettled_2", "ci-watch", 360_000);
+
+    await runtime.handleScheduledRunAgentClosedOrArchived(agentId, tLater + 60 * 60_000);
+    expect(memoryStore.getTriggerRunTracking("run_cw_leftover")?.settlementStatus).toBe(
+      "completed",
+    );
+    expect(memoryStore.getTriggerRunTracking("run_cw_unsettled_1")?.settlementStatus).toBe(
+      "canceled",
+    );
+    expect(memoryStore.getTriggerRunTracking("run_cw_unsettled_2")?.settlementStatus).toBe("failed");
+    // Unrelated trigger on same thread still settles independently as failed
+    expect(memoryStore.getTriggerRunTracking("run_other_1")?.settlementStatus).toBe("failed");
+  });
 });
