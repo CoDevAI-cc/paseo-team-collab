@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  isNavHistoryEntryDispatchable,
   navigateToNavHistoryEntry,
   openAgentWithHistory,
   openHostBotGraph,
@@ -19,6 +20,7 @@ import {
   TEAM_BOT_LEARNING_SCREEN_ID,
   TEAM_BOT_TASKS_SCREEN_ID,
   TEAM_LINKS_SCREEN_ID,
+  TEAM_USAGE_SCREEN_ID,
 } from "../client/messages.js";
 import {
   createNavHistory,
@@ -32,7 +34,12 @@ import {
   type NavHistoryEntry,
   type NavHistoryStorageAdapter,
 } from "../client/sidebar-history.js";
-import { isEditableEventTarget, resolveNavHistoryShortcutDirection } from "../client/web.js";
+import {
+  isEditableEventTarget,
+  isMacWebPlatform,
+  resolveNavHistoryShortcutDirection,
+  subscribeNavHistoryShortcuts,
+} from "../client/web.js";
 
 function createMemoryStorage(): NavHistoryStorageAdapter & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -614,6 +621,23 @@ describe("nav-history unified stack", () => {
     resetTeamCollabHostRegistry();
     expect(getSharedNavHistory().getSnapshot().entries).toHaveLength(0);
 
+    // Register host openers so openHostBot* dispatches and records history.
+    registerTeamCollabHost({
+      hostId: "h1",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      openBotGraph: vi.fn(),
+      openBotLearning: vi.fn(),
+      openBotTasks: vi.fn(),
+    });
+
     // No hardcoded English fallback labels when caller omits label.
     openHostBotGraph({ hostId: "h1", tab: "task_flow" });
     openHostBotLearning({ hostId: "h1" });
@@ -635,5 +659,307 @@ describe("nav-history unified stack", () => {
     const backToLinks = nav.back()!;
     expect(navigateToNavHistoryEntry(backToLinks, { openScreen })).toBe(true);
     expect(openScreen).toHaveBeenCalledWith({ screenId: TEAM_LINKS_SCREEN_ID });
+  });
+
+  it("collapses right-adjacent and both-sides duplicates in replaceCurrent while preserving forward entries", () => {
+    const history = createNavHistory({ maxEntries: 50, storage: null });
+    history.visit({ kind: "bot-thread", hostId: "h1", botId: "b1" });
+    history.visit({
+      kind: "bot-thread",
+      hostId: "h1",
+      botId: "b1",
+      threadId: "t1",
+      botName: "Conductor",
+      title: "Original title",
+    });
+    history.visit({ kind: "workspace", hostId: "h1", workspaceId: "ws-tail" });
+
+    // Back to slot 0 (unresolved bot-thread without threadId), then resolve to t1 (matches slot 1).
+    history.back();
+    history.back();
+    const rightCollapsed = history.replaceCurrent({
+      kind: "bot-thread",
+      hostId: "h1",
+      botId: "b1",
+      threadId: "t1",
+      title: "Updated title",
+    });
+    expect(rightCollapsed?.key).toBe("bot:h1:b1:t1");
+    expect(rightCollapsed?.botName).toBe("Conductor");
+    expect(rightCollapsed?.title).toBe("Updated title");
+    expect(history.getSnapshot().entries.map((e) => e.key)).toEqual([
+      "bot:h1:b1:t1",
+      "ws:h1:ws-tail",
+    ]);
+    expect(history.getSnapshot().index).toBe(0);
+    expect(history.peekForward()?.workspaceId).toBe("ws-tail");
+
+    // Both-sides collapse: [A, B, A, tail] replacing B with A -> [A, tail] at index 0.
+    const h2 = createNavHistory({ maxEntries: 50, storage: null });
+    h2.visit({ kind: "bot-thread", hostId: "h1", botId: "b1", threadId: "t1", botName: "Alpha" });
+    h2.visit({ kind: "bot-thread", hostId: "h1", botId: "b2" });
+    h2.visit({ kind: "bot-thread", hostId: "h1", botId: "b1", threadId: "t1", title: "Release" });
+    h2.visit({ kind: "workspace", hostId: "h1", workspaceId: "ws-end" });
+    h2.back();
+    h2.back();
+    const bothCollapsed = h2.replaceCurrent({
+      kind: "bot-thread",
+      hostId: "h1",
+      botId: "b1",
+      threadId: "t1",
+    });
+    expect(bothCollapsed?.botName).toBe("Alpha");
+    expect(bothCollapsed?.title).toBe("Release");
+    expect(h2.getSnapshot().entries.map((e) => e.key)).toEqual(["bot:h1:b1:t1", "ws:h1:ws-end"]);
+    expect(h2.getSnapshot().index).toBe(0);
+    expect(h2.peekForward()?.workspaceId).toBe("ws-end");
+  });
+
+  it("does not push to history stack when openHostBot* lacks an opener", () => {
+    const nav = getSharedNavHistory();
+    expect(nav.getSnapshot().entries).toHaveLength(0);
+
+    expect(openHostBotWorkbench({ hostId: "missing-host", botId: "b1", threadId: "t1" })).toBe(
+      false,
+    );
+    expect(openHostBotGraph({ hostId: "missing-host", tab: "task_flow" })).toBe(false);
+    expect(openHostBotLearning({ hostId: "missing-host", botId: "b1" })).toBe(false);
+    expect(openHostBotTasks({ hostId: "missing-host", botId: "b1" })).toBe(false);
+    expect(nav.getSnapshot().entries).toHaveLength(0);
+
+    // Seed an existing entry with forward slot and verify failed openHostBot* does not truncate forward.
+    nav.visit({ kind: "workspace", hostId: "h1", workspaceId: "ws-1" });
+    nav.visit({ kind: "workspace", hostId: "h1", workspaceId: "ws-2" });
+    nav.back();
+    expect(openHostBotWorkbench({ hostId: "missing-host", botId: "b1" })).toBe(false);
+    expect(nav.getSnapshot().entries).toHaveLength(2);
+    expect(nav.peekForward()?.workspaceId).toBe("ws-2");
+  });
+
+  it("preserves archived thread source metadata from setActiveTeamCollabBot on cold start", () => {
+    const openAgent = vi.fn();
+    setActiveTeamCollabBot({
+      hostId: "h1",
+      botId: "b1",
+      threadId: "thr-archived-1",
+      archived: true,
+    });
+
+    openAgentWithHistory({ openAgent }, { agentId: "ag-1", serverId: "h1", label: "Worker" });
+
+    const snap = getSharedNavHistory().getSnapshot();
+    expect(snap.entries).toHaveLength(2);
+    expect(snap.entries[0]).toMatchObject({
+      kind: "bot-thread",
+      hostId: "h1",
+      botId: "b1",
+      threadId: "thr-archived-1",
+      archived: true,
+    });
+    expect(snap.entries[1]).toMatchObject({
+      kind: "agent",
+      hostId: "h1",
+      agentId: "ag-1",
+      label: "Worker",
+    });
+    expect(openAgent).toHaveBeenCalledWith({ agentId: "ag-1", serverId: "h1" });
+  });
+
+  it("evaluates isNavHistoryEntryDispatchable consistently and skips unavailable team-collab-links entries", () => {
+    const linksEntry: NavHistoryEntry = {
+      kind: "screen",
+      key: `screen:${TEAM_LINKS_SCREEN_ID}`,
+      screenId: TEAM_LINKS_SCREEN_ID,
+      hostId: "h1",
+    };
+    const usageEntry: NavHistoryEntry = {
+      kind: "screen",
+      key: `screen:${TEAM_USAGE_SCREEN_ID}`,
+      screenId: TEAM_USAGE_SCREEN_ID,
+      hostId: "h1",
+    };
+    const graphEntry: NavHistoryEntry = {
+      kind: "screen",
+      key: `screen:${TEAM_BOT_GRAPH_SCREEN_ID}`,
+      screenId: TEAM_BOT_GRAPH_SCREEN_ID,
+      hostId: "h1",
+    };
+    const wsEntry: NavHistoryEntry = {
+      kind: "workspace",
+      key: "ws:h1:ws-1",
+      hostId: "h1",
+      workspaceId: "ws-1",
+    };
+    const agentEntry: NavHistoryEntry = {
+      kind: "agent",
+      key: "agent:h1:ag-1",
+      hostId: "h1",
+      agentId: "ag-1",
+    };
+    const botEntry: NavHistoryEntry = {
+      kind: "bot-thread",
+      key: "bot:h1:b1:t1",
+      hostId: "h1",
+      botId: "b1",
+      threadId: "t1",
+    };
+
+    // Without openScreen or host openers.
+    expect(isNavHistoryEntryDispatchable(linksEntry)).toBe(false);
+    expect(isNavHistoryEntryDispatchable(usageEntry)).toBe(false);
+    expect(isNavHistoryEntryDispatchable(graphEntry)).toBe(false);
+    expect(isNavHistoryEntryDispatchable(wsEntry)).toBe(false);
+    expect(isNavHistoryEntryDispatchable(agentEntry)).toBe(false);
+    expect(isNavHistoryEntryDispatchable(botEntry)).toBe(false);
+
+    // With openScreen and navigation overrides.
+    const openScreen = vi.fn();
+    const openAgent = vi.fn();
+    const openWorkspace = vi.fn();
+    expect(isNavHistoryEntryDispatchable(linksEntry, { openScreen })).toBe(true);
+    expect(isNavHistoryEntryDispatchable(agentEntry, { navigation: { openAgent } })).toBe(true);
+    expect(isNavHistoryEntryDispatchable(wsEntry, { navigation: { openWorkspace } })).toBe(true);
+    expect(
+      isNavHistoryEntryDispatchable(wsEntry, {
+        navigation: { openWorkspace },
+        canNavigateWorkspace: () => false,
+      }),
+    ).toBe(false);
+    expect(isNavHistoryEntryDispatchable(botEntry, { canNavigateBotThread: () => true })).toBe(
+      true,
+    );
+
+    // Host openers satisfy graph/usage without openScreen.
+    const openUsageScreen = vi.fn();
+    const openBotGraph = vi.fn();
+    registerTeamCollabHost({
+      hostId: "h1",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: false,
+        isWorktree: false,
+      }),
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen,
+      openSettingsScreen: () => {},
+      openBotGraph,
+    });
+    expect(isNavHistoryEntryDispatchable(usageEntry)).toBe(true);
+    expect(isNavHistoryEntryDispatchable(graphEntry)).toBe(true);
+    expect(isNavHistoryEntryDispatchable(linksEntry)).toBe(false);
+
+    // History stack skips unavailable team-collab-links when openScreen is absent.
+    const history = createNavHistory({ maxEntries: 50, storage: null });
+    history.visit(wsEntry);
+    history.visit(linksEntry);
+    history.visit(agentEntry);
+    const skipped = history.back((entry) =>
+      isNavHistoryEntryDispatchable(entry, { navigation: { openWorkspace, openAgent } }),
+    );
+    expect(skipped?.key).toBe(wsEntry.key);
+
+    // With openScreen present, back navigates straight to team-collab-links.
+    history.forward();
+    history.forward();
+    const toLinks = history.back((entry) =>
+      isNavHistoryEntryDispatchable(entry, {
+        navigation: { openWorkspace, openAgent },
+        openScreen,
+      }),
+    );
+    expect(toLinks?.key).toBe(linksEntry.key);
+    expect(
+      navigateToNavHistoryEntry(toLinks!, {
+        navigation: { openWorkspace, openAgent },
+        openScreen,
+      }),
+    ).toBe(true);
+    expect(openScreen).toHaveBeenCalledWith({ screenId: TEAM_LINKS_SCREEN_ID });
+  });
+
+  it("dispatches subscribeNavHistoryShortcuts by priority (20/15/10) and detaches on cleanup", () => {
+    const g = globalThis as {
+      window?: {
+        addEventListener(type: string, listener: (e: unknown) => void, capture?: boolean): void;
+        removeEventListener(type: string, listener: (e: unknown) => void, capture?: boolean): void;
+      };
+      document?: { activeElement?: unknown };
+    };
+    const prevWindow = g.window;
+    const prevDocument = g.document;
+    const listeners = new Map<string, Array<(e: unknown) => void>>();
+    const addSpy = vi.fn((type: string, listener: (e: unknown) => void) => {
+      const list = listeners.get(type) ?? [];
+      list.push(listener);
+      listeners.set(type, list);
+    });
+    const removeSpy = vi.fn((type: string, listener: (e: unknown) => void) => {
+      const list = listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(listener);
+      if (idx >= 0) list.splice(idx, 1);
+    });
+
+    g.window = { addEventListener: addSpy, removeEventListener: removeSpy };
+    g.document = { activeElement: null };
+
+    const mac = isMacWebPlatform();
+    const fireKey = (key: string) => {
+      const event = {
+        key,
+        metaKey: mac,
+        ctrlKey: !mac,
+        altKey: false,
+        shiftKey: false,
+        target: null,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      };
+      (listeners.get("keydown") ?? []).forEach((fn) => fn(event));
+      return event;
+    };
+
+    try {
+      const calls: string[] = [];
+      const off10 = subscribeNavHistoryShortcuts({
+        priority: 10,
+        useBracketShortcuts: true,
+        onNavigateHistory: (dir) => calls.push(`p10:${dir}`),
+      });
+      const off15 = subscribeNavHistoryShortcuts({
+        priority: 15,
+        useBracketShortcuts: true,
+        onNavigateHistory: (dir) => calls.push(`p15:${dir}`),
+      });
+      const off20 = subscribeNavHistoryShortcuts({
+        priority: 20,
+        useBracketShortcuts: true,
+        onNavigateHistory: (dir) => calls.push(`p20:${dir}`),
+      });
+
+      const ev1 = fireKey("[");
+      expect(ev1.preventDefault).toHaveBeenCalledTimes(1);
+      expect(calls).toEqual(["p20:-1"]);
+
+      // Unsubscribe priority 20 -> priority 15 becomes active.
+      off20();
+      fireKey("]");
+      expect(calls).toEqual(["p20:-1", "p15:1"]);
+
+      // Unsubscribe priority 15 -> priority 10 becomes active.
+      off15();
+      fireKey("[");
+      expect(calls).toEqual(["p20:-1", "p15:1", "p10:-1"]);
+
+      // Unsubscribe last listener -> detaches DOM listeners cleanly.
+      off10();
+      expect(removeSpy).toHaveBeenCalledWith("keydown", expect.any(Function), true);
+      expect(removeSpy).toHaveBeenCalledWith("mouseup", expect.any(Function), true);
+      expect(listeners.get("keydown") ?? []).toHaveLength(0);
+    } finally {
+      g.window = prevWindow;
+      g.document = prevDocument;
+    }
   });
 });
