@@ -1,5 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1297,5 +1298,327 @@ describe("GitConfigurator (real git init + git worktree)", () => {
         "credential.https://git.ezcloud.cc.useHttpPath",
       ]),
     ).toBe("true");
+  });
+
+  it("enforces strict runtime repoSlug and host validation in shared UDS helper templates", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tc-uds-script-check-"));
+    try {
+      const store = new SecretStore({
+        dataDir: path.join(tmpRoot, "data"),
+        hostTeaConfigPaths: [],
+        hostGtConfigDirs: [],
+      });
+      const configurator = new GitConfigurator({ secretStore: store });
+      const { gitCredUdsPath, giteaCliUdsPath } = configurator.ensureStaticUdsHelpers();
+
+      // git-cred-uds.mjs rejects malformed repo path on strict host before even checking IPC
+      const badCred = spawnSync(process.execPath, [gitCredUdsPath, "get"], {
+        input: "protocol=https\nhost=git.ezcloud.cc\npath=acme/allowed/../../secret\n\n",
+        env: { ...process.env, TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc" },
+        encoding: "utf8",
+      });
+      expect(badCred.status).toBe(1);
+      expect(badCred.stderr).toContain("[team-collab/git-cred-uds]");
+      expect(badCred.stderr).toContain("INVALID_REPO_SLUG");
+
+      // git-cred-uds.mjs preserves MISSING_SESSION_IPC on valid repo path
+      const missingIpcCred = spawnSync(process.execPath, [gitCredUdsPath, "get"], {
+        input: "protocol=https\nhost=git.ezcloud.cc\npath=acme/app.git\n\n",
+        env: {
+          PATH: process.env.PATH ?? "",
+          TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc",
+        },
+        encoding: "utf8",
+      });
+      expect(missingIpcCred.status).toBe(1);
+      expect(missingIpcCred.stderr).toContain("MISSING_SESSION_IPC");
+
+      // gitea-cli-uds.mjs rejects wildcard/traversal --repo and host mismatch
+      const badCliRepo = spawnSync(
+        process.execPath,
+        [giteaCliUdsPath, "gt", "", "", "pr", "list", "--repo", "acme/*"],
+        {
+          env: { ...process.env, TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc" },
+          encoding: "utf8",
+        },
+      );
+      expect(badCliRepo.status).toBe(1);
+      expect(badCliRepo.stderr).toContain("[team-collab/gitea-cli-uds]");
+      expect(badCliRepo.stderr).toContain("INVALID_REPO_SLUG");
+
+      const hostMismatchCli = spawnSync(
+        process.execPath,
+        [
+          giteaCliUdsPath,
+          "gt",
+          "",
+          "",
+          "pr",
+          "list",
+          "--host",
+          "git.ezcloud.cc",
+          "--repo",
+          "https://other.example.com/acme/app",
+        ],
+        {
+          env: { ...process.env, TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc" },
+          encoding: "utf8",
+        },
+      );
+      expect(hostMismatchCli.status).toBe(1);
+      expect(hostMismatchCli.stderr).toContain("HOST_NOT_ALLOWED");
+
+      // HIGH-3: empty --repo= / trailing orphan --repo never falls back to GITEA_CLI_REPO
+      for (const badArgs of [
+        ["pr", "list", "--repo="],
+        ["pr", "list", "--repo"],
+        ["pr", "list", "--repo", "acme/app", "--repo="],
+      ]) {
+        const res = spawnSync(process.execPath, [giteaCliUdsPath, "gt", "", "", ...badArgs], {
+          env: {
+            ...process.env,
+            TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc",
+            GITEA_CLI_REPO: "acme/app",
+          },
+          encoding: "utf8",
+        });
+        expect(res.status, badArgs.join(" ")).toBe(1);
+        expect(res.stderr, badArgs.join(" ")).toContain("INVALID_REPO_SLUG");
+      }
+
+      // HIGH-3: parseHostSpec rejects plaintext http:// downgrade and non-standard port
+      for (const badHost of [
+        "http://git.ezcloud.cc",
+        "https://git.ezcloud.cc:9999",
+        "https://git.ezcloud.cc/evil",
+      ]) {
+        const res = spawnSync(
+          process.execPath,
+          [giteaCliUdsPath, "gt", "", "", "pr", "list", "--host", badHost],
+          {
+            env: { ...process.env, TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc" },
+            encoding: "utf8",
+          },
+        );
+        expect(res.status, badHost).toBe(1);
+        expect(res.stderr, badHost).toContain("HOST_NOT_ALLOWED");
+      }
+
+      // HIGH-3: --host vs --remote conflict rejected
+      const remoteRepo = path.join(tmpRoot, "remote-conflict");
+      fs.mkdirSync(remoteRepo, { recursive: true });
+      execFileSync("git", ["init"], { cwd: remoteRepo });
+      execFileSync("git", ["remote", "add", "other", "https://other.ezcloud.cc/acme/app.git"], {
+        cwd: remoteRepo,
+      });
+      const remoteConflict = spawnSync(
+        process.execPath,
+        [
+          giteaCliUdsPath,
+          "gt",
+          "",
+          "",
+          "--cwd",
+          remoteRepo,
+          "--host",
+          "git.ezcloud.cc",
+          "--remote",
+          "other",
+          "pr",
+          "list",
+        ],
+        {
+          env: {
+            ...process.env,
+            TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc,other.ezcloud.cc",
+          },
+          encoding: "utf8",
+        },
+      );
+      expect(remoteConflict.status).toBe(1);
+      expect(remoteConflict.stderr).toContain("HOST_NOT_ALLOWED");
+
+      // MEDIUM-3: REPO_SLUG_SEGMENT_RE matches hub-lease-broker (rejects leading dot/dash/underscore)
+      for (const badSlug of [".hidden/app", "-bad/app", `${"a".repeat(101)}/app`]) {
+        const res = spawnSync(
+          process.execPath,
+          [giteaCliUdsPath, "gt", "", "", "pr", "list", "--repo", badSlug],
+          {
+            env: { ...process.env, TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc" },
+            encoding: "utf8",
+          },
+        );
+        expect(res.status, badSlug).toBe(1);
+        expect(res.stderr, badSlug).toContain("INVALID_REPO_SLUG");
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("locks GITEA_CLI_REPO for gt, ignores it for tea, and enforces 64KB UDS response cap", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join("/tmp", "tc-uds-cli-lock-"));
+    const sockPath = path.join(tmpRoot, "test.sock");
+    const store = new SecretStore({
+      dataDir: path.join(tmpRoot, "data"),
+      hostTeaConfigPaths: [],
+      hostGtConfigDirs: [],
+    });
+    const configurator = new GitConfigurator({ secretStore: store });
+    const { giteaCliUdsPath } = configurator.ensureStaticUdsHelpers();
+    const fakeBin = path.join(tmpRoot, "fake-cli.mjs");
+    fs.writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ repo: process.env.GITEA_CLI_REPO ?? null }));\n`,
+      { mode: 0o755 },
+    );
+
+    const seenPayloads: Array<Record<string, unknown>> = [];
+    let sendOversized = false;
+    const srv = net.createServer((socket) => {
+      let buf = "";
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        if (!buf.includes("\n")) return;
+        seenPayloads.push(JSON.parse(buf.split("\n")[0]!) as Record<string, unknown>);
+        if (sendOversized) {
+          socket.write("x".repeat(70 * 1024) + "\n");
+        } else {
+          socket.write(JSON.stringify({ ok: true, username: "alice", token: "tok_123" }) + "\n");
+        }
+        socket.end();
+      });
+    });
+    await new Promise<void>((resolve) => srv.listen(sockPath, resolve));
+    try {
+      const { execFile } = await import("node:child_process");
+      const { promisify } = await import("node:util");
+      const execFileAsync = promisify(execFile);
+
+      // gt reads GITEA_CLI_REPO and locks it in child env
+      const gtRes = await execFileAsync(
+        process.execPath,
+        [giteaCliUdsPath, "gt", fakeBin, path.join(tmpRoot, "xdg"), "pr", "list"],
+        {
+          env: {
+            PATH: process.env.PATH ?? "",
+            TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc",
+            TEAM_COLLAB_CRED_SOCK: sockPath,
+            TEAM_COLLAB_CRED_IPC_TOKEN: "ipc_tok",
+            GITEA_CLI_REPO: "Acme/App.git",
+          },
+        },
+      );
+      expect(JSON.parse(gtRes.stdout)).toEqual({ repo: "acme/app" });
+      expect(seenPayloads[0]?.repoSlug).toBe("acme/app");
+
+      // tea ignores GITEA_CLI_REPO (run in tmpRoot without .git so cwd remote doesn't mask it)
+      const teaRes = await execFileAsync(
+        process.execPath,
+        [giteaCliUdsPath, "tea", fakeBin, path.join(tmpRoot, "xdg"), "pr", "list"],
+        {
+          cwd: tmpRoot,
+          env: {
+            PATH: process.env.PATH ?? "",
+            TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc",
+            TEAM_COLLAB_CRED_SOCK: sockPath,
+            TEAM_COLLAB_CRED_IPC_TOKEN: "ipc_tok",
+            GITEA_CLI_REPO: "acme/app",
+          },
+        },
+      );
+      expect(JSON.parse(teaRes.stdout)).toEqual({ repo: null });
+      expect(seenPayloads[1]?.repoSlug).toBeUndefined();
+
+      // HIGH-R2-2: --repo / GITEA_CLI_REPO URLs without --host must also pass HTTPS + port whitelist
+      for (const [args, envExtra, label] of [
+        [["pr", "list", "--repo", "http://git.ezcloud.cc/acme/app"], {}, "repo http downgrade"],
+        [["pr", "list", "--repo", "https://git.ezcloud.cc:9999/acme/app"], {}, "repo non-443 port"],
+        [
+          ["pr", "list"],
+          { GITEA_CLI_REPO: "http://git.ezcloud.cc/acme/app" },
+          "env http downgrade",
+        ],
+      ] as Array<[string[], Record<string, string>, string]>) {
+        const res = spawnSync(process.execPath, [giteaCliUdsPath, "gt", "", "", ...args], {
+          env: {
+            PATH: process.env.PATH ?? "",
+            TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc",
+            ...envExtra,
+          },
+          encoding: "utf8",
+        });
+        expect(res.status, label).toBe(1);
+        expect(res.stderr, label).toContain("HOST_NOT_ALLOWED");
+      }
+
+      // HIGH-R2-2: valid ssh:// remote URL still normalizes cleanly to https://<hostname>
+      const fakeUrlBin = path.join(tmpRoot, "fake-url-cli.mjs");
+      fs.writeFileSync(
+        fakeUrlBin,
+        `#!/usr/bin/env node\nprocess.stdout.write(process.env.GITEA_INSTANCE_URL || "");\n`,
+        { mode: 0o755 },
+      );
+      const sshSockPath = path.join(tmpRoot, "ssh-ok.sock");
+      const sshSrv = net.createServer((socket) => {
+        socket.on("data", () => {
+          socket.write(JSON.stringify({ ok: true, username: "alice", token: "tok_ssh" }) + "\n");
+          socket.end();
+        });
+      });
+      await new Promise<void>((resolve) => sshSrv.listen(sshSockPath, resolve));
+      try {
+        const { execFile } = await import("node:child_process");
+        const { promisify } = await import("node:util");
+        const sshOk = await promisify(execFile)(
+          process.execPath,
+          [
+            giteaCliUdsPath,
+            "gt",
+            fakeUrlBin,
+            path.join(tmpRoot, "xdg"),
+            "pr",
+            "list",
+            "--repo",
+            "ssh://git@git.ezcloud.cc/acme/app.git",
+          ],
+          {
+            env: {
+              PATH: process.env.PATH ?? "",
+              TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc",
+              TEAM_COLLAB_CRED_SOCK: sshSockPath,
+              TEAM_COLLAB_CRED_IPC_TOKEN: "ipc_tok",
+            },
+          },
+        );
+        expect(sshOk.stdout).toBe("https://git.ezcloud.cc");
+      } finally {
+        await new Promise<void>((resolve) => sshSrv.close(() => resolve()));
+      }
+
+      // LOW-1: oversized UDS response > 64KB fails closed with RESPONSE_TOO_LARGE
+      sendOversized = true;
+      let oversizeErr = "";
+      try {
+        await execFileAsync(
+          process.execPath,
+          [giteaCliUdsPath, "gt", fakeBin, path.join(tmpRoot, "xdg"), "pr", "list"],
+          {
+            env: {
+              PATH: process.env.PATH ?? "",
+              TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc",
+              TEAM_COLLAB_CRED_SOCK: sockPath,
+              TEAM_COLLAB_CRED_IPC_TOKEN: "ipc_tok",
+            },
+          },
+        );
+      } catch (err) {
+        oversizeErr = (err as { stderr?: string }).stderr ?? "";
+      }
+      expect(oversizeErr).toContain("RESPONSE_TOO_LARGE");
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

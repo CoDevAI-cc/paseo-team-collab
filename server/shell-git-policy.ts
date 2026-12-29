@@ -75,6 +75,7 @@ export interface ExtractedGitTargets {
   repoSlugs: readonly string[];
   writeRepoSlugs: readonly string[];
   hasImplicitWriteTarget: boolean;
+  hasUnresolvedDynamicRepoTarget: boolean;
   explicitHosts: readonly string[];
   targetDirs: readonly string[];
 }
@@ -1323,9 +1324,13 @@ function sanitizeTrackedEnvValue(key: string, val: string): string {
   if (key !== "GITEA_CLI_REPO") {
     return val;
   }
-  // Dynamic expansions cannot be statically resolved; clear value while preserving export attr.
-  if (!val || val.includes("$") || val.includes("`")) {
+  // Dynamic expansions cannot be statically resolved; keep a sentinel so L1 fails closed
+  // with INVALID_REPO_SLUG instead of falling back to cwd.
+  if (!val) {
     return "";
+  }
+  if (val.includes("$") || val.includes("`")) {
+    return "__TC_DYNAMIC_REPO__";
   }
   return val;
 }
@@ -3096,6 +3101,7 @@ function extractTargetsFromParsed(
   const writeRepoSlugs: string[] = [];
   const readRepoSlugs: string[] = [];
   let hasImplicitWriteTarget = false;
+  let hasUnresolvedDynamicRepoTarget = false;
   const explicitHosts: string[] = [];
   const targetDirs: string[] = [];
 
@@ -3105,6 +3111,7 @@ function extractTargetsFromParsed(
       repoSlugs: [],
       writeRepoSlugs: [],
       hasImplicitWriteTarget: false,
+      hasUnresolvedDynamicRepoTarget: false,
       explicitHosts,
       targetDirs,
     };
@@ -3128,12 +3135,18 @@ function extractTargetsFromParsed(
         pushUnique(targetDirs, gitParsed.gitDirForCmd);
         const remoteArgs = parseGitRemoteSubcommandArgs(gitParsed.subArgs);
         let flagSlug: string | null = null;
+        let hasUnresolvedFlagRepo = false;
         let positionalSlug: string | null = null;
 
         for (const candidate of remoteArgs.flagRepoValues) {
           const slug = parseRemoteRepoSlug(candidate, normalizedHost, normalizeRepoSlug);
           if (slug) {
             flagSlug = slug;
+            hasUnresolvedFlagRepo = false;
+          } else {
+            // Later dynamic or unresolvable `--repo` overrides earlier static values (fail closed).
+            flagSlug = null;
+            hasUnresolvedFlagRepo = true;
           }
           pushUnique(explicitHosts, normalizeHostnameToken(candidate));
         }
@@ -3151,12 +3164,15 @@ function extractTargetsFromParsed(
         let resolvedSlug: string | null = null;
         if (positionalSlug) {
           resolvedSlug = positionalSlug;
-        } else if (!hasNamedPositionalRemote && flagSlug) {
+        } else if (!hasNamedPositionalRemote && flagSlug && !hasUnresolvedFlagRepo) {
           resolvedSlug = flagSlug;
         }
 
         if (gitParsed.subcmd === "push") {
-          if (resolvedSlug) {
+          if (hasUnresolvedFlagRepo && !positionalSlug) {
+            hasUnresolvedDynamicRepoTarget = true;
+            hasImplicitWriteTarget = true;
+          } else if (resolvedSlug) {
             pushUnique(writeRepoSlugs, resolvedSlug);
           } else {
             hasImplicitWriteTarget = true;
@@ -3174,22 +3190,38 @@ function extractTargetsFromParsed(
         pushUnique(explicitHosts, normalizeHostnameToken(h));
       }
       let invocationRepoSlug: string | null = null;
+      let hasUnresolvedRepoFlag = false;
       for (const candidate of forge.repoFlagValues) {
         const slug = extractRepoCandidate(candidate, normalizedHost, normalizeRepoSlug);
         if (slug) {
           invocationRepoSlug = slug;
+          hasUnresolvedRepoFlag = false;
+        } else {
+          // A later dynamic or unparseable `--repo` overrides earlier static values and
+          // must NOT fall back to a previous flag or `GITEA_CLI_REPO` (fail closed).
+          invocationRepoSlug = null;
+          hasUnresolvedRepoFlag = true;
         }
       }
       if (forge.isWrite) {
-        // Only `gt` reads `GITEA_CLI_REPO`; `tea` ignores it and falls back to cwd.
-        const envFallback = inv.bin === "gt" ? effectiveEnvRepoSlug : null;
-        const resolvedWriteSlug = invocationRepoSlug ?? envFallback;
-        if (resolvedWriteSlug) {
-          pushUnique(writeRepoSlugs, resolvedWriteSlug);
-        } else {
+        if (hasUnresolvedRepoFlag) {
+          hasUnresolvedDynamicRepoTarget = true;
           hasImplicitWriteTarget = true;
+        } else if (invocationRepoSlug) {
+          pushUnique(writeRepoSlugs, invocationRepoSlug);
+        } else {
+          // Only `gt` reads `GITEA_CLI_REPO`; `tea` ignores it and falls back to cwd.
+          const envFallback = inv.bin === "gt" ? effectiveEnvRepoSlug : null;
+          if (envFallback) {
+            pushUnique(writeRepoSlugs, envFallback);
+          } else {
+            if (inv.bin === "gt" && inv.effectiveGiteaCliRepo) {
+              hasUnresolvedDynamicRepoTarget = true;
+            }
+            hasImplicitWriteTarget = true;
+          }
         }
-      } else if (invocationRepoSlug) {
+      } else if (invocationRepoSlug && !hasUnresolvedRepoFlag) {
         pushUnique(readRepoSlugs, invocationRepoSlug);
       }
       pushUnique(targetDirs, inv.currentDir);
@@ -3201,7 +3233,14 @@ function extractTargetsFromParsed(
   for (const s of writeRepoSlugs) pushUnique(repoSlugs, s);
   for (const s of readRepoSlugs) pushUnique(repoSlugs, s);
 
-  return { repoSlugs, writeRepoSlugs, hasImplicitWriteTarget, explicitHosts, targetDirs };
+  return {
+    repoSlugs,
+    writeRepoSlugs,
+    hasImplicitWriteTarget,
+    hasUnresolvedDynamicRepoTarget,
+    explicitHosts,
+    targetDirs,
+  };
 }
 
 /** View 3 (multi-target): returns write-operation repo targets and prioritized repo slugs. */
@@ -3213,13 +3252,24 @@ export function extractGitTargetReposFromCommand(
   writeRepoSlugs: readonly string[];
   repoSlugs: readonly string[];
   hasImplicitWriteTarget: boolean;
+  hasUnresolvedDynamicRepoTarget: boolean;
 } {
   if (typeof rawCommand !== "string" || !rawCommand.trim()) {
-    return { writeRepoSlugs: [], repoSlugs: [], hasImplicitWriteTarget: false };
+    return {
+      writeRepoSlugs: [],
+      repoSlugs: [],
+      hasImplicitWriteTarget: false,
+      hasUnresolvedDynamicRepoTarget: false,
+    };
   }
   const normalizedHost = normalizeGiteaHostToken(targetHost);
   if (!normalizedHost) {
-    return { writeRepoSlugs: [], repoSlugs: [], hasImplicitWriteTarget: false };
+    return {
+      writeRepoSlugs: [],
+      repoSlugs: [],
+      hasImplicitWriteTarget: false,
+      hasUnresolvedDynamicRepoTarget: false,
+    };
   }
   const extracted = extractTargetsFromParsed(
     parseShellCommand(rawCommand),
@@ -3233,6 +3283,7 @@ export function extractGitTargetReposFromCommand(
     writeRepoSlugs: extracted.writeRepoSlugs,
     repoSlugs: extracted.repoSlugs,
     hasImplicitWriteTarget: extracted.hasImplicitWriteTarget,
+    hasUnresolvedDynamicRepoTarget: extracted.hasUnresolvedDynamicRepoTarget,
   };
 }
 
