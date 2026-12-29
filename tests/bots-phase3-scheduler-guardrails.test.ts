@@ -2211,7 +2211,8 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       backgroundWork: { count: 0 },
     });
     expect(firstRuns).toHaveLength(1);
-    expect(firstRuns[0]?.status).toBe("queued");
+    expect(firstRuns[0]?.status).toBe("completed");
+    expect(firstRuns[0]?.summary).toMatch(/^\[audit:reconciled\] /);
     expect(sentPrompts).toHaveLength(1);
     expect(sentPrompts[0]).toContain(`${secondaryThread.agentId}:[Task Reconciliation Reminder]`);
     expect(sentPrompts[0]).toContain(eligible1.taskId);
@@ -6594,5 +6595,139 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(memoryStore.getTriggerRunTracking("run_cw_unsettled_2")?.settlementStatus).toBe("failed");
     // Unrelated trigger on same thread still settles independently as failed
     expect(memoryStore.getTriggerRunTracking("run_other_1")?.settlementStatus).toBe("failed");
+  });
+
+  it("records terminal audit settlement for task_reconcile runs instead of leaving queued/NULL", async () => {
+    const botId = "reconcile-audit-bot";
+    await runtime.createBot(
+      {
+        id: botId,
+        name: "Reconcile Audit Bot",
+        templateId: "ops",
+        scope: "team",
+        actorMemberId: "jerry",
+      },
+      mockPaseo,
+    );
+    const primaryThread = memoryStore.listThreads(botId)[0]!;
+    const tTermMs = Date.parse("2026-12-30T00:00:00.000Z");
+    const tTermIso = new Date(tTermMs).toISOString();
+    const tNow = tTermMs + 10 * 60_000;
+
+    const liveAgents = new Map<string, Record<string, unknown>>([
+      [
+        primaryThread.agentId,
+        {
+          id: primaryThread.agentId,
+          status: "idle",
+          requiresAttention: false,
+          pendingPermissions: [],
+          waitingOn: 0,
+        },
+      ],
+      ["ag_rec_done_1", { id: "ag_rec_done_1", status: "idle", archivedAt: tTermIso }],
+      ["ag_rec_done_2", { id: "ag_rec_done_2", status: "idle", archivedAt: tTermIso }],
+    ]);
+
+    let shouldFailSend = false;
+    const testPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            { provider: "claude", enabled: true, status: "ready", models: [{ id: "sonnet" }] },
+          ],
+        }),
+      },
+      agents: {
+        create: async () => ({ id: "ag_unused" }),
+        list: async () => ({
+          entries: Array.from(liveAgents.values()),
+          pageInfo: { hasNextPage: false, endCursor: null },
+        }),
+        ref: () => ({
+          send: async () => {
+            if (shouldFailSend) {
+              throw new Error("reconcile send boom");
+            }
+          },
+          archive: async () => ({ archivedAt: tTermIso }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+      getBotRuntime: () => runtime,
+    });
+    const auditScheduler = new BotScheduler({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      botTaskService: taskService,
+      usageLedger,
+      botNotifier,
+      getHostId: () => "m4",
+    });
+
+    try {
+      const okTask = memoryStore.createTask({
+        title: "Reconcile OK task",
+        status: "in_progress",
+        ownerBotId: botId,
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: primaryThread.threadId,
+      });
+      memoryStore.addTaskLink({
+        taskId: okTask.taskId,
+        kind: "agent",
+        targetId: "ag_rec_done_1",
+        relation: "executes",
+      });
+      memoryStore.markTaskLinksTerminalAt("agent", "ag_rec_done_1", tTermIso);
+
+      const okRuns = await auditScheduler.reconcilePendingConfirmTasks(testPaseo, tNow);
+      const okRun = okRuns.find((r) => r.triggerId === `task_reconcile:${okTask.taskId}`)!;
+      expect(okRun).toBeDefined();
+      expect(okRun.status).toBe("completed");
+      expect(okRun.summary).toMatch(/^\[audit:reconciled\] /);
+      const okTracked = memoryStore.getTriggerRunTracking(okRun.runId)!;
+      expect(okTracked.status).toBe("completed");
+      expect(okTracked.settlementStatus).toBe("completed");
+      expect(okTracked.settledAt).toBeTruthy();
+
+      const failTask = memoryStore.createTask({
+        title: "Reconcile fail task",
+        status: "in_progress",
+        ownerBotId: botId,
+        requesterKind: "member",
+        requesterId: "jerry",
+        sourceThreadId: primaryThread.threadId,
+      });
+      memoryStore.addTaskLink({
+        taskId: failTask.taskId,
+        kind: "agent",
+        targetId: "ag_rec_done_2",
+        relation: "executes",
+      });
+      memoryStore.markTaskLinksTerminalAt("agent", "ag_rec_done_2", tTermIso);
+
+      shouldFailSend = true;
+      const failRuns = await auditScheduler.reconcilePendingConfirmTasks(testPaseo, tNow + 60_000);
+      const failRun = failRuns.find((r) => r.triggerId === `task_reconcile:${failTask.taskId}`)!;
+      expect(failRun).toBeDefined();
+      expect(failRun.status).toBe("failed");
+      const failTracked = memoryStore.getTriggerRunTracking(failRun.runId)!;
+      expect(failTracked.status).toBe("failed");
+      expect(failTracked.settlementStatus).toBe("failed");
+      expect(failTracked.settledAt).toBeTruthy();
+    } finally {
+      auditScheduler.dispose();
+    }
   });
 });

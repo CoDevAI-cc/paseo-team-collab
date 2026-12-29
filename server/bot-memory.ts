@@ -2071,10 +2071,13 @@ export class BotMemoryStore {
       this.db
         .prepare(
           `UPDATE bot_threads
-           SET archived_at = ?, archived_reason = ?, is_primary = 0
+           SET archived_at = ?,
+               archived_reason = ?,
+               is_primary = 0,
+               host_archive_pending = CASE WHEN ? = 'user' AND host_archived_at IS NULL THEN 1 ELSE host_archive_pending END
            WHERE thread_id = ?`,
         )
-        .run(timestamp, reason, threadId);
+        .run(timestamp, reason, reason, threadId);
     } else {
       this.db
         .prepare(
@@ -2302,10 +2305,13 @@ export class BotMemoryStore {
       this.db
         .prepare(
           `UPDATE bot_threads
-           SET archived_at = ?, archived_reason = ?, is_primary = 0
+           SET archived_at = ?,
+               archived_reason = ?,
+               is_primary = 0,
+               host_archive_pending = CASE WHEN ? = 'user' AND host_archived_at IS NULL THEN 1 ELSE host_archive_pending END
            WHERE thread_id = ? AND bot_id = ?`,
         )
-        .run(effectiveArchivedAt, params.reason, params.threadId, params.botId);
+        .run(effectiveArchivedAt, params.reason, params.reason, params.threadId, params.botId);
 
       const nextPrimary = wasPrimary
         ? this.findActivePrimaryInTx(params.botId, params.threadId)
@@ -2585,7 +2591,10 @@ export class BotMemoryStore {
     );
     const updateStmt = this.db.prepare(
       `UPDATE bot_threads
-       SET archived_at = ?, archived_reason = ?, is_primary = 0
+       SET archived_at = ?,
+           archived_reason = ?,
+           is_primary = 0,
+           host_archive_pending = CASE WHEN ? = 'user' AND host_archived_at IS NULL THEN 1 ELSE host_archive_pending END
        WHERE thread_id = ? AND bot_id = ? AND is_primary = 0 AND archived_at IS NULL`,
     );
 
@@ -2611,7 +2620,7 @@ export class BotMemoryStore {
           failed.push({ threadId, error: "Thread is already archived" });
           continue;
         }
-        const res = updateStmt.run(timestamp, params.reason, threadId, params.botId);
+        const res = updateStmt.run(timestamp, params.reason, params.reason, threadId, params.botId);
         if (Number(res.changes ?? 0) > 0) {
           archivedThreadIds.push(threadId);
         } else {
