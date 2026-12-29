@@ -31,6 +31,7 @@ import {
   useTeamCollabHosts,
 } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
+import { BoundNavHistoryControls } from "./nav-history-controls.js";
 import { ActionButton } from "./ui-primitives.js";
 import { useDefaultMemberId } from "./web.js";
 
@@ -49,7 +50,17 @@ function parseInitialDirection(raw: unknown): BotTasksDirection | null {
   return null;
 }
 
-export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProps) {
+export function BotTasksScreen({
+  theme,
+  host,
+  layout,
+  params,
+  navigation,
+  onOpenScreen,
+}: PluginScreenProps & {
+  onOpenScreen?: (target: { screenId: string; params?: Record<string, string> }) => void;
+}) {
+  const effectiveOpenScreen = onOpenScreen;
   const { t } = useTeamCollabTranslation();
   const hosts = useTeamCollabHosts();
   const paseoHosts = useHosts();
@@ -487,6 +498,15 @@ export function BotTasksScreen({ theme, host, layout, params }: PluginScreenProp
         ]}
       >
         <View style={styles.titleBlock}>
+          <BoundNavHistoryControls
+            theme={theme}
+            compact={layout.compact}
+            showSourcePill={false}
+            showHistoryMenu={!layout.compact}
+            testIDPrefix="bot-tasks-nav"
+            navigation={navigation}
+            openScreen={effectiveOpenScreen}
+          />
           <Icon name="ListChecks" size={16} color={theme.colors.accent} />
           <Text
             numberOfLines={1}

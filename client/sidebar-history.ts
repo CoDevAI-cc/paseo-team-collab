@@ -52,6 +52,7 @@ export interface NavHistorySnapshot {
 
 export interface NavHistory {
   visit(entry: NavHistoryEntryInput): NavHistoryEntry | null;
+  replaceCurrent(entry: NavHistoryEntryInput): NavHistoryEntry | null;
   updateEntryMeta(
     key: string,
     patch: Partial<
@@ -128,11 +129,23 @@ function serializeScreenParams(params: Readonly<Record<string, string>> | undefi
 }
 
 export function makeNavHistoryKey(input: NavHistoryEntryInput): string {
+  const hostId = cleanOptionalString(input.hostId) ?? "";
+  if (input.kind === "workspace") {
+    const workspaceId = cleanOptionalString(input.workspaceId) ?? "";
+    if (hostId && workspaceId) {
+      // Canonical workspace key ignores external ref.key (e.g. JSON-tuple keys) to prevent duplicate stack entries.
+      return `ws:${hostId}:${workspaceId}`;
+    }
+    const explicit = cleanOptionalString(input.key);
+    if (explicit) {
+      return explicit;
+    }
+    return `ws:${hostId}:${workspaceId}`;
+  }
   const explicit = cleanOptionalString(input.key);
   if (explicit) {
     return explicit;
   }
-  const hostId = cleanOptionalString(input.hostId) ?? "";
   switch (input.kind) {
     case "bot-thread": {
       const botId = cleanOptionalString(input.botId) ?? "";
@@ -142,10 +155,6 @@ export function makeNavHistoryKey(input: NavHistoryEntryInput): string {
     case "agent": {
       const agentId = cleanOptionalString(input.agentId) ?? "";
       return `agent:${hostId}:${agentId}`;
-    }
-    case "workspace": {
-      const workspaceId = cleanOptionalString(input.workspaceId) ?? "";
-      return `ws:${hostId}:${workspaceId}`;
     }
     case "screen": {
       const screenId = cleanOptionalString(input.screenId) ?? "";
@@ -448,6 +457,45 @@ export function createNavHistory(options?: CreateNavHistoryOptions): NavHistory 
         nextEntries = nextEntries.slice(nextEntries.length - capacity);
       }
       commit(nextEntries, nextEntries.length - 1);
+      return cleanEntry;
+    },
+
+    replaceCurrent(input: NavHistoryEntryInput): NavHistoryEntry | null {
+      const normalized = normalizeEntry(input);
+      if (!normalized) {
+        return null;
+      }
+      const cleanEntry = stripUndefinedFields(normalized);
+      if (index < 0 || index >= entries.length) {
+        commit([cleanEntry], 0);
+        return cleanEntry;
+      }
+      const prev = entries[index];
+      // If replacing current slot produces the same key as the preceding entry, collapse duplicate while preserving forward entries.
+      if (index > 0 && entries[index - 1].key === cleanEntry.key) {
+        const merged = mergeEntryMeta(entries[index - 1], cleanEntry);
+        const nextIndex = index - 1;
+        const collapsed = [
+          ...entries.slice(0, nextIndex),
+          stripUndefinedFields(merged ?? cleanEntry),
+          ...entries.slice(index + 1),
+        ];
+        commit(collapsed, nextIndex);
+        return collapsed[nextIndex];
+      }
+      if (prev.key === cleanEntry.key) {
+        const merged = mergeEntryMeta(prev, cleanEntry);
+        if (!merged) {
+          return prev;
+        }
+        const updated = [...entries];
+        updated[index] = stripUndefinedFields(merged);
+        commit(updated, index);
+        return updated[index];
+      }
+      const updated = [...entries];
+      updated[index] = cleanEntry;
+      commit(updated, index);
       return cleanEntry;
     },
 

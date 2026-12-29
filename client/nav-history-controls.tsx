@@ -1,39 +1,279 @@
-import React, { memo, useMemo } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon } from "@getpaseo/plugin/client/ui";
-import { getNavHistoryEntryLabel, type NavHistoryEntry } from "./sidebar-history.js";
-import { useTeamCollabTranslation } from "./messages.js";
-import { getHistoryShortcutLabels } from "./web.js";
+import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
+import {
+  TEAM_BOT_GRAPH_SCREEN_ID,
+  TEAM_BOT_LEARNING_SCREEN_ID,
+  TEAM_BOT_TASKS_SCREEN_ID,
+  TEAM_LINKS_SCREEN_ID,
+  TEAM_USAGE_SCREEN_ID,
+  useTeamCollabTranslation,
+} from "./messages.js";
+import { getNavHistoryEntryLabel, useNavHistory, type NavHistoryEntry } from "./sidebar-history.js";
+import { navigateToNavHistoryEntry } from "./host-registry.js";
+import { getHistoryShortcutLabels, subscribeNavHistoryShortcuts } from "./web.js";
 
 function getWebNoOutlineStyle(): ViewStyle | undefined {
   return Platform.OS === "web" ? ({ outlineStyle: "none" } as unknown as ViewStyle) : undefined;
 }
 
-function formatEntryDisplayLabel(
+type TranslateFn = ReturnType<typeof useTeamCollabTranslation>["t"];
+
+export function formatNavHistoryEntryLabel(
   entry: NavHistoryEntry | null,
-  archivedSuffix: string,
+  t: TranslateFn,
 ): string | null {
-  const base = getNavHistoryEntryLabel(entry);
+  if (!entry) return null;
+  let base: string | null = null;
+  if (entry.kind === "screen" && !entry.label?.trim() && !entry.title?.trim()) {
+    switch (entry.screenId) {
+      case TEAM_BOT_GRAPH_SCREEN_ID:
+        base =
+          entry.params?.tab === "task_flow"
+            ? t("sidebarView.navScreenTaskFlow")
+            : t("sidebarView.navScreenBotGraph");
+        break;
+      case TEAM_BOT_LEARNING_SCREEN_ID:
+        base = t("sidebarView.navScreenBotLearning");
+        break;
+      case TEAM_BOT_TASKS_SCREEN_ID:
+        base = t("sidebarView.navScreenBotTasks");
+        break;
+      case TEAM_USAGE_SCREEN_ID:
+        base = t("sidebarView.navScreenUsage");
+        break;
+      case TEAM_LINKS_SCREEN_ID:
+        base = t("sidebarView.navScreenLinks");
+        break;
+      default:
+        base = getNavHistoryEntryLabel(entry);
+    }
+  } else {
+    base = getNavHistoryEntryLabel(entry);
+  }
   if (!base) return null;
-  if (entry?.kind === "bot-thread" && entry.archived) {
-    return `${base}${archivedSuffix}`;
+  if (entry.kind === "bot-thread" && entry.archived) {
+    return `${base}${t("sidebarView.navArchivedSuffix")}`;
   }
   return base;
 }
+
+function getEntryKindIcon(kind: NavHistoryEntry["kind"]): string {
+  switch (kind) {
+    case "bot-thread":
+      return "Bot";
+    case "agent":
+      return "Terminal";
+    case "workspace":
+      return "GitBranch";
+    case "screen":
+      return "Layers";
+  }
+}
+
+const NavHistoryIconButton = memo(function NavHistoryIconButton({
+  testID,
+  icon,
+  label,
+  disabled = false,
+  isWeb,
+  webNoOutlineStyle,
+  theme,
+  onPress,
+}: {
+  testID: string;
+  icon: string;
+  label: string;
+  disabled?: boolean;
+  isWeb: boolean;
+  webNoOutlineStyle: ViewStyle | undefined;
+  theme: PluginTheme;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      hitSlop={4}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => {
+        let opacity = 1;
+        if (disabled) opacity = 0.4;
+        else if (pressed) opacity = 0.72;
+        return [
+          styles.iconBtn,
+          webNoOutlineStyle,
+          {
+            backgroundColor: hovered && !disabled ? theme.colors.surface2 : theme.colors.surface0,
+            borderColor: theme.colors.border,
+            opacity,
+          },
+        ];
+      }}
+      {...(isWeb ? ({ title: label } as Record<string, string>) : {})}
+    >
+      <Icon
+        name={icon}
+        size={13}
+        color={!disabled ? theme.colors.foreground : theme.colors.foregroundMuted}
+      />
+    </Pressable>
+  );
+});
+
+const NavHistorySourcePill = memo(function NavHistorySourcePill({
+  testID,
+  label,
+  text,
+  isWeb,
+  webNoOutlineStyle,
+  theme,
+  onPress,
+}: {
+  testID: string;
+  label: string;
+  text: string;
+  isWeb: boolean;
+  webNoOutlineStyle: ViewStyle | undefined;
+  theme: PluginTheme;
+  onPress(): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      hitSlop={4}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.sourcePill,
+        webNoOutlineStyle,
+        {
+          backgroundColor: hovered ? theme.colors.surface2 : theme.colors.surface0,
+          borderColor: theme.colors.border,
+          opacity: pressed ? 0.76 : 1,
+        },
+      ]}
+      {...(isWeb ? ({ title: label } as Record<string, string>) : {})}
+    >
+      <Icon name="CornerUpLeft" size={12} color={theme.colors.foregroundMuted} />
+      <Text
+        numberOfLines={1}
+        style={[styles.sourcePillText, { color: theme.colors.foregroundMuted }]}
+      >
+        {text}
+      </Text>
+    </Pressable>
+  );
+});
+
+const NavHistoryMenuRow = memo(function NavHistoryMenuRow({
+  entry,
+  entryIndex,
+  isCurrent,
+  label,
+  currentTag,
+  webNoOutlineStyle,
+  theme,
+  onSelect,
+}: {
+  entry: NavHistoryEntry;
+  entryIndex: number;
+  isCurrent: boolean;
+  label: string;
+  currentTag: string;
+  webNoOutlineStyle: ViewStyle | undefined;
+  theme: PluginTheme;
+  onSelect(index: number): void;
+}) {
+  const [hovered, setHovered] = useState(false);
+
+  let bg = "transparent";
+  if (isCurrent) bg = theme.colors.surface2;
+  else if (hovered) bg = theme.colors.surface1;
+
+  return (
+    <Pressable
+      testID={`nav-history-item-${entryIndex}`}
+      accessibilityRole="button"
+      accessibilityState={{ selected: isCurrent }}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      onPress={() => onSelect(entryIndex)}
+      style={({ pressed }) => [
+        styles.menuRow,
+        webNoOutlineStyle,
+        {
+          backgroundColor: bg,
+          borderColor: isCurrent ? theme.colors.border : "transparent",
+          opacity: pressed ? 0.78 : 1,
+        },
+      ]}
+    >
+      <Icon
+        name={getEntryKindIcon(entry.kind)}
+        size={13}
+        color={isCurrent ? theme.colors.foreground : theme.colors.foregroundMuted}
+      />
+      <View style={styles.menuRowBody}>
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.menuRowLabel,
+            {
+              color: theme.colors.foreground,
+              fontWeight: isCurrent ? "600" : "400",
+            },
+          ]}
+        >
+          {label}
+        </Text>
+        {entry.hostId ? (
+          <Text
+            numberOfLines={1}
+            style={[styles.menuRowMeta, { color: theme.colors.foregroundMuted }]}
+          >
+            {entry.hostId}
+          </Text>
+        ) : null}
+      </View>
+      {isCurrent ? (
+        <Text style={[styles.menuCurrentBadge, { color: theme.colors.foregroundMuted }]}>
+          {currentTag}
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+});
 
 export interface NavHistoryControlsProps {
   canGoBack: boolean;
   canGoForward: boolean;
   backEntry: NavHistoryEntry | null;
   forwardEntry: NavHistoryEntry | null;
+  entries?: readonly NavHistoryEntry[];
+  currentIndex?: number;
   theme: PluginTheme;
   compact?: boolean;
   showSourcePill?: boolean;
+  showHistoryMenu?: boolean;
   useBracketShortcuts?: boolean;
   testIDPrefix?: string;
   onBack(): void;
   onForward(): void;
+  onGoTo?(index: number): void;
 }
 
 export const NavHistoryControls = memo(function NavHistoryControls({
@@ -41,57 +281,70 @@ export const NavHistoryControls = memo(function NavHistoryControls({
   canGoForward,
   backEntry,
   forwardEntry,
+  entries,
+  currentIndex = -1,
   theme,
   compact = false,
   showSourcePill = false,
+  showHistoryMenu = false,
   useBracketShortcuts = true,
   testIDPrefix = "nav-history",
   onBack,
   onForward,
+  onGoTo,
 }: NavHistoryControlsProps) {
   const { t } = useTeamCollabTranslation();
   const isWeb = Platform.OS === "web";
   const webNoOutlineStyle = isWeb ? getWebNoOutlineStyle() : undefined;
+  const [menuOpen, setMenuOpen] = useState(false);
 
   const shortcutLabels = useMemo(
     () => getHistoryShortcutLabels(useBracketShortcuts),
     [useBracketShortcuts],
   );
 
-  const archivedSuffix = t("sidebarView.navArchivedSuffix");
-  const backTargetLabel = useMemo(
-    () => formatEntryDisplayLabel(backEntry, archivedSuffix),
-    [backEntry, archivedSuffix],
-  );
+  const backTargetLabel = useMemo(() => formatNavHistoryEntryLabel(backEntry, t), [backEntry, t]);
   const forwardTargetLabel = useMemo(
-    () => formatEntryDisplayLabel(forwardEntry, archivedSuffix),
-    [forwardEntry, archivedSuffix],
+    () => formatNavHistoryEntryLabel(forwardEntry, t),
+    [forwardEntry, t],
   );
 
   const backLabel = useMemo(() => {
-    if (backTargetLabel) {
-      return shortcutLabels
-        ? t("sidebarView.navBackTo", { target: backTargetLabel, shortcut: shortcutLabels.back })
-        : t("sidebarView.navBackToPlain", { target: backTargetLabel });
+    if (backTargetLabel && shortcutLabels) {
+      return t("sidebarView.navBackTo", { target: backTargetLabel, shortcut: shortcutLabels.back });
     }
-    return shortcutLabels
-      ? t("sidebarView.navBack", { shortcut: shortcutLabels.back })
-      : t("sidebarView.navBackPlain");
+    if (backTargetLabel) {
+      return t("sidebarView.navBackToPlain", { target: backTargetLabel });
+    }
+    if (shortcutLabels) {
+      return t("sidebarView.navBack", { shortcut: shortcutLabels.back });
+    }
+    return t("sidebarView.navBackPlain");
   }, [backTargetLabel, shortcutLabels, t]);
 
   const forwardLabel = useMemo(() => {
-    if (forwardTargetLabel) {
-      return shortcutLabels
-        ? t("sidebarView.navForwardTo", {
-            target: forwardTargetLabel,
-            shortcut: shortcutLabels.forward,
-          })
-        : t("sidebarView.navForwardToPlain", { target: forwardTargetLabel });
+    if (forwardTargetLabel && shortcutLabels) {
+      return t("sidebarView.navForwardTo", {
+        target: forwardTargetLabel,
+        shortcut: shortcutLabels.forward,
+      });
     }
-    return shortcutLabels
-      ? t("sidebarView.navForward", { shortcut: shortcutLabels.forward })
-      : t("sidebarView.navForwardPlain");
+    if (forwardTargetLabel) {
+      return t("sidebarView.navForwardToPlain", { target: forwardTargetLabel });
+    }
+    if (shortcutLabels) {
+      return t("sidebarView.navForward", { shortcut: shortcutLabels.forward });
+    }
+    return t("sidebarView.navForwardPlain");
   }, [forwardTargetLabel, shortcutLabels, t]);
+
+  const canShowMenu = Boolean(
+    showHistoryMenu && !compact && onGoTo && entries && entries.length > 1,
+  );
+  const orderedEntries = useMemo(() => {
+    if (!canShowMenu || !entries) return [];
+    return entries.map((entry, idx) => ({ entry, idx })).reverse();
+  }, [canShowMenu, entries]);
 
   if (compact && !canGoBack && !canGoForward) {
     return null;
@@ -99,99 +352,170 @@ export const NavHistoryControls = memo(function NavHistoryControls({
 
   return (
     <View testID={`${testIDPrefix}-controls`} style={styles.root}>
-      <Pressable
+      <NavHistoryIconButton
         testID={`${testIDPrefix}-back-btn`}
-        accessibilityRole="button"
-        accessibilityLabel={backLabel}
-        accessibilityState={{ disabled: !canGoBack }}
+        icon="ArrowLeft"
+        label={backLabel}
         disabled={!canGoBack}
-        hitSlop={4}
+        isWeb={isWeb}
+        webNoOutlineStyle={webNoOutlineStyle}
+        theme={theme}
         onPress={onBack}
-        style={({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) => {
-          let opacity = 1;
-          if (!canGoBack) opacity = 0.4;
-          else if (pressed) opacity = 0.72;
-          return [
-            compact ? styles.iconBtnCompact : styles.iconBtn,
-            webNoOutlineStyle,
-            {
-              backgroundColor: hovered && canGoBack ? theme.colors.surface2 : theme.colors.surface0,
-              borderColor: theme.colors.border,
-              opacity,
-            },
-          ];
-        }}
-        {...(isWeb ? ({ title: backLabel } as Record<string, string>) : {})}
-      >
-        <Icon
-          name="ArrowLeft"
-          size={13}
-          color={canGoBack ? theme.colors.foreground : theme.colors.foregroundMuted}
-        />
-      </Pressable>
+      />
 
       {!compact || canGoForward ? (
-        <Pressable
+        <NavHistoryIconButton
           testID={`${testIDPrefix}-forward-btn`}
-          accessibilityRole="button"
-          accessibilityLabel={forwardLabel}
-          accessibilityState={{ disabled: !canGoForward }}
+          icon="ArrowRight"
+          label={forwardLabel}
           disabled={!canGoForward}
-          hitSlop={4}
+          isWeb={isWeb}
+          webNoOutlineStyle={webNoOutlineStyle}
+          theme={theme}
           onPress={onForward}
-          style={({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) => {
-            let opacity = 1;
-            if (!canGoForward) opacity = 0.4;
-            else if (pressed) opacity = 0.72;
-            return [
-              compact ? styles.iconBtnCompact : styles.iconBtn,
-              webNoOutlineStyle,
-              {
-                backgroundColor:
-                  hovered && canGoForward ? theme.colors.surface2 : theme.colors.surface0,
-                borderColor: theme.colors.border,
-                opacity,
-              },
-            ];
-          }}
-          {...(isWeb ? ({ title: forwardLabel } as Record<string, string>) : {})}
-        >
-          <Icon
-            name="ArrowRight"
-            size={13}
-            color={canGoForward ? theme.colors.foreground : theme.colors.foregroundMuted}
-          />
-        </Pressable>
+        />
+      ) : null}
+
+      {canShowMenu ? (
+        <NavHistoryIconButton
+          testID={`${testIDPrefix}-menu-btn`}
+          icon="Clock"
+          label={t("sidebarView.navHistoryListLabel")}
+          isWeb={isWeb}
+          webNoOutlineStyle={webNoOutlineStyle}
+          theme={theme}
+          onPress={() => setMenuOpen(true)}
+        />
       ) : null}
 
       {showSourcePill && !compact && canGoBack && backTargetLabel ? (
-        <Pressable
+        <NavHistorySourcePill
           testID={`${testIDPrefix}-source-pill`}
-          accessibilityRole="button"
-          accessibilityLabel={backLabel}
-          hitSlop={4}
+          label={backLabel}
+          text={t("sidebarView.navReturnToSource", { target: backTargetLabel })}
+          isWeb={isWeb}
+          webNoOutlineStyle={webNoOutlineStyle}
+          theme={theme}
           onPress={onBack}
-          style={({ hovered, pressed }: { hovered?: boolean; pressed: boolean }) => [
-            styles.sourcePill,
-            webNoOutlineStyle,
-            {
-              backgroundColor: hovered ? theme.colors.surface2 : theme.colors.surface0,
-              borderColor: theme.colors.border,
-              opacity: pressed ? 0.76 : 1,
-            },
-          ]}
-          {...(isWeb ? ({ title: backLabel } as Record<string, string>) : {})}
-        >
-          <Icon name="CornerUpLeft" size={12} color={theme.colors.foregroundMuted} />
-          <Text
-            numberOfLines={1}
-            style={[styles.sourcePillText, { color: theme.colors.foregroundMuted }]}
-          >
-            {t("sidebarView.navReturnToSource", { target: backTargetLabel })}
-          </Text>
-        </Pressable>
+        />
+      ) : null}
+
+      {canShowMenu ? (
+        <Modal open={menuOpen} onOpenChange={setMenuOpen} title={t("sidebarView.navHistoryTitle")}>
+          <ScrollView style={styles.menuScroll} contentContainerStyle={styles.menuContent}>
+            {orderedEntries.length === 0 ? (
+              <Text style={[styles.emptyText, { color: theme.colors.foregroundMuted }]}>
+                {t("sidebarView.navHistoryEmpty")}
+              </Text>
+            ) : (
+              orderedEntries.map(({ entry, idx }) => (
+                <NavHistoryMenuRow
+                  key={`${entry.key}:${idx}`}
+                  entry={entry}
+                  entryIndex={idx}
+                  isCurrent={idx === currentIndex}
+                  label={formatNavHistoryEntryLabel(entry, t) ?? entry.key}
+                  currentTag={t("sidebarView.navHistoryCurrent")}
+                  webNoOutlineStyle={webNoOutlineStyle}
+                  theme={theme}
+                  onSelect={(targetIdx) => {
+                    setMenuOpen(false);
+                    onGoTo?.(targetIdx);
+                  }}
+                />
+              ))
+            )}
+          </ScrollView>
+        </Modal>
       ) : null}
     </View>
+  );
+});
+
+export interface BoundNavHistoryControlsProps {
+  theme: PluginTheme;
+  compact?: boolean;
+  showSourcePill?: boolean;
+  showHistoryMenu?: boolean;
+  testIDPrefix?: string;
+  navigation?: {
+    openWorkspace?(params: unknown): void;
+    openAgent?(params: { agentId: string; serverId?: string }): void;
+  } | null;
+  openScreen?(target: { screenId: string; params?: Record<string, string> }): void;
+  shortcutPriority?: number;
+}
+
+export const BoundNavHistoryControls = memo(function BoundNavHistoryControls({
+  theme,
+  compact = false,
+  showSourcePill = true,
+  showHistoryMenu = true,
+  testIDPrefix = "nav-history",
+  navigation,
+  openScreen,
+  shortcutPriority = 15,
+}: BoundNavHistoryControlsProps) {
+  const navHistory = useNavHistory();
+
+  const applyEntry = useCallback(
+    (entry: NavHistoryEntry | null) => {
+      if (!entry) return;
+      navigateToNavHistoryEntry(entry, {
+        navigation,
+        openScreen,
+      });
+    },
+    [navigation, openScreen],
+  );
+
+  const handleBack = useCallback(() => {
+    applyEntry(navHistory.back());
+  }, [applyEntry, navHistory]);
+
+  const handleForward = useCallback(() => {
+    applyEntry(navHistory.forward());
+  }, [applyEntry, navHistory]);
+
+  const handleGoTo = useCallback(
+    (targetIndex: number) => {
+      applyEntry(navHistory.goTo(targetIndex));
+    },
+    [applyEntry, navHistory],
+  );
+
+  const latestRef = useRef({ back: handleBack, forward: handleForward });
+  latestRef.current = { back: handleBack, forward: handleForward };
+
+  useEffect(() => {
+    return subscribeNavHistoryShortcuts({
+      useBracketShortcuts: true,
+      priority: shortcutPriority,
+      onNavigateHistory: (dir) => {
+        if (dir < 0) latestRef.current.back();
+        else latestRef.current.forward();
+      },
+    });
+  }, [shortcutPriority]);
+
+  return (
+    <NavHistoryControls
+      canGoBack={navHistory.canGoBack}
+      canGoForward={navHistory.canGoForward}
+      backEntry={navHistory.peekBack}
+      forwardEntry={navHistory.peekForward}
+      entries={navHistory.snapshot.entries}
+      currentIndex={navHistory.snapshot.index}
+      theme={theme}
+      compact={compact}
+      showSourcePill={showSourcePill}
+      showHistoryMenu={showHistoryMenu}
+      useBracketShortcuts
+      testIDPrefix={testIDPrefix}
+      onBack={handleBack}
+      onForward={handleForward}
+      onGoTo={handleGoTo}
+    />
   );
 });
 
@@ -203,14 +527,6 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   iconBtn: {
-    width: 28,
-    height: 28,
-    borderRadius: 6,
-    borderWidth: 1,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  iconBtnCompact: {
     width: 28,
     height: 28,
     borderRadius: 6,
@@ -232,5 +548,42 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: "500",
     flexShrink: 1,
+  },
+  menuScroll: {
+    maxHeight: 360,
+  },
+  menuContent: {
+    padding: 8,
+    gap: 4,
+  },
+  menuRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    minHeight: 36,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  menuRowBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  menuRowLabel: {
+    fontSize: 12,
+  },
+  menuRowMeta: {
+    fontSize: 10,
+  },
+  menuCurrentBadge: {
+    fontSize: 10,
+    fontWeight: "500",
+  },
+  emptyText: {
+    fontSize: 12,
+    padding: 12,
+    textAlign: "center",
   },
 });

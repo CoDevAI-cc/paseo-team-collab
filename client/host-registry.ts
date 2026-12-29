@@ -2,10 +2,18 @@ import { useSyncExternalStore } from "react";
 import {
   getSharedNavHistory,
   isNavHistorySuppressed,
+  resetSharedNavHistoryForTests,
   withNavHistorySuppression,
   type NavHistoryEntry,
   type NavHistoryEntryInput,
 } from "./sidebar-history.js";
+
+// Keep canonical screen ID literals local so host-registry stays free of client/messages.ts
+// (@getpaseo/plugin/client defineTranslations) side effects in lightweight Node tests.
+const NAV_BOT_GRAPH_SCREEN_ID = "team-collab-bot-graph" as const;
+const NAV_BOT_LEARNING_SCREEN_ID = "team-collab-bot-learning" as const;
+const NAV_BOT_TASKS_SCREEN_ID = "team-collab-bot-tasks" as const;
+const NAV_USAGE_SCREEN_ID = "team-usage" as const;
 import type {
   ClientNotificationFilter,
   ClientNotificationFilterResponse,
@@ -3041,7 +3049,7 @@ export function navigateToNavHistoryEntry(
       }
       case "screen": {
         if (!entry.screenId) return false;
-        if (entry.screenId === "team-bot-graph") {
+        if (entry.screenId === NAV_BOT_GRAPH_SCREEN_ID) {
           return openHostBotGraph({
             hostId: entry.hostId,
             tab: entry.params?.tab as BotGraphViewMode | undefined,
@@ -3052,7 +3060,7 @@ export function navigateToNavHistoryEntry(
             skipHistory: true,
           });
         }
-        if (entry.screenId === "team-bot-learning") {
+        if (entry.screenId === NAV_BOT_LEARNING_SCREEN_ID) {
           return openHostBotLearning({
             hostId: entry.hostId,
             botId: entry.params?.botId,
@@ -3066,7 +3074,7 @@ export function navigateToNavHistoryEntry(
             skipHistory: true,
           });
         }
-        if (entry.screenId === "team-bot-tasks") {
+        if (entry.screenId === NAV_BOT_TASKS_SCREEN_ID) {
           return openHostBotTasks({
             hostId: entry.hostId,
             botId: entry.params?.botId,
@@ -3087,7 +3095,7 @@ export function navigateToNavHistoryEntry(
           (entry.hostId ? getTeamCollabHostEntry(entry.hostId) : null) ??
           getTeamCollabHosts()[0] ??
           null;
-        if (entry.screenId === "team-usage" && hostEntry?.openUsageScreen) {
+        if (entry.screenId === NAV_USAGE_SCREEN_ID && hostEntry?.openUsageScreen) {
           hostEntry.openUsageScreen(entry.params ? { ...entry.params } : undefined);
           return true;
         }
@@ -3177,9 +3185,9 @@ export function openHostBotGraph(params: {
   recordNavHistoryEntry(
     {
       kind: "screen",
-      screenId: "team-bot-graph",
+      screenId: NAV_BOT_GRAPH_SCREEN_ID,
       ...(params.hostId ? { hostId: params.hostId } : {}),
-      label: params.label ?? (params.tab === "task_flow" ? "Task flow" : "Bot graph"),
+      ...(params.label ? { label: params.label } : {}),
       ...(Object.keys(screenParams).length > 0 ? { params: screenParams } : {}),
     },
     { source: params.source, skipHistory: params.skipHistory },
@@ -3221,9 +3229,9 @@ export function openHostBotLearning(params?: {
   recordNavHistoryEntry(
     {
       kind: "screen",
-      screenId: "team-bot-learning",
+      screenId: NAV_BOT_LEARNING_SCREEN_ID,
       ...(params?.hostId ? { hostId: params.hostId } : {}),
-      label: params?.label ?? "Bot learning",
+      ...(params?.label ? { label: params.label } : {}),
       ...(Object.keys(screenParams).length > 0 ? { params: screenParams } : {}),
     },
     { source: params?.source, skipHistory: params?.skipHistory },
@@ -3264,9 +3272,9 @@ export function openHostBotTasks(params?: {
   recordNavHistoryEntry(
     {
       kind: "screen",
-      screenId: "team-bot-tasks",
+      screenId: NAV_BOT_TASKS_SCREEN_ID,
       ...(params?.hostId ? { hostId: params.hostId } : {}),
-      label: params?.label ?? "Bot tasks",
+      ...(params?.label ? { label: params.label } : {}),
       ...(Object.keys(screenParams).length > 0 ? { params: screenParams } : {}),
     },
     { source: params?.source, skipHistory: params?.skipHistory },
@@ -3686,6 +3694,7 @@ export function resetTeamCollabHostRegistry(): void {
     state.sharedBotSummariesInFlight = null;
     state.sharedBotSummariesListeners?.clear();
     state.preferredSnapshotActorMemberId = null;
+    resetSharedNavHistoryForTests();
     clearCachedBotNames();
     if (state.crossHostCapabilities.size > 0) {
       state.crossHostCapabilities.clear();

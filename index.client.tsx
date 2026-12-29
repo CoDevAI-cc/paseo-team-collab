@@ -1010,28 +1010,28 @@ export default function contribute(client: PluginClientContext) {
           params.botName?.trim() ||
           getCachedBotName(params.hostId || resolvedHostId || undefined, params.botId ?? "") ||
           messages.message("bots.workbenchTitle"),
-        Component: (props) => <BotWorkbenchScreen {...props} />,
+        Component: (props) => <BotWorkbenchScreen {...props} onOpenScreen={client.openScreen} />,
       }),
     );
     cleanups.push(
       client.addScreen({
         id: TEAM_BOT_GRAPH_SCREEN_ID,
         title: messages.message("botGraph.screenTitle"),
-        Component: (props) => <BotGraphScreen {...props} />,
+        Component: (props) => <BotGraphScreen {...props} onOpenScreen={client.openScreen} />,
       }),
     );
     cleanups.push(
       client.addScreen({
         id: TEAM_BOT_TASKS_SCREEN_ID,
         title: messages.message("screen.botTasksTitle"),
-        Component: (props) => <BotTasksScreen {...props} />,
+        Component: (props) => <BotTasksScreen {...props} onOpenScreen={client.openScreen} />,
       }),
     );
     cleanups.push(
       client.addScreen({
         id: TEAM_BOT_LEARNING_SCREEN_ID,
         title: messages.message("bots.learningTabTitle"),
-        Component: (props) => <BotLearningTab {...props} />,
+        Component: (props) => <BotLearningTab {...props} onOpenScreen={client.openScreen} />,
       }),
     );
   }

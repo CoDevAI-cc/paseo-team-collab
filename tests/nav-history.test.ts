@@ -15,10 +15,17 @@ import {
   setActiveTeamCollabWorkspace,
 } from "../client/host-registry.js";
 import {
+  TEAM_BOT_GRAPH_SCREEN_ID,
+  TEAM_BOT_LEARNING_SCREEN_ID,
+  TEAM_BOT_TASKS_SCREEN_ID,
+  TEAM_LINKS_SCREEN_ID,
+} from "../client/messages.js";
+import {
   createNavHistory,
   createWorkspaceHistory,
   getNavHistoryEntryLabel,
   getSharedNavHistory,
+  makeNavHistoryKey,
   NAV_HISTORY_MAX_ENTRIES,
   resetSharedNavHistoryForTests,
   withNavHistorySuppression,
@@ -527,5 +534,106 @@ describe("nav-history unified stack", () => {
         { mac: false },
       ),
     ).toBe(1);
+  });
+
+  it("P0-1: replaceCurrent writes back canonical key and threadId without truncating forward entries", () => {
+    const history = createNavHistory({ maxEntries: 50, storage: null });
+    history.visit({ kind: "bot-thread", hostId: "h1", botId: "b1", botName: "Conductor" });
+    history.visit({ kind: "bot-thread", hostId: "h2", botId: "b2", threadId: "t2", title: "T2" });
+
+    // Back to empty-thread slot 0 and enrich it with real threadId + canonical key.
+    history.back();
+    expect(history.getCurrent()?.key).toBe("bot:h1:b1:");
+    const replaced = history.replaceCurrent({
+      kind: "bot-thread",
+      hostId: "h1",
+      botId: "b1",
+      botName: "Conductor",
+      threadId: "t1",
+      title: "Main Thread",
+      archived: false,
+    });
+    expect(replaced?.key).toBe("bot:h1:b1:t1");
+    expect(history.getCurrent()?.threadId).toBe("t1");
+    expect(history.getSnapshot().entries).toHaveLength(2);
+    expect(history.canGoForward()).toBe(true);
+    expect(history.peekForward()?.threadId).toBe("t2");
+
+    // Replacing when new key matches previous slot collapses duplicate while keeping forward stack intact.
+    history.visit({ kind: "bot-thread", hostId: "h1", botId: "b1" });
+    history.visit({ kind: "workspace", hostId: "h1", workspaceId: "ws-tail" });
+    history.back();
+    const collapsed = history.replaceCurrent({
+      kind: "bot-thread",
+      hostId: "h1",
+      botId: "b1",
+      threadId: "t1",
+    });
+    expect(collapsed?.threadId).toBe("t1");
+    expect(history.getCurrent()?.key).toBe("bot:h1:b1:t1");
+    expect(history.peekForward()?.workspaceId).toBe("ws-tail");
+  });
+
+  it("P0-2: canonicalizes workspace keys across JSON tuple refs and hostId/workspaceId entries", () => {
+    const k1 = makeNavHistoryKey({
+      kind: "workspace",
+      key: JSON.stringify(["srv_1", "ws_1"]),
+      hostId: "srv_1",
+      workspaceId: "ws_1",
+    });
+    const k2 = makeNavHistoryKey({
+      kind: "workspace",
+      hostId: "srv_1",
+      workspaceId: "ws_1",
+    });
+    expect(k1).toBe("ws:srv_1:ws_1");
+    expect(k2).toBe("ws:srv_1:ws_1");
+
+    const history = createNavHistory({ maxEntries: 50, storage: null });
+    history.visit({
+      kind: "workspace",
+      key: JSON.stringify(["srv_1", "ws_1"]),
+      hostId: "srv_1",
+      workspaceId: "ws_1",
+      label: "Checkout",
+    });
+    history.visit({
+      kind: "workspace",
+      hostId: "srv_1",
+      workspaceId: "ws_1",
+    });
+    expect(history.getSnapshot().entries).toHaveLength(1);
+    expect(history.getCurrent()?.label).toBe("Checkout");
+  });
+
+  it("P1-1 & P1-2: resetTeamCollabHostRegistry clears shared stack, openScreen routes team-collab-links, and screen entries omit hardcoded English labels", () => {
+    const nav = getSharedNavHistory();
+    nav.visit({ kind: "workspace", hostId: "h1", workspaceId: "ws-1" });
+    expect(nav.getSnapshot().entries).toHaveLength(1);
+
+    resetTeamCollabHostRegistry();
+    expect(getSharedNavHistory().getSnapshot().entries).toHaveLength(0);
+
+    // No hardcoded English fallback labels when caller omits label.
+    openHostBotGraph({ hostId: "h1", tab: "task_flow" });
+    openHostBotLearning({ hostId: "h1" });
+    openHostBotTasks({ hostId: "h1" });
+    const entries = getSharedNavHistory().getSnapshot().entries;
+    expect(entries.map((e) => e.screenId)).toEqual([
+      TEAM_BOT_GRAPH_SCREEN_ID,
+      TEAM_BOT_LEARNING_SCREEN_ID,
+      TEAM_BOT_TASKS_SCREEN_ID,
+    ]);
+    entries.forEach((entry) => {
+      expect(entry.label).toBeUndefined();
+    });
+
+    // openScreen routes team-collab-links cleanly on Back.
+    const openScreen = vi.fn();
+    nav.visit({ kind: "screen", screenId: TEAM_LINKS_SCREEN_ID, hostId: "h1" });
+    nav.visit({ kind: "bot-thread", hostId: "h1", botId: "b1", threadId: "t1" });
+    const backToLinks = nav.back()!;
+    expect(navigateToNavHistoryEntry(backToLinks, { openScreen })).toBe(true);
+    expect(openScreen).toHaveBeenCalledWith({ screenId: TEAM_LINKS_SCREEN_ID });
   });
 });
