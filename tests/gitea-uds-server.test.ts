@@ -2818,8 +2818,8 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
     });
     expect(dynamicEnvSubshellRes.ok).toBe(false);
     if (!dynamicEnvSubshellRes.ok) {
-      expect(dynamicEnvSubshellRes.code).toBe("REPO_SCOPE_DENIED");
-      expect(dynamicEnvSubshellRes.message).toContain("acme/secret");
+      // MEDIUM-1: unresolved dynamic repo target fails closed at L1 without falling back to cwd.
+      expect(dynamicEnvSubshellRes.code).toBe("INVALID_REPO_SLUG");
     }
   });
 
@@ -2840,7 +2840,12 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
     const mockNow = 1_760_000_000_000;
     const revokedLeaseIds: string[] = [];
     const resolveRequests: Array<Record<string, unknown>> = [];
-    const auditEvents: Array<{ event: string; leaseId?: string; code?: string }> = [];
+    const auditEvents: Array<{
+      event: string;
+      leaseId?: string;
+      code?: string;
+      sessionMode?: string;
+    }> = [];
 
     const broker = new HubLeaseBroker({
       now: () => mockNow,
@@ -2915,7 +2920,13 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
         getHubUrl: () => "https://hub.ezcloud.cc",
         getHostId: () => "host-dev",
         now: () => mockNow,
-        onAuditLog: (e) => auditEvents.push({ event: e.event, leaseId: e.leaseId, code: e.code }),
+        onAuditLog: (e) =>
+          auditEvents.push({
+            event: e.event,
+            leaseId: e.leaseId,
+            code: e.code,
+            sessionMode: e.sessionMode,
+          }),
       }),
     );
     await uds.start();
@@ -3054,8 +3065,316 @@ describe("GiteaUdsServer & createGiteaLeaseVerifier", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(revokedLeaseIds).toContain("lse_scoped_a");
     expect(
-      auditEvents.some((e) => e.event === "revoke" && e.code === "SCOPED_SESSION_REVOKED"),
+      auditEvents.some(
+        (e) =>
+          e.event === "revoke" &&
+          e.code === "SCOPED_SESSION_REVOKED" &&
+          e.sessionMode === "bot_main_scoped",
+      ),
     ).toBe(true);
     await broker.dispose();
+  });
+
+  it("reopens revoked/expired bot_main_scoped leases, tracks pending approvals for abort, and isolates human 4h leases", async () => {
+    const mockNow = 1_760_100_000_000;
+    let issueSeq = 0;
+    const revokedIds: string[] = [];
+    const postBodies: Array<Record<string, unknown>> = [];
+    let forcePending = false;
+    let abortedPolls = 0;
+
+    const broker = trackBroker(
+      new HubLeaseBroker({
+        now: () => mockNow,
+        pollRetryDelayMs: 50,
+        loadCredentials: () => ({
+          ok: true,
+          hub: {
+            hubUrl: "https://hub.ezcloud.cc",
+            envId: 1,
+            envSlug: "dev-1",
+            envCredential: "cdah_env_hi_regression",
+          },
+        }),
+        fetchImpl: (async (url, init) => {
+          const urlStr = String(url);
+          const method = init?.method ?? "GET";
+          if (method === "DELETE") {
+            revokedIds.push(decodeURIComponent(urlStr.split("/").pop() ?? ""));
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          }
+          if (method === "GET" && urlStr.includes("/ephemeral-keys/")) {
+            return new Promise<Response>((_resolve, reject) => {
+              const sig = init?.signal;
+              if (sig) {
+                sig.addEventListener("abort", () => {
+                  abortedPolls += 1;
+                  reject(new DOMException("aborted", "AbortError"));
+                });
+              }
+            });
+          }
+          if (method === "POST" && urlStr.endsWith("/ephemeral-keys")) {
+            const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            postBodies.push(body);
+            issueSeq += 1;
+            if (forcePending) {
+              return new Response(
+                JSON.stringify({
+                  status: "approval_pending",
+                  approval_id: `apr_pend_${issueSeq}`,
+                  expires_at: new Date(mockNow + 1800_000).toISOString(),
+                  approval_expires_at: new Date(mockNow + 600_000).toISOString(),
+                }),
+                { status: 202 },
+              );
+            }
+            const ttl = typeof body.ttl_sec === "number" ? body.ttl_sec : 14_400;
+            return new Response(
+              JSON.stringify({
+                status: "active",
+                lease_id: `lse_hi_${issueSeq}`,
+                approval_id: `apr_hi_${issueSeq}`,
+                redeem_token: `rt_hi_${issueSeq}`,
+                expires_at: new Date(mockNow + ttl * 1000).toISOString(),
+                repo_scopes: body.repo_slugs,
+              }),
+              { status: 200 },
+            );
+          }
+          if (method === "POST" && urlStr.includes("/redeem")) {
+            return new Response(
+              JSON.stringify({
+                username: "alice",
+                token: "gta_hi_tok",
+                expires_at: new Date(mockNow + 600_000).toISOString(),
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response("{}", { status: 404 });
+        }) as typeof fetch,
+      }),
+    );
+
+    const alice = {
+      id: "alice",
+      name: "Alice",
+      email: "alice@ezcloud.cc",
+      enabled: true,
+      hubUserId: 42,
+    };
+    const uds = trackServer(
+      new GiteaUdsServer({
+        dataDir: tmpDataDir,
+        hubLeaseBroker: broker,
+        getRoster: () => [alice],
+        giteaStrictHosts: ["git.ezcloud.cc"],
+        getHubUrl: () => "https://hub.ezcloud.cc",
+        getHostId: () => "host-dev",
+        now: () => mockNow,
+      }),
+    );
+    await uds.start();
+
+    // Seed a human workspace 4h lease for acme/app (must NOT be reused or revoked by OPS)
+    const humanRes = await broker.resolveGitLease({
+      botId: "workspace:ws_human",
+      memberUserId: 42,
+      hostId: "host-dev",
+      repoSlugs: ["acme/app"],
+      ttlSec: 14_400,
+      purpose: "human 4h lease",
+    });
+    expect(humanRes.status).toBe("active");
+    const humanLeaseId = humanRes.status === "active" ? humanRes.leaseId : "";
+
+    // HIGH-2b: OPS bot_main_scoped (maxTtlSec: 1800) requests its OWN isolated 1800s lease
+    const ops1 = uds.registerSession({
+      agentId: "ag_ops_s1",
+      workspaceId: null,
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+      botId: "bot-ops",
+      botScope: "team",
+      sessionMode: "bot_main_scoped",
+      maxTtlSec: 1800,
+      repoSlugs: ["acme/app"],
+    });
+    const r1 = await uds.handleRequest({
+      ipcToken: ops1.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/app",
+    });
+    expect(r1.ok).toBe(true);
+    expect(postBodies[1]).toMatchObject({
+      bot_id: "bot-ops",
+      ttl_sec: 1800,
+      repo_slugs: ["acme/app"],
+    });
+
+    // Close OPS session 1 -> revokes OPS lease ONLY, leaves human 4h lease untouched
+    uds.forgetAgent("ag_ops_s1");
+    await new Promise((r) => setTimeout(r, 25));
+    expect(revokedIds).toContain("lse_hi_2");
+    expect(revokedIds).not.toContain(humanLeaseId);
+    expect(
+      broker.getActiveGitLease({
+        memberUserId: 42,
+        repoSlug: "acme/app",
+        botId: "workspace:ws_human",
+      })?.leaseId,
+    ).toBe(humanLeaseId);
+
+    // HIGH-1: Session 2 after revoke can reopen via BOTH createGiteaLeaseVerifier AND handleRequest
+    forcePending = true;
+    const ops2 = uds.registerSession({
+      agentId: "ag_ops_s2",
+      workspaceId: null,
+      workspaceOwnerId: "alice",
+      actorMemberId: "alice",
+      botId: "bot-ops",
+      botScope: "team",
+      sessionMode: "bot_main_scoped",
+      maxTtlSec: 1800,
+      repoSlugs: ["acme/app"],
+    });
+    const reopenReasons: Array<{ reason: string; replaces?: string }> = [];
+    const verifier = createGiteaLeaseVerifier({
+      hubLeaseBroker: broker,
+      getSessionByAgentId: (id) => uds.getSessionByAgentId(id),
+      getHubUrl: () => "https://hub.ezcloud.cc",
+      now: () => mockNow,
+      onScopedLeaseMissing: async (ctx) => {
+        reopenReasons.push({ reason: ctx.reopenableReason, replaces: ctx.replacesLeaseId });
+        return { ok: false, code: "LEASE_PENDING_APPROVAL", message: "reopened" };
+      },
+    });
+    const vRes = await verifier({
+      actorMemberId: "alice",
+      workspaceOwnerId: "alice",
+      hubUserId: 42,
+      workspaceId: null,
+      cwd: null,
+      targetHost: "git.ezcloud.cc",
+      command: "gt pr create --repo=acme/app",
+      agentId: "ag_ops_s2",
+    });
+    expect(vRes.ok).toBe(false);
+    expect(reopenReasons).toEqual([{ reason: "revoked", replaces: "lse_hi_2" }]);
+
+    // HIGH-2a: handleRequest triggers pending_approval -> forgetAgent aborts background poll
+    const r2 = await uds.handleRequest({
+      ipcToken: ops2.ipcToken,
+      kind: "git_http",
+      host: "git.ezcloud.cc",
+      repoSlug: "acme/app",
+    });
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) {
+      expect(r2.code).toBe("LEASE_PENDING_APPROVAL");
+      expect(r2.approvalUrl).toContain("apr_pend_3");
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    uds.forgetAgent("ag_ops_s2");
+    await new Promise((r) => setTimeout(r, 40));
+    expect(abortedPolls).toBeGreaterThanOrEqual(1);
+  });
+
+  it("bounds handleScopedLeaseMissing with timeout and surfaces real error codes (MEDIUM-2)", async () => {
+    const { handleScopedLeaseMissing } = await import("../server/gitea-session-bootstrap.js");
+    const tracked: string[] = [];
+    const baseSession = {
+      agentId: "ag_ops_timeout",
+      botId: "bot-ops",
+      botName: "OPS",
+      workspaceName: null,
+      taskTitle: null,
+      maxTtlSec: 1800,
+    };
+
+    const timedOutRes = await handleScopedLeaseMissing(
+      {
+        hubLeaseBroker: {
+          resolveGitLease: () => new Promise(() => {}),
+          getActiveGitLease: () => null,
+          getLatestGitLeaseStatus: () => null,
+        },
+        trackScopedHandle: (_a, id) => tracked.push(id),
+        getHostId: () => "host-1",
+        openTimeoutMs: 60,
+      },
+      {
+        session: baseSession,
+        memberId: "alice",
+        memberUserId: 42,
+        repoSlug: "acme/app",
+        targetHost: "git.ezcloud.cc",
+        hubUrlFallback: "https://hub.ezcloud.cc",
+      },
+    );
+    expect(timedOutRes.ok).toBe(false);
+    if (!timedOutRes.ok) {
+      expect(timedOutRes.code).toBe("LEASE_RESOLVE_TIMEOUT");
+    }
+
+    const offlineRes = await handleScopedLeaseMissing(
+      {
+        hubLeaseBroker: {
+          resolveGitLease: async () => ({
+            status: "offline",
+            code: "HUB_UNREACHABLE",
+            message: "hub offline",
+          }),
+          getActiveGitLease: () => null,
+          getLatestGitLeaseStatus: () => null,
+        },
+        trackScopedHandle: (_a, id) => tracked.push(id),
+        getHostId: () => "host-1",
+      },
+      {
+        session: baseSession,
+        memberId: "alice",
+        memberUserId: 42,
+        repoSlug: "acme/app",
+        targetHost: "git.ezcloud.cc",
+        hubUrlFallback: "https://hub.ezcloud.cc",
+      },
+    );
+    expect(offlineRes.ok).toBe(false);
+    if (!offlineRes.ok) {
+      expect(offlineRes.code).toBe("HUB_UNREACHABLE");
+      expect(offlineRes.message).toContain("hub offline");
+    }
+
+    const pendingRes = await handleScopedLeaseMissing(
+      {
+        hubLeaseBroker: {
+          resolveGitLease: async () => ({
+            status: "pending_approval",
+            approvalId: "apr_track_1",
+            leaseId: "lse_track_1",
+            expiresAt: new Date(Date.now() + 1800_000).toISOString(),
+            provider: "builtin_web",
+            hubUrl: "https://hub.ezcloud.cc",
+          }),
+          getActiveGitLease: () => null,
+          getLatestGitLeaseStatus: () => null,
+        },
+        trackScopedHandle: (_a, id) => tracked.push(id),
+        getHostId: () => "host-1",
+      },
+      {
+        session: baseSession,
+        memberId: "alice",
+        memberUserId: 42,
+        repoSlug: "acme/app",
+        targetHost: "git.ezcloud.cc",
+        hubUrlFallback: "https://hub.ezcloud.cc",
+      },
+    );
+    expect(pendingRes.ok).toBe(false);
+    expect(tracked).toEqual(["apr_track_1", "lse_track_1"]);
   });
 });

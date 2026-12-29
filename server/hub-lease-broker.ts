@@ -215,6 +215,8 @@ export interface HubLeaseRequest {
   workspaceName?: string;
   taskTitle?: string;
   replacesLeaseId?: string;
+  /** When true (e.g. `bot_main_scoped`), never reuse another session's active/pending git lease. */
+  disableCrossSessionReuse?: boolean;
 }
 
 export type HubLeaseResult =
@@ -278,6 +280,8 @@ export interface GitLeaseRequest {
   workspaceName?: string;
   taskTitle?: string;
   replacesLeaseId?: string;
+  /** When true (e.g. `bot_main_scoped`), never reuse another session's active/pending git lease. */
+  disableCrossSessionReuse?: boolean;
 }
 
 export interface ActiveGitLeaseInfo {
@@ -1804,50 +1808,53 @@ export class HubLeaseBroker {
 
     // Cross-session active reuse for same (hubUrl, envId, memberUserId) covering all requested repoSlugs.
     // Strictly isolated by memberUserId; evict any expired active leases encountered along the way.
-    const expiredCrossActives: ActiveGitLeaseRecord[] = [];
-    let bestCrossActive: ActiveGitLeaseRecord | null = null;
-    for (const rec of this.gitActiveLeases.values()) {
-      if (rec.expiresAtMs <= nowMs) {
-        expiredCrossActives.push(rec);
-        continue;
+    // Skipped when `disableCrossSessionReuse` is true (e.g. `bot_main_scoped` short-TTL isolation).
+    if (!request.disableCrossSessionReuse) {
+      const expiredCrossActives: ActiveGitLeaseRecord[] = [];
+      let bestCrossActive: ActiveGitLeaseRecord | null = null;
+      for (const rec of this.gitActiveLeases.values()) {
+        if (rec.expiresAtMs <= nowMs) {
+          expiredCrossActives.push(rec);
+          continue;
+        }
+        if (rec.cacheKey === cacheKey) continue;
+        if (
+          rec.hubUrl !== credHubUrl ||
+          rec.envId !== credResult.hub.envId ||
+          rec.memberUserId !== request.memberUserId
+        ) {
+          continue;
+        }
+        if (!repoSlugs.every((slug) => rec.repoScopes.includes(slug))) {
+          continue;
+        }
+        const recRefreshThresholdMs = Math.min(
+          MAX_REFRESH_BUFFER_MS,
+          Math.floor(rec.totalTtlMs * 0.2),
+        );
+        if (rec.expiresAtMs - nowMs <= recRefreshThresholdMs) {
+          continue;
+        }
+        if (!bestCrossActive || rec.expiresAtMs > bestCrossActive.expiresAtMs) {
+          bestCrossActive = rec;
+        }
       }
-      if (rec.cacheKey === cacheKey) continue;
-      if (
-        rec.hubUrl !== credHubUrl ||
-        rec.envId !== credResult.hub.envId ||
-        rec.memberUserId !== request.memberUserId
-      ) {
-        continue;
+      for (const expired of expiredCrossActives) {
+        this.expireLocalGitLease(expired);
       }
-      if (!repoSlugs.every((slug) => rec.repoScopes.includes(slug))) {
-        continue;
+      if (bestCrossActive) {
+        this.emitAuditLog({
+          event: "reuse",
+          leaseKind: "git_gitea",
+          leaseId: bestCrossActive.leaseId,
+          ...(bestCrossActive.approvalId ? { approvalId: bestCrossActive.approvalId } : {}),
+          repoCount: repoSlugs.length,
+          ttlSec: Math.max(1, Math.round(bestCrossActive.totalTtlMs / 1000)),
+          ok: true,
+          source: "cross_session_active",
+        });
+        return toActiveGitLeaseResult(bestCrossActive);
       }
-      const recRefreshThresholdMs = Math.min(
-        MAX_REFRESH_BUFFER_MS,
-        Math.floor(rec.totalTtlMs * 0.2),
-      );
-      if (rec.expiresAtMs - nowMs <= recRefreshThresholdMs) {
-        continue;
-      }
-      if (!bestCrossActive || rec.expiresAtMs > bestCrossActive.expiresAtMs) {
-        bestCrossActive = rec;
-      }
-    }
-    for (const expired of expiredCrossActives) {
-      this.expireLocalGitLease(expired);
-    }
-    if (bestCrossActive) {
-      this.emitAuditLog({
-        event: "reuse",
-        leaseKind: "git_gitea",
-        leaseId: bestCrossActive.leaseId,
-        ...(bestCrossActive.approvalId ? { approvalId: bestCrossActive.approvalId } : {}),
-        repoCount: repoSlugs.length,
-        ttlSec: Math.max(1, Math.round(bestCrossActive.totalTtlMs / 1000)),
-        ok: true,
-        source: "cross_session_active",
-      });
-      return toActiveGitLeaseResult(bestCrossActive);
     }
 
     const existingPending = this.gitPendingApprovals.get(cacheKey);
@@ -1873,47 +1880,49 @@ export class HubLeaseBroker {
     }
 
     // Cross-session pending deduplication for same (hubUrl, envId, memberUserId) covering all requested repoSlugs.
-    const expiredCrossPendings: PendingGitApprovalRecord[] = [];
-    let bestCrossPending: PendingGitApprovalRecord | null = null;
-    for (const rec of this.gitPendingApprovals.values()) {
-      if (rec.expiresAtMs <= nowMs) {
-        expiredCrossPendings.push(rec);
-        continue;
+    if (!request.disableCrossSessionReuse) {
+      const expiredCrossPendings: PendingGitApprovalRecord[] = [];
+      let bestCrossPending: PendingGitApprovalRecord | null = null;
+      for (const rec of this.gitPendingApprovals.values()) {
+        if (rec.expiresAtMs <= nowMs) {
+          expiredCrossPendings.push(rec);
+          continue;
+        }
+        if (rec.cacheKey === cacheKey) continue;
+        if (
+          rec.hubUrl !== credHubUrl ||
+          rec.envId !== credResult.hub.envId ||
+          rec.memberUserId !== request.memberUserId
+        ) {
+          continue;
+        }
+        if (!repoSlugs.every((slug) => rec.repoSlugs.includes(slug))) {
+          continue;
+        }
+        if (!bestCrossPending || rec.expiresAtMs > bestCrossPending.expiresAtMs) {
+          bestCrossPending = rec;
+        }
       }
-      if (rec.cacheKey === cacheKey) continue;
-      if (
-        rec.hubUrl !== credHubUrl ||
-        rec.envId !== credResult.hub.envId ||
-        rec.memberUserId !== request.memberUserId
-      ) {
-        continue;
+      for (const expired of expiredCrossPendings) {
+        this.expireLocalPendingGitApproval(expired, "resolve_check");
       }
-      if (!repoSlugs.every((slug) => rec.repoSlugs.includes(slug))) {
-        continue;
+      if (bestCrossPending) {
+        if (stillValidActive) {
+          return toActiveGitLeaseResult(stillValidActive);
+        }
+        return {
+          status: "pending_approval",
+          approvalId: bestCrossPending.approvalId,
+          ...(bestCrossPending.leaseId ? { leaseId: bestCrossPending.leaseId } : {}),
+          expiresAt: bestCrossPending.expiresAt,
+          ...(bestCrossPending.approvalExpiresAt
+            ? { approvalExpiresAt: bestCrossPending.approvalExpiresAt }
+            : {}),
+          ttlSec: bestCrossPending.requestedTtlSec,
+          provider: bestCrossPending.provider,
+          hubUrl: bestCrossPending.hubUrl,
+        };
       }
-      if (!bestCrossPending || rec.expiresAtMs > bestCrossPending.expiresAtMs) {
-        bestCrossPending = rec;
-      }
-    }
-    for (const expired of expiredCrossPendings) {
-      this.expireLocalPendingGitApproval(expired, "resolve_check");
-    }
-    if (bestCrossPending) {
-      if (stillValidActive) {
-        return toActiveGitLeaseResult(stillValidActive);
-      }
-      return {
-        status: "pending_approval",
-        approvalId: bestCrossPending.approvalId,
-        ...(bestCrossPending.leaseId ? { leaseId: bestCrossPending.leaseId } : {}),
-        expiresAt: bestCrossPending.expiresAt,
-        ...(bestCrossPending.approvalExpiresAt
-          ? { approvalExpiresAt: bestCrossPending.approvalExpiresAt }
-          : {}),
-        ttlSec: bestCrossPending.requestedTtlSec,
-        provider: bestCrossPending.provider,
-        hubUrl: bestCrossPending.hubUrl,
-      };
     }
 
     const hubEnvKey = buildHubEnvKey(credHubUrl, credResult.hub.envId);

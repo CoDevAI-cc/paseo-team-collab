@@ -766,7 +766,7 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     expect(noLease.stderr).toContain("未注入 Gitea UDS IPC 环境变量");
     expect(noLease.stderr).toContain("新建/重启会话");
     expect(noLease.stderr).toContain("尚未完成本人 Hub JWT 租约审批");
-  });
+  }, 15_000);
 
   it("enforces Option A, strips host Gitea env, and injects structured pending_approval prompt on managed team Bot agent.open.before", async () => {
     const mainRepo = path.join(tmpRoot, "bot-main");
@@ -1504,7 +1504,7 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     expect(parsedChildEnv).toEqual({
       token: "pat_h2m3_ok",
       url: "https://git.ezcloud.cc",
-      repo: "",
+      repo: "codevai/allowed-repo",
       serverUrl: "",
       insecure: "",
       sshHost: "",

@@ -1214,5 +1214,25 @@ describe("server/shell-git-policy (unified zero-I/O lexer and 3-view policy)", (
       expect(res.repoSlugs, tc.cmd).toEqual(tc.expectedRead);
       expect(res.hasImplicitWriteTarget, tc.cmd).toBe(tc.expectedImplicit);
     }
+
+    // MEDIUM-1: explicit dynamic `--repo` / `GITEA_CLI_REPO` sets hasUnresolvedDynamicRepoTarget
+    expect(
+      extractGitTargetReposFromCommand(
+        'GITEA_CLI_REPO=acme/allowed gt pr create --repo="$VAR"',
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      ).hasUnresolvedDynamicRepoTarget,
+    ).toBe(true);
+    expect(
+      extractGitTargetReposFromCommand(
+        'git push --repo=https://git.ezcloud.cc/acme/a.git --repo="$VAR"',
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      ).hasUnresolvedDynamicRepoTarget,
+    ).toBe(true);
+    expect(
+      extractGitTargetReposFromCommand("gt pr create", TARGET_HOST, normalizeAndValidateRepoSlug)
+        .hasUnresolvedDynamicRepoTarget,
+    ).toBe(false);
   });
 });

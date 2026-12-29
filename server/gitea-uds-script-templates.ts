@@ -47,7 +47,7 @@ const hasWhitespaceOrControlChar = (raw) => {
   return false;
 };
 
-const REPO_SLUG_SEGMENT_RE = /^[a-z0-9._-]+$/;
+const REPO_SLUG_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/;
 
 const normalizeAndValidateRepoSlug = (raw) => {
   if (typeof raw !== "string" || raw.length === 0) return null;
@@ -171,12 +171,25 @@ function renderUdsTransportSnippet(timeoutMs: number): string {
     );
   };
 
+  const MAX_RESPONSE_BYTES = 64 * 1024;
+  let receivedBytes = 0;
+
   socket.on("data", (chunk) => {
     if (settled) return;
     const nl = chunk.indexOf(0x0a);
     if (nl >= 0) {
+      receivedBytes += nl;
+      if (receivedBytes > MAX_RESPONSE_BYTES) {
+        finishError("RESPONSE_TOO_LARGE", "本地 Gitea UDS 凭证服务响应超出大小上限（64KB）。");
+        return;
+      }
       chunks.push(chunk.subarray(0, nl));
       handleResponseLine(Buffer.concat(chunks).toString("utf8").replace(/\\r$/, ""));
+      return;
+    }
+    receivedBytes += chunk.length;
+    if (receivedBytes > MAX_RESPONSE_BYTES) {
+      finishError("RESPONSE_TOO_LARGE", "本地 Gitea UDS 凭证服务响应超出大小上限（64KB）。");
       return;
     }
     chunks.push(chunk);
@@ -317,28 +330,48 @@ ${renderErrorHelperSnippet("[team-collab/gitea-cli-uds]")}
 
 ${renderHostAndRepoHelpersSnippet()}
 
-const parseHostSpec = (raw) => {
+const parseHostSpec = (raw, strictHostRawSet) => {
   if (!raw || typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (trimmed.includes("://")) {
     try {
       const parsed = new URL(trimmed);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-        const cleanPath = parsed.pathname.replace(/\\/+$/, "");
-        if (!normalizeBareHost(parsed.hostname)) return null;
-        return {
-          host: parsed.host.toLowerCase(),
-          instanceUrl: \`\${parsed.origin}\${cleanPath}\`,
-        };
+      if (parsed.protocol !== "https:") {
+        return null;
       }
+      const bareHostname = normalizeBareHost(parsed.hostname);
+      if (!bareHostname) return null;
+      if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+        return null;
+      }
+      const cleanPath = parsed.pathname.replace(/\\/+$/, "");
+      if (cleanPath !== "") {
+        return null;
+      }
+      const hostLower = parsed.host.toLowerCase();
+      if (
+        parsed.port &&
+        parsed.port !== "443" &&
+        !strictHostRawSet.has(hostLower)
+      ) {
+        return null;
+      }
+      return {
+        host: hostLower,
+        instanceUrl: parsed.origin,
+      };
     } catch {
       return null;
     }
+  }
+  if (/[/?#\\\\\\s@]/.test(trimmed)) return null;
+  const bare = trimmed.toLowerCase();
+  if (!normalizeBareHost(bare)) return null;
+  const portMatch = /:(\\d+)$/.exec(bare);
+  if (portMatch && portMatch[1] !== "443" && !strictHostRawSet.has(bare)) {
     return null;
   }
-  const bare = trimmed.replace(/\\/+$/, "").toLowerCase();
-  if (!bare || !normalizeBareHost(bare)) return null;
   return { host: bare, instanceUrl: \`https://\${bare}\` };
 };
 
@@ -367,6 +400,8 @@ const parseRepoArg = (raw) => {
 let cwdArg = "";
 let hostArg = "";
 let repoArg = "";
+let hasRepoFlag = false;
+let repoFlagValueMissing = false;
 let remoteNameArg = "";
 let endOfFlags = false;
 
@@ -403,13 +438,22 @@ for (let i = 0; i < cliArgs.length; i += 1) {
     hostArg = arg.slice("--host=".length);
     continue;
   }
-  if (arg === "--repo" && i + 1 < cliArgs.length) {
-    repoArg = cliArgs[i + 1];
-    i += 1;
+  if (arg === "--repo") {
+    hasRepoFlag = true;
+    if (i + 1 < cliArgs.length) {
+      repoArg = cliArgs[i + 1];
+      repoFlagValueMissing = !repoArg.trim();
+      i += 1;
+    } else {
+      repoArg = "";
+      repoFlagValueMissing = true;
+    }
     continue;
   }
   if (arg.startsWith("--repo=")) {
+    hasRepoFlag = true;
     repoArg = arg.slice("--repo=".length);
+    repoFlagValueMissing = !repoArg.trim();
     continue;
   }
   if (arg === "--remote" && i + 1 < cliArgs.length) {
@@ -422,32 +466,54 @@ for (let i = 0; i < cliArgs.length; i += 1) {
     continue;
   }
   if (cliName === "gt") {
-    if (arg === "-R" && i + 1 < cliArgs.length) {
-      repoArg = cliArgs[i + 1];
-      i += 1;
+    if (arg === "-R") {
+      hasRepoFlag = true;
+      if (i + 1 < cliArgs.length) {
+        repoArg = cliArgs[i + 1];
+        repoFlagValueMissing = !repoArg.trim();
+        i += 1;
+      } else {
+        repoArg = "";
+        repoFlagValueMissing = true;
+      }
       continue;
     }
     if (arg.startsWith("-R=")) {
+      hasRepoFlag = true;
       repoArg = arg.slice(3);
+      repoFlagValueMissing = !repoArg.trim();
       continue;
     }
     if (arg.startsWith("-R") && arg.length > 2) {
+      hasRepoFlag = true;
       repoArg = arg.slice(2);
+      repoFlagValueMissing = !repoArg.trim();
       continue;
     }
   }
   if (cliName === "tea") {
-    if (arg === "-r" && i + 1 < cliArgs.length) {
-      repoArg = cliArgs[i + 1];
-      i += 1;
+    if (arg === "-r") {
+      hasRepoFlag = true;
+      if (i + 1 < cliArgs.length) {
+        repoArg = cliArgs[i + 1];
+        repoFlagValueMissing = !repoArg.trim();
+        i += 1;
+      } else {
+        repoArg = "";
+        repoFlagValueMissing = true;
+      }
       continue;
     }
     if (arg.startsWith("-r=")) {
+      hasRepoFlag = true;
       repoArg = arg.slice(3);
+      repoFlagValueMissing = !repoArg.trim();
       continue;
     }
     if (arg.startsWith("-r") && arg.length > 2) {
+      hasRepoFlag = true;
       repoArg = arg.slice(2);
+      repoFlagValueMissing = !repoArg.trim();
       continue;
     }
     if (arg === "-R" && i + 1 < cliArgs.length) {
@@ -466,10 +532,21 @@ for (let i = 0; i < cliArgs.length; i += 1) {
   }
 }
 
+if (hasRepoFlag && (repoFlagValueMissing || !repoArg.trim())) {
+  failWithPrompt(
+    "INVALID_REPO_SLUG",
+    "传入的 Gitea 仓库参数（--repo / -R / -r）为空或缺失值，已按 fail-closed 策略拒绝执行。",
+  );
+}
+
 const effectiveCwd = cwdArg ? path.resolve(process.cwd(), cwdArg) : process.cwd();
 
-const strictHostsEnv = (process.env.TEAM_COLLAB_GITEA_STRICT_HOSTS || "")
+const rawStrictHostEntries = (process.env.TEAM_COLLAB_GITEA_STRICT_HOSTS || "")
   .split(",")
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+const strictHostRawSet = new Set(rawStrictHostEntries);
+const strictHostsEnv = rawStrictHostEntries
   .map((s) => normalizeBareHost(s))
   .filter(Boolean);
 const defaultHost = strictHostsEnv[0] || "git.ezcloud.cc";
@@ -516,15 +593,17 @@ const readAllGitRemotes = () => {
   }
 };
 
-const parsedHost = hostArg ? parseHostSpec(hostArg) : null;
+const parsedHost = hostArg ? parseHostSpec(hostArg, strictHostRawSet) : null;
 if (hostArg && !parsedHost) {
   failWithPrompt(
     "HOST_NOT_ALLOWED",
-    "传入的 Gitea 主机参数（--host）格式非法，已按 fail-closed 策略拒绝执行。",
+    "传入的 Gitea 主机参数（--host）格式非法或降级为非 HTTPS/非标准端口，已按 fail-closed 策略拒绝执行。",
   );
 }
-const envRepoArg = (process.env.GITEA_CLI_REPO || "").trim();
-const effectiveRepoSpec = repoArg || envRepoArg;
+// Only gt reads GITEA_CLI_REPO; tea ignores it and falls back to cwd/remote.
+const envRepoArg = cliName === "gt" ? (process.env.GITEA_CLI_REPO || "").trim() : "";
+const repoCameFromEnv = !hasRepoFlag && Boolean(envRepoArg);
+const effectiveRepoSpec = hasRepoFlag ? repoArg : envRepoArg;
 const parsedRepo = effectiveRepoSpec ? parseRepoArg(effectiveRepoSpec) : null;
 if (effectiveRepoSpec && (!parsedRepo || !parsedRepo.repoSlug)) {
   failWithPrompt(
@@ -552,6 +631,19 @@ if (remoteNameArg) {
     failWithPrompt(
       "INVALID_REMOTE",
       \`无法解析指定的 Git remote（--remote \${remoteNameArg}），已按 fail-closed 策略拒绝执行。\`,
+    );
+  }
+  const remoteBareHost = normalizeBareHost(parsedRemote.host);
+  if (!remoteBareHost || !strictHostSet.has(remoteBareHost)) {
+    failWithPrompt(
+      "HOST_NOT_ALLOWED",
+      \`指定的 Git remote（--remote \${remoteNameArg}）不在 Gitea strict host 白名单内，已按 fail-closed 策略拒绝执行。\`,
+    );
+  }
+  if (parsedHost && remoteBareHost !== normalizeBareHost(parsedHost.host)) {
+    failWithPrompt(
+      "HOST_NOT_ALLOWED",
+      \`传入的 --host 与 --remote \${remoteNameArg} 主机不一致，已按 fail-closed 策略拒绝执行。\`,
     );
   }
 } else {
@@ -693,6 +785,9 @@ sendUdsRequest(sockPath, reqPayload, (resp) => {
   childEnv.GITEA_CLI_CONFIG_DIR = isolatedDir;
   childEnv.GITEA_TOKEN = resp.token;
   childEnv.GITEA_INSTANCE_URL = resolvedInstanceUrl;
+  if (cliName === "gt" && repoCameFromEnv && resolvedRepoSlug) {
+    childEnv.GITEA_CLI_REPO = resolvedRepoSlug;
+  }
 
   const child = spawn(realBin, cliArgs, {
     env: childEnv,

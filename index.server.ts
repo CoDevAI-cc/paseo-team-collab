@@ -35,12 +35,7 @@ import {
   runLegacyGiteaLocalCleanup,
   type LegacyWorktreeSweepEntry,
 } from "./server/gitea-legacy-cleanup.js";
-import { formatGiteaLeaseAuthPrompt } from "./server/gitea-lease-prompt.js";
-import {
-  DEFAULT_BOT_MAIN_SCOPED_LEASE_PURPOSE,
-  OPS_MAIN_GIT_LEASE_TTL_SEC,
-  clampScopedGitLeaseTtlSec,
-} from "./server/gitea-session-bootstrap.js";
+import { handleScopedLeaseMissing } from "./server/gitea-session-bootstrap.js";
 import { createGiteaLeaseVerifier, GiteaUdsServer } from "./server/gitea-uds-server.js";
 import {
   addWorkspaceHandoffAnnotation,
@@ -988,6 +983,7 @@ export default function contribute(
             ...(entry.approvalId ? { maskedApprovalId: maskLeaseIdForLog(entry.approvalId) } : {}),
             ...(entry.botId ? { botId: entry.botId } : {}),
             ...(entry.actorMemberId ? { actorMemberId: entry.actorMemberId } : {}),
+            ...(entry.sessionMode ? { sessionMode: entry.sessionMode } : {}),
             ...(entry.repoSlug ? { repoSlug: entry.repoSlug } : {}),
             ...(entry.ttlSec !== undefined ? { ttlSec: entry.ttlSec } : {}),
             ...(entry.code ? { code: entry.code } : {}),
@@ -1012,56 +1008,16 @@ export default function contribute(
     hubLeaseBroker,
     getSessionByAgentId: (agentId) => giteaUdsServer.getSessionByAgentId(agentId),
     getHubUrl: resolveHostHubUrl,
-    onScopedLeaseMissing: async ({
-      session,
-      memberId,
-      memberUserId,
-      repoSlug,
-      targetHost,
-      hubUrlFallback,
-    }) => {
-      const ttlSec = clampScopedGitLeaseTtlSec(session.maxTtlSec ?? OPS_MAIN_GIT_LEASE_TTL_SEC);
-      const botId = session.botId?.trim() || `agent:${session.agentId}`;
-      const result = await hubLeaseBroker
-        .resolveGitLease({
-          botId,
-          memberUserId,
-          hostId: cachedHostId ?? "local",
-          repoSlugs: [repoSlug],
-          ttlSec,
-          purpose: DEFAULT_BOT_MAIN_SCOPED_LEASE_PURPOSE,
-          ...(session.botName ? { botName: session.botName } : {}),
-          ...(session.workspaceName ? { workspaceName: session.workspaceName } : {}),
-          ...(session.taskTitle ? { taskTitle: session.taskTitle } : {}),
-        })
-        .catch(() => null);
-      if (!result) {
-        return null;
-      }
-      if (result.status === "active") {
-        giteaUdsServer.trackScopedLeaseForAgent(session.agentId, result.leaseId);
-        return {
-          ok: true,
-          leaseId: result.leaseId,
-          leaseMemberUserId: result.memberUserId,
-        };
-      }
-      if (result.status === "pending_approval") {
-        const prompt = formatGiteaLeaseAuthPrompt({
-          code: "LEASE_PENDING_APPROVAL",
-          memberId,
-          repoSlug,
-          targetHost,
-          hubUrl: result.hubUrl ?? hubUrlFallback,
-          approvalId: result.approvalId,
-          approvalExpiresAt: result.approvalExpiresAt,
-          expiresAt: result.expiresAt,
-          ttlSec: result.ttlSec ?? ttlSec,
-        });
-        return { ok: false, code: prompt.code, message: prompt.message };
-      }
-      return null;
-    },
+    onScopedLeaseMissing: (ctx) =>
+      handleScopedLeaseMissing(
+        {
+          hubLeaseBroker,
+          trackScopedHandle: (agentId, handleId) =>
+            giteaUdsServer.trackScopedLeaseForAgent(agentId, handleId),
+          getHostId: () => cachedHostId ?? "local",
+        },
+        ctx,
+      ),
   });
   const attributionGuard: AttributionGuard = new AttributionGuard({
     secretStore,
@@ -2942,7 +2898,14 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
+    const prevBot = botStore.getBot(input.botId);
     const res = await botRuntime.updateBot(input, servicePaseo);
+    const nextBot = botStore.getBot(input.botId);
+    const prevKeys = (prevBot?.guardrails?.allowedProjectKeys ?? []).join("\0");
+    const nextKeys = (nextBot?.guardrails?.allowedProjectKeys ?? []).join("\0");
+    if (prevBot && prevKeys !== nextKeys) {
+      giteaUdsServer.invalidateScopedSessionsForBot(input.botId);
+    }
     invalidateSnapshotCache();
     rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
     triageMonitor.bumpRevision();
@@ -3497,6 +3460,9 @@ export default function contribute(
       try {
         const ws = payload.workspace;
         const owner = parseWorkspaceOwnerMetadata(ws?.metadata);
+        if (owner?.kind === "member") {
+          giteaUdsServer.invalidateScopedSessionsForMember(owner.id);
+        }
         if (ws?.id) {
           usageLedger.recordAuditEvent({
             category: "workspace_lifecycle",

@@ -645,3 +645,196 @@ export async function bootstrapGiteaSession(
     authNotice,
   };
 }
+
+export interface HandleScopedLeaseMissingDeps {
+  hubLeaseBroker: Pick<
+    HubLeaseBroker,
+    "resolveGitLease" | "getActiveGitLease" | "getLatestGitLeaseStatus"
+  >;
+  trackScopedHandle: (agentId: string, leaseOrApprovalId: string) => void;
+  getHostId: () => string;
+  openTimeoutMs?: number;
+}
+
+export interface HandleScopedLeaseMissingInput {
+  session: {
+    agentId: string;
+    botId: string | null;
+    botName: string | null;
+    workspaceName: string | null;
+    taskTitle: string | null;
+    maxTtlSec?: number;
+  };
+  memberId: string;
+  memberUserId: number;
+  repoSlug: string;
+  targetHost: string;
+  hubUrlFallback: string | null;
+  replacesLeaseId?: string;
+}
+
+/**
+ * Controlled single-repo lease request for `bot_main_scoped` L1 permission checks.
+ * Bounded by a short timeout (default 1500ms), tracks pending approvals for revocation,
+ * and surfaces real failure codes/messages instead of swallowing errors.
+ */
+export async function handleScopedLeaseMissing(
+  deps: HandleScopedLeaseMissingDeps,
+  input: HandleScopedLeaseMissingInput,
+): Promise<
+  | { ok: true; leaseId: string; leaseMemberUserId: number }
+  | { ok: false; code: string; message: string }
+> {
+  const ttlSec = clampScopedGitLeaseTtlSec(input.session.maxTtlSec ?? OPS_MAIN_GIT_LEASE_TTL_SEC);
+  const botId = input.session.botId?.trim() || `agent:${input.session.agentId}`;
+  const timeoutMs = Math.max(50, deps.openTimeoutMs ?? 1_500);
+
+  const resolvePromise = deps.hubLeaseBroker
+    .resolveGitLease({
+      botId,
+      memberUserId: input.memberUserId,
+      hostId: deps.getHostId(),
+      repoSlugs: [input.repoSlug],
+      ttlSec,
+      disableCrossSessionReuse: true,
+      purpose: DEFAULT_BOT_MAIN_SCOPED_LEASE_PURPOSE,
+      ...(input.session.botName ? { botName: input.session.botName } : {}),
+      ...(input.session.workspaceName ? { workspaceName: input.session.workspaceName } : {}),
+      ...(input.session.taskTitle ? { taskTitle: input.session.taskTitle } : {}),
+      ...(input.replacesLeaseId ? { replacesLeaseId: input.replacesLeaseId } : {}),
+    })
+    .catch(
+      (err): GitLeaseResult => ({
+        status: "error",
+        code: "LEASE_RESOLVE_EXCEPTION",
+        message: err instanceof Error ? err.message : String(err),
+      }),
+    );
+
+  const raced = await awaitWithTimeout(resolvePromise, timeoutMs);
+  if (raced.timedOut) {
+    const active = deps.hubLeaseBroker.getActiveGitLease({
+      memberUserId: input.memberUserId,
+      repoSlug: input.repoSlug,
+      botId,
+    });
+    if (
+      active &&
+      active.repoScopes.length === 1 &&
+      typeof active.ttlSec === "number" &&
+      active.ttlSec <= ttlSec
+    ) {
+      deps.trackScopedHandle(input.session.agentId, active.leaseId);
+      return {
+        ok: true,
+        leaseId: active.leaseId,
+        leaseMemberUserId: active.memberUserId,
+      };
+    }
+    const latest = deps.hubLeaseBroker.getLatestGitLeaseStatus({
+      memberUserId: input.memberUserId,
+      repoSlug: input.repoSlug,
+      botId,
+    });
+    if (latest?.approvalId && latest.status === "pending_approval") {
+      deps.trackScopedHandle(input.session.agentId, latest.approvalId);
+    }
+    if (latest?.leaseId && latest.status === "pending_approval") {
+      deps.trackScopedHandle(input.session.agentId, latest.leaseId);
+    }
+    const code = mapLatestGitLeaseStatusCode(latest);
+    const prompt = formatGiteaLeaseAuthPrompt({
+      code: latest ? code : "LEASE_RESOLVE_TIMEOUT",
+      memberId: input.memberId,
+      workspaceOwnerId: input.memberId,
+      repoSlug: input.repoSlug,
+      targetHost: input.targetHost,
+      hubUrl: latest?.hubUrl ?? input.hubUrlFallback,
+      approvalId: latest?.approvalId,
+      approvalExpiresAt: latest?.approvalExpiresAt,
+      expiresAt: latest?.expiresAt,
+      ttlSec: latest?.ttlSec ?? ttlSec,
+      detail: latest?.message ?? `申请 Gitea 短期租约超时（>${timeoutMs}ms），请稍后重试`,
+    });
+    return { ok: false, code: prompt.code, message: prompt.message };
+  }
+
+  const result = raced.value;
+  if (result.status === "active") {
+    if (
+      result.botId === botId &&
+      result.repoScopes.length === 1 &&
+      typeof result.ttlSec === "number" &&
+      result.ttlSec <= ttlSec
+    ) {
+      deps.trackScopedHandle(input.session.agentId, result.leaseId);
+      return {
+        ok: true,
+        leaseId: result.leaseId,
+        leaseMemberUserId: result.memberUserId,
+      };
+    }
+    const prompt = formatGiteaLeaseAuthPrompt({
+      code: "REPO_SCOPE_DENIED",
+      memberId: input.memberId,
+      workspaceOwnerId: input.memberId,
+      repoSlug: input.repoSlug,
+      allowedRepoSlugs: result.repoScopes,
+      targetHost: input.targetHost,
+      hubUrl: result.hubUrl ?? input.hubUrlFallback,
+      ttlSec,
+      detail: "返回的租约不符合 bot_main_scoped 单仓短 TTL 约束",
+    });
+    return { ok: false, code: prompt.code, message: prompt.message };
+  }
+
+  if (result.status === "pending_approval") {
+    deps.trackScopedHandle(input.session.agentId, result.approvalId);
+    if (result.leaseId) {
+      deps.trackScopedHandle(input.session.agentId, result.leaseId);
+    }
+    const prompt = formatGiteaLeaseAuthPrompt({
+      code: "LEASE_PENDING_APPROVAL",
+      memberId: input.memberId,
+      workspaceOwnerId: input.memberId,
+      repoSlug: input.repoSlug,
+      targetHost: input.targetHost,
+      hubUrl: result.hubUrl ?? input.hubUrlFallback,
+      approvalId: result.approvalId,
+      approvalExpiresAt: result.approvalExpiresAt,
+      expiresAt: result.expiresAt,
+      ttlSec: result.ttlSec ?? ttlSec,
+    });
+    return { ok: false, code: prompt.code, message: prompt.message };
+  }
+
+  const message =
+    formatGitLeaseResultAuthPrompt({
+      result,
+      memberId: input.memberId,
+      workspaceOwnerId: input.memberId,
+      repoSlug: input.repoSlug,
+      targetHost: input.targetHost,
+      hubUrlFallback: input.hubUrlFallback,
+    }) ??
+    formatGiteaLeaseAuthPrompt({
+      code: result.status === "cluster_mode_required" ? result.code : "LEASE_MISSING",
+      memberId: input.memberId,
+      workspaceOwnerId: input.memberId,
+      repoSlug: input.repoSlug,
+      targetHost: input.targetHost,
+      hubUrl: input.hubUrlFallback,
+      ttlSec,
+    }).message;
+  let errorCode = "LEASE_MISSING";
+  if (result.status === "cluster_mode_required") {
+    errorCode = result.code;
+  } else if (result.status === "expired") {
+    errorCode = result.code === "APPROVAL_EXPIRED" ? "APPROVAL_EXPIRED" : "LEASE_EXPIRED";
+  } else if (result.status === "revoked") {
+    errorCode = "LEASE_REVOKED";
+  } else if (result.status !== "standalone" && result.code) {
+    errorCode = result.code;
+  }
+  return { ok: false, code: errorCode, message };
+}

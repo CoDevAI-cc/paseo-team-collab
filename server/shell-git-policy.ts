@@ -75,6 +75,7 @@ export interface ExtractedGitTargets {
   repoSlugs: readonly string[];
   writeRepoSlugs: readonly string[];
   hasImplicitWriteTarget: boolean;
+  hasUnresolvedDynamicRepoTarget: boolean;
   explicitHosts: readonly string[];
   targetDirs: readonly string[];
 }
@@ -1323,9 +1324,13 @@ function sanitizeTrackedEnvValue(key: string, val: string): string {
   if (key !== "GITEA_CLI_REPO") {
     return val;
   }
-  // Dynamic expansions cannot be statically resolved; clear value while preserving export attr.
-  if (!val || val.includes("$") || val.includes("`")) {
+  // Dynamic expansions cannot be statically resolved; keep a sentinel so L1 fails closed
+  // with INVALID_REPO_SLUG instead of falling back to cwd.
+  if (!val) {
     return "";
+  }
+  if (val.includes("$") || val.includes("`")) {
+    return "__TC_DYNAMIC_REPO__";
   }
   return val;
 }
@@ -3096,6 +3101,7 @@ function extractTargetsFromParsed(
   const writeRepoSlugs: string[] = [];
   const readRepoSlugs: string[] = [];
   let hasImplicitWriteTarget = false;
+  let hasUnresolvedDynamicRepoTarget = false;
   const explicitHosts: string[] = [];
   const targetDirs: string[] = [];
 
@@ -3105,6 +3111,7 @@ function extractTargetsFromParsed(
       repoSlugs: [],
       writeRepoSlugs: [],
       hasImplicitWriteTarget: false,
+      hasUnresolvedDynamicRepoTarget: false,
       explicitHosts,
       targetDirs,
     };
@@ -3162,7 +3169,10 @@ function extractTargetsFromParsed(
         }
 
         if (gitParsed.subcmd === "push") {
-          if (resolvedSlug) {
+          if (hasUnresolvedFlagRepo && !positionalSlug) {
+            hasUnresolvedDynamicRepoTarget = true;
+            hasImplicitWriteTarget = true;
+          } else if (resolvedSlug) {
             pushUnique(writeRepoSlugs, resolvedSlug);
           } else {
             hasImplicitWriteTarget = true;
@@ -3195,6 +3205,7 @@ function extractTargetsFromParsed(
       }
       if (forge.isWrite) {
         if (hasUnresolvedRepoFlag) {
+          hasUnresolvedDynamicRepoTarget = true;
           hasImplicitWriteTarget = true;
         } else if (invocationRepoSlug) {
           pushUnique(writeRepoSlugs, invocationRepoSlug);
@@ -3204,6 +3215,9 @@ function extractTargetsFromParsed(
           if (envFallback) {
             pushUnique(writeRepoSlugs, envFallback);
           } else {
+            if (inv.bin === "gt" && inv.effectiveGiteaCliRepo) {
+              hasUnresolvedDynamicRepoTarget = true;
+            }
             hasImplicitWriteTarget = true;
           }
         }
@@ -3219,7 +3233,14 @@ function extractTargetsFromParsed(
   for (const s of writeRepoSlugs) pushUnique(repoSlugs, s);
   for (const s of readRepoSlugs) pushUnique(repoSlugs, s);
 
-  return { repoSlugs, writeRepoSlugs, hasImplicitWriteTarget, explicitHosts, targetDirs };
+  return {
+    repoSlugs,
+    writeRepoSlugs,
+    hasImplicitWriteTarget,
+    hasUnresolvedDynamicRepoTarget,
+    explicitHosts,
+    targetDirs,
+  };
 }
 
 /** View 3 (multi-target): returns write-operation repo targets and prioritized repo slugs. */
@@ -3231,13 +3252,24 @@ export function extractGitTargetReposFromCommand(
   writeRepoSlugs: readonly string[];
   repoSlugs: readonly string[];
   hasImplicitWriteTarget: boolean;
+  hasUnresolvedDynamicRepoTarget: boolean;
 } {
   if (typeof rawCommand !== "string" || !rawCommand.trim()) {
-    return { writeRepoSlugs: [], repoSlugs: [], hasImplicitWriteTarget: false };
+    return {
+      writeRepoSlugs: [],
+      repoSlugs: [],
+      hasImplicitWriteTarget: false,
+      hasUnresolvedDynamicRepoTarget: false,
+    };
   }
   const normalizedHost = normalizeGiteaHostToken(targetHost);
   if (!normalizedHost) {
-    return { writeRepoSlugs: [], repoSlugs: [], hasImplicitWriteTarget: false };
+    return {
+      writeRepoSlugs: [],
+      repoSlugs: [],
+      hasImplicitWriteTarget: false,
+      hasUnresolvedDynamicRepoTarget: false,
+    };
   }
   const extracted = extractTargetsFromParsed(
     parseShellCommand(rawCommand),
@@ -3251,6 +3283,7 @@ export function extractGitTargetReposFromCommand(
     writeRepoSlugs: extracted.writeRepoSlugs,
     repoSlugs: extracted.repoSlugs,
     hasImplicitWriteTarget: extracted.hasImplicitWriteTarget,
+    hasUnresolvedDynamicRepoTarget: extracted.hasUnresolvedDynamicRepoTarget,
   };
 }
 
