@@ -2,7 +2,7 @@
 /**
  * Host-boundary contract tests for `team-collab`.
  *
- * Allowlist provenance (read-only verified against installed SDK & Paseo daemon baseline):
+ * Allowlist provenance (historical read-only reference; this test runs with zero external repo paths):
  * - `@getpaseo/plugin@0.18.2`:
  *   - `dist/server/contracts.d.ts` (`PluginServerContext`)
  *   - `dist/server/lifecycle.d.ts` / `@getpaseo/plugin/internal/lifecycle` (`pluginHookRegistry`)
@@ -10,7 +10,7 @@
  *   - `dist/client/contracts.d.ts` (`PluginClientContext` and contribution interfaces)
  *   - `dist/client/buttons.d.ts` (`PluginHeaderButtonContribution`, `PluginComposerPillContribution`)
  *   - `dist/client/new-workspace.d.ts` (`PluginNewWorkspaceItemContribution`)
- * - Paseo host daemon source (read-only baseline, not bundled in this repo):
+ * - Paseo host daemon source (historical read-only baseline, not bundled in this repo):
  *   - `packages/server/src/server/plugins/manifest.ts` (`PluginManifestSchema`, plus registry-only
  *     `translations` documented as ignored by daemon in `manifest.test.ts`)
  *   - `packages/protocol/src/plugin-config.ts` (`PluginRequirementsSchema`)
@@ -19,6 +19,7 @@
  *     fail-closed `unrecognized_keys` on older hosts per `launchd.stderr.log`).
  */
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -111,9 +112,10 @@ const StrictManifestSchema = z
   })
   .strict();
 
-// Strict daemon-IPC `ready` payload baseline (pre-`authenticationSources`).
-// Intentionally omits `authenticationSources` so any reintroduction fails this contract test
-// before it can trip `unrecognized_keys` fail-closed on older Paseo daemons.
+// Synthetic daemon-IPC `ready` baseline (pre-`authenticationSources`):
+// Covers only fields derived from this plugin's own server registrations and does NOT intercept
+// SDK-internal IPC frames (which `@getpaseo/plugin` does not export). SDK-side reintroduction
+// of `authenticationSources` / `registerAuthenticationSource` is guarded by the `dist/` scan test.
 const StrictDaemonReadyMessageSchema = z
   .object({
     type: z.literal("ready"),
@@ -217,6 +219,42 @@ const ALLOWED_CONTRIBUTION_KEYS: Record<string, ReadonlySet<string>> = {
   addTimelineTransformer: new Set(["id", "query", "transform"]),
   addTimelineRenderer: new Set(["kind", "version", "schema", "Component"]),
 };
+
+const FORBIDDEN_SDK_TOKENS = ["authenticationSources", "registerAuthenticationSource"] as const;
+
+function collectSdkDistFiles(
+  rootDir: string,
+  currentDir = rootDir,
+): Array<{ rel: string; content: string }> {
+  const results: Array<{ rel: string; content: string }> = [];
+  for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+    const fullPath = path.join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectSdkDistFiles(rootDir, fullPath));
+    } else if (entry.isFile() && /\.(?:js|mjs|cjs|d\.ts)$/.test(entry.name)) {
+      results.push({
+        rel: path.relative(rootDir, fullPath).replace(/\\/g, "/"),
+        content: fs.readFileSync(fullPath, "utf8"),
+      });
+    }
+  }
+  return results;
+}
+
+function findForbiddenSdkTokens(
+  files: ReadonlyArray<{ rel: string; content: string }>,
+  tokens: readonly string[],
+): string[] {
+  const hits: string[] = [];
+  for (const file of files) {
+    for (const token of tokens) {
+      if (file.content.includes(token)) {
+        hits.push(`${file.rel}: contains "${token}"`);
+      }
+    }
+  }
+  return hits;
+}
 
 function assertOnlyAllowedKeys(value: unknown, allowed: ReadonlySet<string>, label: string): void {
   expect(typeof value, `${label} must be an object`).toBe("object");
@@ -368,6 +406,7 @@ describe("host plugin contract allowlists", () => {
     expect(methods.length).toBeGreaterThan(0);
     expect(hooks.length).toBeGreaterThan(0);
 
+    // Synthetic baseline check: validates only plugin-registration-driven fields (not SDK IPC frames).
     const readyPayload = {
       type: "ready" as const,
       methods,
@@ -387,6 +426,44 @@ describe("host plugin contract allowlists", () => {
         authenticationSources: [],
       }),
     ).toThrow(/authenticationSources/);
+  });
+
+  it("scans installed @getpaseo/plugin dist/ for forbidden authenticationSources tokens", () => {
+    const req = createRequire(import.meta.url);
+    const entryPath = req.resolve("@getpaseo/plugin");
+    const distDir = path.dirname(entryPath);
+    const pkgPath = path.resolve(distDir, "..", "package.json");
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
+    const sdkVersion = pkg.version ?? "unknown";
+
+    // Negative control: verify the scanner detects forbidden tokens and ignores clean source.
+    expect(
+      findForbiddenSdkTokens(
+        [
+          { rel: "clean.js", content: "export const ok = true;" },
+          {
+            rel: "bad-ready.js",
+            content: "const msg = { type: 'ready', authenticationSources: [] };",
+          },
+          { rel: "bad-api.d.ts", content: "registerAuthenticationSource(src: unknown): void;" },
+        ],
+        FORBIDDEN_SDK_TOKENS,
+      ),
+    ).toEqual([
+      'bad-ready.js: contains "authenticationSources"',
+      'bad-api.d.ts: contains "registerAuthenticationSource"',
+    ]);
+
+    const distFiles = collectSdkDistFiles(distDir);
+    expect(distFiles.length).toBeGreaterThan(0);
+
+    const hits = findForbiddenSdkTokens(distFiles, FORBIDDEN_SDK_TOKENS);
+    expect(
+      hits,
+      `Installed @getpaseo/plugin@${sdkVersion} dist/ contains authentication-source identifiers (${hits.join(
+        "; ",
+      )}). Before upgrading, verify compatibility against the target Paseo daemon's plugin-process-protocol.ts.`,
+    ).toEqual([]);
   });
 
   it("validates client registrations against SDK context and contribution key allowlists", () => {

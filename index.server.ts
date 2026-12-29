@@ -530,6 +530,7 @@ export default function contribute(
     }
   };
 
+  // Invariant: bots.list / bots.get / bots.brain_read do not embed unmanaged non-task-linked agent state, so !isManaged && !isTaskLinked only invalidates SNAPSHOT_CACHE_BUCKETS.
   const invalidateAgentLifecycleCaches = (isManaged: boolean, isTaskLinked: boolean): void => {
     if (isManaged || isTaskLinked) {
       botTaskService.invalidateTaskCountsCache();
