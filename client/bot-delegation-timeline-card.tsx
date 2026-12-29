@@ -112,6 +112,7 @@ function resolveAccentColor(
   }
   if (status === "completed") return theme.colors.statusSuccess;
   if (status === "failed") return theme.colors.statusDanger;
+  if (status === "blocked") return theme.colors.statusWarning;
   if (status === "running") return theme.colors.accent;
   return theme.colors.foregroundMuted;
 }
@@ -124,6 +125,7 @@ function getHeaderStatusLabelKey(
   if (healthState === "stalled") return "delegationCard.statusStalled" as const;
   if (status === "completed") return "delegationCard.statusCompleted" as const;
   if (status === "failed") return "delegationCard.statusFailed" as const;
+  if (status === "blocked") return "delegationCard.statusBlocked" as const;
   if (status === "cancelled") return "delegationCard.statusCancelled" as const;
   if (status === "waiting_approval") return "delegationCard.statusWaitingApproval" as const;
   if (status === "waiting_input") return "delegationCard.statusWaitingInput" as const;
@@ -615,14 +617,23 @@ const BotDelegationTimelineCardInner = memo(function BotDelegationTimelineCardIn
         text: t("delegationCard.stalledHint", { minutes: viewModel.stalledMinutes ?? 5 }),
       };
     }
+    if (viewModel.status === "blocked" && viewModel.blockedReason) {
+      return {
+        tone: "warning" as const,
+        icon: "AlertTriangle" as const,
+        text: viewModel.blockedReason,
+      };
+    }
     return null;
   }, [
     t,
+    viewModel.blockedReason,
     viewModel.callbackAttempts,
     viewModel.callbackError,
     viewModel.callbackRetryability,
     viewModel.healthState,
     viewModel.stalledMinutes,
+    viewModel.status,
   ]);
 
   const canShowFetch = Boolean(viewModel.delegationId && resolvedFetchFn);

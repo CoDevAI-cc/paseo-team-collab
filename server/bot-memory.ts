@@ -7524,6 +7524,154 @@ export class BotMemoryStore {
     return count;
   }
 
+  getLatestTaskStatusChangedEvent(taskId: string): BotTaskEvent | null {
+    const cleanTaskId = taskId.trim();
+    if (this.closed || !cleanTaskId) return null;
+    const row = this.db
+      .prepare(
+        `SELECT * FROM bot_task_events
+         WHERE task_id = ? AND event_kind = 'status_changed'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(cleanTaskId) as Record<string, unknown> | undefined;
+    return row ? this.mapTaskEventRow(row) : null;
+  }
+
+  hasTaskFailedExecutionSince(taskId: string, sinceIso: string): boolean {
+    const cleanTaskId = taskId.trim();
+    const cleanSince = sinceIso.trim();
+    if (this.closed || !cleanTaskId || !cleanSince) return false;
+    const failedDispatch = this.db
+      .prepare(
+        `SELECT 1 FROM bot_dispatches
+         WHERE task_id = ?
+           AND status = 'failed'
+           AND COALESCE(completed_at, updated_at) >= ?
+         LIMIT 1`,
+      )
+      .get(cleanTaskId, cleanSince);
+    if (failedDispatch) {
+      return true;
+    }
+    const failedDelegation = this.db
+      .prepare(
+        `SELECT 1 FROM bot_delegations
+         WHERE (task_id = ? OR caller_task_id = ?)
+           AND status = 'failed'
+           AND COALESCE(completed_at, updated_at) >= ?
+         LIMIT 1`,
+      )
+      .get(cleanTaskId, cleanTaskId, cleanSince);
+    return Boolean(failedDelegation);
+  }
+
+  hasHealthyDispatchForAgentSince(
+    taskId: string,
+    targetAgentId: string,
+    sinceIso: string,
+  ): boolean {
+    const cleanTaskId = taskId.trim();
+    const cleanAgentId = targetAgentId.trim();
+    const cleanSince = sinceIso.trim();
+    if (this.closed || !cleanTaskId || !cleanAgentId || !cleanSince) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM bot_dispatches
+         WHERE task_id = ?
+           AND target_agent_id = ?
+           AND status IN ('running', 'completed')
+           AND COALESCE(completed_at, updated_at) >= ?
+         LIMIT 1`,
+      )
+      .get(cleanTaskId, cleanAgentId, cleanSince);
+    return Boolean(row);
+  }
+
+  /**
+   * Auto-recovers a task blocked strictly by system `max_escalation_steps_reached`
+   * back to `in_progress` when healthy execution resumes or completes with no
+   * failed dispatches/delegations at or after the block event.
+   * Never overrides manual blocks, edited blockedReason, budget blocks, or failure blocks.
+   */
+  recoverAutoEscalationBlockedTask(params: {
+    taskId: string;
+    actorId: string;
+    trigger: "dispatch_started" | "linked_turn_completed";
+    nowIso?: string;
+    requireHealthyDispatchForAgentId?: string;
+    extraDetail?: Record<string, unknown>;
+  }): { task: BotTaskDbRow; previousBlockedReason: string } | null {
+    const cleanTaskId = params.taskId.trim();
+    if (this.closed || !cleanTaskId) return null;
+    const task = this.getTask(cleanTaskId);
+    if (!task || task.status !== "blocked") return null;
+    const blockedReason = task.blockedReason?.trim() ?? "";
+    if (!blockedReason) return null;
+
+    const latestStatusEvent = this.getLatestTaskStatusChangedEvent(cleanTaskId);
+    if (
+      !latestStatusEvent ||
+      latestStatusEvent.actorKind !== "system" ||
+      !latestStatusEvent.detailJson
+    ) {
+      return null;
+    }
+    let parsedDetail: { routingEvent?: unknown; reason?: unknown } | null = null;
+    try {
+      parsedDetail = JSON.parse(latestStatusEvent.detailJson) as {
+        routingEvent?: unknown;
+        reason?: unknown;
+      } | null;
+    } catch {
+      return null;
+    }
+    if (
+      !parsedDetail ||
+      typeof parsedDetail !== "object" ||
+      parsedDetail.routingEvent !== "escalation_blocked" ||
+      parsedDetail.reason !== "max_escalation_steps_reached"
+    ) {
+      return null;
+    }
+    if (latestStatusEvent.summary.trim() !== blockedReason) {
+      return null;
+    }
+    if (
+      params.requireHealthyDispatchForAgentId &&
+      !this.hasHealthyDispatchForAgentSince(
+        cleanTaskId,
+        params.requireHealthyDispatchForAgentId,
+        latestStatusEvent.createdAt,
+      )
+    ) {
+      return null;
+    }
+    if (this.hasTaskFailedExecutionSince(cleanTaskId, latestStatusEvent.createdAt)) {
+      return null;
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const summary = `Auto-recovered task '${cleanTaskId}' to in_progress after healthy progress (${params.trigger}).`;
+    const updated = this.updateTask(cleanTaskId, {
+      status: "in_progress",
+      blockedReason: null,
+      eventKind: "status_changed",
+      eventActorKind: "system",
+      eventActorId: params.actorId,
+      eventSummary: summary,
+      eventDetailJson: JSON.stringify({
+        routingEvent: "escalation_recovered",
+        previousReason: "max_escalation_steps_reached",
+        trigger: params.trigger,
+        blockEventCreatedAt: latestStatusEvent.createdAt,
+        ...params.extraDetail,
+      }),
+      nowIso,
+    }).task;
+    return { task: updated, previousBlockedReason: blockedReason };
+  }
+
   listLatestProgressNotesForTasks(
     taskIds: readonly string[],
   ): Map<string, BotTaskProgressLastNote> {

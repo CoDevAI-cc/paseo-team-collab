@@ -1003,10 +1003,28 @@ export class RoutingEscalationService {
       return;
     }
 
+    const stopKind = input.stopKind ?? "";
+    const isCleanCompletion =
+      input.outcomeKind === "completed" &&
+      !input.userInterrupted &&
+      stopKind !== "failed" &&
+      stopKind !== "quota" &&
+      stopKind !== "canceled";
     const taskIds = this.collectLinkedTaskIds({
       agentId: input.agentId,
       metadata: input.metadata,
     });
+    const dispatchOnlyTaskIds = new Set<string>();
+    if (isCleanCompletion) {
+      const seen = new Set(taskIds);
+      for (const id of this.memoryStore.listDistinctDispatchTaskIdsByTargetAgentId(input.agentId)) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          taskIds.push(id);
+          dispatchOnlyTaskIds.add(id);
+        }
+      }
+    }
     if (taskIds.length === 0) {
       return;
     }
@@ -1016,7 +1034,6 @@ export class RoutingEscalationService {
     const isReadonlyAdvisor =
       routingMeta?.triggerSource === "escalation" &&
       (routingMeta.escalationMode === "advisor" || routingMeta.readonly === true);
-    const stopKind = input.stopKind ?? "";
     const nowMs = input.nowMs ?? this.now();
     const nowIso = new Date(nowMs).toISOString();
 
@@ -1068,9 +1085,33 @@ export class RoutingEscalationService {
       return;
     }
 
-    if (input.outcomeKind === "completed" && stopKind !== "failed" && stopKind !== "quota") {
+    if (isCleanCompletion) {
       for (const taskId of taskIds) {
-        this.failureStreakByTaskId.delete(taskId);
+        const isDispatchOnly = dispatchOnlyTaskIds.has(taskId);
+        if (!isDispatchOnly) {
+          this.failureStreakByTaskId.delete(taskId);
+        }
+        const task = this.memoryStore.getTask(taskId);
+        if (!task || task.status !== "blocked") {
+          continue;
+        }
+        const bot = this.resolveBotForTaskAndAgent(task, input.agentId, input.metadata);
+        const actorId = `bot:${bot?.id ?? task.ownerBotId}`;
+        const recovered = this.memoryStore.recoverAutoEscalationBlockedTask({
+          taskId,
+          actorId,
+          trigger: "linked_turn_completed",
+          nowIso,
+          ...(isDispatchOnly ? { requireHealthyDispatchForAgentId: input.agentId } : {}),
+          extraDetail: {
+            agentId: input.agentId,
+            workspaceId: input.workspaceId ?? null,
+          },
+        });
+        if (recovered) {
+          this.failureStreakByTaskId.delete(taskId);
+          this.botTaskService?.notifyTaskUpdated(taskId, recovered.task.ownerBotId, nowIso);
+        }
       }
       return;
     }

@@ -3444,6 +3444,7 @@
     "statusRunning": "Running",
     "statusWaitingApproval": "Needs approval",
     "statusWaitingInput": "Needs reply",
+    "statusBlocked": "Blocked",
     "statusCompleted": "Completed",
     "statusFailed": "Failed",
     "statusCancelled": "Cancelled",

@@ -1664,6 +1664,23 @@ export class BotTaskService {
     });
   }
 
+  notifyTaskUpdated(
+    taskId: string,
+    botId: string,
+    updatedAt: string = new Date().toISOString(),
+  ): void {
+    const cleanTaskId = taskId.trim();
+    if (!cleanTaskId) return;
+    const task = this.memoryStore.getTask(cleanTaskId);
+    const botIds = [botId.trim(), ...(task ? [task.ownerBotId] : [])].filter(Boolean);
+    this.emitTaskChange({
+      botIds,
+      taskId: cleanTaskId,
+      eventKind: "status_changed",
+      updatedAt,
+    });
+  }
+
   notifyDecisionUpdated(
     taskId: string,
     botId: string,
@@ -6434,6 +6451,14 @@ export class BotTaskService {
           eventActorId: params.bot.id,
           eventSummary: `Started task via dispatch ${cleanDispatchId}`,
         }).task;
+      } else if (found.status === "blocked") {
+        const recovered = this.memoryStore.recoverAutoEscalationBlockedTask({
+          taskId: found.taskId,
+          actorId: `bot:${params.bot.id}`,
+          trigger: "dispatch_started",
+          extraDetail: { dispatchId: cleanDispatchId, targetAgentId },
+        });
+        taskRow = recovered ? recovered.task : found;
       } else {
         taskRow = found;
       }
@@ -6459,6 +6484,14 @@ export class BotTaskService {
             eventActorId: params.bot.id,
             eventSummary: `Started task via dispatch ${cleanDispatchId}`,
           }).task;
+        } else if (reused.status === "blocked") {
+          const recovered = this.memoryStore.recoverAutoEscalationBlockedTask({
+            taskId: reused.taskId,
+            actorId: `bot:${params.bot.id}`,
+            trigger: "dispatch_started",
+            extraDetail: { dispatchId: cleanDispatchId, targetAgentId },
+          });
+          taskRow = recovered ? recovered.task : reused;
         } else {
           taskRow = reused;
         }

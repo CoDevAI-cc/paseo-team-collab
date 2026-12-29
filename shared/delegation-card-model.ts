@@ -82,6 +82,7 @@ export type DelegationCardStatus =
   | "running"
   | "waiting_approval"
   | "waiting_input"
+  | "blocked"
   | "completed"
   | "failed"
   | "cancelled"
@@ -139,6 +140,7 @@ export interface DelegationCardViewModel {
   childStepCount: number;
   childStepDoneCount: number;
   lastNote: string | null;
+  blockedReason: string | null;
   prLink: DelegationCardPrLink | null;
   hasTargetThread: boolean;
   hasTaskDetail: boolean;
@@ -1362,6 +1364,9 @@ function mapRawDelegationStatus(raw: string | null | undefined): DelegationCardS
   if (normalized === "needs_input" || normalized === "waiting") {
     return "waiting_input";
   }
+  if (normalized === "blocked") {
+    return "blocked";
+  }
   if (normalized === "running" || normalized === "initializing" || normalized === "in_progress") {
     return "running";
   }
@@ -1371,7 +1376,7 @@ function mapRawDelegationStatus(raw: string | null | undefined): DelegationCardS
 function mapTaskStatus(status: BotTaskStatus): DelegationCardStatus {
   if (status === "done") return "completed";
   if (status === "cancelled") return "cancelled";
-  if (status === "blocked") return "failed";
+  if (status === "blocked") return "blocked";
   if (status === "waiting") return "waiting_input";
   return "running";
 }
@@ -1751,7 +1756,7 @@ export function buildDelegationCardViewModel(
     healthState = "callback_failed";
   } else if (isTerminal) {
     healthState = "terminal";
-  } else if (status === "waiting_approval" || status === "waiting_input") {
+  } else if (status === "waiting_approval" || status === "waiting_input" || status === "blocked") {
     healthState = "waiting";
   } else if (isStalled) {
     healthState = "stalled";
@@ -1768,6 +1773,10 @@ export function buildDelegationCardViewModel(
   const lastNote =
     truncateSingleLine(freshOverride?.resultSummary, DELEGATION_CARD_LAST_NOTE_MAX_CHARS) ??
     extractLastNote(data, detail, matchedDelegation);
+  const blockedReason = truncateSingleLine(
+    detail?.task.blockedReason,
+    DELEGATION_CARD_LAST_NOTE_MAX_CHARS,
+  );
   const prFallbackText = [
     freshOverride?.resultSummary,
     matchedDelegation?.resultSummary,
@@ -1863,6 +1872,7 @@ export function buildDelegationCardViewModel(
     childStepCount,
     childStepDoneCount,
     lastNote,
+    blockedReason,
     prLink,
     hasTargetThread: Boolean(targetBotId && threadId),
     hasTaskDetail: Boolean(targetBotId && (override?.taskId || detail?.task.taskId || data.taskId)),
