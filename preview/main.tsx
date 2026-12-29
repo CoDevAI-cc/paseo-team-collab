@@ -1,6 +1,6 @@
 import { Component, createElement, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { Keyboard, Pressable, Text, View } from "react-native";
+import { Keyboard, Pressable, ScrollView, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type {
   PluginHostNavigationActions,
@@ -8,6 +8,7 @@ import type {
   PluginSidebarViewProps,
 } from "@getpaseo/plugin/client";
 import logoSvgUrl from "../assets/logo.svg";
+import { BotDelegationTimelineCard } from "../client/bot-delegation-timeline-card";
 import { BotEditorModal } from "../client/bot-editor-modal";
 import { BotGraphScreen } from "../client/bot-graph-screen";
 import { BotLearningTab } from "../client/bot-learning-tab";
@@ -34,8 +35,13 @@ import {
   type BotTaskListDirection,
 } from "../shared/contracts";
 import {
+  TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+  TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+} from "../shared/delegation-card-model";
+import {
   buildShowcaseCrossHostProbe,
   SHOWCASE_BOTS,
+  SHOWCASE_DELEGATION_CARD_SCENARIOS,
   SHOWCASE_HANDOFF_DETAIL,
   SHOWCASE_MEMBERS,
   SHOWCASE_PROGRESS_REPORT_CARD_DATA,
@@ -53,6 +59,7 @@ const ALLOWED_VIEWS = new Set([
   "bot-learning",
   "bot-graph",
   "bot-tasks",
+  "delegation-card",
   "progress-report",
   "handoff",
   "board",
@@ -260,6 +267,46 @@ function SingleView({
           initialTemplateId="custom"
         />
       </View>
+    );
+  }
+
+  if (activeView === "delegation-card") {
+    return (
+      <ScrollView
+        style={{ flex: 1, backgroundColor: activeTheme.colors.surface0 }}
+        contentContainerStyle={{
+          padding: compactParam ? 12 : 24,
+          maxWidth: compactParam ? 390 : 760,
+          width: "100%",
+          alignSelf: "center",
+          gap: 12,
+        }}
+      >
+        {SHOWCASE_DELEGATION_CARD_SCENARIOS.map((scenario) => (
+          <View key={scenario.id} testID={`preview-delegation-${scenario.id}`} style={{ gap: 4 }}>
+            <BotDelegationTimelineCard
+              theme={activeTheme}
+              layout={desktopLayout}
+              host={macHost}
+              agentId="ag-acme-main"
+              hostId="mac-studio-01"
+              actorMemberId="alice"
+              navigation={hostNavigation}
+              timestamp={new Date()}
+              initialTaskDetail={scenario.detail}
+              initialFetchError={Boolean(scenario.fetchError)}
+              initialPermission={scenario.permission ?? null}
+              initialOwner={scenario.owner ?? null}
+              item={{
+                type: "plugin",
+                kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+                version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+                data: scenario.data,
+              }}
+            />
+          </View>
+        ))}
+      </ScrollView>
     );
   }
 

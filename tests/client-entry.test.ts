@@ -89,6 +89,11 @@ import {
   teamCollabBotsListRpc,
   teamCollabSidebarSnapshotRpc,
 } from "../shared/contracts.js";
+import {
+  TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+  TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+  TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
+} from "../shared/delegation-card-model.js";
 import { makeBotRuntimeSummary } from "./helpers/bot-fixtures.js";
 import { SAMPLE_BOT_SUMMARY } from "./helpers/rnw-test-utils.js";
 import {
@@ -800,8 +805,12 @@ describe("index.client.tsx entry wiring", () => {
         "team-collab-usage-footer",
       ]);
       expect([...harness.registered.settingsScreens.keys()]).toEqual([TEAM_SETTINGS_SCREEN_ID]);
+      expect([...harness.registered.timelineTransformers.keys()]).toEqual([
+        TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
+      ]);
       expect([...harness.registered.timelineRenderers.keys()]).toEqual([
         `${TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_KIND}/${TEAM_COLLAB_AGENT_CARRYOVER_TIMELINE_VERSION}`,
+        `${TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND}/${TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION}`,
         `${TEAM_COLLAB_BOT_TASK_TIMELINE_KIND}/${TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION}`,
         `${TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_KIND}/${TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_VERSION}`,
       ]);
@@ -839,6 +848,7 @@ describe("index.client.tsx entry wiring", () => {
     expect(harness.registered.screens.size).toBe(0);
     expect(harness.registered.sidebarFooterItems.size).toBe(0);
     expect(harness.registered.settingsScreens.size).toBe(0);
+    expect(harness.registered.timelineTransformers.size).toBe(0);
     expect(harness.registered.timelineRenderers.size).toBe(0);
     expect(harness.registered.composerItems.size).toBe(0);
     expect(harness.registered.agentPanels.size).toBe(0);
