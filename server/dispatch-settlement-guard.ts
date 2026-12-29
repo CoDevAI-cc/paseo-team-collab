@@ -3,6 +3,7 @@ export type DispatchCloseReason = "close" | "archive" | "sweep_missing" | "sweep
 export const DEFAULT_TURN_AFTER_WAIT_TIMEOUT_MS = 3_000;
 export const DISPATCH_CLOSE_PROBE_TIMEOUT_MS = 2_000;
 export const SWEEP_CLOSED_GRACE_MS = 15_000;
+export const MAX_PAUSED_DISPATCH_IDS = 1_024;
 
 export interface DispatchSettlementGuard {
   /** Serialize turn.after and close/archive settlement per agentId to eliminate TOCTOU races. */
@@ -15,12 +16,18 @@ export interface DispatchSettlementGuard {
   markDispatchPaused(dispatchId: string): void;
   clearDispatchPaused(dispatchId: string): void;
   isDispatchPaused(dispatchId: string): boolean;
+  /** Clear tracked paused dispatch IDs (e.g., during runtime dispose). */
+  clear(): void;
 }
 
 export async function withSettlementTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
 ): Promise<T | null> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    promise.catch(() => {});
+    return null;
+  }
   const boundedMs = Math.max(1, Math.trunc(timeoutMs));
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -43,7 +50,14 @@ export async function withSettlementTimeout<T>(
   }
 }
 
-export function createDispatchSettlementGuard(): DispatchSettlementGuard {
+export function createDispatchSettlementGuard(options?: {
+  maxPausedDispatchIds?: number;
+}): DispatchSettlementGuard {
+  const maxPausedDispatchIds =
+    typeof options?.maxPausedDispatchIds === "number" &&
+    Number.isFinite(options.maxPausedDispatchIds)
+      ? Math.max(1, Math.trunc(options.maxPausedDispatchIds))
+      : MAX_PAUSED_DISPATCH_IDS;
   const agentLocks = new Map<string, Promise<void>>();
   const inFlightTurnAfterByAgent = new Map<string, Set<Promise<void>>>();
   const pausedDispatchIds = new Set<string>();
@@ -104,10 +118,10 @@ export function createDispatchSettlementGuard(): DispatchSettlementGuard {
       if (!key) {
         return;
       }
-      const boundedMs = Math.max(0, Math.trunc(timeoutMs));
-      if (boundedMs <= 0) {
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
         return;
       }
+      const boundedMs = Math.max(0, Math.trunc(timeoutMs));
       const deadline = Date.now() + boundedMs;
       while (true) {
         const active = inFlightTurnAfterByAgent.get(key);
@@ -139,9 +153,16 @@ export function createDispatchSettlementGuard(): DispatchSettlementGuard {
 
     markDispatchPaused(dispatchId: string): void {
       const key = dispatchId.trim();
-      if (key) {
-        pausedDispatchIds.add(key);
+      if (!key) {
+        return;
       }
+      if (!pausedDispatchIds.has(key) && pausedDispatchIds.size >= maxPausedDispatchIds) {
+        const oldest = pausedDispatchIds.values().next().value;
+        if (oldest !== undefined) {
+          pausedDispatchIds.delete(oldest);
+        }
+      }
+      pausedDispatchIds.add(key);
     },
 
     clearDispatchPaused(dispatchId: string): void {
@@ -154,6 +175,10 @@ export function createDispatchSettlementGuard(): DispatchSettlementGuard {
     isDispatchPaused(dispatchId: string): boolean {
       const key = dispatchId.trim();
       return key ? pausedDispatchIds.has(key) : false;
+    },
+
+    clear(): void {
+      pausedDispatchIds.clear();
     },
   };
 }

@@ -13,7 +13,9 @@ import { BotStore } from "../server/bot-store.js";
 import {
   createDispatchSettlementGuard,
   DEFAULT_TURN_AFTER_WAIT_TIMEOUT_MS,
+  MAX_PAUSED_DISPATCH_IDS,
   SWEEP_CLOSED_GRACE_MS,
+  withSettlementTimeout,
 } from "../server/dispatch-settlement-guard.js";
 import { buildChildRelayKey, RoutingFailoverManager } from "../server/routing-failover.js";
 import { SecretStore } from "../server/secret-store.js";
@@ -28,11 +30,13 @@ function makeMockPaseo(options: {
     {
       archivedAt?: string | null;
       status?: string;
+      attentionReason?: string | null;
       lastActivityAt?: string | null;
       workspaceId?: string | null;
       timeline?: unknown;
       refreshError?: Error;
       refreshDelayMs?: number;
+      onTimelineRefetch?: () => void;
     }
   >;
   listEntries?: Array<Record<string, unknown>>;
@@ -54,6 +58,7 @@ function makeMockPaseo(options: {
                   id: agentId,
                   archivedAt: cfg.archivedAt ?? null,
                   status: cfg.status ?? "idle",
+                  attentionReason: cfg.attentionReason ?? null,
                   lastActivityAt: cfg.lastActivityAt ?? null,
                   workspaceId: cfg.workspaceId ?? null,
                 }
@@ -73,6 +78,7 @@ function makeMockPaseo(options: {
                 id: agentId,
                 archivedAt: cfg.archivedAt ?? null,
                 status: cfg.status ?? "idle",
+                attentionReason: cfg.attentionReason ?? null,
                 lastActivityAt: cfg.lastActivityAt ?? null,
                 workspaceId: cfg.workspaceId ?? null,
               },
@@ -83,7 +89,10 @@ function makeMockPaseo(options: {
             return { turnId: `turn_${options.sentMessages.length}` };
           },
           timeline: {
-            refetch: async () => cfg?.timeline ?? { entries: [], pageInfo: { hasMore: false } },
+            refetch: async () => {
+              cfg?.onTimelineRefetch?.();
+              return cfg?.timeline ?? { entries: [], pageInfo: { hasMore: false } };
+            },
           },
         };
       },
@@ -205,6 +214,38 @@ describe("DispatchSettlementGuard unit behavior", () => {
 
     releaseHung();
     await hungTask;
+  });
+
+  it("enforces bounded FIFO cap and clear() on pausedDispatchIds, and handles non-finite timeoutMs safely", async () => {
+    const guard = createDispatchSettlementGuard();
+    for (let i = 0; i < MAX_PAUSED_DISPATCH_IDS + 5; i += 1) {
+      guard.markDispatchPaused(`dsp_${i}`);
+    }
+    expect(guard.isDispatchPaused("dsp_0")).toBe(false);
+    expect(guard.isDispatchPaused("dsp_4")).toBe(false);
+    expect(guard.isDispatchPaused("dsp_5")).toBe(true);
+    expect(guard.isDispatchPaused(`dsp_${MAX_PAUSED_DISPATCH_IDS + 4}`)).toBe(true);
+
+    guard.clear();
+    expect(guard.isDispatchPaused(`dsp_${MAX_PAUSED_DISPATCH_IDS + 4}`)).toBe(false);
+
+    let release!: () => void;
+    const hung = guard.trackTurnAfter(
+      "ag_nonfinite",
+      () =>
+        new Promise<void>((r) => {
+          release = r;
+        }),
+    );
+    await guard.waitForInFlightTurnAfter("ag_nonfinite", Number.NaN);
+    await guard.waitForInFlightTurnAfter("ag_nonfinite", Number.POSITIVE_INFINITY);
+    await guard.waitForInFlightTurnAfter("ag_nonfinite", Number.NEGATIVE_INFINITY);
+    await expect(withSettlementTimeout(new Promise(() => {}), Number.NaN)).resolves.toBeNull();
+    await expect(
+      withSettlementTimeout(new Promise(() => {}), Number.POSITIVE_INFINITY),
+    ).resolves.toBeNull();
+    release();
+    await hung;
   });
 
   it("manages paused dispatch ids cleanly with trimming", () => {
@@ -421,7 +462,7 @@ describe("BotRuntime dispatch close/archive false-interruption guard", () => {
     expect(sentMessages).toHaveLength(0);
   });
 
-  it("re-detects asks_user from timeline after reload when sweep_closed inspects silent or notified dispatches", async () => {
+  it("respects asks_user attentionReason metadata on sweep_closed without calling timeline.refetch", async () => {
     const createdAt = "2026-12-20T02:00:00.000Z";
     const pastGraceMs = Date.parse(createdAt) + SWEEP_CLOSED_GRACE_MS + 60_000;
     const dsp = memoryStore.createBotDispatch({
@@ -435,24 +476,17 @@ describe("BotRuntime dispatch close/archive false-interruption guard", () => {
       createdAt,
     });
 
+    let refetchCalls = 0;
     const paseo = makeMockPaseo({
       sentMessages,
       agents: {
         ag_pause_reload: {
           archivedAt: null,
           status: "closed",
+          attentionReason: "asks_user",
           lastActivityAt: "2026-12-20T02:00:05.000Z",
-          timeline: {
-            entries: [
-              {
-                turnId: "turn_q",
-                item: {
-                  type: "assistant_message",
-                  text: "Which environment should I deploy to?",
-                  timestamp: "2026-12-20T02:00:05.000Z",
-                },
-              },
-            ],
+          onTimelineRefetch: () => {
+            refetchCalls += 1;
           },
         },
       },
@@ -468,8 +502,58 @@ describe("BotRuntime dispatch close/archive false-interruption guard", () => {
 
     const sweepRes = await runtime.sweepOrphanRunningDispatches(paseo, pastGraceMs);
     expect(sweepRes.recovered).toBe(0);
+    expect(refetchCalls).toBe(0);
     expect(memoryStore.getBotDispatch(dsp.dispatchId)?.status).toBe("running");
     expect(runtime.settlementGuard.isDispatchPaused(dsp.dispatchId)).toBe(true);
+  });
+
+  it("never calls timeline.refetch on closed agents across close, sweep_closed, and archive", async () => {
+    const createdAt = "2026-12-20T02:00:00.000Z";
+    const createdMs = Date.parse(createdAt);
+    const dsp = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_closed_no_wake",
+      workspaceId: "ws_closed",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Closed agent probe guard",
+      createdAt,
+    });
+
+    let refetchCalls = 0;
+    const paseo = makeMockPaseo({
+      sentMessages,
+      agents: {
+        ag_closed_no_wake: {
+          archivedAt: null,
+          status: "closed",
+          lastActivityAt: createdAt,
+          onTimelineRefetch: () => {
+            refetchCalls += 1;
+          },
+        },
+      },
+    });
+
+    await runtime.handleDispatchedAgentClosedOrArchived("ag_closed_no_wake", paseo, createdMs, {
+      reason: "close",
+    });
+    await runtime.handleDispatchedAgentClosedOrArchived(
+      "ag_closed_no_wake",
+      paseo,
+      createdMs + SWEEP_CLOSED_GRACE_MS - 1,
+      { reason: "sweep_closed" },
+    );
+    await runtime.handleDispatchedAgentClosedOrArchived(
+      "ag_closed_no_wake",
+      paseo,
+      createdMs + SWEEP_CLOSED_GRACE_MS + 1_000,
+      { reason: "archive" },
+    );
+
+    expect(refetchCalls).toBe(0);
+    expect(memoryStore.getBotDispatch(dsp.dispatchId)?.status).toBe("closed");
   });
 
   it("exempts agents with an in-flight cross-provider relay and preserves relay state across forgetAgent", async () => {
@@ -548,7 +632,7 @@ describe("BotRuntime dispatch close/archive false-interruption guard", () => {
       agents: {
         ag_recover_archive: {
           archivedAt: "2026-12-20T02:00:10.000Z",
-          status: "closed",
+          status: "idle",
           workspaceId: "ws_rec",
           lastActivityAt: "2026-12-20T02:00:09.000Z",
           timeline: {
@@ -798,6 +882,318 @@ describe("BotRuntime dispatch close/archive false-interruption guard", () => {
     expect(memoryStore.getBotDispatch(dspQueued.dispatchId)?.status).toBe("closed");
     expect(memoryStore.getBotDispatch(dspNoTs.dispatchId)?.status).toBe("closed");
     expect(sentMessages.some((m) => m.text.includes("[Dispatched Agent Result]"))).toBe(false);
+  });
+
+  it("rejects quota replies, incomplete/failed tool calls, trailing tool calls, and untimestamped send with fresh lastActivityAt", async () => {
+    const createdAt = "2026-12-20T02:00:00.000Z";
+    const nowMs = Date.parse("2026-12-20T02:00:10.000Z");
+
+    const dspQuota = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_quota",
+      workspaceId: "ws_neg",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Do task",
+      createdAt,
+    });
+    const dspRunningTool = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_running_tool",
+      workspaceId: "ws_neg",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Run tool",
+      createdAt,
+    });
+    const dspTrailingTool = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_trailing_tool",
+      workspaceId: "ws_neg",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Trailing tool",
+      createdAt,
+    });
+    const dspSendFreshActivity = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_send_fresh_activity",
+      workspaceId: "ws_neg",
+      action: "send",
+      notifyOnComplete: true,
+      promptPreview: "Send with no entry ts",
+      createdAt,
+    });
+
+    const paseo = makeMockPaseo({
+      sentMessages,
+      agents: {
+        ag_quota: {
+          archivedAt: "2026-12-20T02:00:10.000Z",
+          status: "idle",
+          timeline: {
+            entries: [
+              {
+                turnId: "turn_q",
+                item: {
+                  type: "assistant_message",
+                  text: "You have hit your usage limit. Please try again later.",
+                  timestamp: "2026-12-20T02:00:05.000Z",
+                },
+              },
+            ],
+          },
+        },
+        ag_running_tool: {
+          archivedAt: "2026-12-20T02:00:10.000Z",
+          status: "idle",
+          timeline: {
+            entries: [
+              {
+                turnId: "turn_t1",
+                item: {
+                  type: "tool_call",
+                  name: "bash",
+                  status: "failed",
+                },
+              },
+              {
+                turnId: "turn_t1",
+                item: {
+                  type: "assistant_message",
+                  text: "Working on it...",
+                  timestamp: "2026-12-20T02:00:05.000Z",
+                },
+              },
+            ],
+          },
+        },
+        ag_trailing_tool: {
+          archivedAt: "2026-12-20T02:00:10.000Z",
+          status: "idle",
+          timeline: {
+            entries: [
+              {
+                turnId: "turn_t2",
+                item: {
+                  type: "assistant_message",
+                  text: "Running checks next.",
+                  timestamp: "2026-12-20T02:00:05.000Z",
+                },
+              },
+              {
+                turnId: "turn_t2",
+                item: {
+                  type: "tool_call",
+                  name: "bash",
+                  status: "completed",
+                },
+              },
+            ],
+          },
+        },
+        ag_send_fresh_activity: {
+          archivedAt: "2026-12-20T02:00:10.000Z",
+          status: "idle",
+          lastActivityAt: "2026-12-20T02:00:09.000Z",
+          timeline: {
+            entries: [
+              {
+                turnId: "turn_old_no_ts",
+                item: {
+                  type: "assistant_message",
+                  text: "Old turn without timestamp",
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    await runtime.handleDispatchedAgentClosedOrArchived("ag_quota", paseo, nowMs, {
+      reason: "archive",
+    });
+    await runtime.handleDispatchedAgentClosedOrArchived("ag_running_tool", paseo, nowMs, {
+      reason: "archive",
+    });
+    await runtime.handleDispatchedAgentClosedOrArchived("ag_trailing_tool", paseo, nowMs, {
+      reason: "archive",
+    });
+    await runtime.handleDispatchedAgentClosedOrArchived("ag_send_fresh_activity", paseo, nowMs, {
+      reason: "archive",
+    });
+
+    expect(memoryStore.getBotDispatch(dspQuota.dispatchId)?.status).toBe("closed");
+    expect(memoryStore.getBotDispatch(dspRunningTool.dispatchId)?.status).toBe("closed");
+    expect(memoryStore.getBotDispatch(dspTrailingTool.dispatchId)?.status).toBe("closed");
+    expect(memoryStore.getBotDispatch(dspSendFreshActivity.dispatchId)?.status).toBe("closed");
+    expect(sentMessages.some((m) => m.text.includes("[Dispatched Agent Result]"))).toBe(false);
+    expect(sentMessages.filter((m) => m.text.includes("[Dispatched Agent Closed]"))).toHaveLength(
+      4,
+    );
+  });
+
+  it("prevents multiple active dispatches on the same agent from double-claiming one turn", async () => {
+    const dspUntracked = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_shared",
+      workspaceId: "ws_shared",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "First untracked",
+      createdAt: "2026-12-20T02:00:00.000Z",
+    });
+    const dspExplicit = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_shared",
+      workspaceId: "ws_shared",
+      action: "send",
+      turnId: "turn_shared_1",
+      notifyOnComplete: true,
+      promptPreview: "Explicit turn match",
+      createdAt: "2026-12-20T02:00:02.000Z",
+    });
+
+    const paseo = makeMockPaseo({
+      sentMessages,
+      agents: {
+        ag_shared: {
+          archivedAt: "2026-12-20T02:00:10.000Z",
+          status: "idle",
+          timeline: {
+            entries: [
+              {
+                turnId: "turn_shared_1",
+                item: {
+                  type: "assistant_message",
+                  text: "Completed shared turn.",
+                  timestamp: "2026-12-20T02:00:05.000Z",
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    await runtime.handleDispatchedAgentClosedOrArchived(
+      "ag_shared",
+      paseo,
+      Date.parse("2026-12-20T02:00:10.000Z"),
+      { reason: "archive" },
+    );
+
+    expect(memoryStore.getBotDispatch(dspExplicit.dispatchId)?.status).toBe("completed");
+    expect(memoryStore.getBotDispatch(dspUntracked.dispatchId)?.status).toBe("closed");
+    expect(sentMessages.filter((m) => m.text.includes("[Dispatched Agent Result]"))).toHaveLength(
+      1,
+    );
+    expect(sentMessages.filter((m) => m.text.includes("[Dispatched Agent Closed]"))).toHaveLength(
+      1,
+    );
+  });
+
+  it("serializes shouldSilentClose with in-flight turn.after so completed is never overwritten", async () => {
+    const createdAt = "2026-12-20T02:00:00.000Z";
+    const pastGraceMs = Date.parse(createdAt) + SWEEP_CLOSED_GRACE_MS + 60_000;
+    const dsp = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_silent_race",
+      workspaceId: "ws_silent",
+      action: "create",
+      notifyOnComplete: false,
+      promptPreview: "Silent race test",
+      createdAt,
+    });
+
+    const paseo = makeMockPaseo({
+      sentMessages,
+      agents: {
+        ag_silent_race: { archivedAt: null, status: "closed", lastActivityAt: createdAt },
+      },
+      listEntries: [
+        { id: "ag_silent_race", status: "closed", archivedAt: null, lastActivityAt: createdAt },
+      ],
+    });
+
+    let releaseTurn!: () => void;
+    const turnPromise = runtime.settlementGuard.trackTurnAfter("ag_silent_race", async () => {
+      await new Promise<void>((r) => {
+        releaseTurn = r;
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: "ag_silent_race",
+        dispatchId: dsp.dispatchId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "Silent turn succeeded",
+        paseo,
+        nowMs: pastGraceMs,
+      });
+    });
+
+    const sweepPromise = runtime.sweepOrphanRunningDispatches(paseo, pastGraceMs);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(memoryStore.getBotDispatch(dsp.dispatchId)?.status).toBe("running");
+
+    releaseTurn();
+    const [, sweepRes] = await Promise.all([turnPromise, sweepPromise]);
+
+    expect(memoryStore.getBotDispatch(dsp.dispatchId)?.status).toBe("completed");
+    expect(memoryStore.getBotDispatch(dsp.dispatchId)?.resultSummary).toBe("Silent turn succeeded");
+    expect(sweepRes.silent).toBe(0);
+    expect(sweepRes.recovered).toBe(0);
+  });
+
+  it("aborts suspended handleDispatchedAgentClosedOrArchived after dispose() without touching SQLite", async () => {
+    const dsp = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_dispose_guard",
+      workspaceId: "ws_dispose",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Dispose test",
+      createdAt: "2026-12-20T02:00:00.000Z",
+    });
+    runtime.settlementGuard.markDispatchPaused(dsp.dispatchId);
+
+    let releaseTurn!: () => void;
+    const turnPromise = runtime.settlementGuard.trackTurnAfter(
+      "ag_dispose_guard",
+      () =>
+        new Promise<void>((r) => {
+          releaseTurn = r;
+        }),
+    );
+
+    const listSpy = vi.spyOn(memoryStore, "listActiveDispatchesByTargetAgentId");
+    const updateSpy = vi.spyOn(memoryStore, "updateBotDispatchStatus");
+    const paseo = makeMockPaseo({ sentMessages });
+
+    const closePromise = runtime.handleDispatchedAgentClosedOrArchived(
+      "ag_dispose_guard",
+      paseo,
+      Date.now(),
+      { reason: "archive" },
+    );
+
+    runtime.dispose();
+    expect(runtime.settlementGuard.isDispatchPaused(dsp.dispatchId)).toBe(false);
+    releaseTurn();
+    await Promise.all([turnPromise, closePromise]);
+
+    expect(listSpy).not.toHaveBeenCalled();
+    expect(updateSpy).not.toHaveBeenCalled();
   });
 
   it("maps sweepActiveDelegations reasons and does not increment recoveredDispatches when guarded", async () => {
