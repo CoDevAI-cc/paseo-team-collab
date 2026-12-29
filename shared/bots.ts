@@ -2135,22 +2135,41 @@ export function normalizeAttachedBotRoles(
 const VERDICT_LINE_PATTERN =
   /^[\s>*#\-`]*\[?\s*(?:VERDICT|DECISION|裁决)\s*[:：]\s*(APPROVE|REVISE|ESCALATE_TO_USER|ESCALATE)\s*(?:\]|`|[*_]+|[.。!！]|\s)*$/i;
 
-const FENCE_LINE_PATTERN = /^\s*(?:```|~~~)/;
+const FENCE_OPEN_PATTERN = /^\s*(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_PATTERN = /^\s*(`{3,}|~{3,})\s*$/;
 
 export function stripFencedCodeBlocks(text: string): string {
   if (!text) {
     return "";
   }
-  let inCodeFence = false;
+  let openFence: { char: "`" | "~"; length: number } | null = null;
   const kept: string[] = [];
   for (const line of text.split(/\r?\n/)) {
-    if (FENCE_LINE_PATTERN.test(line)) {
-      inCodeFence = !inCodeFence;
+    if (openFence) {
+      const closeMatch = line.match(FENCE_CLOSE_PATTERN);
+      if (
+        closeMatch?.[1] &&
+        closeMatch[1][0] === openFence.char &&
+        closeMatch[1].length >= openFence.length
+      ) {
+        openFence = null;
+      }
       continue;
     }
-    if (!inCodeFence) {
-      kept.push(line);
+    const openMatch = line.match(FENCE_OPEN_PATTERN);
+    if (openMatch?.[1]) {
+      const fenceToken = openMatch[1];
+      const infoString = openMatch[2] ?? "";
+      const fenceChar = fenceToken[0] === "~" ? "~" : "`";
+      // CommonMark §4.5: backtick fence info strings may not contain backticks (excludes inline ```code```).
+      if (fenceChar === "`" && infoString.includes("`")) {
+        kept.push(line);
+        continue;
+      }
+      openFence = { char: fenceChar, length: fenceToken.length };
+      continue;
     }
+    kept.push(line);
   }
   return kept.join("\n");
 }
@@ -2186,13 +2205,45 @@ export function parsePausedDispatchIdFromNote(note: string | null | undefined): 
   return hit?.[1] ?? null;
 }
 
-const ATTENTION_ASKS_USER_REASONS = new Set(["asks_user", "question", "input"]);
+const ATTENTION_ASKS_USER_REASONS = new Set(["asks_user", "question", "input", "permission"]);
 
 export function isAttentionReasonAwaitingUser(attentionReason: string | null | undefined): boolean {
   if (typeof attentionReason !== "string") {
     return false;
   }
   return ATTENTION_ASKS_USER_REASONS.has(attentionReason.trim().toLowerCase());
+}
+
+export function extractAgentPauseSignals(snapshot: unknown): {
+  attentionReason: string | null;
+  pendingPermissions: number;
+} {
+  if (!snapshot || typeof snapshot !== "object") {
+    return { attentionReason: null, pendingPermissions: 0 };
+  }
+  const snap = snapshot as {
+    attentionReason?: unknown;
+    attention?: { reason?: unknown } | null;
+    pendingPermissions?: unknown;
+  };
+  let rawAttention: string | null = null;
+  if (typeof snap.attentionReason === "string") {
+    rawAttention = snap.attentionReason;
+  } else if (typeof snap.attention?.reason === "string") {
+    rawAttention = snap.attention.reason;
+  }
+  const attentionReason =
+    rawAttention && rawAttention.trim() ? rawAttention.trim().toLowerCase() : null;
+  let pendingPermissions = 0;
+  if (Array.isArray(snap.pendingPermissions)) {
+    pendingPermissions = snap.pendingPermissions.length;
+  } else if (
+    typeof snap.pendingPermissions === "number" &&
+    Number.isFinite(snap.pendingPermissions)
+  ) {
+    pendingPermissions = Math.max(0, Math.floor(snap.pendingPermissions));
+  }
+  return { attentionReason, pendingPermissions };
 }
 
 export type DispatchPauseReason =
@@ -2224,7 +2275,7 @@ export function classifyDispatchHumanIntervention(
   const outcome = (input.outcomeKind || "").trim().toLowerCase();
   const pendingPermissions =
     typeof input.pendingPermissions === "number" && Number.isFinite(input.pendingPermissions)
-      ? input.pendingPermissions
+      ? Math.max(0, Math.floor(input.pendingPermissions))
       : 0;
 
   if (outcome === "completed") {
@@ -2256,16 +2307,9 @@ export function parseBotReviewVerdict(text: string | null | undefined): BotRevie
   if (typeof text !== "string" || !text.trim()) {
     return null;
   }
-  let inCodeFence = false;
+  const stripped = stripFencedCodeBlocks(text);
   let matched: BotReviewVerdict | null = null;
-  for (const line of text.split(/\r?\n/)) {
-    if (FENCE_LINE_PATTERN.test(line)) {
-      inCodeFence = !inCodeFence;
-      continue;
-    }
-    if (inCodeFence) {
-      continue;
-    }
+  for (const line of stripped.split(/\r?\n/)) {
     const hit = line.match(VERDICT_LINE_PATTERN);
     if (!hit?.[1]) continue;
     const token = hit[1].toUpperCase();

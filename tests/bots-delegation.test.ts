@@ -9300,6 +9300,181 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
         refSpy.mockRestore();
       }
 
+      // 3f. refresh() times out -> fail-closed (must NOT fall back to stale ref.current())
+      vi.useFakeTimers();
+      const timeoutSpy = vi
+        .spyOn(localHarness.paseo.agents, "ref")
+        .mockImplementation((agentRef: unknown) => {
+          const id =
+            typeof agentRef === "string"
+              ? agentRef
+              : ((agentRef as { id?: string } | null)?.id ?? "");
+          if (id === workerAgent.id) {
+            return {
+              current: () => ({
+                id: workerAgent.id,
+                status: "idle",
+                archivedAt: null,
+                pendingPermissions: [],
+                attentionReason: null,
+              }),
+              refresh: () => new Promise(() => {}),
+            } as never;
+          }
+          return origRef(agentRef as Parameters<typeof origRef>[0]);
+        });
+      try {
+        const timeoutSweep = localCoord.sweepActiveDelegations(localHarness.paseo);
+        await vi.advanceTimersByTimeAsync(2_500);
+        await timeoutSweep;
+        expect(memoryStore.getDelegation(workerDel.delegationId)?.status).toBe("needs_input");
+      } finally {
+        timeoutSpy.mockRestore();
+        vi.useRealTimers();
+      }
+
+      // 3g. Truncated pause note + closed dispatch with empty resultSummary -> fail-closed
+      const dspTrunc = memoryStore.createBotDispatch({
+        sourceBotId: workerDel.botId,
+        sourceThreadId: workerDel.botThreadId,
+        targetAgentId: "ag_stale_worker",
+        workspaceId: "ws_storefront",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Long approval output",
+      });
+      memoryStore.updateBotDispatchStatus(dspTrunc.dispatchId, {
+        status: "closed",
+        resultSummary: null,
+        completedAt: nowIso,
+        updatedAt: nowIso,
+      });
+      memoryStore.updateDelegationStatus(workerDel.delegationId, {
+        status: "needs_input",
+        resultSummary: `Dispatched agent ag_stale_worker (dispatch ${dspTrunc.dispatchId}) needs user input or approval.\nLong prefix...\n\n...[truncated (9000 chars) · full output: result-overflow/del_x.md]`,
+        updatedAt: nowIso,
+      });
+      await localCoord.sweepActiveDelegations(localHarness.paseo);
+      expect(memoryStore.getDelegation(workerDel.delegationId)?.status).toBe("needs_input");
+
+      // 3h. Target agent missing from preloadedLiveMap must still be probed (fail-closed if uncertain)
+      memoryStore.updateDelegationStatus(workerDel.delegationId, {
+        status: "needs_input",
+        resultSummary: staleNote,
+        updatedAt: nowIso,
+      });
+      const missingAgent = localHarness.agents.get("ag_stale_worker")!;
+      localHarness.agents.delete("ag_stale_worker");
+      let missingProbed = false;
+      const missingSpy = vi
+        .spyOn(localHarness.paseo.agents, "ref")
+        .mockImplementation((agentRef: unknown) => {
+          const id =
+            typeof agentRef === "string"
+              ? agentRef
+              : ((agentRef as { id?: string } | null)?.id ?? "");
+          if (id === "ag_stale_worker") {
+            missingProbed = true;
+            return {
+              current: () => null,
+              refresh: async () => null,
+            } as never;
+          }
+          return origRef(agentRef as Parameters<typeof origRef>[0]);
+        });
+      try {
+        await localCoord.sweepActiveDelegations(localHarness.paseo);
+        expect(missingProbed).toBe(true);
+        expect(memoryStore.getDelegation(workerDel.delegationId)?.status).toBe("needs_input");
+      } finally {
+        missingSpy.mockRestore();
+        localHarness.registerAgent(missingAgent);
+      }
+
+      // 3i. Concurrent write to resultSummary during await window -> abort recovery (no stale overwrite)
+      const raceNote = staleNote;
+      memoryStore.updateDelegationStatus(workerDel.delegationId, {
+        status: "needs_input",
+        resultSummary: raceNote,
+        updatedAt: nowIso,
+      });
+      const raceSpy = vi
+        .spyOn(localHarness.paseo.agents, "ref")
+        .mockImplementation((agentRef: unknown) => {
+          const id =
+            typeof agentRef === "string"
+              ? agentRef
+              : ((agentRef as { id?: string } | null)?.id ?? "");
+          if (id === workerAgent.id) {
+            return {
+              current: () => null,
+              refresh: async () => {
+                memoryStore.updateDelegationStatus(workerDel.delegationId, {
+                  status: "needs_input",
+                  resultSummary: `${raceNote}\nLEASE_PENDING_APPROVAL: new approval arrived mid-flight`,
+                  updatedAt: new Date(Date.parse(nowIso) + 5_000).toISOString(),
+                });
+                return {
+                  agent: {
+                    id: workerAgent.id,
+                    status: "idle",
+                    archivedAt: null,
+                    pendingPermissions: [],
+                    attentionReason: null,
+                  },
+                };
+              },
+            } as never;
+          }
+          return origRef(agentRef as Parameters<typeof origRef>[0]);
+        });
+      try {
+        await localCoord.sweepActiveDelegations(localHarness.paseo);
+        expect(memoryStore.getDelegation(workerDel.delegationId)?.status).toBe("needs_input");
+        expect(memoryStore.getDelegation(workerDel.delegationId)?.resultSummary).toContain(
+          "LEASE_PENDING_APPROVAL: new approval arrived mid-flight",
+        );
+      } finally {
+        raceSpy.mockRestore();
+      }
+
+      // 3j. Active Plan Gate delegation is never recovered by team_bot_delegate conflict check
+      memoryStore.updateDelegationStatus(workerDel.delegationId, {
+        status: "needs_input",
+        resultSummary: staleNote,
+        updatedAt: nowIso,
+      });
+      const gateMap = (
+        localCoord as unknown as {
+          activePlanGatesByRequestId: Map<
+            string,
+            { callerAgentId: string; delegationId: string; botId: string; cancelled: boolean }
+          >;
+        }
+      ).activePlanGatesByRequestId;
+      gateMap.set("req_pg_lock", {
+        callerAgentId: chiefAgent.id,
+        delegationId: workerDel.delegationId,
+        botId: "recover-worker",
+        cancelled: false,
+      });
+      try {
+        const pgConflict = await delegateTool.execute(
+          {
+            botId: "recover-worker",
+            task: "Should stay blocked by Plan Gate",
+            threadMode: "reuse_caller",
+            mode: "async",
+          },
+          makeToolContext(chiefAgent, localHarness.paseo) as never,
+        );
+        expect(pgConflict.isError).toBe(true);
+        expect(pgConflict.text).toContain("needs_input");
+        expect(memoryStore.getDelegation(workerDel.delegationId)?.status).toBe("needs_input");
+      } finally {
+        gateMap.delete("req_pg_lock");
+      }
+
       // Now clean up parentDelId so it doesn't interfere
       memoryStore.updateDelegationStatus(parentDelId, {
         status: "canceled",

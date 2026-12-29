@@ -21,8 +21,10 @@ import { buildChildRelayKey, RoutingFailoverManager } from "../server/routing-fa
 import { SecretStore } from "../server/secret-store.js";
 import {
   classifyDispatchHumanIntervention,
+  extractAgentPauseSignals,
   hasPendingLeaseApprovalSignal,
   parsePausedDispatchIdFromNote,
+  stripFencedCodeBlocks,
 } from "../shared/bots.js";
 import { replyAsksUser } from "../shared/turn-classifier.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
@@ -1639,17 +1641,31 @@ describe("dispatch human-intervention classification & false-positive asks_user 
       ).toEqual({ shouldPause: true, reason: "escalate_verdict" });
     }
 
-    // Host attentionReason & pendingPermissions always pause on completed turns
+    // Host attentionReason (including "permission") & pendingPermissions always pause on completed turns
+    for (const reason of ["asks_user", "question", "input", "permission"]) {
+      expect(
+        classifyDispatchHumanIntervention({
+          outcomeKind: "completed",
+          stopKind: "completed",
+          asksUser: false,
+          asksUserSource: "heuristic",
+          attentionReason: reason,
+          text: "Done.",
+        }),
+      ).toEqual({ shouldPause: true, reason: "attention_asks_user" });
+    }
     expect(
-      classifyDispatchHumanIntervention({
-        outcomeKind: "completed",
-        stopKind: "completed",
-        asksUser: false,
-        asksUserSource: "heuristic",
-        attentionReason: "asks_user",
-        text: "Done.",
+      extractAgentPauseSignals({
+        attention: { reason: "  Permission " },
+        pendingPermissions: 2.9,
       }),
-    ).toEqual({ shouldPause: true, reason: "attention_asks_user" });
+    ).toEqual({ attentionReason: "permission", pendingPermissions: 2 });
+    expect(
+      extractAgentPauseSignals({
+        attentionReason: "asks_user",
+        pendingPermissions: -5,
+      }),
+    ).toEqual({ attentionReason: "asks_user", pendingPermissions: 0 });
     expect(
       classifyDispatchHumanIntervention({
         outcomeKind: "completed",
@@ -1660,6 +1676,25 @@ describe("dispatch human-intervention classification & false-positive asks_user 
         text: "Done.",
       }),
     ).toEqual({ shouldPause: true, reason: "pending_permissions" });
+
+    // CommonMark fenced code block matching (inline ```...``` & nested longer fence)
+    expect(
+      hasPendingLeaseApprovalSignal(
+        "已处理 ```LEASE_PENDING_APPROVAL``` 行内示例。\nLEASE_PENDING_APPROVAL: real pending",
+      ),
+    ).toBe(true);
+    expect(
+      hasPendingLeaseApprovalSignal(
+        "````md\n```ts\nconst x = 1;\n```\nLEASE_PENDING_APPROVAL: still fenced\n````\nLEASE_PENDING_APPROVAL: real after close",
+      ),
+    ).toBe(true);
+    expect(stripFencedCodeBlocks("````md\n```\ninside\n````\noutside")).toBe("outside");
+    expect(hasPendingLeaseApprovalSignal("````md\n```\ninside\n````\n")).toBe(false);
+    expect(
+      hasPendingLeaseApprovalSignal(
+        "````md\n```\nLEASE_PENDING_APPROVAL: still inside 4-backtick fence\n````",
+      ),
+    ).toBe(false);
 
     // Explicit caller signal (default asksUserSource) preserves legacy contract
     expect(
@@ -1868,5 +1903,130 @@ describe("dispatch human-intervention classification & false-positive asks_user 
         (m) => m.agentId === sourceAgentId && m.text.includes("[Dispatched Agent Result]"),
       ),
     ).toHaveLength(1);
+  });
+
+  it("ignores residual attentionReason/pendingPermissions when archiving a completed dispatch (no permanent deadlock)", async () => {
+    const pausedCalls: string[] = [];
+    runtime.setDispatchWakeupHooks({
+      onPaused: (d) => {
+        pausedCalls.push(d.dispatchId);
+      },
+    });
+    const dsp = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_archive_residual",
+      workspaceId: "ws_test",
+      action: "create",
+      turnId: "turn_archive_res",
+      notifyOnComplete: true,
+      promptPreview: "Archive with stale attention flags",
+    });
+    const paseo = {
+      agents: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+        ref: () => ({
+          current: () => ({
+            id: "ag_archive_residual",
+            archivedAt: "2026-12-20T03:00:00.000Z",
+            status: "idle",
+            attentionReason: "asks_user",
+            pendingPermissions: [{ id: "perm_stale" }],
+            workspaceId: "ws_test",
+          }),
+          refresh: async () => ({
+            agent: {
+              id: "ag_archive_residual",
+              archivedAt: "2026-12-20T03:00:00.000Z",
+              status: "idle",
+              attentionReason: "asks_user",
+              pendingPermissions: [{ id: "perm_stale" }],
+              workspaceId: "ws_test",
+            },
+          }),
+          send: async (text: string) => {
+            sentMessages.push({ agentId: sourceAgentId, text });
+            return { turnId: "turn_cb" };
+          },
+          timeline: {
+            refetch: async () => ({
+              entries: [
+                {
+                  turnId: "turn_archive_res",
+                  type: "assistant_message",
+                  text: "已完成全部任务。",
+                },
+              ],
+              pageInfo: { hasMore: false },
+            }),
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    await runtime.handleDispatchedAgentClosedOrArchived(
+      "ag_archive_residual",
+      paseo,
+      Date.parse("2026-12-20T03:00:05.000Z"),
+      { reason: "archive" },
+    );
+
+    expect(pausedCalls).toEqual([]);
+    expect(memoryStore.getBotDispatch(dsp.dispatchId)?.status).toBe("completed");
+    expect(runtime.settlementGuard.isDispatchPaused(dsp.dispatchId)).toBe(false);
+    expect(sentMessages.filter((m) => m.text.includes("[Dispatched Agent Result]"))).toHaveLength(
+      1,
+    );
+  });
+
+  it("does not silently close an orphan dispatch when sweep_closed probe reports pendingPermissions > 0", async () => {
+    const createdAt = "2026-12-20T02:00:00.000Z";
+    const pastGraceMs = Date.parse(createdAt) + SWEEP_CLOSED_GRACE_MS + 60_000;
+    const dsp = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_orphan_perm",
+      workspaceId: "ws_test",
+      action: "create",
+      notifyOnComplete: false,
+      promptPreview: "Orphan waiting on permission",
+      createdAt,
+    });
+    const paseo = {
+      agents: {
+        list: async () => ({
+          entries: [
+            { id: sourceAgentId, status: "idle", archivedAt: null, lastActivityAt: createdAt },
+            { id: "ag_orphan_perm", status: "closed", archivedAt: null, lastActivityAt: createdAt },
+          ],
+          pageInfo: { hasMore: false, nextCursor: null },
+        }),
+        ref: () => ({
+          current: () => ({
+            id: "ag_orphan_perm",
+            archivedAt: null,
+            status: "closed",
+            attentionReason: null,
+            pendingPermissions: [{ id: "perm_open" }],
+            lastActivityAt: createdAt,
+          }),
+          refresh: async () => ({
+            agent: {
+              id: "ag_orphan_perm",
+              archivedAt: null,
+              status: "closed",
+              attentionReason: null,
+              pendingPermissions: [{ id: "perm_open" }],
+              lastActivityAt: createdAt,
+            },
+          }),
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const sweepRes = await runtime.sweepOrphanRunningDispatches(paseo, pastGraceMs);
+    expect(sweepRes.recovered).toBe(0);
+    expect(memoryStore.getBotDispatch(dsp.dispatchId)?.status).toBe("running");
+    expect(runtime.settlementGuard.isDispatchPaused(dsp.dispatchId)).toBe(true);
   });
 });

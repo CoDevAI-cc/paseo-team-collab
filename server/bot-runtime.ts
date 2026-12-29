@@ -133,6 +133,7 @@ import { TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY } from "./attribution-guard.js";
 type PaseoApi = PluginHookContext["paseo"];
 import {
   classifyDispatchHumanIntervention,
+  extractAgentPauseSignals,
   isAttentionReasonAwaitingUser,
   isManagedBotDirectory,
   normalizeHubBaseUrl,
@@ -8113,27 +8114,7 @@ export class BotRuntime {
       typeof snap?.archivedAt === "string" && snap.archivedAt.trim()
         ? snap.archivedAt.trim()
         : null;
-    let rawAttentionReason = "";
-    if (typeof snap?.attentionReason === "string") {
-      rawAttentionReason = snap.attentionReason;
-    } else if (snap?.attention && typeof snap.attention === "object") {
-      const attnReason = (snap.attention as { reason?: unknown }).reason;
-      if (typeof attnReason === "string") {
-        rawAttentionReason = attnReason;
-      }
-    }
-    const attentionReason = rawAttentionReason.trim()
-      ? rawAttentionReason.trim().toLowerCase()
-      : null;
-    let pendingPermissions = 0;
-    if (Array.isArray(snap?.pendingPermissions)) {
-      pendingPermissions = snap.pendingPermissions.length;
-    } else if (
-      typeof snap?.pendingPermissions === "number" &&
-      Number.isFinite(snap.pendingPermissions)
-    ) {
-      pendingPermissions = Math.max(0, Math.floor(snap.pendingPermissions));
-    }
+    const { attentionReason, pendingPermissions } = extractAgentPauseSignals(snap);
     const lastActivityAt =
       typeof snap?.lastActivityAt === "string" && snap.lastActivityAt.trim()
         ? snap.lastActivityAt.trim()
@@ -8527,8 +8508,8 @@ export class BotRuntime {
               stopKind: "completed",
               asksUser: false,
               asksUserSource: "heuristic",
-              attentionReason: probe.attentionReason,
-              pendingPermissions: probe.pendingPermissions,
+              attentionReason: effectiveCloseLike ? probe.attentionReason : null,
+              pendingPermissions: effectiveCloseLike ? probe.pendingPermissions : 0,
               resultSummary: timelineVerdict.resultSummary,
               prUrl: timelineVerdict.prUrl,
               changedFiles: timelineVerdict.changedFiles,
@@ -8737,6 +8718,7 @@ export class BotRuntime {
           let probeForSilent: {
             archivedAt: string | null;
             attentionReason: string | null;
+            pendingPermissions: number;
             lastActivityAt: string | null;
           } | null = null;
           if (sweepCloseReason === "sweep_closed") {
@@ -8772,7 +8754,10 @@ export class BotRuntime {
                 return;
               }
               if (probeForSilent && !probeForSilent.archivedAt) {
-                if (isAttentionReasonAwaitingUser(probeForSilent.attentionReason)) {
+                if (
+                  isAttentionReasonAwaitingUser(probeForSilent.attentionReason) ||
+                  probeForSilent.pendingPermissions > 0
+                ) {
                   this.settlementGuard.markDispatchPaused(dsp.dispatchId);
                   return;
                 }

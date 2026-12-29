@@ -32,6 +32,7 @@ import {
   canBotDelegateToTarget,
   canMemberEditBot,
   canMemberViewBot,
+  extractAgentPauseSignals,
   hasPendingLeaseApprovalSignal,
   isAttentionReasonAwaitingUser,
   isBotTaskActiveStatus,
@@ -95,7 +96,11 @@ import {
   type DelegationFooterStateSnapshot,
   type ToolCallItemLike,
 } from "../shared/delegation-card-model.js";
-import { settleResultText, type ResultSurface } from "../shared/result-settlement.js";
+import {
+  hasTruncatedResultMarker,
+  settleResultText,
+  type ResultSurface,
+} from "../shared/result-settlement.js";
 import { readTimelineEntries, unwrapTimelineItem } from "../shared/turn-classifier.js";
 import { ensurePrivateDir, writeFileAtomicSecure } from "./secret-store.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
@@ -1130,7 +1135,8 @@ export class BotDelegationCoordinator {
     }
   }
 
-  private resumeAncestorsIfUnblocked(childDel: BotDelegationRecord, nowIso: string): void {
+  private resumeAncestorsIfUnblocked(childDel: BotDelegationRecord, nowIso: string): string[] {
+    const resumedIds: string[] = [];
     const visited = new Set<string>([childDel.delegationId]);
     let current: BotDelegationRecord = childDel;
     while (current.callerBotId) {
@@ -1150,9 +1156,11 @@ export class BotDelegationCoordinator {
           status: "running",
           updatedAt: nowIso,
         });
+        resumedIds.push(parent.delegationId);
       }
       current = parent;
     }
+    return resumedIds;
   }
 
   private cascadeCancelChildDelegations(
@@ -3229,10 +3237,13 @@ export class BotDelegationCoordinator {
           ),
         DISPATCH_CLOSE_PROBE_TIMEOUT_MS,
       );
-      if (refreshRes && !refreshRes.ok) {
+      if (refreshRes === null) {
+        return "uncertain";
+      }
+      if (!refreshRes.ok) {
         return refreshRes.notFound ? "clear" : "uncertain";
       }
-      if (refreshRes?.ok && refreshRes.value && typeof refreshRes.value === "object") {
+      if (refreshRes.value && typeof refreshRes.value === "object") {
         const unwrapped = (refreshRes.value as { agent?: unknown }).agent;
         snap =
           unwrapped && typeof unwrapped === "object"
@@ -3254,55 +3265,41 @@ export class BotDelegationCoordinator {
     if (archivedAt || status === "closed") {
       return "clear";
     }
-    let pendingPermissions = 0;
-    if (Array.isArray(snap.pendingPermissions)) {
-      pendingPermissions = snap.pendingPermissions.length;
-    } else if (
-      typeof snap.pendingPermissions === "number" &&
-      Number.isFinite(snap.pendingPermissions)
-    ) {
-      pendingPermissions = snap.pendingPermissions;
-    }
-    if (pendingPermissions > 0) {
-      return "blocked";
-    }
-    let rawAttention = "";
-    if (typeof snap.attentionReason === "string") {
-      rawAttention = snap.attentionReason;
-    } else if (snap.attention && typeof snap.attention === "object") {
-      const reason = (snap.attention as { reason?: unknown }).reason;
-      if (typeof reason === "string") {
-        rawAttention = reason;
-      }
-    }
-    if (isAttentionReasonAwaitingUser(rawAttention)) {
+    const { attentionReason, pendingPermissions } = extractAgentPauseSignals(snap);
+    if (pendingPermissions > 0 || isAttentionReasonAwaitingUser(attentionReason)) {
       return "blocked";
     }
     return "clear";
   }
 
-  private async tryRecoverStaleNeedsInputDelegation(
+  private isActivePlanGateDelegation(delegationId: string): boolean {
+    for (const gate of this.activePlanGatesByRequestId.values()) {
+      if (gate.delegationId === delegationId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private canRecoverStaleNeedsInputSync(
     del: BotDelegationRecord,
-    paseo: PaseoApi | null | undefined,
-    nowIso: string = new Date().toISOString(),
-    preloadedLiveMap?: Map<string, SweepLiveAgentInfo> | null,
-  ): Promise<boolean> {
-    if (del.status !== "needs_input" || !paseo) {
-      return false;
+  ): { ok: true; pausedDispatch: BotDispatchRecord } | { ok: false } {
+    if (del.status !== "needs_input" || this.isActivePlanGateDelegation(del.delegationId)) {
+      return { ok: false };
     }
     const pausedDispatchId = parsePausedDispatchIdFromNote(del.resultSummary);
     if (!pausedDispatchId) {
-      return false;
+      return { ok: false };
     }
     const pausedDispatch = this.memoryStore.getBotDispatch(pausedDispatchId);
     if (!pausedDispatch || pausedDispatch.status === "running") {
-      return false;
+      return { ok: false };
     }
     const hasPausedChild = this.memoryStore
       .listActiveDelegationsByCallerAgentId(del.botAgentId)
       .some((child) => child.status === "waiting_permission" || child.status === "needs_input");
     if (hasPausedChild) {
-      return false;
+      return { ok: false };
     }
     if (
       this.hasPendingDispatchesForThread(del.botThreadId) ||
@@ -3310,42 +3307,73 @@ export class BotDelegationCoordinator {
         notifyOnCompleteOnly: false,
       }).length > 0
     ) {
-      return false;
+      return { ok: false };
     }
     const dispatchHasMarker =
       hasPendingLeaseApprovalSignal(pausedDispatch.resultSummary) ||
       parseBotReviewVerdict(pausedDispatch.resultSummary) === "escalate_to_user";
     if (dispatchHasMarker) {
-      return false;
+      return { ok: false };
     }
     const delHasMarker =
       hasPendingLeaseApprovalSignal(del.resultSummary) ||
       parseBotReviewVerdict(del.resultSummary) === "escalate_to_user";
     if (delHasMarker && pausedDispatch.status !== "completed") {
-      return false;
+      return { ok: false };
     }
+    if (
+      pausedDispatch.status !== "completed" &&
+      !pausedDispatch.resultSummary?.trim() &&
+      hasTruncatedResultMarker(del.resultSummary)
+    ) {
+      return { ok: false };
+    }
+    return { ok: true, pausedDispatch };
+  }
 
-    const agentIdsToCheck = new Set<string>([del.botAgentId, pausedDispatch.targetAgentId]);
+  private async tryRecoverStaleNeedsInputDelegation(
+    del: BotDelegationRecord,
+    paseo: PaseoApi | null | undefined,
+    nowIso: string = new Date().toISOString(),
+    preloadedLiveMap?: Map<string, SweepLiveAgentInfo> | null,
+  ): Promise<string[]> {
+    if (!paseo) {
+      return [];
+    }
+    const initial = this.canRecoverStaleNeedsInputSync(del);
+    if (!initial.ok) {
+      return [];
+    }
+    const agentIdsToCheck = new Set<string>([del.botAgentId, initial.pausedDispatch.targetAgentId]);
     for (const agentId of agentIdsToCheck) {
-      if (preloadedLiveMap && !preloadedLiveMap.has(agentId)) {
-        continue;
+      const liveInfo = preloadedLiveMap?.get(agentId);
+      if (liveInfo && liveInfo.pendingPermissions > 0) {
+        return [];
       }
       const state = await this.inspectAgentPauseSignalsForRecovery(agentId, paseo);
       if (state !== "clear") {
-        return false;
+        return [];
       }
     }
 
     const fresh = this.memoryStore.getDelegation(del.delegationId);
-    if (!fresh || fresh.status !== "needs_input") {
-      return false;
+    if (
+      !fresh ||
+      fresh.status !== "needs_input" ||
+      fresh.resultSummary !== del.resultSummary ||
+      fresh.updatedAt !== del.updatedAt
+    ) {
+      return [];
+    }
+    if (!this.canRecoverStaleNeedsInputSync(fresh).ok) {
+      return [];
     }
     this.memoryStore.updateDelegationStatus(fresh.delegationId, {
       status: "running",
       updatedAt: nowIso,
     });
-    this.resumeAncestorsIfUnblocked(fresh, nowIso);
-    return true;
+    const resumedAncestors = this.resumeAncestorsIfUnblocked(fresh, nowIso);
+    return [fresh.delegationId, ...resumedAncestors];
   }
 
   async sweepActiveDelegations(
@@ -3403,16 +3431,21 @@ export class BotDelegationCoordinator {
         return { swept: 0, settled: 0, recoveredDispatches: 0, recoveredOrphanDispatches: 0 };
       }
       const nowIso = new Date(nowMs).toISOString();
+      const runningIds = new Set(runningDelegations.map((d) => d.delegationId));
       for (const pausedDel of needsInputDelegations) {
-        const recovered = await this.tryRecoverStaleNeedsInputDelegation(
+        const resumedIds = await this.tryRecoverStaleNeedsInputDelegation(
           pausedDel,
           paseo,
           nowIso,
           liveMap,
         );
-        if (recovered) {
-          const refreshed = this.memoryStore.getDelegation(pausedDel.delegationId);
+        for (const id of resumedIds) {
+          if (runningIds.has(id) || activePlanGateIds.has(id)) {
+            continue;
+          }
+          const refreshed = this.memoryStore.getDelegation(id);
           if (refreshed && refreshed.status === "running") {
+            runningIds.add(id);
             runningDelegations.push(refreshed);
           }
         }

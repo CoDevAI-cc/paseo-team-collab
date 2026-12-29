@@ -1,6 +1,7 @@
 import type { PluginHookContext, PluginHookPayload } from "@getpaseo/plugin/server";
 import { resolveResultText } from "../shared/result-settlement.js";
 import {
+  extractAgentPauseSignals,
   extractDurablePreferenceCandidate,
   isInternalDecisionProxyAgentRecord,
   isInternalOptimizerAgentRecord,
@@ -309,27 +310,9 @@ async function inspectAgentSnapshotAndTimeline(
     if (typeof rawSysPrompt === "string" && rawSysPrompt.trim().length > 0) {
       snapshot.snapSystemPrompt = rawSysPrompt.trim();
     }
-    const snapAttentionObj = snap as {
-      attentionReason?: unknown;
-      attention?: { reason?: unknown } | null;
-      pendingPermissions?: unknown;
-    } | null;
-    let rawAttention: string | null = null;
-    if (typeof snapAttentionObj?.attentionReason === "string") {
-      rawAttention = snapAttentionObj.attentionReason;
-    } else if (typeof snapAttentionObj?.attention?.reason === "string") {
-      rawAttention = snapAttentionObj.attention.reason;
-    }
-    snapshot.attentionReason =
-      rawAttention && rawAttention.trim() ? rawAttention.trim().toLowerCase() : null;
-    if (Array.isArray(snapAttentionObj?.pendingPermissions)) {
-      snapshot.pendingPermissions = snapAttentionObj.pendingPermissions.length;
-    } else if (
-      typeof snapAttentionObj?.pendingPermissions === "number" &&
-      Number.isFinite(snapAttentionObj.pendingPermissions)
-    ) {
-      snapshot.pendingPermissions = Math.max(0, Math.floor(snapAttentionObj.pendingPermissions));
-    }
+    const pauseSignals = extractAgentPauseSignals(snap);
+    snapshot.attentionReason = pauseSignals.attentionReason;
+    snapshot.pendingPermissions = pauseSignals.pendingPermissions;
     snapshot.timelinePage = fetchedTimeline;
   } catch {
     // Ignore snapshot/timeline inspection errors
