@@ -53,6 +53,7 @@ function createFakeTimers(initialNowMs: number) {
     timers,
     now: () => nowMs,
     pendingDelays: () => Array.from(scheduled.values()).map((entry) => entry.delayMs),
+    pendingRemainingMs: () => Array.from(scheduled.values()).map((entry) => entry.fireAtMs - nowMs),
     async advanceBy(ms: number): Promise<void> {
       const targetMs = nowMs + ms;
       while (true) {
@@ -162,10 +163,19 @@ describe("callback reload recovery (G3-PR1)", () => {
       new Error("Channel closed unexpectedly"),
       new Error("socket hang up"),
       new Error("Paseo agents API unavailable on this host"),
+      new Error("Paseo agents API is unavailable"),
+      new Error("send failed", { cause: new Error("Transport closed") }),
+      new Error("outer", {
+        cause: new Error("middle", { cause: new Error("inner ECONNRESET") }),
+      }),
     ];
     for (const err of samples) {
       expect(isTransientTransportError(err)).toBe(true);
     }
+    const cyclicA: Record<string, unknown> = { message: "unrelated failure" };
+    const cyclicB: Record<string, unknown> = { message: "still unrelated", cause: cyclicA };
+    cyclicA.cause = cyclicB;
+    expect(isTransientTransportError(cyclicA)).toBe(false);
     expect(isTransientTransportError(new Error("Validation failed"))).toBe(false);
 
     const refreshSpy = vi.fn(
@@ -426,16 +436,248 @@ describe("callback reload recovery (G3-PR1)", () => {
     expect(unavailable).toHaveLength(1);
 
     await fakeClock.advanceBy(600_000);
-    expect(memoryStore.getBotDispatch("dsp_max")?.callbackAttempts).toBe(5);
+    const exhaustedRow = memoryStore.getBotDispatch("dsp_max");
+    expect(exhaustedRow?.callbackAttempts).toBe(5);
+    expect(exhaustedRow?.callbackRetryability).toBe("permanent");
+    expect(exhaustedRow?.callbackNextRetryAt).toBeNull();
     expect(sendSpy).toHaveBeenCalledTimes(5);
     expect(unavailable).toEqual([
       { id: "dsp_ttl", reason: "callback_expired_ttl" },
       { id: "dsp_max", reason: "Transport closed" },
     ]);
 
-    // No further retries scheduled
+    // No further retries scheduled (both with and without maxAttempts filter)
     expect(memoryStore.listUndeliveredTerminalDispatches({ maxAttempts: 5 })).toEqual([]);
+    expect(memoryStore.listUndeliveredTerminalDispatches()).toEqual([]);
     channel.dispose();
+  });
+
+  it("handles R1 review invariants: 5th failure during dispose, throwing onAttemptFailed, createdAt TTL fallback, and fixed 5s reload catchup deadline", async () => {
+    const bot = createBot(botStore);
+    seedThread(memoryStore, bot.id, "thr_r1", "ag_r1");
+    const baseMs = Date.parse("2026-12-29T05:00:00.000Z");
+
+    // 1. HIGH #1: disposed during the exact 5th in-flight attempt persists permanent + null nextRetryAt
+    const dsp5 = memoryStore.createBotDispatch({
+      dispatchId: "dsp_dispose_5th",
+      sourceBotId: bot.id,
+      sourceThreadId: "thr_r1",
+      targetAgentId: "ag_dispose_5th",
+      action: "send",
+      notifyOnComplete: true,
+      createdAt: new Date(baseMs).toISOString(),
+    });
+    const completed5 = memoryStore.updateBotDispatchStatus(dsp5.dispatchId, {
+      status: "completed",
+      completedAt: new Date(baseMs).toISOString(),
+      updatedAt: new Date(baseMs).toISOString(),
+      resultSummary: "Attempt 5",
+    })!;
+    expect(memoryStore.deliveryGate.claimBotDispatchDelivery(dsp5.dispatchId)).toBe(true);
+    expect(
+      memoryStore.deliveryGate.releaseBotDispatchDeliveryForRetry(dsp5.dispatchId, {
+        attempts: 4,
+        lastError: "Transport closed",
+        retryability: "retryable",
+        nextRetryAt: new Date(baseMs).toISOString(),
+        updatedAt: new Date(baseMs).toISOString(),
+      }),
+    ).toBe(true);
+
+    const attemptRetryabilities: string[] = [];
+    let rejectInFlight!: (err: unknown) => void;
+    const disposeChannel = new DispatchCallbackDeliveryChannel({
+      memoryStore,
+      isAvailable: () => true,
+      buildMessage: ({ dispatch }) => ({
+        ok: true,
+        callbackThreadId: dispatch.sourceThreadId!,
+        text: "final attempt",
+      }),
+      send: () =>
+        new Promise((_resolve, reject) => {
+          rejectInFlight = reject;
+        }),
+      onAttemptFailed: (event) => {
+        attemptRetryabilities.push(event.retryability);
+      },
+      now: () => baseMs,
+    });
+    const inFlightPromise = disposeChannel.deliverTerminalCallback({
+      dispatch: memoryStore.getBotDispatch(completed5.dispatchId)!,
+      nowIso: new Date(baseMs).toISOString(),
+      paseo: undefined,
+    });
+    await flushAsync();
+    disposeChannel.dispose();
+    rejectInFlight(new Error("Transport closed"));
+    await inFlightPromise;
+
+    const after5 = memoryStore.getBotDispatch(dsp5.dispatchId);
+    expect(after5?.callbackAttempts).toBe(5);
+    expect(after5?.callbackDelivered).toBe(false);
+    expect(after5?.callbackRetryability).toBe("permanent");
+    expect(after5?.callbackNextRetryAt).toBeNull();
+    expect(attemptRetryabilities).toEqual(["permanent"]);
+
+    // 2. HIGH #2: throwing onAttemptFailed still releases SQLite claim lock (callback_delivered = 0)
+    const dspThrow = memoryStore.createBotDispatch({
+      dispatchId: "dsp_hook_throw",
+      sourceBotId: bot.id,
+      sourceThreadId: "thr_r1",
+      targetAgentId: "ag_hook_throw",
+      action: "send",
+      notifyOnComplete: true,
+      createdAt: new Date(baseMs).toISOString(),
+    });
+    const completedThrow = memoryStore.updateBotDispatchStatus(dspThrow.dispatchId, {
+      status: "completed",
+      completedAt: new Date(baseMs).toISOString(),
+      updatedAt: new Date(baseMs).toISOString(),
+    })!;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const throwChannel = new DispatchCallbackDeliveryChannel({
+      memoryStore,
+      isAvailable: () => true,
+      buildMessage: ({ dispatch }) => ({
+        ok: true,
+        callbackThreadId: dispatch.sourceThreadId!,
+        text: "hook throw test",
+      }),
+      send: async () => ({
+        ok: false,
+        reason: "Transport closed",
+        retryability: "retryable",
+      }),
+      onAttemptFailed: () => {
+        throw new Error("audit write boom");
+      },
+      now: () => baseMs,
+    });
+    await throwChannel.deliverTerminalCallback({
+      dispatch: completedThrow,
+      nowIso: new Date(baseMs).toISOString(),
+      paseo: undefined,
+    });
+    const afterThrow = memoryStore.getBotDispatch(dspThrow.dispatchId);
+    expect(afterThrow?.callbackDelivered).toBe(false);
+    expect(afterThrow?.callbackAttempts).toBe(1);
+    expect(afterThrow?.callbackRetryability).toBe("retryable");
+    expect(warnSpy).toHaveBeenCalled();
+    throwChannel.dispose();
+
+    // 3. MEDIUM #1: completed_at = null falls back to created_at (NOT updated_at overwritten by claim)
+    const oldCreatedIso = new Date(baseMs - CALLBACK_DELIVERY_TTL_MS - 5_000).toISOString();
+    const dspNullCompleted = memoryStore.createBotDispatch({
+      dispatchId: "dsp_null_completed_ttl",
+      sourceBotId: bot.id,
+      sourceThreadId: "thr_r1",
+      targetAgentId: "ag_null_completed_ttl",
+      action: "send",
+      notifyOnComplete: true,
+      createdAt: oldCreatedIso,
+    });
+    memoryStore.updateBotDispatchStatus(dspNullCompleted.dispatchId, {
+      status: "completed",
+      completedAt: null,
+      updatedAt: new Date(baseMs).toISOString(),
+    });
+    const ttlSendSpy = vi.fn(async () => ({ ok: true as const }));
+    const ttlChannel = new DispatchCallbackDeliveryChannel({
+      memoryStore,
+      isAvailable: () => true,
+      buildMessage: ({ dispatch }) => ({
+        ok: true,
+        callbackThreadId: dispatch.sourceThreadId!,
+        text: "should expire",
+      }),
+      send: ttlSendSpy,
+      now: () => baseMs,
+    });
+    await ttlChannel.deliverTerminalCallback({
+      dispatch: memoryStore.getBotDispatch(dspNullCompleted.dispatchId)!,
+      nowIso: new Date(baseMs).toISOString(),
+      paseo: undefined,
+    });
+    const expiredNullRow = memoryStore.getBotDispatch(dspNullCompleted.dispatchId);
+    expect(expiredNullRow?.callbackRetryability).toBe("permanent");
+    expect(expiredNullRow?.callbackLastError).toBe("callback_expired_ttl");
+    expect(ttlSendSpy).not.toHaveBeenCalled();
+    ttlChannel.dispose();
+
+    // 4. MEDIUM #4: new failure inside 5s reload window does NOT push back reloadCatchupDueMs
+    const dspCatchup = memoryStore.createBotDispatch({
+      dispatchId: "dsp_catchup_fixed",
+      sourceBotId: bot.id,
+      sourceThreadId: "thr_r1",
+      targetAgentId: "ag_catchup_fixed",
+      action: "send",
+      notifyOnComplete: true,
+      createdAt: new Date(baseMs - 1_000).toISOString(),
+    });
+    memoryStore.updateBotDispatchStatus(dspCatchup.dispatchId, {
+      status: "completed",
+      completedAt: new Date(baseMs - 1_000).toISOString(),
+      updatedAt: new Date(baseMs - 1_000).toISOString(),
+    });
+    expect(memoryStore.deliveryGate.claimBotDispatchDelivery(dspCatchup.dispatchId)).toBe(true);
+    expect(
+      memoryStore.deliveryGate.releaseBotDispatchDeliveryForRetry(dspCatchup.dispatchId, {
+        attempts: 1,
+        lastError: "Transport closed",
+        retryability: "retryable",
+        nextRetryAt: new Date(baseMs + 30_000).toISOString(),
+        updatedAt: new Date(baseMs).toISOString(),
+      }),
+    ).toBe(true);
+
+    const fakeClock = createFakeTimers(baseMs);
+    const catchupSend = vi.fn(async () => ({
+      ok: false as const,
+      reason: "Transport closed",
+      retryability: "retryable" as const,
+    }));
+    const catchupChannel = new DispatchCallbackDeliveryChannel({
+      memoryStore,
+      isAvailable: () => true,
+      buildMessage: ({ dispatch }) => ({
+        ok: true,
+        callbackThreadId: dispatch.sourceThreadId!,
+        text: "catchup",
+      }),
+      send: catchupSend,
+      now: fakeClock.now,
+      timers: fakeClock.timers,
+      reloadInitialDelayMs: 5_000,
+    });
+    expect(catchupChannel.start()).toBe(5_000);
+
+    // Advance 2s into the 5s window and trigger a new failure with 30s backoff
+    await fakeClock.advanceBy(2_000);
+    const dspNew = memoryStore.createBotDispatch({
+      dispatchId: "dsp_catchup_new_fail",
+      sourceBotId: bot.id,
+      sourceThreadId: "thr_r1",
+      targetAgentId: "ag_catchup_new_fail",
+      action: "send",
+      notifyOnComplete: true,
+      createdAt: new Date(fakeClock.now()).toISOString(),
+    });
+    const completedNew = memoryStore.updateBotDispatchStatus(dspNew.dispatchId, {
+      status: "completed",
+      completedAt: new Date(fakeClock.now()).toISOString(),
+      updatedAt: new Date(fakeClock.now()).toISOString(),
+    })!;
+    await catchupChannel.deliverTerminalCallback({
+      dispatch: completedNew,
+      nowIso: new Date(fakeClock.now()).toISOString(),
+      paseo: undefined,
+    });
+    // Remaining delay must stay capped at 3_000ms (baseMs + 5_000), not reset to baseMs + 7_000ms
+    expect(fakeClock.pendingRemainingMs()).toEqual([3_000]);
+    await fakeClock.advanceBy(3_000);
+    expect(catchupSend).toHaveBeenCalled();
+    catchupChannel.dispose();
   });
 
   it("stops retrying immediately and calls onUnavailable when source thread is archived", async () => {

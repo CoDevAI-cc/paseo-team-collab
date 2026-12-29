@@ -3972,6 +3972,7 @@ export class BotMemoryStore {
          WHERE status IN ('completed', 'failed', 'aborted', 'closed')
            AND notify_on_complete = 1
            AND callback_delivered = 0
+           AND COALESCE(callback_retryability, '') != 'permanent'
          ORDER BY updated_at ASC, rowid ASC
          LIMIT ?`,
       )

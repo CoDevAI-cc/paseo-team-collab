@@ -27,37 +27,57 @@ const TRANSIENT_TRANSPORT_ERROR_PATTERNS = [
   "channel closed",
   "socket hang up",
   "paseo agents api unavailable",
+  "paseo agents api is unavailable",
 ] as const;
 
 export function isTransientTransportError(err: unknown): boolean {
-  const parts: string[] = [];
-  if (err instanceof Error) {
-    parts.push(err.message);
-    const code = (err as { code?: unknown }).code;
-    if (typeof code === "string" && code.trim()) {
-      parts.push(code);
+  const seen = new Set<object>();
+  let current: unknown = err;
+  for (let depth = 0; depth <= 3 && current !== undefined && current !== null; depth += 1) {
+    const parts: string[] = [];
+    let nextCause: unknown;
+    if (current instanceof Error) {
+      if (seen.has(current)) {
+        break;
+      }
+      seen.add(current);
+      parts.push(current.message);
+      const code = (current as { code?: unknown }).code;
+      if (typeof code === "string" && code.trim()) {
+        parts.push(code);
+      }
+      nextCause = (current as { cause?: unknown }).cause;
+    } else if (typeof current === "object") {
+      if (seen.has(current)) {
+        break;
+      }
+      seen.add(current);
+      const rec = current as Record<string, unknown>;
+      if (typeof rec.message === "string") parts.push(rec.message);
+      if (typeof rec.code === "string") parts.push(rec.code);
+      nextCause = rec.cause;
+    } else {
+      parts.push(String(current));
     }
-  } else if (err && typeof err === "object") {
-    const rec = err as Record<string, unknown>;
-    if (typeof rec.message === "string") parts.push(rec.message);
-    if (typeof rec.code === "string") parts.push(rec.code);
-  } else {
-    parts.push(String(err));
+    const haystack = parts.join(" ").toLowerCase();
+    if (TRANSIENT_TRANSPORT_ERROR_PATTERNS.some((pattern) => haystack.includes(pattern))) {
+      return true;
+    }
+    current = nextCause;
   }
-  const haystack = parts.join(" ").toLowerCase();
-  return TRANSIENT_TRANSPORT_ERROR_PATTERNS.some((pattern) => haystack.includes(pattern));
+  return false;
 }
 
 export function isCallbackExpiredByTtl(
   completedAt: string | null | undefined,
-  updatedAt: string | null | undefined,
+  createdAt: string | null | undefined,
   nowMs: number,
   ttlMs: number = CALLBACK_DELIVERY_TTL_MS,
 ): boolean {
   if (!Number.isFinite(ttlMs) || ttlMs <= 0 || !Number.isFinite(nowMs)) {
     return false;
   }
-  const anchorIso = completedAt?.trim() || updatedAt?.trim() || "";
+  const anchorIso = completedAt?.trim() || createdAt?.trim() || "";
   const anchorMs = anchorIso ? Date.parse(anchorIso) : Number.NaN;
   if (!Number.isFinite(anchorMs)) {
     return false;
@@ -675,7 +695,7 @@ export class CallbackDeliveryChannel {
     try {
       latest = this.memoryStore.getDelegation(record.delegationId) ?? record;
       const parsedNowMs = Date.parse(nowIso);
-      if (isCallbackExpiredByTtl(latest.completedAt, latest.updatedAt, parsedNowMs, this.ttlMs)) {
+      if (isCallbackExpiredByTtl(latest.completedAt, latest.createdAt, parsedNowMs, this.ttlMs)) {
         await this.handleDeliveryFailure({
           latest,
           nextAttempts: latest.callbackAttempts ?? 0,
@@ -794,46 +814,63 @@ export class CallbackDeliveryChannel {
     const { latest, nextAttempts, retryability, errorReason, nowIso, paseo, visited, phaseLabel } =
       params;
     const isRetryable = retryability === "retryable";
+    const willRetry = isRetryable && nextAttempts < this.maxAttempts;
+    const persistedRetryability: CallbackRetryability = willRetry ? "retryable" : "permanent";
     const parsedNowMs = Date.parse(nowIso);
     let nextRetryAt: string | null = null;
-    if (isRetryable) {
+    if (willRetry) {
       nextRetryAt = this.disposed
         ? nowIso
         : computeNextRetryAtIso(nextAttempts, parsedNowMs, this.maxAttempts, this.backoffMs);
     }
 
-    console.warn(
-      `[TeamCollab] Delegation callback ${phaseLabel} (delegationId=${latest.delegationId}, callerAgentId=${latest.callerAgentId}, botId=${latest.botId}, attempt=${nextAttempts}/${this.maxAttempts}, retryable=${isRetryable}): ${errorReason}`,
-    );
-    this.recordFailureAudit?.({
-      delegation: latest,
-      attempt: nextAttempts,
-      maxAttempts: this.maxAttempts,
-      retryability,
-      reason: errorReason,
-    });
-
+    // Release SQLite claim lock first so audit/hook exceptions never trap callback_delivered = 1.
     this.memoryStore.deliveryGate.releaseDelegationDeliveryForRetry(latest.delegationId, {
       attempts: nextAttempts,
       lastError: errorReason,
-      retryability,
+      retryability: persistedRetryability,
       nextRetryAt,
       updatedAt: nowIso,
     });
 
-    if (isRetryable && nextAttempts < this.maxAttempts) {
+    console.warn(
+      `[TeamCollab] Delegation callback ${phaseLabel} (delegationId=${latest.delegationId}, callerAgentId=${latest.callerAgentId}, botId=${latest.botId}, attempt=${nextAttempts}/${this.maxAttempts}, retryable=${willRetry}): ${errorReason}`,
+    );
+    try {
+      this.recordFailureAudit?.({
+        delegation: latest,
+        attempt: nextAttempts,
+        maxAttempts: this.maxAttempts,
+        retryability: persistedRetryability,
+        reason: errorReason,
+      });
+    } catch (err) {
+      console.warn(
+        `[TeamCollab] Delegation callback recordFailureAudit hook threw (delegationId=${latest.delegationId}):`,
+        err,
+      );
+    }
+
+    if (willRetry) {
       this.scheduleNextRetry(paseo);
     } else {
       if (this.retryTimer !== null) {
         this.scheduleNextRetry(paseo);
       }
       if (latest.callerBotId && this.onPermanentOrExhaustedFailure) {
-        await this.onPermanentOrExhaustedFailure({
-          delegation: latest,
-          nowIso,
-          paseo,
-          visited,
-        });
+        try {
+          await this.onPermanentOrExhaustedFailure({
+            delegation: latest,
+            nowIso,
+            paseo,
+            visited,
+          });
+        } catch (err) {
+          console.warn(
+            `[TeamCollab] Delegation callback onPermanentOrExhaustedFailure hook threw (delegationId=${latest.delegationId}):`,
+            err,
+          );
+        }
       }
     }
   }
@@ -1009,7 +1046,7 @@ export class DispatchCallbackDeliveryChannel {
   private retryTimerDueMs: number | null = null;
   private timerSweepInFlight = false;
   private rescheduleRequested = false;
-  private reloadCatchupPending = false;
+  private reloadCatchupDueMs: number | null = null;
   private disposed = false;
 
   constructor(options: DispatchCallbackDeliveryChannelOptions) {
@@ -1053,7 +1090,9 @@ export class DispatchCallbackDeliveryChannel {
       this.clearRetryTimer();
       return null;
     }
-    this.reloadCatchupPending = true;
+    if (this.reloadCatchupDueMs === null) {
+      this.reloadCatchupDueMs = this.now() + this.reloadInitialDelayMs;
+    }
     return this.scheduleNextRetry(paseo);
   }
 
@@ -1073,7 +1112,7 @@ export class DispatchCallbackDeliveryChannel {
     }
     const candidates = this.listEligibleCandidates();
     if (candidates.length === 0) {
-      this.reloadCatchupPending = false;
+      this.reloadCatchupDueMs = null;
       this.clearRetryTimer();
       return null;
     }
@@ -1085,15 +1124,16 @@ export class DispatchCallbackDeliveryChannel {
       }
     }
     if (!Number.isFinite(earliestDueMs)) {
-      this.reloadCatchupPending = false;
+      this.reloadCatchupDueMs = null;
       this.clearRetryTimer();
       return null;
     }
     const nowMs = this.now();
-    let rawDelayMs = earliestDueMs - nowMs;
-    if (this.reloadCatchupPending && rawDelayMs > this.reloadInitialDelayMs) {
-      rawDelayMs = this.reloadInitialDelayMs;
-    }
+    const effectiveDueMs =
+      this.reloadCatchupDueMs !== null
+        ? Math.min(earliestDueMs, this.reloadCatchupDueMs)
+        : earliestDueMs;
+    const rawDelayMs = effectiveDueMs - nowMs;
     const clampedDelayMs = Math.min(this.maxDelayMs, Math.max(this.minDelayMs, rawDelayMs));
     const targetFireMs = nowMs + clampedDelayMs;
 
@@ -1131,8 +1171,8 @@ export class DispatchCallbackDeliveryChannel {
     if (this.disposed || this.timerSweepInFlight) {
       return;
     }
-    const ignoreBackoff = this.reloadCatchupPending;
-    this.reloadCatchupPending = false;
+    const ignoreBackoff = this.reloadCatchupDueMs !== null;
+    this.reloadCatchupDueMs = null;
     this.timerSweepInFlight = true;
     try {
       await this.retryPending(this.getPaseo?.(), this.now(), { ignoreBackoff });
@@ -1176,7 +1216,7 @@ export class DispatchCallbackDeliveryChannel {
 
     let latest = this.memoryStore.getBotDispatch(dispatch.dispatchId) ?? dispatch;
     const parsedNowMs = Date.parse(nowIso);
-    if (isCallbackExpiredByTtl(latest.completedAt, latest.updatedAt, parsedNowMs, this.ttlMs)) {
+    if (isCallbackExpiredByTtl(latest.completedAt, latest.createdAt, parsedNowMs, this.ttlMs)) {
       await this.handleDeliveryFailure({
         latest,
         callbackThreadId: latest.sourceThreadId,
@@ -1351,36 +1391,46 @@ export class DispatchCallbackDeliveryChannel {
       phaseLabel,
     } = params;
     const isRetryable = retryability === "retryable";
+    const willRetry = isRetryable && nextAttempts < this.maxAttempts;
+    const persistedRetryability: CallbackRetryability = willRetry ? "retryable" : "permanent";
     const parsedNowMs = Date.parse(nowIso);
     let nextRetryAt: string | null = null;
-    if (isRetryable) {
+    if (willRetry) {
       nextRetryAt = this.disposed
         ? nowIso
         : computeNextRetryAtIso(nextAttempts, parsedNowMs, this.maxAttempts, this.backoffMs);
     }
 
-    console.warn(
-      `[TeamCollab] Dispatch callback ${phaseLabel} (dispatchId=${latest.dispatchId}, targetAgentId=${latest.targetAgentId}, botId=${latest.sourceBotId}, attempt=${nextAttempts}/${this.maxAttempts}, retryable=${isRetryable}): ${errorReason}`,
-    );
-    this.onAttemptFailed?.({
-      dispatch: latest,
-      callbackThreadId,
-      attempt: nextAttempts,
-      maxAttempts: this.maxAttempts,
-      retryability,
-      reason: errorReason,
-      nowIso,
-    });
-
+    // Release SQLite claim lock first so hook exceptions never trap callback_delivered = 1.
     this.memoryStore.deliveryGate.releaseBotDispatchDeliveryForRetry(latest.dispatchId, {
       attempts: nextAttempts,
       lastError: errorReason,
-      retryability,
+      retryability: persistedRetryability,
       nextRetryAt,
       updatedAt: nowIso,
     });
 
-    if (isRetryable && nextAttempts < this.maxAttempts) {
+    console.warn(
+      `[TeamCollab] Dispatch callback ${phaseLabel} (dispatchId=${latest.dispatchId}, targetAgentId=${latest.targetAgentId}, botId=${latest.sourceBotId}, attempt=${nextAttempts}/${this.maxAttempts}, retryable=${willRetry}): ${errorReason}`,
+    );
+    try {
+      this.onAttemptFailed?.({
+        dispatch: latest,
+        callbackThreadId,
+        attempt: nextAttempts,
+        maxAttempts: this.maxAttempts,
+        retryability: persistedRetryability,
+        reason: errorReason,
+        nowIso,
+      });
+    } catch (err) {
+      console.warn(
+        `[TeamCollab] Dispatch callback onAttemptFailed hook threw (dispatchId=${latest.dispatchId}):`,
+        err,
+      );
+    }
+
+    if (willRetry) {
       if (!this.disposed && !this.isRetryDisabled()) {
         this.scheduleNextRetry(paseo);
       } else if (this.isRetryDisabled()) {
@@ -1395,13 +1445,20 @@ export class DispatchCallbackDeliveryChannel {
       this.scheduleNextRetry(paseo);
     }
     if (this.onPermanentOrExhaustedFailure) {
-      await this.onPermanentOrExhaustedFailure({
-        dispatch: latest,
-        callbackThreadId,
-        reason: errorReason,
-        nowIso,
-        paseo,
-      });
+      try {
+        await this.onPermanentOrExhaustedFailure({
+          dispatch: latest,
+          callbackThreadId,
+          reason: errorReason,
+          nowIso,
+          paseo,
+        });
+      } catch (err) {
+        console.warn(
+          `[TeamCollab] Dispatch callback onPermanentOrExhaustedFailure hook threw (dispatchId=${latest.dispatchId}):`,
+          err,
+        );
+      }
     }
   }
 
@@ -1463,7 +1520,7 @@ export class DispatchCallbackDeliveryChannel {
 
   dispose(): void {
     this.disposed = true;
-    this.reloadCatchupPending = false;
+    this.reloadCatchupDueMs = null;
     this.rescheduleRequested = false;
     this.clearRetryTimer();
   }

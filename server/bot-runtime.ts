@@ -1207,8 +1207,9 @@ export class BotRuntime {
       buildMessage: ({ dispatch, textOverride, nowMs }) =>
         this.prepareDispatchCallbackMessage(dispatch, textOverride, nowMs),
       send: async ({ dispatch, text, callbackThreadId, paseo }) => {
+        const effectivePaseo = paseo ?? this.getPaseo?.();
         try {
-          await this.sendAutomatedMessage(dispatch.sourceBotId, text, paseo, {
+          await this.sendAutomatedMessage(dispatch.sourceBotId, text, effectivePaseo, {
             threadId: callbackThreadId,
             strictThreadId: true,
           });
@@ -1216,7 +1217,9 @@ export class BotRuntime {
         } catch (err) {
           const thread = this.memoryStore.getThread(callbackThreadId);
           const ref =
-            paseo?.agents?.ref && thread?.agentId ? paseo.agents.ref(thread.agentId) : null;
+            effectivePaseo?.agents?.ref && thread?.agentId
+              ? effectivePaseo.agents.ref(thread.agentId)
+              : null;
           return classifyCallbackSendError(err, ref);
         }
       },

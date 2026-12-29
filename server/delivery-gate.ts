@@ -29,7 +29,7 @@ export type ReleaseBotDispatchDeliveryForRetryParams = ReleaseDelegationDelivery
 export type RecordBotDispatchDeliverySuccessParams = RecordDelegationDeliverySuccessParams;
 
 /**
- * Single SQLite-backed one-shot delivery gate (PR-C / v16 schema, zero DDL changes).
+ * Single SQLite-backed one-shot delivery gate (v17 schema).
  *
  * Centralizes atomic claim / release / succeed transitions across bot dispatches,
  * trigger run notifications, delegation task milestones, delegation callbacks,
@@ -38,10 +38,10 @@ export type RecordBotDispatchDeliverySuccessParams = RecordDelegationDeliverySuc
  * Crash-window contract (no lease column): claims commit synchronously before any
  * async send. If the process dies between claim and send, the row remains claimed
  * (at-most-once; never double-delivered on restart). In-process send failures and
- * pre-send exceptions call `releaseDelegationDeliveryForRetry` to clear
- * `callback_delivered` and `callback_delivered_at` and record retry metadata;
- * callers must wrap only the post-claim pre-send block and never release after a
- * successful send.
+ * pre-send exceptions call `releaseDelegationDeliveryForRetry` or
+ * `releaseBotDispatchDeliveryForRetry` to clear `callback_delivered` and
+ * `callback_delivered_at` and record retry metadata; callers must wrap only the
+ * post-claim pre-send block and never release after a successful send.
  */
 export class OneShotDeliveryGate {
   constructor(
