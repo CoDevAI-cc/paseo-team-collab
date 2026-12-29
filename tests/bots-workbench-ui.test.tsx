@@ -6638,4 +6638,88 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       reg.dispose();
     }
   });
+
+  it("flushes sustained bot/task pulses at maxWait=1000ms and leaves no timer after unmount", async () => {
+    setPlatformOs("ios");
+    vi.useFakeTimers();
+    let getBotCalls = 0;
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => {
+        getBotCalls += 1;
+        return { found: true, summary: SAMPLE_BOT_SUMMARY };
+      },
+      readBotBrain: async () => ({
+        bot: SAMPLE_BOT_SUMMARY.bot,
+        hostId: "m4",
+        canEdit: true,
+        soulMarkdown: "# Soul",
+        coreMemoryMarkdown: "",
+        coreMemoryBytes: 0,
+        memoryDocs: [],
+        mcpTemplates: [],
+        configuredSecretKeys: [],
+        threads: SAMPLE_BOT_SUMMARY.threads,
+        archivedThreads: [],
+        evolutionProposals: [],
+        skills: [],
+        recentRuns: [],
+      }),
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_THEME}
+            layout={{ compact: true, platform: "ios" }}
+            host={{ id: "m4", label: "m4" }}
+            params={{ hostId: "m4", botId: SAMPLE_BOT_SUMMARY.bot.id, actorMemberId: "jerry" }}
+          />,
+        );
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(getBotCalls).toBe(1);
+
+      await act(async () => {
+        await Array.from({ length: 12 }).reduce<Promise<void>>(async (prev, _item, idx) => {
+          await prev;
+          notifyBotTasksChanged();
+          notifyTeamBotsChanged();
+          if (idx < 11) {
+            await vi.advanceTimersByTimeAsync(100);
+          }
+        }, Promise.resolve());
+      });
+      expect(getBotCalls).toBeGreaterThanOrEqual(2);
+      const countAfterStorm = getBotCalls;
+
+      await act(async () => {
+        renderer?.unmount();
+        renderer = null;
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(getBotCalls).toBe(countAfterStorm);
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      vi.useRealTimers();
+      reg.dispose();
+    }
+  });
 });

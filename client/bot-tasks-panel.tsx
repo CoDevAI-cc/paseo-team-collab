@@ -568,6 +568,7 @@ const EMPTY_COUNTS: BotTaskListCounts = {
 
 const POLL_INTERVAL_MS = 10_000;
 const TASKS_EVENT_DEBOUNCE_MS = 200;
+const TASKS_EVENT_MAX_WAIT_MS = 1_000;
 const TASKS_PAGE_LIMIT = 100;
 const MAX_AUTO_PAGINATED_PAGES = 5;
 const UNLINKED_THREAD_GROUP_KEY = "__unlinked__";
@@ -735,6 +736,7 @@ export function BotTasksPanel({
   const inFlightLoadSeqsRef = useRef<Set<number>>(new Set());
   const tasksEventDirtyRef = useRef(false);
   const tasksEventTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tasksEventMaxWaitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadTasksRef = useRef<(options?: { silent?: boolean }) => Promise<void>>(async () => {});
   const detailSeqRef = useRef(0);
   const detailEpochRef = useRef(0);
@@ -763,21 +765,32 @@ export function BotTasksPanel({
       clearTimeout(tasksEventTimerRef.current);
       tasksEventTimerRef.current = null;
     }
+    if (tasksEventMaxWaitTimerRef.current !== null) {
+      clearTimeout(tasksEventMaxWaitTimerRef.current);
+      tasksEventMaxWaitTimerRef.current = null;
+    }
   }, []);
+
+  const runSilentRefreshNow = useCallback(() => {
+    clearTasksEventTimer();
+    if (!mountedRef.current) return;
+    if (inFlightLoadSeqsRef.current.size > 0) {
+      tasksEventDirtyRef.current = true;
+      return;
+    }
+    void loadTasksRef.current({ silent: true });
+  }, [clearTasksEventTimer]);
 
   const scheduleSilentRefresh = useCallback(() => {
     if (!mountedRef.current) return;
-    clearTasksEventTimer();
-    tasksEventTimerRef.current = setTimeout(() => {
-      tasksEventTimerRef.current = null;
-      if (!mountedRef.current) return;
-      if (inFlightLoadSeqsRef.current.size > 0) {
-        tasksEventDirtyRef.current = true;
-        return;
-      }
-      void loadTasksRef.current({ silent: true });
-    }, TASKS_EVENT_DEBOUNCE_MS);
-  }, [clearTasksEventTimer]);
+    if (tasksEventTimerRef.current !== null) {
+      clearTimeout(tasksEventTimerRef.current);
+    }
+    tasksEventTimerRef.current = setTimeout(runSilentRefreshNow, TASKS_EVENT_DEBOUNCE_MS);
+    if (tasksEventMaxWaitTimerRef.current === null) {
+      tasksEventMaxWaitTimerRef.current = setTimeout(runSilentRefreshNow, TASKS_EVENT_MAX_WAIT_MS);
+    }
+  }, [runSilentRefreshNow]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1212,7 +1225,7 @@ export function BotTasksPanel({
   useEffect(() => {
     const pollIfVisible = () => {
       if (isWebDocumentHidden()) return;
-      scheduleSilentRefresh();
+      runSilentRefreshNow();
     };
     const timer = setInterval(pollIfVisible, POLL_INTERVAL_MS);
     const unsubscribeVisibility = subscribeWebVisibilityChange(pollIfVisible);
@@ -1220,7 +1233,7 @@ export function BotTasksPanel({
       clearInterval(timer);
       unsubscribeVisibility();
     };
-  }, [scheduleSilentRefresh]);
+  }, [runSilentRefreshNow]);
 
   const loadTaskDetail = useCallback(
     async (taskId: string, options?: { force?: boolean }) => {

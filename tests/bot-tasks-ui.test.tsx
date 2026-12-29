@@ -6453,4 +6453,72 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       reg.dispose();
     }
   });
+
+  it("flushes sustained task event pulses at maxWait=1000ms and cleans up timers on unmount", async () => {
+    vi.useFakeTimers();
+    const emptyCounts = {
+      total: 0,
+      active: 0,
+      pending: 0,
+      inProgress: 0,
+      waiting: 0,
+      blocked: 0,
+      done: 0,
+      cancelled: 0,
+      driftAlert: 0,
+      pendingConfirm: 0,
+      waitingPermission: 0,
+      receivedActive: 0,
+      outboundActive: 0,
+    };
+    let callCount = 0;
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async () => {
+          callCount += 1;
+          return { hostId: "m4", tasks: [], counts: emptyCounts, nextCursor: null };
+        },
+      }),
+    );
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotTasksPanel
+            theme={TEST_THEME}
+            hostEntry={reg.entry}
+            bot={SAMPLE_BOT_SUMMARY.bot}
+            actorMemberId="jerry"
+            canEdit
+          />,
+        );
+        await Promise.resolve();
+      });
+      expect(callCount).toBe(1);
+
+      await act(async () => {
+        await Array.from({ length: 12 }).reduce<Promise<void>>(async (prev, _item, idx) => {
+          await prev;
+          notifyBotTasksChanged();
+          if (idx < 11) {
+            await vi.advanceTimersByTimeAsync(100);
+          }
+        }, Promise.resolve());
+      });
+      expect(callCount).toBeGreaterThanOrEqual(2);
+      const countAfterStorm = callCount;
+
+      await act(async () => {
+        renderer.unmount();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(callCount).toBe(countAfterStorm);
+    } finally {
+      vi.useRealTimers();
+      reg.dispose();
+    }
+  });
 });

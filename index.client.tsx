@@ -271,6 +271,9 @@ interface ObservedAgent {
   metadata?: unknown;
 }
 
+const TASKS_EVENT_PULSE_DEBOUNCE_MS = 200;
+const TASKS_EVENT_PULSE_MAX_WAIT_MS = 1_000;
+
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
 
@@ -2220,23 +2223,33 @@ export default function contribute(client: PluginClientContext) {
   const knownWorkspaceIds = new Set<string>();
   const knownAgents = new Map<string, ObservedAgent>();
 
-  const TASKS_EVENT_PULSE_DEBOUNCE_MS = 200;
   let tasksEventsDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let tasksEventsMaxWaitTimer: ReturnType<typeof setTimeout> | null = null;
   const clearTasksEventsDebounceTimer = () => {
     if (tasksEventsDebounceTimer !== null) {
       clearTimeout(tasksEventsDebounceTimer);
       tasksEventsDebounceTimer = null;
     }
+    if (tasksEventsMaxWaitTimer !== null) {
+      clearTimeout(tasksEventsMaxWaitTimer);
+      tasksEventsMaxWaitTimer = null;
+    }
+  };
+  const flushTasksEventBroadcast = () => {
+    clearTasksEventsDebounceTimer();
+    if (stopped || lifetime.signal.aborted) return;
+    notifyBotTasksChanged();
+    notifyTeamBotsChanged();
   };
   const scheduleTasksEventBroadcast = () => {
     if (stopped || lifetime.signal.aborted) return;
-    clearTasksEventsDebounceTimer();
-    tasksEventsDebounceTimer = setTimeout(() => {
-      tasksEventsDebounceTimer = null;
-      if (stopped || lifetime.signal.aborted) return;
-      notifyBotTasksChanged();
-      notifyTeamBotsChanged();
-    }, TASKS_EVENT_PULSE_DEBOUNCE_MS);
+    if (tasksEventsDebounceTimer !== null) {
+      clearTimeout(tasksEventsDebounceTimer);
+    }
+    tasksEventsDebounceTimer = setTimeout(flushTasksEventBroadcast, TASKS_EVENT_PULSE_DEBOUNCE_MS);
+    if (tasksEventsMaxWaitTimer === null) {
+      tasksEventsMaxWaitTimer = setTimeout(flushTasksEventBroadcast, TASKS_EVENT_PULSE_MAX_WAIT_MS);
+    }
   };
   lifetime.signal.addEventListener("abort", clearTasksEventsDebounceTimer, { once: true });
 

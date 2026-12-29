@@ -827,6 +827,55 @@ describe("index.client.tsx entry wiring", () => {
     }
   });
 
+  it("flushes sustained teamCollabBotsTasksEventsSubscription pulses at maxWait=1000ms and clears timers on cleanup", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+    vi.useFakeTimers();
+
+    let emitTaskEvent: ((event: { hostId?: string; reason?: string }) => void) | null = null;
+    const harness = createStrictPluginClientContext({
+      rpc: createTeamCollabRpcMock(),
+      subscribe: ((def: unknown, _input: unknown, listener: unknown) => {
+        if (def === teamCollabBotsTasksEventsSubscription) {
+          emitTaskEvent = listener as (event: { hostId?: string; reason?: string }) => void;
+        }
+        return Object.assign(() => {}, {
+          ready: Promise.resolve(),
+          release: async () => {},
+        });
+      }) as PluginClientContext["subscribe"],
+    });
+
+    const onTasksChanged = vi.fn();
+    const onBotsChanged = vi.fn();
+    const unsubTasks = subscribeBotTasksChanged(onTasksChanged);
+    const unsubBots = subscribeTeamBotsChanged(onBotsChanged);
+    const cleanup = contributeClient(harness.client);
+    try {
+      // Sustained storm: 1 pulse every 100ms for 1100ms must flush at 1000ms (maxWait)
+      await Array.from({ length: 12 }).reduce<Promise<void>>(async (prev, _item, idx) => {
+        await prev;
+        emitTaskEvent!({ hostId: "srv_storm", reason: `storm_${idx}` });
+        if (idx < 11) {
+          await vi.advanceTimersByTimeAsync(100);
+        }
+      }, Promise.resolve());
+      expect(onTasksChanged.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(onBotsChanged.mock.calls.length).toBeGreaterThanOrEqual(1);
+      const countAfterStorm = onTasksChanged.mock.calls.length;
+
+      cleanup();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(onTasksChanged).toHaveBeenCalledTimes(countAfterStorm);
+      expect(onBotsChanged).toHaveBeenCalledTimes(countAfterStorm);
+    } finally {
+      unsubTasks();
+      unsubBots();
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
   it("registers every index.client.tsx contribution through strict validation and tears down cleanly", async () => {
     resetTeamCollabHostRegistry();
     resetSidebarPreferencesForTests();
