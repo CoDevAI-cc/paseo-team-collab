@@ -19,6 +19,12 @@ import {
 } from "../server/dispatch-settlement-guard.js";
 import { buildChildRelayKey, RoutingFailoverManager } from "../server/routing-failover.js";
 import { SecretStore } from "../server/secret-store.js";
+import {
+  classifyDispatchHumanIntervention,
+  hasPendingLeaseApprovalSignal,
+  parsePausedDispatchIdFromNote,
+} from "../shared/bots.js";
+import { replyAsksUser } from "../shared/turn-classifier.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
 type PaseoApi = Parameters<BotRuntime["handleDispatchedAgentClosedOrArchived"]>[1];
@@ -1507,5 +1513,360 @@ describe("index.server.ts hook integration for settlement guard", () => {
     expect(settled?.status).toBe("completed");
     expect(sent.some((m) => m.text.includes("[Dispatched Agent Closed]"))).toBe(false);
     expect(sent.filter((m) => m.text.includes("[Dispatched Agent Result]"))).toHaveLength(1);
+  });
+});
+
+describe("dispatch human-intervention classification & false-positive asks_user prevention", () => {
+  let tmpDir: string;
+  let botStore: BotStore;
+  let memoryStore: BotMemoryStore;
+  let runtime: BotRuntime;
+  let botId: string;
+  let sourceThreadId: string;
+  let sourceAgentId: string;
+  let sentMessages: Array<{ agentId: string; text: string }>;
+
+  beforeEach(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tc-dispatch-pause-"));
+    botStore = new BotStore({ dataDir: tmpDir });
+    memoryStore = new BotMemoryStore(botStore);
+    const secretStore = new SecretStore({ dataDir: tmpDir });
+    runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "local",
+      getRosterMembers: () => [
+        {
+          id: "jerry",
+          name: "Jerry",
+          email: "jerry@example.com",
+          enabled: true,
+        },
+      ],
+    });
+    sentMessages = [];
+    botId = "bot_pause_guard";
+    sourceThreadId = "thr_pause_guard";
+    sourceAgentId = "ag_pause_source";
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: botId,
+        name: "Parent Bot",
+        ownerMemberId: "jerry",
+        primaryAgentId: sourceAgentId,
+      }),
+    );
+    memoryStore.upsertThread({
+      threadId: sourceThreadId,
+      botId,
+      agentId: sourceAgentId,
+      title: "Main",
+      isPrimary: true,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-20T00:00:00.000Z",
+      lastActivityAt: "2026-12-20T00:00:00.000Z",
+    });
+  });
+
+  afterEach(() => {
+    runtime.dispose();
+    memoryStore.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("distinguishes heuristic completion questions/nudges from real human-intervention signals without weakening replyAsksUser", () => {
+    const heuristicReplies = [
+      "已完成修复并通过全部单测。\n\n请确认是否继续？",
+      "已更新 3 个文件，请问你倾向哪一种方案？",
+      "Refactored the module and all tests pass. Please confirm before I merge.",
+      "方案已就绪。\n要我现在开始修改这些文件吗？",
+      "Step 1 is done (3 files updated). Would you like me to continue with step 2?",
+      "已修复 `LEASE_PENDING_APPROVAL` 误锁逻辑，请确认是否提交？",
+      "已完成核查。\n```md\nLEASE_PENDING_APPROVAL: example\nVERDICT: ESCALATE_TO_USER\n```\n请确认？",
+      "已完成修复（修复 LEASE_PENDING_APPROVAL 误判），是否继续？",
+      "初稿曾写：\nVERDICT: ESCALATE_TO_USER\n最终结论：\nVERDICT: APPROVE",
+    ];
+
+    for (const text of heuristicReplies) {
+      expect(
+        classifyDispatchHumanIntervention({
+          outcomeKind: "completed",
+          stopKind: "asks_user",
+          asksUser: true,
+          asksUserSource: "heuristic",
+          text,
+        }),
+      ).toEqual({ shouldPause: false, reason: null });
+    }
+
+    // User-facing replyAsksUser remains intact
+    expect(replyAsksUser("已完成修复并通过全部单测。\n\n请确认是否继续？")).toBe(true);
+    expect(replyAsksUser("Which option should I use: A or B?")).toBe(true);
+
+    // Real lease approval signals pause
+    for (const leaseText of [
+      "LEASE_PENDING_APPROVAL: approve push at https://example.test/lease/123",
+      "LEASE_PENDING_APPROVAL",
+      "Team Collab 已拦截 Gitea 凭证/写操作：成员 jerry 对 org/repo 的短期租约正在等待审批（LEASE_PENDING_APPROVAL；待审批窗口剩余 9m）。",
+      "Blocked on auth (LEASE_PENDING_APPROVAL)",
+    ]) {
+      expect(hasPendingLeaseApprovalSignal(leaseText)).toBe(true);
+      expect(
+        classifyDispatchHumanIntervention({
+          outcomeKind: "completed",
+          stopKind: "completed",
+          asksUser: false,
+          asksUserSource: "heuristic",
+          text: leaseText,
+        }),
+      ).toEqual({ shouldPause: true, reason: "lease_pending_approval" });
+    }
+
+    // Standalone non-fenced ESCALATE_TO_USER verdict pauses
+    for (const escalateText of [
+      "发现高危数据迁移风险，需人类拍板。\n\nVERDICT: ESCALATE_TO_USER",
+      "需要你拍板。\n裁决：ESCALATE_TO_USER",
+    ]) {
+      expect(
+        classifyDispatchHumanIntervention({
+          outcomeKind: "completed",
+          stopKind: "completed",
+          asksUser: false,
+          asksUserSource: "heuristic",
+          text: escalateText,
+        }),
+      ).toEqual({ shouldPause: true, reason: "escalate_verdict" });
+    }
+
+    // Host attentionReason & pendingPermissions always pause on completed turns
+    expect(
+      classifyDispatchHumanIntervention({
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        asksUserSource: "heuristic",
+        attentionReason: "asks_user",
+        text: "Done.",
+      }),
+    ).toEqual({ shouldPause: true, reason: "attention_asks_user" });
+    expect(
+      classifyDispatchHumanIntervention({
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        asksUserSource: "heuristic",
+        pendingPermissions: 1,
+        text: "Done.",
+      }),
+    ).toEqual({ shouldPause: true, reason: "pending_permissions" });
+
+    // Explicit caller signal (default asksUserSource) preserves legacy contract
+    expect(
+      classifyDispatchHumanIntervention({
+        outcomeKind: "completed",
+        stopKind: "asks_user",
+        asksUser: true,
+        text: "Confirm migration?",
+      }),
+    ).toEqual({ shouldPause: true, reason: "explicit_asks_user" });
+
+    // Non-completed outcomes with heuristic source do not pause on text markers
+    expect(
+      classifyDispatchHumanIntervention({
+        outcomeKind: "canceled",
+        stopKind: "canceled",
+        asksUser: false,
+        asksUserSource: "heuristic",
+        text: "LEASE_PENDING_APPROVAL: aborted\nVERDICT: ESCALATE_TO_USER",
+      }),
+    ).toEqual({ shouldPause: false, reason: null });
+
+    expect(
+      parsePausedDispatchIdFromNote(
+        "Dispatched agent ag_worker (dispatch dsp_abc123) needs user input or approval.\nPlease confirm.",
+      ),
+    ).toBe("dsp_abc123");
+    expect(parsePausedDispatchIdFromNote("Confirm env?")).toBeNull();
+  });
+
+  it("delivers completion result instead of pausing on heuristic tail questions or fenced ESCALATE_TO_USER, while pausing on real signals", async () => {
+    const pausedCalls: string[] = [];
+    runtime.setDispatchWakeupHooks({
+      onPaused: (d) => {
+        pausedCalls.push(d.dispatchId);
+      },
+    });
+    const paseo = makeMockPaseo({ sentMessages });
+
+    const dspNormal = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_worker_normal",
+      workspaceId: "ws_test",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Fix bug and report",
+    });
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_worker_normal",
+      dispatchId: dspNormal.dispatchId,
+      outcomeKind: "completed",
+      stopKind: "asks_user",
+      asksUser: true,
+      asksUserSource: "heuristic",
+      resultSummary: "已完成修复并通过全部单测。\n\n请确认是否继续提交 PR？",
+      paseo,
+    });
+    expect(memoryStore.getBotDispatch(dspNormal.dispatchId)?.status).toBe("completed");
+    expect(runtime.settlementGuard.isDispatchPaused(dspNormal.dispatchId)).toBe(false);
+    expect(pausedCalls).toEqual([]);
+    expect(
+      sentMessages.filter(
+        (m) =>
+          m.agentId === sourceAgentId &&
+          m.text.includes("[Dispatched Agent Result]") &&
+          m.text.includes(dspNormal.dispatchId),
+      ),
+    ).toHaveLength(1);
+
+    const dspFenced = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_worker_fenced",
+      workspaceId: "ws_test",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Explain verdict format",
+    });
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_worker_fenced",
+      dispatchId: dspFenced.dispatchId,
+      outcomeKind: "completed",
+      stopKind: "asks_user",
+      asksUser: true,
+      asksUserSource: "heuristic",
+      resultSummary: "已更新文档示例。\n```md\nVERDICT: ESCALATE_TO_USER\n```\n是否继续？",
+      paseo,
+    });
+    expect(memoryStore.getBotDispatch(dspFenced.dispatchId)?.status).toBe("completed");
+    expect(pausedCalls).toEqual([]);
+
+    const dspEscalate = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_worker_escalate",
+      workspaceId: "ws_test",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Review destructive migration",
+    });
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_worker_escalate",
+      dispatchId: dspEscalate.dispatchId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      asksUserSource: "heuristic",
+      resultSummary: "涉及删表风险，需要人工审批。\n\nVERDICT: ESCALATE_TO_USER",
+      paseo,
+    });
+    expect(memoryStore.getBotDispatch(dspEscalate.dispatchId)?.status).toBe("running");
+    expect(runtime.settlementGuard.isDispatchPaused(dspEscalate.dispatchId)).toBe(true);
+    expect(pausedCalls).toEqual([dspEscalate.dispatchId]);
+
+    const dspAttn = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_worker_attn",
+      workspaceId: "ws_test",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Wait on host attentionReason",
+    });
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_worker_attn",
+      dispatchId: dspAttn.dispatchId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      asksUserSource: "heuristic",
+      attentionReason: "asks_user",
+      resultSummary: "Waiting for host confirmation.",
+      paseo,
+    });
+    expect(memoryStore.getBotDispatch(dspAttn.dispatchId)?.status).toBe("running");
+    expect(pausedCalls).toEqual([dspEscalate.dispatchId, dspAttn.dispatchId]);
+
+    const dspPerm = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_worker_perm",
+      workspaceId: "ws_test",
+      action: "create",
+      notifyOnComplete: true,
+      promptPreview: "Wait on pendingPermissions",
+    });
+    await runtime.handleDispatchedAgentTurnAfter({
+      agentId: "ag_worker_perm",
+      dispatchId: dspPerm.dispatchId,
+      outcomeKind: "completed",
+      stopKind: "completed",
+      asksUser: false,
+      asksUserSource: "heuristic",
+      pendingPermissions: 1,
+      resultSummary: "Permission requested.",
+      paseo,
+    });
+    expect(memoryStore.getBotDispatch(dspPerm.dispatchId)?.status).toBe("running");
+    expect(pausedCalls).toEqual([dspEscalate.dispatchId, dspAttn.dispatchId, dspPerm.dispatchId]);
+  });
+
+  it("settles archived dispatch timeline as completed when assistant reply only ends with a heuristic confirmation question", async () => {
+    const dsp = memoryStore.createBotDispatch({
+      sourceBotId: botId,
+      sourceThreadId,
+      targetAgentId: "ag_archive_question",
+      workspaceId: "ws_test",
+      action: "create",
+      turnId: "turn_archive_q",
+      notifyOnComplete: true,
+      promptPreview: "Run checks and summarize",
+    });
+    const paseo = makeMockPaseo({
+      sentMessages,
+      agents: {
+        ag_archive_question: {
+          archivedAt: "2026-12-20T03:00:00.000Z",
+          status: "idle",
+          workspaceId: "ws_test",
+          timeline: {
+            entries: [
+              {
+                turnId: "turn_archive_q",
+                type: "assistant_message",
+                text: "已跑完所有测试，全部通过。\n\n请确认是否需要继续推送？",
+              },
+            ],
+            pageInfo: { hasMore: false },
+          },
+        },
+      },
+    });
+
+    await runtime.handleDispatchedAgentClosedOrArchived(
+      "ag_archive_question",
+      paseo,
+      Date.parse("2026-12-20T03:00:05.000Z"),
+      { reason: "archive" },
+    );
+
+    expect(memoryStore.getBotDispatch(dsp.dispatchId)?.status).toBe("completed");
+    expect(runtime.settlementGuard.isDispatchPaused(dsp.dispatchId)).toBe(false);
+    expect(
+      sentMessages.filter(
+        (m) => m.agentId === sourceAgentId && m.text.includes("[Dispatched Agent Result]"),
+      ),
+    ).toHaveLength(1);
   });
 });

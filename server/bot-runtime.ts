@@ -131,7 +131,12 @@ import {
 import { TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY } from "./attribution-guard.js";
 
 type PaseoApi = PluginHookContext["paseo"];
-import { isManagedBotDirectory, normalizeHubBaseUrl } from "../shared/bots.js";
+import {
+  classifyDispatchHumanIntervention,
+  isAttentionReasonAwaitingUser,
+  isManagedBotDirectory,
+  normalizeHubBaseUrl,
+} from "../shared/bots.js";
 import { resolveResultText, settleResultText } from "../shared/result-settlement.js";
 import {
   classifyTurnStop,
@@ -7878,6 +7883,9 @@ export class BotRuntime {
     outcomeKind: string;
     stopKind: string;
     asksUser: boolean;
+    asksUserSource?: "heuristic" | "explicit";
+    attentionReason?: string | null;
+    pendingPermissions?: number | null;
     resultSummary?: string | null;
     errorMessage?: string | null;
     prUrl?: string | null;
@@ -7899,6 +7907,9 @@ export class BotRuntime {
     outcomeKind: string;
     stopKind: string;
     asksUser: boolean;
+    asksUserSource?: "heuristic" | "explicit";
+    attentionReason?: string | null;
+    pendingPermissions?: number | null;
     resultSummary?: string | null;
     errorMessage?: string | null;
     prUrl?: string | null;
@@ -7954,7 +7965,16 @@ export class BotRuntime {
     const nowIso = new Date(nowMs).toISOString();
     const rawSummary = params.resultSummary?.trim() || params.errorMessage?.trim() || null;
 
-    if (params.asksUser || params.stopKind === "asks_user") {
+    const pauseDecision = classifyDispatchHumanIntervention({
+      outcomeKind: params.outcomeKind,
+      stopKind: params.stopKind,
+      asksUser: params.asksUser,
+      asksUserSource: params.asksUserSource,
+      text: rawSummary,
+      attentionReason: params.attentionReason,
+      pendingPermissions: params.pendingPermissions,
+    });
+    if (pauseDecision.shouldPause) {
       this.settlementGuard.markDispatchPaused(dispatch.dispatchId);
       if (!dispatch.notifyOnComplete) {
         return;
@@ -8032,6 +8052,7 @@ export class BotRuntime {
     status: string | null;
     archivedAt: string | null;
     attentionReason: string | null;
+    pendingPermissions: number;
     lastActivityAt: string | null;
     workspaceId: string | null;
     timelinePage: unknown;
@@ -8040,6 +8061,7 @@ export class BotRuntime {
       status: null,
       archivedAt: null,
       attentionReason: null,
+      pendingPermissions: 0,
       lastActivityAt: null,
       workspaceId: null,
       timelinePage: null,
@@ -8103,6 +8125,15 @@ export class BotRuntime {
     const attentionReason = rawAttentionReason.trim()
       ? rawAttentionReason.trim().toLowerCase()
       : null;
+    let pendingPermissions = 0;
+    if (Array.isArray(snap?.pendingPermissions)) {
+      pendingPermissions = snap.pendingPermissions.length;
+    } else if (
+      typeof snap?.pendingPermissions === "number" &&
+      Number.isFinite(snap.pendingPermissions)
+    ) {
+      pendingPermissions = Math.max(0, Math.floor(snap.pendingPermissions));
+    }
     const lastActivityAt =
       typeof snap?.lastActivityAt === "string" && snap.lastActivityAt.trim()
         ? snap.lastActivityAt.trim()
@@ -8125,6 +8156,7 @@ export class BotRuntime {
         status,
         archivedAt,
         attentionReason,
+        pendingPermissions,
         lastActivityAt,
         workspaceId,
         timelinePage: null,
@@ -8135,6 +8167,7 @@ export class BotRuntime {
         status,
         archivedAt,
         attentionReason,
+        pendingPermissions,
         lastActivityAt,
         workspaceId,
         timelinePage: null,
@@ -8146,6 +8179,7 @@ export class BotRuntime {
         status,
         archivedAt,
         attentionReason,
+        pendingPermissions,
         lastActivityAt,
         workspaceId,
         timelinePage: null,
@@ -8158,7 +8192,15 @@ export class BotRuntime {
       ),
       remainingBeforeTimeline,
     );
-    return { status, archivedAt, attentionReason, lastActivityAt, workspaceId, timelinePage };
+    return {
+      status,
+      archivedAt,
+      attentionReason,
+      pendingPermissions,
+      lastActivityAt,
+      workspaceId,
+      timelinePage,
+    };
   }
 
   private evaluateTimelineForDispatch(
@@ -8315,23 +8357,31 @@ export class BotRuntime {
       }
     }
 
+    const resolvedSummary = resolveResultText(artifacts);
     const classification = classifyTurnStop({
       outcomeKind: "completed",
       assistantText: artifacts.assistantText,
       toolCallCount: artifacts.toolCallCount,
       hasAssistantMessage: artifacts.hasAssistantMessage,
     });
-    if (classification.asksUser || classification.stopKind === "asks_user") {
+    const pauseDecision = classifyDispatchHumanIntervention({
+      outcomeKind: "completed",
+      stopKind: classification.stopKind,
+      asksUser: classification.asksUser,
+      asksUserSource: "heuristic",
+      text: resolvedSummary,
+    });
+    if (pauseDecision.shouldPause) {
       return { kind: "asks_user" };
     }
-    if (classification.stopKind !== "completed") {
+    if (classification.stopKind !== "completed" && classification.stopKind !== "asks_user") {
       return { kind: "none" };
     }
 
     return {
       kind: "completed",
       turnId: selectedTurnId,
-      resultSummary: resolveResultText(artifacts),
+      resultSummary: resolvedSummary,
       prUrl: artifacts.prUrl,
       changedFiles: artifacts.changedFiles?.files ?? [],
       latestTimestampMs: effectiveTsMs,
@@ -8476,6 +8526,9 @@ export class BotRuntime {
               outcomeKind: "completed",
               stopKind: "completed",
               asksUser: false,
+              asksUserSource: "heuristic",
+              attentionReason: probe.attentionReason,
+              pendingPermissions: probe.pendingPermissions,
               resultSummary: timelineVerdict.resultSummary,
               prUrl: timelineVerdict.prUrl,
               changedFiles: timelineVerdict.changedFiles,
@@ -8489,7 +8542,11 @@ export class BotRuntime {
         }
 
         if (effectiveCloseLike) {
-          if (probe.attentionReason === "asks_user" || timelineVerdict.kind === "asks_user") {
+          if (
+            isAttentionReasonAwaitingUser(probe.attentionReason) ||
+            probe.pendingPermissions > 0 ||
+            timelineVerdict.kind === "asks_user"
+          ) {
             this.settlementGuard.markDispatchPaused(dispatch.dispatchId);
             continue;
           }
@@ -8715,7 +8772,7 @@ export class BotRuntime {
                 return;
               }
               if (probeForSilent && !probeForSilent.archivedAt) {
-                if (probeForSilent.attentionReason === "asks_user") {
+                if (isAttentionReasonAwaitingUser(probeForSilent.attentionReason)) {
                   this.settlementGuard.markDispatchPaused(dsp.dispatchId);
                   return;
                 }

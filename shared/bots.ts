@@ -2137,6 +2137,121 @@ const VERDICT_LINE_PATTERN =
 
 const FENCE_LINE_PATTERN = /^\s*(?:```|~~~)/;
 
+export function stripFencedCodeBlocks(text: string): string {
+  if (!text) {
+    return "";
+  }
+  let inCodeFence = false;
+  const kept: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (FENCE_LINE_PATTERN.test(line)) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (!inCodeFence) {
+      kept.push(line);
+    }
+  }
+  return kept.join("\n");
+}
+
+const LEASE_PENDING_APPROVAL_LINE_RE =
+  /^\s*(?:[>*#\-+]\s*)?[`*_]*LEASE_PENDING_APPROVAL[`*_]*(?:\s*[:：；;!！]|\s*$)/m;
+const LEASE_PENDING_APPROVAL_PAREN_RE = /[（(]\s*LEASE_PENDING_APPROVAL\s*[;；:：）)]/;
+const LEASE_PENDING_APPROVAL_PHRASE_RE = /短期租约正在等待审批/;
+
+export function hasPendingLeaseApprovalSignal(text: string | null | undefined): boolean {
+  if (typeof text !== "string" || !text.trim()) {
+    return false;
+  }
+  const stripped = stripFencedCodeBlocks(text);
+  if (!stripped.trim()) {
+    return false;
+  }
+  return (
+    LEASE_PENDING_APPROVAL_LINE_RE.test(stripped) ||
+    LEASE_PENDING_APPROVAL_PAREN_RE.test(stripped) ||
+    LEASE_PENDING_APPROVAL_PHRASE_RE.test(stripped)
+  );
+}
+
+const DISPATCH_PAUSED_NOTE_RE =
+  /^Dispatched agent\s+\S+\s+\(dispatch\s+([A-Za-z0-9_-]+)\)\s+needs user input or approval\./;
+
+export function parsePausedDispatchIdFromNote(note: string | null | undefined): string | null {
+  if (typeof note !== "string" || !note.trim()) {
+    return null;
+  }
+  const hit = note.trim().match(DISPATCH_PAUSED_NOTE_RE);
+  return hit?.[1] ?? null;
+}
+
+const ATTENTION_ASKS_USER_REASONS = new Set(["asks_user", "question", "input"]);
+
+export function isAttentionReasonAwaitingUser(attentionReason: string | null | undefined): boolean {
+  if (typeof attentionReason !== "string") {
+    return false;
+  }
+  return ATTENTION_ASKS_USER_REASONS.has(attentionReason.trim().toLowerCase());
+}
+
+export type DispatchPauseReason =
+  | "pending_permissions"
+  | "attention_asks_user"
+  | "lease_pending_approval"
+  | "escalate_verdict"
+  | "explicit_asks_user";
+
+export interface DispatchHumanInterventionInput {
+  outcomeKind: string;
+  stopKind?: string | null;
+  asksUser?: boolean;
+  /** "heuristic" when asksUser/stopKind came from replyAsksUser/classifyTurnStop regexes; "explicit" when supplied directly by caller/host. */
+  asksUserSource?: "heuristic" | "explicit";
+  text?: string | null;
+  attentionReason?: string | null;
+  pendingPermissions?: number | null;
+}
+
+export interface DispatchHumanInterventionResult {
+  shouldPause: boolean;
+  reason: DispatchPauseReason | null;
+}
+
+export function classifyDispatchHumanIntervention(
+  input: DispatchHumanInterventionInput,
+): DispatchHumanInterventionResult {
+  const outcome = (input.outcomeKind || "").trim().toLowerCase();
+  const pendingPermissions =
+    typeof input.pendingPermissions === "number" && Number.isFinite(input.pendingPermissions)
+      ? input.pendingPermissions
+      : 0;
+
+  if (outcome === "completed") {
+    if (pendingPermissions > 0) {
+      return { shouldPause: true, reason: "pending_permissions" };
+    }
+    if (isAttentionReasonAwaitingUser(input.attentionReason)) {
+      return { shouldPause: true, reason: "attention_asks_user" };
+    }
+    if (hasPendingLeaseApprovalSignal(input.text)) {
+      return { shouldPause: true, reason: "lease_pending_approval" };
+    }
+    if (parseBotReviewVerdict(input.text) === "escalate_to_user") {
+      return { shouldPause: true, reason: "escalate_verdict" };
+    }
+  }
+
+  if (
+    input.asksUserSource !== "heuristic" &&
+    (input.asksUser === true || input.stopKind === "asks_user")
+  ) {
+    return { shouldPause: true, reason: "explicit_asks_user" };
+  }
+
+  return { shouldPause: false, reason: null };
+}
+
 export function parseBotReviewVerdict(text: string | null | undefined): BotReviewVerdict | null {
   if (typeof text !== "string" || !text.trim()) {
     return null;

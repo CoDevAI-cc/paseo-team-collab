@@ -11,12 +11,17 @@ import {
 import { z } from "zod";
 import {
   confirmMissingAgentForSweep,
+  isAgentNotFoundError,
   isIsoBeforeMs,
   isLiveAgentActive,
   listLiveAgentsForSweep,
   parseSweepLiveAgentInfo,
   type SweepLiveAgentInfo,
 } from "./bot-sweep-helpers.js";
+import {
+  DISPATCH_CLOSE_PROBE_TIMEOUT_MS,
+  withSettlementTimeout,
+} from "./dispatch-settlement-guard.js";
 import { extractStringLabels, HostSnapshotService } from "./host-snapshot-service.js";
 import { isTurnStaleForRecord, resolveManagedThreadContext } from "./turn-routing.js";
 import {
@@ -27,6 +32,8 @@ import {
   canBotDelegateToTarget,
   canMemberEditBot,
   canMemberViewBot,
+  hasPendingLeaseApprovalSignal,
+  isAttentionReasonAwaitingUser,
   isBotTaskActiveStatus,
   isManagedBotDirectory,
   isManagedBotMetadata,
@@ -40,6 +47,7 @@ import {
   parseAttachedBotRolesMetadata,
   parseAttachedBotsSyncNonce,
   parseBotReviewVerdict,
+  parsePausedDispatchIdFromNote,
   parseWorkspaceOwnerMetadata,
   resolveBotAutoAttachMode,
   resolveBotDefaultAttachmentRole,
@@ -1878,6 +1886,13 @@ export class BotDelegationCoordinator {
             return null;
           };
 
+          const initialBlockedNeedsInput = this.memoryStore
+            .listActiveDelegationsByBotAgentId(thread.agentId)
+            .find((item) => item.status === "needs_input");
+          if (initialBlockedNeedsInput) {
+            await this.tryRecoverStaleNeedsInputDelegation(initialBlockedNeedsInput, context.paseo);
+          }
+
           const initialConflict = checkActiveConflict();
           if (initialConflict) {
             return initialConflict;
@@ -1898,6 +1913,15 @@ export class BotDelegationCoordinator {
                 reason: "agent_running",
               },
             };
+          }
+          const postAwaitBlockedNeedsInput = this.memoryStore
+            .listActiveDelegationsByBotAgentId(thread.agentId)
+            .find((item) => item.status === "needs_input");
+          if (postAwaitBlockedNeedsInput) {
+            await this.tryRecoverStaleNeedsInputDelegation(
+              postAwaitBlockedNeedsInput,
+              context.paseo,
+            );
           }
           const postAwaitConflict = checkActiveConflict();
           if (postAwaitConflict) {
@@ -3181,6 +3205,149 @@ export class BotDelegationCoordinator {
     );
   }
 
+  private async inspectAgentPauseSignalsForRecovery(
+    agentId: string,
+    paseo: PaseoApi | null | undefined,
+  ): Promise<"clear" | "blocked" | "uncertain"> {
+    const ref = paseo?.agents?.ref?.(agentId) as
+      | {
+          refresh?: () => Promise<unknown>;
+          current?: () => Record<string, unknown> | null | undefined;
+        }
+      | undefined;
+    if (!ref) {
+      return "uncertain";
+    }
+    let snap: Record<string, unknown> | null = null;
+    if (typeof ref.refresh === "function") {
+      const refreshRes = await withSettlementTimeout(
+        Promise.resolve()
+          .then(() => ref.refresh!())
+          .then(
+            (value) => ({ ok: true as const, value }),
+            (err) => ({ ok: false as const, notFound: isAgentNotFoundError(err) }),
+          ),
+        DISPATCH_CLOSE_PROBE_TIMEOUT_MS,
+      );
+      if (refreshRes && !refreshRes.ok) {
+        return refreshRes.notFound ? "clear" : "uncertain";
+      }
+      if (refreshRes?.ok && refreshRes.value && typeof refreshRes.value === "object") {
+        const unwrapped = (refreshRes.value as { agent?: unknown }).agent;
+        snap =
+          unwrapped && typeof unwrapped === "object"
+            ? (unwrapped as Record<string, unknown>)
+            : (refreshRes.value as Record<string, unknown>);
+      }
+    }
+    if (!snap && typeof ref.current === "function") {
+      const current = ref.current();
+      if (current && typeof current === "object") {
+        snap = current;
+      }
+    }
+    if (!snap) {
+      return "uncertain";
+    }
+    const archivedAt = typeof snap.archivedAt === "string" && snap.archivedAt.trim();
+    const status = typeof snap.status === "string" ? snap.status.trim().toLowerCase() : "";
+    if (archivedAt || status === "closed") {
+      return "clear";
+    }
+    let pendingPermissions = 0;
+    if (Array.isArray(snap.pendingPermissions)) {
+      pendingPermissions = snap.pendingPermissions.length;
+    } else if (
+      typeof snap.pendingPermissions === "number" &&
+      Number.isFinite(snap.pendingPermissions)
+    ) {
+      pendingPermissions = snap.pendingPermissions;
+    }
+    if (pendingPermissions > 0) {
+      return "blocked";
+    }
+    let rawAttention = "";
+    if (typeof snap.attentionReason === "string") {
+      rawAttention = snap.attentionReason;
+    } else if (snap.attention && typeof snap.attention === "object") {
+      const reason = (snap.attention as { reason?: unknown }).reason;
+      if (typeof reason === "string") {
+        rawAttention = reason;
+      }
+    }
+    if (isAttentionReasonAwaitingUser(rawAttention)) {
+      return "blocked";
+    }
+    return "clear";
+  }
+
+  private async tryRecoverStaleNeedsInputDelegation(
+    del: BotDelegationRecord,
+    paseo: PaseoApi | null | undefined,
+    nowIso: string = new Date().toISOString(),
+    preloadedLiveMap?: Map<string, SweepLiveAgentInfo> | null,
+  ): Promise<boolean> {
+    if (del.status !== "needs_input" || !paseo) {
+      return false;
+    }
+    const pausedDispatchId = parsePausedDispatchIdFromNote(del.resultSummary);
+    if (!pausedDispatchId) {
+      return false;
+    }
+    const pausedDispatch = this.memoryStore.getBotDispatch(pausedDispatchId);
+    if (!pausedDispatch || pausedDispatch.status === "running") {
+      return false;
+    }
+    const hasPausedChild = this.memoryStore
+      .listActiveDelegationsByCallerAgentId(del.botAgentId)
+      .some((child) => child.status === "waiting_permission" || child.status === "needs_input");
+    if (hasPausedChild) {
+      return false;
+    }
+    if (
+      this.hasPendingDispatchesForThread(del.botThreadId) ||
+      this.memoryStore.listRunningDispatchesBySourceThreadId(del.botThreadId, {
+        notifyOnCompleteOnly: false,
+      }).length > 0
+    ) {
+      return false;
+    }
+    const dispatchHasMarker =
+      hasPendingLeaseApprovalSignal(pausedDispatch.resultSummary) ||
+      parseBotReviewVerdict(pausedDispatch.resultSummary) === "escalate_to_user";
+    if (dispatchHasMarker) {
+      return false;
+    }
+    const delHasMarker =
+      hasPendingLeaseApprovalSignal(del.resultSummary) ||
+      parseBotReviewVerdict(del.resultSummary) === "escalate_to_user";
+    if (delHasMarker && pausedDispatch.status !== "completed") {
+      return false;
+    }
+
+    const agentIdsToCheck = new Set<string>([del.botAgentId, pausedDispatch.targetAgentId]);
+    for (const agentId of agentIdsToCheck) {
+      if (preloadedLiveMap && !preloadedLiveMap.has(agentId)) {
+        continue;
+      }
+      const state = await this.inspectAgentPauseSignalsForRecovery(agentId, paseo);
+      if (state !== "clear") {
+        return false;
+      }
+    }
+
+    const fresh = this.memoryStore.getDelegation(del.delegationId);
+    if (!fresh || fresh.status !== "needs_input") {
+      return false;
+    }
+    this.memoryStore.updateDelegationStatus(fresh.delegationId, {
+      status: "running",
+      updatedAt: nowIso,
+    });
+    this.resumeAncestorsIfUnblocked(fresh, nowIso);
+    return true;
+  }
+
   async sweepActiveDelegations(
     paseo: PaseoApi | null | undefined,
     nowMs: number = Date.now(),
@@ -3201,8 +3368,12 @@ export class BotDelegationCoordinator {
     const runningDelegations = allActiveDelegations.filter(
       (d) => d.status === "running" && !activePlanGateIds.has(d.delegationId),
     );
+    const needsInputDelegations = allActiveDelegations.filter(
+      (d) => d.status === "needs_input" && !activePlanGateIds.has(d.delegationId),
+    );
     if (
       runningDelegations.length === 0 &&
+      needsInputDelegations.length === 0 &&
       this.memoryStore.listAllRunningDispatches(1).length === 0
     ) {
       return { swept: 0, settled: 0, recoveredDispatches: 0, recoveredOrphanDispatches: 0 };
@@ -3210,7 +3381,7 @@ export class BotDelegationCoordinator {
 
     this.delegationSweepInFlight = true;
     try {
-      if (runningDelegations.length === 0) {
+      if (runningDelegations.length === 0 && needsInputDelegations.length === 0) {
         const orphanRes = await this.botRuntime.sweepOrphanRunningDispatches(paseo, nowMs, {
           activeDelegationThreadIds,
           daemonStartedAtMs: this.daemonStartedAtMs,
@@ -3232,6 +3403,20 @@ export class BotDelegationCoordinator {
         return { swept: 0, settled: 0, recoveredDispatches: 0, recoveredOrphanDispatches: 0 };
       }
       const nowIso = new Date(nowMs).toISOString();
+      for (const pausedDel of needsInputDelegations) {
+        const recovered = await this.tryRecoverStaleNeedsInputDelegation(
+          pausedDel,
+          paseo,
+          nowIso,
+          liveMap,
+        );
+        if (recovered) {
+          const refreshed = this.memoryStore.getDelegation(pausedDel.delegationId);
+          if (refreshed && refreshed.status === "running") {
+            runningDelegations.push(refreshed);
+          }
+        }
+      }
       let recoveredDispatches = 0;
       let settled = 0;
       const seenDispatchIds = new Set<string>();

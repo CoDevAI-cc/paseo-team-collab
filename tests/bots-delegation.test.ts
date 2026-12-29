@@ -9046,4 +9046,268 @@ describe("BotDelegationCoordinator and bot_delegations store", () => {
       localCoord.dispose();
     }
   });
+
+  it("recovers stale dispatch-originated needs_input delegations safely while preserving genuine locks", async () => {
+    const localHarness = createMockPaseoHarness();
+    const localCoord = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      getHostId: () => "m4",
+      getRosterMembers: () => ROSTER,
+    });
+    try {
+      const chiefRes = await runtime.createBot(
+        {
+          id: "recover-chief",
+          name: "Recover Chief",
+          templateId: "ops",
+          scope: "team",
+          teamSlug: "core",
+          actorMemberId: "jerry",
+          allowedDelegateBotIds: ["recover-worker"],
+        },
+        localHarness.paseo,
+      );
+      await runtime.createBot(
+        {
+          id: "recover-worker",
+          name: "Recover Worker",
+          templateId: "ops",
+          scope: "team",
+          teamSlug: "core",
+          actorMemberId: "jerry",
+        },
+        localHarness.paseo,
+      );
+      const chiefAgent = localHarness.agents.get(chiefRes.summary.threads[0]!.agentId)!;
+      const openChief = await localCoord.handleManagedBotOpenBefore(
+        {
+          request: {
+            agentId: chiefAgent.id,
+            workspaceId: null,
+            cwd: chiefAgent.cwd,
+            reason: "resume",
+            purpose: "interactive",
+            title: chiefAgent.title,
+            background: false,
+            labels: chiefAgent.labels,
+            metadata: chiefAgent.metadata,
+            tools: [],
+            env: {},
+            mcpServers: {},
+            capabilities: { tools: true },
+          },
+        } as never,
+        undefined,
+        { paseo: localHarness.paseo } as never,
+      );
+      const delegateTool = openChief!.tools!.find((t) => t.name === "team_bot_delegate")!;
+      const delRes = (await delegateTool.execute(
+        {
+          botId: "recover-worker",
+          task: "Check stale needs_input",
+          threadMode: "reuse_caller",
+          mode: "async",
+        },
+        makeToolContext(chiefAgent, localHarness.paseo) as never,
+      )) as { structuredContent: { delegationId: string; threadId: string } };
+      const workerDel = memoryStore.getDelegation(delRes.structuredContent.delegationId)!;
+      const workerAgent = localHarness.agents.get(workerDel.botAgentId)!;
+      const nowIso = new Date().toISOString();
+
+      // Create an ancestor delegation paused by propagation
+      const parentDelId = "del_parent_stale";
+      memoryStore.createDelegation({
+        delegationId: parentDelId,
+        callerAgentId: "ag_human_root",
+        callerWorkspaceId: "ws_storefront",
+        callerTitle: "Human Root",
+        botId: "recover-chief",
+        botName: "Recover Chief",
+        botThreadId: chiefRes.summary.threads[0]!.threadId,
+        botAgentId: chiefAgent.id,
+        actorMemberId: "jerry",
+        taskSummary: "Root task",
+        intent: "task",
+        mode: "async",
+        status: "needs_input",
+        verdict: null,
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+      });
+
+      // 1. Legacy false-positive dispatch pause where dispatch is already completed -> sweep recovers both child and parent
+      const dspDone = memoryStore.createBotDispatch({
+        sourceBotId: workerDel.botId,
+        sourceThreadId: workerDel.botThreadId,
+        targetAgentId: "ag_stale_worker",
+        workspaceId: "ws_storefront",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Run check",
+      });
+      memoryStore.updateBotDispatchStatus(dspDone.dispatchId, {
+        status: "completed",
+        resultSummary: "已完成修复，请确认？",
+        completedAt: nowIso,
+        updatedAt: nowIso,
+      });
+      const staleNote = `Dispatched agent ag_stale_worker (dispatch ${dspDone.dispatchId}) needs user input or approval.\n已完成修复，请确认？`;
+      memoryStore.updateDelegationStatus(workerDel.delegationId, {
+        status: "needs_input",
+        resultSummary: staleNote,
+        updatedAt: nowIso,
+      });
+      memoryStore.updateDelegationStatus(parentDelId, {
+        status: "needs_input",
+        resultSummary: staleNote,
+        updatedAt: nowIso,
+      });
+      localHarness.registerAgent({
+        id: "ag_stale_worker",
+        workspaceId: "ws_storefront",
+        cwd: workerAgent.cwd,
+        title: "Stale Worker",
+        status: "idle",
+        labels: {},
+        metadata: {},
+        pendingPermissions: [],
+      });
+
+      await localCoord.sweepActiveDelegations(localHarness.paseo);
+      expect(memoryStore.getDelegation(workerDel.delegationId)?.status).toBe("running");
+      expect(memoryStore.getDelegation(parentDelId)?.status).toBe("running");
+
+      // 2. Resolved lease approval (dispatch later completed with clean summary) -> recovers on team_bot_delegate conflict check
+      const dspLeaseDone = memoryStore.createBotDispatch({
+        sourceBotId: workerDel.botId,
+        sourceThreadId: workerDel.botThreadId,
+        targetAgentId: "ag_stale_worker",
+        workspaceId: "ws_storefront",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Push tag",
+      });
+      memoryStore.updateBotDispatchStatus(dspLeaseDone.dispatchId, {
+        status: "completed",
+        resultSummary: "Push succeeded",
+        completedAt: nowIso,
+        updatedAt: nowIso,
+      });
+      memoryStore.updateDelegationStatus(workerDel.delegationId, {
+        status: "needs_input",
+        resultSummary: `Dispatched agent ag_stale_worker (dispatch ${dspLeaseDone.dispatchId}) needs user input or approval.\nLEASE_PENDING_APPROVAL: approve push`,
+        updatedAt: nowIso,
+      });
+      const afterDelegateCheck = await delegateTool.execute(
+        {
+          botId: "recover-worker",
+          task: "Follow up task",
+          threadMode: "reuse_caller",
+          mode: "async",
+        },
+        makeToolContext(chiefAgent, localHarness.paseo) as never,
+      );
+      expect(afterDelegateCheck.isError).toBe(true);
+      expect(
+        (afterDelegateCheck as { structuredContent?: { errorCode?: string } }).structuredContent
+          ?.errorCode,
+      ).toBe("bot_busy");
+      expect(memoryStore.getDelegation(workerDel.delegationId)?.status).toBe("running");
+
+      // 3. Negative safety guards: MUST remain needs_input
+      // 3a. Direct bot asks_user without dispatch marker
+      memoryStore.updateDelegationStatus(workerDel.delegationId, {
+        status: "needs_input",
+        resultSummary: "Confirm env?",
+        updatedAt: nowIso,
+      });
+      await localCoord.sweepActiveDelegations(localHarness.paseo);
+      expect(memoryStore.getDelegation(workerDel.delegationId)?.status).toBe("needs_input");
+
+      // 3b. Dispatch still running
+      const dspStillRunning = memoryStore.createBotDispatch({
+        sourceBotId: workerDel.botId,
+        sourceThreadId: workerDel.botThreadId,
+        targetAgentId: "ag_stale_worker",
+        workspaceId: "ws_storefront",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: "Still running",
+      });
+      memoryStore.updateDelegationStatus(workerDel.delegationId, {
+        status: "needs_input",
+        resultSummary: `Dispatched agent ag_stale_worker (dispatch ${dspStillRunning.dispatchId}) needs user input or approval.\nWaiting`,
+        updatedAt: nowIso,
+      });
+      await localCoord.sweepActiveDelegations(localHarness.paseo);
+      expect(memoryStore.getDelegation(workerDel.delegationId)?.status).toBe("needs_input");
+
+      // 3c. LEASE_PENDING_APPROVAL on a failed (non-completed) dispatch
+      memoryStore.updateBotDispatchStatus(dspStillRunning.dispatchId, {
+        status: "failed",
+        resultSummary: "Exited before approval",
+        completedAt: nowIso,
+        updatedAt: nowIso,
+      });
+      memoryStore.updateDelegationStatus(workerDel.delegationId, {
+        status: "needs_input",
+        resultSummary: `Dispatched agent ag_stale_worker (dispatch ${dspStillRunning.dispatchId}) needs user input or approval.\nLEASE_PENDING_APPROVAL: approve push`,
+        updatedAt: nowIso,
+      });
+      await localCoord.sweepActiveDelegations(localHarness.paseo);
+      expect(memoryStore.getDelegation(workerDel.delegationId)?.status).toBe("needs_input");
+
+      // 3d. Dispatch completed, but live bot agent still has pendingPermissions
+      memoryStore.updateDelegationStatus(workerDel.delegationId, {
+        status: "needs_input",
+        resultSummary: staleNote,
+        updatedAt: nowIso,
+      });
+      workerAgent.pendingPermissions = [{ id: "perm_live_1" }] as never;
+      await localCoord.sweepActiveDelegations(localHarness.paseo);
+      expect(memoryStore.getDelegation(workerDel.delegationId)?.status).toBe("needs_input");
+      workerAgent.pendingPermissions = [];
+
+      // 3e. Live refresh() throws transient non-not-found error -> fail-closed
+      const origRef = localHarness.paseo.agents.ref.bind(localHarness.paseo.agents);
+      const refSpy = vi
+        .spyOn(localHarness.paseo.agents, "ref")
+        .mockImplementation((agentRef: unknown) => {
+          const id =
+            typeof agentRef === "string"
+              ? agentRef
+              : ((agentRef as { id?: string } | null)?.id ?? "");
+          if (id === workerAgent.id) {
+            return {
+              current: () => null,
+              refresh: async () => {
+                throw new Error("ECONNRESET");
+              },
+            } as never;
+          }
+          return origRef(agentRef as Parameters<typeof origRef>[0]);
+        });
+      try {
+        await localCoord.sweepActiveDelegations(localHarness.paseo);
+        expect(memoryStore.getDelegation(workerDel.delegationId)?.status).toBe("needs_input");
+      } finally {
+        refSpy.mockRestore();
+      }
+
+      // Now clean up parentDelId so it doesn't interfere
+      memoryStore.updateDelegationStatus(parentDelId, {
+        status: "canceled",
+        completedAt: nowIso,
+        updatedAt: nowIso,
+      });
+    } finally {
+      localCoord.dispose();
+    }
+  });
 });

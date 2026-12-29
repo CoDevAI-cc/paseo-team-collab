@@ -181,6 +181,8 @@ interface AgentTurnAfterSnapshot {
   snapMetadata: Readonly<Record<string, unknown>> | null;
   snapTitle: string | null;
   snapSystemPrompt: string | null;
+  attentionReason: string | null;
+  pendingPermissions: number;
 }
 
 interface AgentTurnAfterOwnership {
@@ -272,6 +274,8 @@ async function inspectAgentSnapshotAndTimeline(
     snapMetadata: agent.metadata,
     snapTitle: agent.title,
     snapSystemPrompt: null,
+    attentionReason: null,
+    pendingPermissions: 0,
   };
 
   if (!contextPaseo?.agents?.ref) {
@@ -304,6 +308,27 @@ async function inspectAgentSnapshotAndTimeline(
       ?.systemPrompt;
     if (typeof rawSysPrompt === "string" && rawSysPrompt.trim().length > 0) {
       snapshot.snapSystemPrompt = rawSysPrompt.trim();
+    }
+    const snapAttentionObj = snap as {
+      attentionReason?: unknown;
+      attention?: { reason?: unknown } | null;
+      pendingPermissions?: unknown;
+    } | null;
+    let rawAttention: string | null = null;
+    if (typeof snapAttentionObj?.attentionReason === "string") {
+      rawAttention = snapAttentionObj.attentionReason;
+    } else if (typeof snapAttentionObj?.attention?.reason === "string") {
+      rawAttention = snapAttentionObj.attention.reason;
+    }
+    snapshot.attentionReason =
+      rawAttention && rawAttention.trim() ? rawAttention.trim().toLowerCase() : null;
+    if (Array.isArray(snapAttentionObj?.pendingPermissions)) {
+      snapshot.pendingPermissions = snapAttentionObj.pendingPermissions.length;
+    } else if (
+      typeof snapAttentionObj?.pendingPermissions === "number" &&
+      Number.isFinite(snapAttentionObj.pendingPermissions)
+    ) {
+      snapshot.pendingPermissions = Math.max(0, Math.floor(snapAttentionObj.pendingPermissions));
     }
     snapshot.timelinePage = fetchedTimeline;
   } catch {
@@ -858,6 +883,9 @@ async function settleHumanOrDispatchedTurnAfter(params: {
       outcomeKind,
       stopKind: classification.stopKind,
       asksUser: classification.asksUser,
+      asksUserSource: "heuristic",
+      attentionReason: snapshot.attentionReason,
+      pendingPermissions: snapshot.pendingPermissions,
       resultSummary: hardBreakerAbortReason ?? resolveResultText(artifacts),
       errorMessage: outcomeErrorMessage,
       prUrl: artifacts.prUrl,
