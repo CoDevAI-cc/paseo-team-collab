@@ -19,6 +19,7 @@ import type { BotDelegationRecord } from "../shared/bots.js";
 import type { BotTaskDetail } from "../shared/bot-tasks.js";
 import type { WorkspaceOwnerMetadata } from "../shared/contracts.js";
 import {
+  isDelegationLiveDetailAtLeastAsFresh,
   sanitizeSafeHttpUrl,
   type DelegationCardHealthState,
   type DelegationCardStatus,
@@ -241,6 +242,12 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
     [initialOwner, resolvedActorMemberId],
   );
 
+  const handleTaskDetailFetched = useCallback((nextDetail: BotTaskDetail) => {
+    setDelegationOverride((prev) =>
+      prev && isDelegationLiveDetailAtLeastAsFresh(nextDetail, prev) ? null : prev,
+    );
+  }, []);
+
   const { viewModel, liveInfo, clearLivePermission, refreshPermission, fetchTaskDetail } =
     useDelegationTaskLiveState({
       hostId: resolvedHostId,
@@ -249,6 +256,7 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
       delegationOverride,
       getBotTask,
       subscribeTaskEvents,
+      onTaskDetailFetched: handleTaskDetailFetched,
       initialTaskDetail,
       initialFetchError,
       initialTaskMissing,
@@ -381,6 +389,15 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
         setDelegationOverride(res.delegation);
       }
       if (res.action === "nudged") {
+        if (
+          typeof res.retryAfterMs === "number" &&
+          Number.isFinite(res.retryAfterMs) &&
+          res.retryAfterMs > 0
+        ) {
+          const now = Date.now();
+          setCooldownNowMs(now);
+          setNudgeCooldownUntilMs(now + res.retryAfterMs);
+        }
         setActionFeedback({ tone: "info", text: t("delegationCard.nudgeSentNotice") });
         void fetchTaskDetail({ ignoreHidden: true });
       } else if (res.action === "cooldown") {
@@ -473,7 +490,7 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
       } else {
         setActionFeedback({
           tone: "error",
-          text: t("delegationCard.cancelFailedError", { error: "request declined" }),
+          text: t("delegationCard.cancelDeclinedError"),
         });
       }
     } catch (err) {

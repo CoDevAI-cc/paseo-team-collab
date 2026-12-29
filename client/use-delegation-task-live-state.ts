@@ -41,6 +41,7 @@ export interface UseDelegationTaskLiveStateOptions {
   delegationOverride: BotDelegationRecord | null;
   getBotTask?: DelegationTaskGetFn;
   subscribeTaskEvents?: DelegationTaskEventSubscriber;
+  onTaskDetailFetched?: (detail: BotTaskDetail) => void;
   initialTaskDetail: BotTaskDetail | null;
   initialFetchError: boolean;
   initialTaskMissing: boolean;
@@ -68,6 +69,7 @@ export function useDelegationTaskLiveState(
     delegationOverride,
     getBotTask,
     subscribeTaskEvents,
+    onTaskDetailFetched,
     initialTaskDetail,
     initialFetchError,
     initialTaskMissing,
@@ -90,6 +92,20 @@ export function useDelegationTaskLiveState(
   const fetchSeqRef = useRef(0);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const waitingApprovalRef = useRef(false);
+  const hydratedTaskIdRef = useRef<string | null>(null);
+  const getBotTaskRef = useRef<DelegationTaskGetFn | undefined>(getBotTask);
+  const subscribeTaskEventsRef = useRef<DelegationTaskEventSubscriber | undefined>(
+    subscribeTaskEvents,
+  );
+  const onTaskDetailFetchedRef = useRef<((d: BotTaskDetail) => void) | undefined>(
+    onTaskDetailFetched,
+  );
+  getBotTaskRef.current = getBotTask;
+  subscribeTaskEventsRef.current = subscribeTaskEvents;
+  onTaskDetailFetchedRef.current = onTaskDetailFetched;
+
+  const hasInitialState = Boolean(initialTaskDetail || initialFetchError || initialTaskMissing);
+  const hasSubscribeTaskEvents = Boolean(subscribeTaskEvents);
 
   const viewModel = useMemo(
     () =>
@@ -146,7 +162,7 @@ export function useDelegationTaskLiveState(
       if (!taskId || (!opts?.ignoreHidden && isWebDocumentHidden())) {
         return;
       }
-      const fetcher = getBotTask ?? getTeamCollabHostEntry(hostId)?.getBotTask;
+      const fetcher = getBotTaskRef.current ?? getTeamCollabHostEntry(hostId)?.getBotTask;
       if (!fetcher) {
         return;
       }
@@ -163,6 +179,7 @@ export function useDelegationTaskLiveState(
           setDetail(res.detail);
           setFetchError(false);
           setTaskMissing(false);
+          onTaskDetailFetchedRef.current?.(res.detail);
         } else {
           setTaskMissing(true);
           setFetchError(false);
@@ -174,10 +191,11 @@ export function useDelegationTaskLiveState(
         setFetchError(true);
       }
     },
-    [actorMemberId, getBotTask, hostId, taskId],
+    [actorMemberId, hostId, taskId],
   );
 
   // Real-time task event subscription with 400ms debounce, visibility gating, and terminal unsubscribe.
+  // Keep callback refs outside deps so parent inline arrow re-renders never re-hydrate or resubscribe.
   useEffect(() => {
     if (!taskId || viewModel.isTerminal) {
       if (debounceTimerRef.current !== null) {
@@ -208,13 +226,15 @@ export function useDelegationTaskLiveState(
       }, DELEGATION_EVENT_REFETCH_DEBOUNCE_MS);
     };
 
-    // Initial hydration fetch (unless caller explicitly injected preview state without a fetcher).
-    if (!initialTaskDetail && !initialFetchError && !initialTaskMissing) {
+    // Initial hydration runs once per taskId (unless caller explicitly injected preview state).
+    if (!hasInitialState && hydratedTaskIdRef.current !== taskId) {
+      hydratedTaskIdRef.current = taskId;
       void fetchTaskDetail();
     }
 
-    const unsubscribeEvents = subscribeTaskEvents
-      ? subscribeTaskEvents((event) => {
+    const subscriber = subscribeTaskEventsRef.current;
+    const unsubscribeEvents = subscriber
+      ? subscriber((event) => {
           if (cancelled || !event.taskId || event.taskId !== taskId) {
             return;
           }
@@ -239,15 +259,7 @@ export function useDelegationTaskLiveState(
       unsubscribeEvents?.();
       unsubscribeVisibility();
     };
-  }, [
-    fetchTaskDetail,
-    initialFetchError,
-    initialTaskDetail,
-    initialTaskMissing,
-    subscribeTaskEvents,
-    taskId,
-    viewModel.isTerminal,
-  ]);
+  }, [fetchTaskDetail, hasInitialState, hasSubscribeTaskEvents, taskId, viewModel.isTerminal]);
 
   // Fetch live pending permission request when waiting for approval and no permission was injected.
   useEffect(() => {

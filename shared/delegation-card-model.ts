@@ -932,6 +932,55 @@ function findMatchedExecutionLink(
   return sorted[0] ?? null;
 }
 
+function resolveFreshnessMs(candidates: Array<string | null | undefined>): number | null {
+  let latest: number | null = null;
+  candidates.forEach((iso) => {
+    const ms = parseIsoMs(iso);
+    if (ms !== null && (latest === null || ms > latest)) {
+      latest = ms;
+    }
+  });
+  return latest;
+}
+
+function isOverrideFresher(
+  override: BotDelegationRecord | null,
+  liveFreshnessMs: number | null,
+): boolean {
+  if (!override) {
+    return false;
+  }
+  if (liveFreshnessMs === null) {
+    return true;
+  }
+  const overrideMs = resolveFreshnessMs([override.completedAt, override.updatedAt]);
+  if (overrideMs === null) {
+    return false;
+  }
+  return overrideMs > liveFreshnessMs;
+}
+
+export function isDelegationLiveDetailAtLeastAsFresh(
+  detail: BotTaskDetail,
+  override: BotDelegationRecord,
+): boolean {
+  const matchedLink = findMatchedExecutionLink(override.delegationId, detail);
+  const allRuns: BotTaskDelegationRun[] = [
+    ...(detail.delegations ?? []),
+    ...(detail.outboundDelegations ?? []),
+  ];
+  const matchedRun = allRuns.find((run) => run.delegationId === override.delegationId) ?? null;
+  const liveFreshnessMs = resolveFreshnessMs([
+    matchedRun?.completedAt,
+    matchedRun?.updatedAt,
+    matchedLink?.lastTerminalAt,
+    matchedLink?.lastActivityAt,
+    detail.task.completedAt,
+    detail.task.updatedAt,
+  ]);
+  return !isOverrideFresher(override, liveFreshnessMs);
+}
+
 interface ResolvedCallbackState {
   callbackDelivered: boolean;
   callbackAttempts: number;
@@ -945,6 +994,7 @@ function resolveCallbackState(
   matchedLink: BotTaskExecutionLinkSummary | null,
   matchedDelegation: BotTaskDelegationRun | null,
   delegationOverride: BotDelegationRecord | null,
+  taskUpdatedAt: string | null,
 ): ResolvedCallbackState {
   const linkHasCallback = Boolean(
     matchedLink &&
@@ -955,6 +1005,19 @@ function resolveCallbackState(
       matchedLink.callbackRetryability !== undefined ||
       matchedLink.callbackNextRetryAt !== undefined),
   );
+  const liveSource = linkHasCallback ? matchedLink : matchedDelegation;
+  const liveFreshnessMs = liveSource
+    ? resolveFreshnessMs([
+        linkHasCallback ? matchedLink?.lastTerminalAt : null,
+        linkHasCallback ? matchedLink?.lastActivityAt : null,
+        matchedDelegation?.completedAt,
+        matchedDelegation?.updatedAt,
+        taskUpdatedAt,
+      ])
+    : null;
+  const useOverride = Boolean(
+    delegationOverride && (!liveSource || isOverrideFresher(delegationOverride, liveFreshnessMs)),
+  );
   const source: {
     callbackDelivered?: boolean;
     callbackDeliveredAt?: string | null;
@@ -962,7 +1025,7 @@ function resolveCallbackState(
     callbackLastError?: string | null;
     callbackRetryability?: BotDelegationCallbackRetryability | null;
     callbackNextRetryAt?: string | null;
-  } | null = delegationOverride ?? (linkHasCallback ? matchedLink : matchedDelegation);
+  } | null = useOverride ? delegationOverride : liveSource;
 
   if (!source) {
     return {
@@ -992,7 +1055,7 @@ function resolveCallbackState(
     !delivered &&
     (retryability === "permanent" ||
       attempts >= DELEGATION_CALLBACK_FAILURE_THRESHOLD ||
-      Boolean(callbackError && callbackNextRetryAtMs === null));
+      Boolean(callbackError && callbackNextRetryAtMs === null && retryability !== "retryable"));
 
   return {
     callbackDelivered: delivered,
@@ -1027,8 +1090,21 @@ export function buildDelegationCardViewModel(
     options.hasLivePendingPermission ? 1 : 0,
   );
 
+  const liveRunFreshnessMs = detail
+    ? resolveFreshnessMs([
+        matchedDelegation?.completedAt,
+        matchedDelegation?.updatedAt,
+        matchedLink?.lastTerminalAt,
+        matchedLink?.lastActivityAt,
+        detail.task.completedAt,
+        detail.task.updatedAt,
+      ])
+    : null;
+  const overrideIsFresher = isOverrideFresher(override, liveRunFreshnessMs);
+  const freshOverride = overrideIsFresher ? override : null;
+
   let status: DelegationCardStatus;
-  const overrideStatus = mapRawDelegationStatus(override?.status);
+  const overrideStatus = mapRawDelegationStatus(freshOverride?.status);
   if (
     overrideStatus === "completed" ||
     overrideStatus === "failed" ||
@@ -1083,15 +1159,15 @@ export function buildDelegationCardViewModel(
   const isDegraded = degradedReason !== null;
 
   const startedAtMs =
-    parseIsoMs(override?.createdAt) ??
+    parseIsoMs(freshOverride?.createdAt) ??
     parseIsoMs(matchedDelegation?.createdAt) ??
     parseIsoMs(detail?.task.startedAt) ??
     parseIsoMs(detail?.task.createdAt);
   const endedAtMs = isTerminal
-    ? (parseIsoMs(override?.completedAt) ??
+    ? (parseIsoMs(freshOverride?.completedAt) ??
       parseIsoMs(matchedDelegation?.completedAt) ??
       parseIsoMs(detail?.task.completedAt) ??
-      parseIsoMs(override?.updatedAt) ??
+      parseIsoMs(freshOverride?.updatedAt) ??
       parseIsoMs(matchedDelegation?.updatedAt) ??
       parseIsoMs(detail?.task.updatedAt))
     : null;
@@ -1109,7 +1185,12 @@ export function buildDelegationCardViewModel(
       : (overrideLastActiveMs ?? baseLastActiveAtMs);
   const lastActiveSpec = computeDelegationRelativeTime(lastActiveAtMs, options.nowMs);
 
-  const callbackState = resolveCallbackState(matchedLink, matchedDelegation, override);
+  const callbackState = resolveCallbackState(
+    matchedLink,
+    matchedDelegation,
+    override,
+    detail?.task.completedAt ?? detail?.task.updatedAt ?? null,
+  );
   const stalledMs =
     !isTerminal && status === "running" && lastActiveAtMs !== null && Number.isFinite(options.nowMs)
       ? options.nowMs - lastActiveAtMs
@@ -1137,10 +1218,10 @@ export function buildDelegationCardViewModel(
   ).length;
 
   const lastNote =
-    truncateSingleLine(override?.resultSummary, DELEGATION_CARD_LAST_NOTE_MAX_CHARS) ??
+    truncateSingleLine(freshOverride?.resultSummary, DELEGATION_CARD_LAST_NOTE_MAX_CHARS) ??
     extractLastNote(data, detail, matchedDelegation);
   const prFallbackText = [
-    override?.resultSummary,
+    freshOverride?.resultSummary,
     matchedDelegation?.resultSummary,
     detail?.task.summary,
     data.resultSummary,
@@ -1150,26 +1231,26 @@ export function buildDelegationCardViewModel(
     .join(" ");
   const prLink = extractCanonicalPrLink(detail, prFallbackText || null);
 
-  const targetBotId = override?.botId || detail?.task.ownerBotId || data.botId || null;
+  const targetBotId = freshOverride?.botId || detail?.task.ownerBotId || data.botId || null;
   const botName =
-    override?.botName || detail?.task.ownerBotName || data.botName || targetBotId || "";
+    freshOverride?.botName || detail?.task.ownerBotName || data.botName || targetBotId || "";
   const title = data.title || detail?.task.title || data.threadTitle || data.taskId || "";
   const threadId =
-    override?.botThreadId ||
+    freshOverride?.botThreadId ||
     matchedDelegation?.botThreadId ||
     data.threadId ||
     detail?.task.linkedThreads?.[0]?.threadId ||
     detail?.task.sourceThreadId ||
     null;
   const targetAgentId =
-    override?.botAgentId ||
+    freshOverride?.botAgentId ||
     matchedDelegation?.botAgentId ||
     (detail?.task.executionSummary.links ?? []).find(
       (link) => link.kind === "agent" || link.kind === "delegation" || link.kind === "dispatch",
     )?.targetId ||
     null;
   const targetWorkspaceId =
-    override?.callerWorkspaceId ||
+    freshOverride?.callerWorkspaceId ||
     matchedDelegation?.callerWorkspaceId ||
     (detail?.task.links ?? []).find((link) => Boolean(link.workspaceId))?.workspaceId ||
     null;
@@ -1190,14 +1271,14 @@ export function buildDelegationCardViewModel(
     botName,
     title,
     delegationId: effectiveDelegationId,
-    taskId: override?.taskId || detail?.task.taskId || data.taskId || null,
+    taskId: freshOverride?.taskId || detail?.task.taskId || data.taskId || null,
     threadId,
     threadTitle: data.threadTitle || detail?.task.sourceThread?.title || null,
     targetAgentId,
     targetWorkspaceId,
-    intent: override?.intent || matchedDelegation?.intent || data.intent || null,
-    mode: override?.mode || matchedDelegation?.mode || data.mode || null,
-    verdict: override?.verdict || matchedDelegation?.verdict || data.verdict || null,
+    intent: freshOverride?.intent || matchedDelegation?.intent || data.intent || null,
+    mode: freshOverride?.mode || matchedDelegation?.mode || data.mode || null,
+    verdict: freshOverride?.verdict || matchedDelegation?.verdict || data.verdict || null,
     startedAtMs,
     endedAtMs,
     elapsedMs,

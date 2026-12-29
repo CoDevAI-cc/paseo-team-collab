@@ -3458,6 +3458,7 @@
     "nudgeFailedError": "Failed to nudge: {{error}}",
     "cancelDoneNotice": "Delegation canceled.",
     "cancelAlreadyTerminalNotice": "This delegation has already finished.",
+    "cancelDeclinedError": "Failed to cancel: request was declined.",
     "cancelFailedError": "Failed to cancel: {{error}}",
     "approvalFallbackHint": "Approval is pending, but details could not be loaded yet. Open the thread to respond.",
     "degradedMissingTaskId": "No task ID linked; status is unsynced. Open the thread to inspect.",

@@ -68,6 +68,7 @@ import {
   DELEGATION_STALL_THRESHOLD_MS,
   formatDelegationElapsed,
   isDelegationCardTerminalStatus,
+  isDelegationLiveDetailAtLeastAsFresh,
   parseDelegationToolCall,
   sanitizeSafeHttpUrl,
   TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
@@ -76,6 +77,7 @@ import {
   transformDelegationToolCallItem,
   type DelegationCardTimelineData,
 } from "../shared/delegation-card-model.js";
+import type { BotDelegationRecord } from "../shared/bots.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CONTRIBUTION_ID_RE = /^[a-z][a-z0-9-]*$/;
@@ -125,7 +127,7 @@ function makeBaseTaskDetail(overrides?: {
   taskId?: string;
   delegationId?: string;
 }): BotTaskDetail {
-  const base = SHOWCASE_DELEGATION_CARD_SCENARIOS[0]!.detail!;
+  const base = structuredClone(SHOWCASE_DELEGATION_CARD_SCENARIOS[0]!.detail!);
   const taskId = overrides?.taskId ?? base.task.taskId;
   const delegationId = overrides?.delegationId ?? "del_acme_run_01";
   const status = overrides?.status ?? base.task.status;
@@ -543,6 +545,128 @@ describe("shared/delegation-card-model", () => {
     ];
     const deliveredVm = buildDelegationCardViewModel(baseData, deliveredDetail, { nowMs: baseNow });
     expect(deliveredVm.healthState).toBe("terminal");
+
+    // L-1: retryable error with invalid nextRetryAt must NOT be misclassified as callback_failed.
+    const invalidRetryAtDetail = makeBaseTaskDetail({
+      status: "done",
+      delegationStatus: "completed",
+    });
+    invalidRetryAtDetail.task.executionSummary.links = [
+      {
+        ...retryingDetail.task.executionSummary.links[0]!,
+        callbackDelivered: false,
+        callbackAttempts: 1,
+        callbackLastError: "Transient gateway error",
+        callbackRetryability: "retryable",
+        callbackNextRetryAt: "not-a-valid-iso",
+      },
+    ];
+    const invalidRetryAtVm = buildDelegationCardViewModel(baseData, invalidRetryAtDetail, {
+      nowMs: baseNow,
+    });
+    expect(invalidRetryAtVm.healthState).toBe("terminal");
+    expect(invalidRetryAtVm.callbackNextRetryAtMs).toBeNull();
+
+    // H-1: fresher live detail must override stale delegationOverride for both callback & runStatus.
+    const staleOverride: BotDelegationRecord = {
+      delegationId: "del_acme_run_01",
+      callerAgentId: "ag-acme-main",
+      callerWorkspaceId: "ws-apple-pay",
+      callerTitle: "Checkout Release",
+      botId: "release-conductor",
+      botName: "Release Conductor",
+      botThreadId: "thr_acme_run_01",
+      botAgentId: "ag-acme-bot-run",
+      actorMemberId: "alice",
+      taskSummary: "Checkout canary",
+      intent: "task",
+      mode: "async",
+      status: "running",
+      resultSummary: null,
+      callbackDelivered: false,
+      taskId: baseData.taskId,
+      createdAt: agoIso(600_000),
+      updatedAt: agoIso(120_000),
+      completedAt: null,
+    };
+    const fresherCallbackDetail = makeBaseTaskDetail({
+      status: "done",
+      delegationStatus: "completed",
+    });
+    fresherCallbackDetail.task.updatedAt = agoIso(10_000);
+    fresherCallbackDetail.task.completedAt = agoIso(10_000);
+    fresherCallbackDetail.delegations = fresherCallbackDetail.delegations?.map((d) => ({
+      ...d,
+      updatedAt: agoIso(10_000),
+      completedAt: agoIso(10_000),
+    }));
+    fresherCallbackDetail.task.executionSummary.links = [
+      {
+        ...retryingDetail.task.executionSummary.links[0]!,
+        runtimeStatus: "completed",
+        lastActivityAt: agoIso(10_000),
+        lastTerminalAt: agoIso(10_000),
+        callbackDelivered: false,
+        callbackAttempts: 3,
+        callbackLastError: "Caller closed (HTTP 410)",
+        callbackRetryability: "permanent",
+        callbackNextRetryAt: null,
+      },
+    ];
+    expect(isDelegationLiveDetailAtLeastAsFresh(fresherCallbackDetail, staleOverride)).toBe(true);
+    const mergedCbVm = buildDelegationCardViewModel(baseData, fresherCallbackDetail, {
+      nowMs: baseNow,
+      delegationOverride: staleOverride,
+    });
+    expect(mergedCbVm.status).toBe("completed");
+    expect(mergedCbVm.healthState).toBe("callback_failed");
+
+    const fresherWaitingInputDetail = makeBaseTaskDetail({
+      status: "waiting",
+      delegationStatus: "needs_input",
+    });
+    fresherWaitingInputDetail.task.updatedAt = agoIso(5_000);
+    fresherWaitingInputDetail.delegations = fresherWaitingInputDetail.delegations?.map((d) => ({
+      ...d,
+      updatedAt: agoIso(5_000),
+      completedAt: null,
+    }));
+    const mergedWaitingVm = buildDelegationCardViewModel(baseData, fresherWaitingInputDetail, {
+      nowMs: baseNow,
+      delegationOverride: staleOverride,
+    });
+    expect(mergedWaitingVm.status).toBe("waiting_input");
+    expect(mergedWaitingVm.healthState).toBe("waiting");
+
+    // H-1 reverse guard: older live fetch must NOT overwrite a strictly newer override.
+    const newerOverride: BotDelegationRecord = {
+      ...staleOverride,
+      status: "canceled",
+      updatedAt: agoIso(1_000),
+      completedAt: agoIso(1_000),
+    };
+    const olderDetail = makeBaseTaskDetail({
+      status: "in_progress",
+      delegationStatus: "running",
+    });
+    olderDetail.task.updatedAt = agoIso(300_000);
+    olderDetail.task.executionSummary.links = [
+      {
+        ...olderDetail.task.executionSummary.links[0]!,
+        lastActivityAt: agoIso(300_000),
+      },
+    ];
+    olderDetail.delegations = olderDetail.delegations?.map((d) => ({
+      ...d,
+      updatedAt: agoIso(300_000),
+      completedAt: null,
+    }));
+    expect(isDelegationLiveDetailAtLeastAsFresh(olderDetail, newerOverride)).toBe(false);
+    const preservedNewerVm = buildDelegationCardViewModel(baseData, olderDetail, {
+      nowMs: baseNow,
+      delegationOverride: newerOverride,
+    });
+    expect(preservedNewerVm.status).toBe("cancelled");
   });
 
   it("keeps zh-CN and en delegationCard locale keys symmetrical", () => {
@@ -1112,7 +1236,11 @@ describe("BotDelegationTimelineCard", () => {
       await renderer.root.findByProps({ testID: `${cardId}-fetch` }).props.onPress();
     });
     const feedback = textOf(renderer.root.findByProps({ testID: `${cardId}-action-feedback` }));
-    expect(feedback).toContain("Failed to fetch delegation");
+    expect(feedback).toContain(
+      lookupLocaleMessage("delegationCard.fetchFailedError", {
+        error: "network offline token [REDACTED]",
+      }).slice(0, 24),
+    );
     expect(feedback).not.toContain("sk-secret123456789012345678");
 
     await act(async () => {
@@ -1252,6 +1380,340 @@ describe("BotDelegationTimelineCard", () => {
     await act(async () => {
       renderer.unmount();
     });
+  });
+
+  it("handles H-1 nudge override superseded by fresher callback_failed live detail", async () => {
+    const scenario = SHOWCASE_DELEGATION_CARD_SCENARIOS[0]!;
+    const cardId = `bot-delegation-card-${scenario.data.delegationId}`;
+    const t0 = new Date(Date.now() - 120_000).toISOString();
+    const t1 = new Date(Date.now() - 60_000).toISOString();
+    const t2 = new Date(Date.now() - 10_000).toISOString();
+
+    const initialDetail = makeBaseTaskDetail({
+      status: "in_progress",
+      delegationStatus: "running",
+    });
+    initialDetail.task.updatedAt = t0;
+    initialDetail.delegations = initialDetail.delegations?.map((d) => ({ ...d, updatedAt: t0 }));
+
+    const nextLiveDetail = makeBaseTaskDetail({
+      status: "done",
+      delegationStatus: "completed",
+    });
+    nextLiveDetail.task.updatedAt = t2;
+    nextLiveDetail.task.completedAt = t2;
+    nextLiveDetail.delegations = nextLiveDetail.delegations?.map((d) => ({
+      ...d,
+      updatedAt: t2,
+      completedAt: t2,
+      callbackDelivered: false,
+      callbackAttempts: 3,
+      callbackLastError: "Session closed (HTTP 410)",
+      callbackRetryability: "permanent",
+      callbackNextRetryAt: null,
+    }));
+    nextLiveDetail.task.executionSummary.links = [
+      {
+        linkId: "lnk_h1",
+        kind: "delegation",
+        targetId: scenario.data.delegationId!,
+        relation: "executes",
+        targetBotId: "release-conductor",
+        workspaceId: "ws-apple-pay",
+        label: "Release Conductor",
+        runtimeStatus: "completed",
+        pendingPermissions: 0,
+        lastActivityAt: t2,
+        lastTerminalAt: t2,
+        callbackDelivered: false,
+        callbackAttempts: 3,
+        callbackLastError: "Session closed (HTTP 410)",
+        callbackRetryability: "permanent",
+        callbackNextRetryAt: null,
+      },
+    ];
+
+    const nudgeDelegation = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      found: true,
+      action: "nudged" as const,
+      delivered: true,
+      retryAfterMs: 5_000,
+      delegation: {
+        ...initialDetail.delegations![0]!,
+        status: "running" as const,
+        callbackDelivered: false,
+        updatedAt: t1,
+        completedAt: null,
+      },
+    });
+    let resolveTaskFetch!: (val: {
+      found: boolean;
+      detail: BotTaskDetail;
+      canEdit: boolean;
+    }) => void;
+    const getBotTask = vi.fn().mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveTaskFetch = resolve;
+        }),
+    );
+    const fetchDelegation = vi.fn().mockResolvedValue({
+      found: true,
+      delegation: null,
+      task: null,
+      canEdit: true,
+      canCancel: false,
+      canNudge: false,
+    });
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          agentId="ag-acme-main"
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          timestamp={new Date()}
+          initialTaskDetail={initialDetail}
+          getBotTask={getBotTask}
+          nudgeDelegation={nudgeDelegation}
+          fetchDelegation={fetchDelegation}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: scenario.data,
+          }}
+        />,
+      );
+    });
+
+    await act(async () => {
+      await renderer.root.findByProps({ testID: `${cardId}-nudge` }).props.onPress();
+      await Promise.resolve();
+    });
+
+    // L-4: nudged with retryAfterMs starts local cooldown countdown while still running.
+    expect(textOf(renderer.root)).toContain("Nudge (5s)");
+    expect(renderer.root.findByProps({ testID: `${cardId}-nudge` }).props.disabled).toBe(true);
+
+    // H-1: fresher live detail transitions card into callback_failed with Fetch primary button.
+    await act(async () => {
+      resolveTaskFetch({ found: true, detail: nextLiveDetail, canEdit: true });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ testID: `${cardId}-anomaly` })).toHaveLength(1);
+    expect(textOf(renderer.root)).toContain(enMessages.delegationCard.statusCallbackFailed);
+    expect(renderer.root.findByProps({ testID: `${cardId}-fetch` }).props.variant).toBe("primary");
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("does not re-hydrate or resubscribe when parent passes new inline callback refs (M-1)", async () => {
+    const scenario = SHOWCASE_DELEGATION_CARD_SCENARIOS[0]!;
+    const getBotTaskCalls = vi.fn().mockResolvedValue({
+      found: true,
+      detail: makeBaseTaskDetail({ status: "in_progress", delegationStatus: "running" }),
+      canEdit: true,
+    });
+    const unsubscribe = vi.fn();
+    const subscribeCalls = vi.fn((_listener: DelegationTaskEventListener) => unsubscribe);
+
+    const makeElement = (marker: number) => (
+      <BotDelegationTimelineCard
+        theme={theme}
+        layout={layout}
+        host={host}
+        agentId="ag-acme-main"
+        hostId="mac-studio-01"
+        actorMemberId="alice"
+        timestamp={new Date(marker)}
+        getBotTask={(input) => getBotTaskCalls(input)}
+        subscribeTaskEvents={(listener) => subscribeCalls(listener)}
+        item={{
+          type: "plugin",
+          kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+          version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+          data: scenario.data,
+        }}
+      />
+    );
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(makeElement(1));
+    });
+    expect(getBotTaskCalls).toHaveBeenCalledTimes(1);
+    expect(subscribeCalls).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      renderer.update(makeElement(2));
+      renderer.update(makeElement(3));
+    });
+    expect(getBotTaskCalls).toHaveBeenCalledTimes(1);
+    expect(subscribeCalls).toHaveBeenCalledTimes(1);
+    expect(unsubscribe).not.toHaveBeenCalled();
+
+    await act(async () => {
+      renderer.unmount();
+    });
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles cancel alreadyTerminal, declined localized error, and unmount during pending action", async () => {
+    const scenario = SHOWCASE_DELEGATION_CARD_SCENARIOS[0]!;
+    const cardId = `bot-delegation-card-${scenario.data.delegationId}`;
+    let resolvePending!: (val: {
+      ok: boolean;
+      found: boolean;
+      delegation: null;
+      canceled: boolean;
+      alreadyTerminal: boolean;
+    }) => void;
+    const cancelDelegation = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        found: true,
+        delegation: null,
+        canceled: false,
+        alreadyTerminal: false,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        found: true,
+        delegation: null,
+        canceled: false,
+        alreadyTerminal: true,
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolvePending = resolve;
+          }),
+      );
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          agentId="ag-acme-main"
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          timestamp={new Date()}
+          initialTaskDetail={scenario.detail}
+          cancelDelegation={cancelDelegation}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: scenario.data,
+          }}
+        />,
+      );
+    });
+
+    // Declined branch uses localized cancelDeclinedError (no hardcoded English).
+    await act(async () => {
+      renderer.root.findByProps({ testID: `${cardId}-cancel` }).props.onPress();
+    });
+    await act(async () => {
+      await renderer.root.findByProps({ testID: `${cardId}-cancel-confirm-yes` }).props.onPress();
+    });
+    expect(textOf(renderer.root.findByProps({ testID: `${cardId}-action-feedback` }))).toBe(
+      enMessages.delegationCard.cancelDeclinedError,
+    );
+
+    // alreadyTerminal branch closes confirm bar and hides cancel button.
+    await act(async () => {
+      await renderer.root.findByProps({ testID: `${cardId}-cancel-confirm-yes` }).props.onPress();
+    });
+    expect(textOf(renderer.root.findByProps({ testID: `${cardId}-action-feedback` }))).toBe(
+      enMessages.delegationCard.cancelAlreadyTerminalNotice,
+    );
+    expect(renderer.root.findAllByProps({ testID: `${cardId}-cancel` })).toHaveLength(0);
+
+    await act(async () => {
+      renderer.unmount();
+    });
+
+    // Unmount during pending fetch must not throw or update unmounted state.
+    const fetchPending = vi.fn(
+      () =>
+        new Promise<{
+          found: boolean;
+          delegation: null;
+          task: null;
+          canEdit: boolean;
+          canCancel: boolean;
+          canNudge: boolean;
+        }>(() => {}),
+    );
+    let resolveFetch!: (val: {
+      found: boolean;
+      delegation: null;
+      task: null;
+      canEdit: boolean;
+      canCancel: boolean;
+      canNudge: boolean;
+    }) => void;
+    fetchPending.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+
+    let renderer2!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer2 = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          agentId="ag-acme-main"
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          timestamp={new Date()}
+          initialTaskDetail={scenario.detail}
+          fetchDelegation={fetchPending}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: scenario.data,
+          }}
+        />,
+      );
+    });
+    await act(async () => {
+      void renderer2.root.findByProps({ testID: `${cardId}-fetch` }).props.onPress();
+    });
+    await act(async () => {
+      renderer2.unmount();
+    });
+    await act(async () => {
+      resolveFetch({
+        found: true,
+        delegation: null,
+        task: null,
+        canEdit: true,
+        canCancel: false,
+        canNudge: false,
+      });
+      await Promise.resolve();
+    });
+    void resolvePending;
   });
 });
 

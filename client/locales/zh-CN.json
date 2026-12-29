@@ -3458,6 +3458,7 @@
     "nudgeFailedError": "催办失败：{{error}}",
     "cancelDoneNotice": "已取消该派发任务。",
     "cancelAlreadyTerminalNotice": "该派发已结束。",
+    "cancelDeclinedError": "取消失败：请求已被拒绝。",
     "cancelFailedError": "取消失败：{{error}}",
     "approvalFallbackHint": "当前节点等待审批，但暂未拉取到请求详情，可跳转下游线程处理。",
     "degradedMissingTaskId": "未关联任务 ID，状态未同步，可点击跳转下游线程查看。",
