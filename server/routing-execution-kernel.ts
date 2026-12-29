@@ -235,6 +235,7 @@ export interface RoutedCreateAttemptContext {
   readonly modeCandidates: readonly (string | undefined)[];
   readonly thinkingOptionId: string | undefined;
   readonly failoverReason: string | null;
+  readonly failoverReasonCode?: string | null;
 }
 
 export interface ExecuteRoutedCreateInput<THandle extends { id: string }> {
@@ -287,6 +288,7 @@ export type ExecuteRoutedCreateResult<THandle extends { id: string }> =
       readonly hop: number;
       readonly triedProviders: readonly string[];
       readonly failoverReason: string | null;
+      readonly failoverReasonCode?: string | null;
       readonly modeGuard: UnattendedChildModeGuardResult;
     }
   | {
@@ -615,6 +617,7 @@ export class RoutingExecutionKernel {
     let lastCreateErr: unknown = null;
     let lastModeGuard: UnattendedChildModeGuardResult | undefined;
     let lastFailoverReason: string | null = null;
+    let lastFailoverReasonCode: string | null = null;
     const breaker = this.getCircuitBreaker();
 
     for (let offset = 0; offset < maxHops; offset += 1) {
@@ -667,6 +670,7 @@ export class RoutingExecutionKernel {
         if (!acquiredSlot && input.enforceConcurrencyLimit !== false) {
           triedProviders.push(providerSpec);
           lastFailoverReason = `concurrency_limit:${providerSpec}`;
+          lastFailoverReasonCode = "concurrency_limit";
           if (isLastHop) {
             const message = `Routing concurrency limit reached for all ${input.scope === "managed_thread" ? "managed thread" : "dispatch"} candidates (${triedProviders.join(", ")}).`;
             input.onRouteExhausted?.({
@@ -713,6 +717,7 @@ export class RoutingExecutionKernel {
           modeCandidates,
           thinkingOptionId,
           failoverReason: lastFailoverReason,
+          failoverReasonCode: lastFailoverReasonCode,
         };
         for (let i = 0; i < modeCandidates.length; i += 1) {
           const candidateMode = modeCandidates[i];
@@ -768,6 +773,7 @@ export class RoutingExecutionKernel {
           hop,
           triedProviders,
           failoverReason: lastFailoverReason,
+          failoverReasonCode: lastFailoverReasonCode,
           modeGuard: routeRes.adapted.modeGuard,
         };
       }
@@ -805,6 +811,7 @@ export class RoutingExecutionKernel {
       }
       triedProviders.push(providerSpec);
       lastFailoverReason = errClass.errorMessage;
+      lastFailoverReasonCode = errClass.reason;
       if (!errClass.retryable || isLastHop) {
         const message =
           modeErr instanceof Error

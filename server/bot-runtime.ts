@@ -10439,6 +10439,7 @@ export class BotRuntime {
           modelRouter: this.modelRouter,
           routingFailover: this.routingFailover,
           routingEscalation: this.routingEscalation,
+          routingKernel: this.routingKernel,
           switchAgentModelTier: (switchInput, paseoArg) =>
             this.switchAgentModelTier({
               ...switchInput,
