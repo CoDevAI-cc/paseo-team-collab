@@ -2943,6 +2943,95 @@ export function normalizeDelegationTitle(rawTitle?: string | null, maxChars = 60
 
 const DELEGATION_TITLE_SEMANTIC_CHAR_RE = /[\p{L}\p{N}\p{Extended_Pictographic}]/u;
 
+const DELEGATION_TITLE_STOPWORDS = new Set([
+  // Chinese section labels
+  "目标",
+  "背景",
+  "任务",
+  "需求",
+  "概述",
+  "上下文",
+  "最小上下文",
+  "说明",
+  "范围",
+  "验收",
+  "期望交付物",
+  "前置授权",
+  // English section labels (lowercase)
+  "goal",
+  "goals",
+  "objective",
+  "background",
+  "context",
+  "task",
+  "overview",
+  "summary",
+  "scope",
+  "requirements",
+  "deliverables",
+  "notes",
+]);
+
+function normalizeDelegationStopwordKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[:：\-—–]+$/g, "")
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Return true when the text (after trimming trailing colons/dashes) is solely a
+ * generic delegation section heading stopword such as `目标` or `Background`.
+ */
+export function isDelegationTitleStopword(raw: string | null | undefined): boolean {
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const key = normalizeDelegationStopwordKey(raw);
+  return key.length > 0 && DELEGATION_TITLE_STOPWORDS.has(key);
+}
+
+function stripDelegationTitleStopwordPrefix(
+  line: string,
+): { kind: "content"; text: string } | { kind: "stopword"; text: string } {
+  let current = line.trim();
+  let prev = "";
+  let strippedFallback: string | null = null;
+
+  while (current && current !== prev) {
+    prev = current;
+    const standaloneKey = normalizeDelegationStopwordKey(current);
+    if (DELEGATION_TITLE_STOPWORDS.has(standaloneKey)) {
+      const displayFallback = current.replace(/[:：\-—–]+$/g, "").trim() || current;
+      return { kind: "stopword", text: strippedFallback ?? displayFallback };
+    }
+
+    // Require whitespace around ASCII hyphen/en-dash after English words so identifiers
+    // like "task-runner" or "goal-oriented" are preserved intact.
+    const prefixMatch =
+      /^([^\s:：\-—–]+)\s*(?:[:：]|—|\s+[-–]\s+)\s*(.+)$/u.exec(current) ??
+      /^([\p{Script=Han}]+)\s*[-–]\s*(.+)$/u.exec(current);
+    if (prefixMatch) {
+      const head = prefixMatch[1]!.trim();
+      const tail = prefixMatch[2]!.trim();
+      if (DELEGATION_TITLE_STOPWORDS.has(head.toLowerCase())) {
+        if (strippedFallback === null) {
+          strippedFallback = head;
+        }
+        if (!tail || !DELEGATION_TITLE_SEMANTIC_CHAR_RE.test(tail)) {
+          return { kind: "stopword", text: strippedFallback };
+        }
+        current = tail;
+        continue;
+      }
+    }
+    break;
+  }
+
+  return { kind: "content", text: current };
+}
+
 function cleanDelegationTitleCandidateLine(rawLine: string): string | null {
   let line = rawLine.trim();
   if (!line) {
@@ -2989,8 +3078,10 @@ function cleanDelegationTitleCandidateLine(rawLine: string): string | null {
 
 /**
  * Derive a concise single-line title from raw delegation text by taking the first
- * substantive line (preferring lines outside fenced code blocks), stripping Markdown
- * noise, stopping at the first sentence end, and truncating by Unicode code points.
+ * substantive line (preferring lines outside fenced code blocks and skipping generic
+ * section-label stopwords), stripping Markdown noise and stopword prefixes, stopping
+ * at the first sentence end, and truncating by Unicode code points. Falls back to the
+ * first non-empty stopword line when the entire input contains only stopwords.
  */
 export function deriveConciseDelegationTitle(
   rawText?: string | null,
@@ -3002,6 +3093,8 @@ export function deriveConciseDelegationTitle(
   const lines = rawText.replace(/\r\n?/g, "\n").split("\n");
   let firstOutsideFenceLine: string | null = null;
   let firstInsideFenceLine: string | null = null;
+  let firstStopwordOutsideLine: string | null = null;
+  let firstStopwordInsideLine: string | null = null;
   let fenceChar: "`" | "~" | null = null;
   let fenceLen = 0;
 
@@ -3020,7 +3113,15 @@ export function deriveConciseDelegationTitle(
         continue;
       }
       if (firstInsideFenceLine === null) {
-        firstInsideFenceLine = cleanDelegationTitleCandidateLine(rawLine);
+        const cleaned = cleanDelegationTitleCandidateLine(rawLine);
+        if (cleaned) {
+          const classified = stripDelegationTitleStopwordPrefix(cleaned);
+          if (classified.kind === "content") {
+            firstInsideFenceLine = classified.text;
+          } else if (firstStopwordInsideLine === null) {
+            firstStopwordInsideLine = classified.text;
+          }
+        }
       }
       continue;
     }
@@ -3038,12 +3139,22 @@ export function deriveConciseDelegationTitle(
 
     const cleaned = cleanDelegationTitleCandidateLine(rawLine);
     if (cleaned) {
-      firstOutsideFenceLine = cleaned;
-      break;
+      const classified = stripDelegationTitleStopwordPrefix(cleaned);
+      if (classified.kind === "content") {
+        firstOutsideFenceLine = classified.text;
+        break;
+      }
+      if (firstStopwordOutsideLine === null) {
+        firstStopwordOutsideLine = classified.text;
+      }
     }
   }
 
-  const chosenLine = firstOutsideFenceLine ?? firstInsideFenceLine;
+  const chosenLine =
+    firstOutsideFenceLine ??
+    firstInsideFenceLine ??
+    firstStopwordOutsideLine ??
+    firstStopwordInsideLine;
   if (!chosenLine) {
     return null;
   }

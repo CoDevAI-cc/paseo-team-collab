@@ -560,7 +560,14 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
   const relativeActiveLabel = formatRelativeLabel(viewModel.lastActiveSpec, t);
   const displayBot = viewModel.botName || t("delegationCard.unknownBot");
   const displayTitle = viewModel.title || t("delegationCard.untitledTask");
-  const cardTestId = `bot-delegation-card-${payload.delegationId ?? payload.taskId ?? payload.callId}`;
+  const cardKey =
+    payload.delegationId ||
+    payload.taskId ||
+    payload.callId ||
+    payload.threadId ||
+    payload.botId ||
+    "static";
+  const cardTestId = `bot-delegation-card-${cardKey}`;
 
   const degradedCopy = useMemo(() => {
     if (!viewModel.isDegraded) return null;
@@ -1342,7 +1349,7 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
           {showRawCall ? (
             <View testID={`${cardTestId}-raw-call`} style={styles.rawBox}>
               <Text selectable style={styles.rawText}>
-                {payload.rawCallJson}
+                {payload.rawCallJson || "{}"}
               </Text>
             </View>
           ) : null}
