@@ -675,6 +675,7 @@
     "navForwardTo": "前进至 {{target}} · {{shortcut}}",
     "navForwardToPlain": "前进至 {{target}}",
     "navReturnToSource": "返回 {{target}}",
+    "navReturnShort": "返回",
     "navArchivedSuffix": "（已归档）",
     "navHistoryListLabel": "导航历史",
     "navHistoryTitle": "最近访问",

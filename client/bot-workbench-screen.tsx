@@ -1867,9 +1867,16 @@ export function BotWorkbenchScreen({
             forwardEntry={navHistory.peekForward}
             entries={navHistory.snapshot.entries}
             currentIndex={navHistory.snapshot.index}
+            currentHostId={targetHostId}
+            currentHostLabel={hostDisplayName}
+            currentBotId={botId}
             isEntryAvailable={isNavEntryAvailable}
             theme={theme}
             compact={false}
+            compactSourcePill={
+              ((layout as { width?: number }).width ?? 0) > 0 &&
+              ((layout as { width?: number }).width ?? 0) < 1180
+            }
             showSourcePill
             showHistoryMenu
             useBracketShortcuts
@@ -3257,22 +3264,19 @@ export function BotWorkbenchScreen({
       );
     }
 
+    const headerLayoutWidth =
+      desktopSplitWidth > 0 ? desktopSplitWidth : ((layout as { width?: number }).width ?? 0);
+    const useCompactSourcePill = headerLayoutWidth > 0 && headerLayoutWidth < 1180;
+
     return (
       <View
+        testID="bot-workbench-header-bar"
         style={[
           styles.headerBar,
           { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
         ]}
       >
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 10,
-            minWidth: 0,
-            flexShrink: 1,
-          }}
-        >
+        <View style={styles.headerLeftCluster}>
           <NavHistoryControls
             canGoBack={navHistory.canGoBack}
             canGoForward={navHistory.canGoForward}
@@ -3280,9 +3284,13 @@ export function BotWorkbenchScreen({
             forwardEntry={navHistory.peekForward}
             entries={navHistory.snapshot.entries}
             currentIndex={navHistory.snapshot.index}
+            currentHostId={targetHostId}
+            currentHostLabel={hostDisplayName}
+            currentBotId={botId}
             isEntryAvailable={isNavEntryAvailable}
             theme={theme}
             compact={false}
+            compactSourcePill={useCompactSourcePill}
             showSourcePill
             showHistoryMenu
             useBracketShortcuts
@@ -4689,6 +4697,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 10,
     borderBottomWidth: 1,
+    zIndex: 30,
+  },
+  headerLeftCluster: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    minWidth: 0,
+    flexShrink: 1,
   },
   headerBarCompact: {
     flexDirection: "column",
@@ -4708,7 +4724,8 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
-    minWidth: 180,
+    minWidth: 0,
+    flexShrink: 1,
   },
   headerLeftCompact: {
     flex: 1,

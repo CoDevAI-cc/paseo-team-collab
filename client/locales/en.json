@@ -675,6 +675,7 @@
     "navForwardTo": "Forward to {{target}} · {{shortcut}}",
     "navForwardToPlain": "Forward to {{target}}",
     "navReturnToSource": "Back to {{target}}",
+    "navReturnShort": "Back",
     "navArchivedSuffix": " (archived)",
     "navHistoryListLabel": "Navigation history",
     "navHistoryTitle": "Recent navigation",

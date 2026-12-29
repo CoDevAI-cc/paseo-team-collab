@@ -503,6 +503,8 @@ export function BotTasksScreen({
             compact={layout.compact}
             showSourcePill={false}
             showHistoryMenu={!layout.compact}
+            currentHostId={resolvedHostId || host.id}
+            currentHostLabel={host.label}
             testIDPrefix="bot-tasks-nav"
             navigation={navigation}
             openScreen={effectiveOpenScreen}
@@ -861,6 +863,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 10,
     borderBottomWidth: 1,
+    zIndex: 30,
   },
   topBarCompact: {
     paddingHorizontal: 12,

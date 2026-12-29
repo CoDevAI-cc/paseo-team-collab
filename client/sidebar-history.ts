@@ -282,13 +282,19 @@ function stripUndefinedFields(entry: NavHistoryEntry): NavHistoryEntry {
   return Object.freeze(out as unknown as NavHistoryEntry);
 }
 
-export function getNavHistoryEntryLabel(entry: NavHistoryEntry | null): string | null {
+export function getNavHistoryEntryLabel(
+  entry: NavHistoryEntry | null,
+  options?: { omitBotPrefix?: boolean },
+): string | null {
   if (!entry) return null;
   const title = cleanOptionalString(entry.title);
   const label = cleanOptionalString(entry.label);
   const botName = cleanOptionalString(entry.botName);
 
   if (entry.kind === "bot-thread") {
+    if (options?.omitBotPrefix && title) {
+      return title;
+    }
     if (botName && title && title !== botName) {
       return `${botName} · ${title}`;
     }
