@@ -25,6 +25,9 @@ export interface RecordDelegationDeliverySuccessParams {
   updatedAt?: string;
 }
 
+export type ReleaseBotDispatchDeliveryForRetryParams = ReleaseDelegationDeliveryForRetryParams;
+export type RecordBotDispatchDeliverySuccessParams = RecordDelegationDeliverySuccessParams;
+
 /**
  * Single SQLite-backed one-shot delivery gate (PR-C / v16 schema, zero DDL changes).
  *
@@ -63,16 +66,72 @@ export class OneShotDeliveryGate {
   }
 
   claimBotDispatchDelivery(dispatchId: string, nowIso?: string): boolean {
-    if (this.isClosed() || !dispatchId.trim()) return false;
+    const id = dispatchId.trim();
+    if (this.isClosed() || !id) return false;
     const updatedAt = nowIso?.trim() || new Date().toISOString();
     const res = this.db
       .prepare(
         `UPDATE bot_dispatches
-         SET callback_delivered = 1, updated_at = ?
+         SET callback_delivered = 1,
+             callback_delivered_at = ?,
+             updated_at = ?
          WHERE dispatch_id = ? AND callback_delivered = 0`,
       )
-      .run(updatedAt, dispatchId.trim());
+      .run(updatedAt, updatedAt, id);
     return Number(res.changes ?? 0) > 0;
+  }
+
+  releaseBotDispatchDeliveryForRetry(
+    dispatchId: string,
+    params: ReleaseBotDispatchDeliveryForRetryParams,
+  ): boolean {
+    const id = dispatchId.trim();
+    if (this.isClosed() || !id) return false;
+    const updatedAt = params.updatedAt ?? new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE bot_dispatches
+         SET callback_delivered = 0,
+             callback_delivered_at = NULL,
+             callback_attempts = ?,
+             callback_last_error = ?,
+             callback_retryability = ?,
+             callback_next_retry_at = ?,
+             updated_at = ?
+         WHERE dispatch_id = ? AND callback_delivered = 1`,
+      )
+      .run(
+        Math.max(0, Math.floor(params.attempts)),
+        params.lastError.slice(0, 500),
+        params.retryability ?? null,
+        params.nextRetryAt ?? null,
+        updatedAt,
+        id,
+      );
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  recordBotDispatchDeliverySuccess(
+    dispatchId: string,
+    params: RecordBotDispatchDeliverySuccessParams,
+  ): void {
+    const id = dispatchId.trim();
+    if (this.isClosed() || !id) return;
+    const updatedAt = params.updatedAt ?? new Date().toISOString();
+    const explicitDeliveredAt = params.deliveredAt ?? null;
+    this.db
+      .prepare(
+        `UPDATE bot_dispatches
+         SET callback_delivered = 1,
+             callback_attempts = ?,
+             callback_last_error = NULL,
+             callback_retryability = NULL,
+             callback_next_retry_at = NULL,
+             callback_delivered_at = COALESCE(?, callback_delivered_at, ?),
+             updated_at = ?
+         WHERE dispatch_id = ?`,
+      )
+      .run(Math.max(0, Math.floor(params.attempts)), explicitDeliveredAt, updatedAt, updatedAt, id);
   }
 
   claimTriggerRunNotification(runId: string, nowIso?: string): boolean {

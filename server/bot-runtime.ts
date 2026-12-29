@@ -45,6 +45,11 @@ import type { BotNotifier } from "./bot-notifier.js";
 import type { BotScheduler } from "./bot-scheduler.js";
 import { resolveBotSkills } from "./bot-skills.js";
 import {
+  classifyCallbackSendError,
+  DispatchCallbackDeliveryChannel,
+  type CallbackTimerAdapter,
+} from "./callback-delivery-channel.js";
+import {
   confirmMissingAgentForSweep,
   isAgentNotFoundError,
   isIsoBeforeMs,
@@ -475,6 +480,8 @@ export interface BotRuntimeOptions {
   botNotifier?: BotNotifier;
   hostSkillRoots?: readonly string[];
   daemonStartedAtMs?: number;
+  getPaseo?: () => PaseoApi | null | undefined;
+  callbackTimers?: CallbackTimerAdapter;
   getScheduler?: () => BotScheduler | null;
   getPolicies?: () => {
     enforceWorktreeOnCreate: boolean;
@@ -1093,6 +1100,8 @@ export class BotRuntime {
   private hostArchiveSyncInFlight = false;
   private activeRunTargetsHydrated = false;
   private readonly daemonStartedAtMs: number;
+  private readonly getPaseo?: () => PaseoApi | null | undefined;
+  private readonly dispatchCallbackChannel: DispatchCallbackDeliveryChannel;
   private orphanDispatchSweepInFlight = false;
   private lastOrphanSweepMs = 0;
   private orphanSweepCount = 0;
@@ -1188,7 +1197,97 @@ export class BotRuntime {
     this.botNotifier = options.botNotifier;
     this.hostSkillRoots = options.hostSkillRoots;
     this.daemonStartedAtMs = options.daemonStartedAtMs ?? Date.now();
+    this.getPaseo = options.getPaseo;
     this.getScheduler = options.getScheduler;
+    this.dispatchCallbackChannel = new DispatchCallbackDeliveryChannel({
+      memoryStore: this.memoryStore,
+      getPaseo: this.getPaseo,
+      timers: options.callbackTimers,
+      isAvailable: (paseo) => Boolean((paseo ?? this.getPaseo?.())?.agents?.ref),
+      buildMessage: ({ dispatch, textOverride, nowMs }) =>
+        this.prepareDispatchCallbackMessage(dispatch, textOverride, nowMs),
+      send: async ({ dispatch, text, callbackThreadId, paseo }) => {
+        try {
+          await this.sendAutomatedMessage(dispatch.sourceBotId, text, paseo, {
+            threadId: callbackThreadId,
+            strictThreadId: true,
+          });
+          return { ok: true };
+        } catch (err) {
+          const thread = this.memoryStore.getThread(callbackThreadId);
+          const ref =
+            paseo?.agents?.ref && thread?.agentId ? paseo.agents.ref(thread.agentId) : null;
+          return classifyCallbackSendError(err, ref);
+        }
+      },
+      onQueued: (threadId, dispatchId, nowIso) => {
+        this.dispatchWakeupHooks?.onQueued?.(threadId, dispatchId, nowIso);
+      },
+      onCleared: (threadId, dispatchId) => {
+        this.dispatchWakeupHooks?.onCleared?.(threadId, dispatchId);
+      },
+      onDelivered: ({ dispatch, callbackThreadId, nowIso }) => {
+        const triggerId = `dispatch:${dispatch.dispatchId}`;
+        const summary =
+          dispatch.status === "closed"
+            ? `Dispatched agent ${dispatch.targetAgentId} closed/archived`
+            : `Dispatch callback for agent ${dispatch.targetAgentId} (${dispatch.status})`;
+        this.memoryStore.recordTriggerRun(
+          {
+            runId: `run_${crypto.randomBytes(6).toString("hex")}`,
+            botId: dispatch.sourceBotId,
+            source: "event",
+            triggerId,
+            status: "completed",
+            summary: settleResultText(summary, { surface: "triggerEventSummary" }) ?? "",
+            threadId: callbackThreadId,
+            ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
+            createdAt: nowIso,
+          },
+          {
+            threadId: callbackThreadId,
+            settlementStatus: "completed",
+            settledAt: nowIso,
+          },
+        );
+      },
+      onAttemptFailed: ({ dispatch, callbackThreadId, retryability, reason, nowIso }) => {
+        this.memoryStore.recordTriggerRun(
+          {
+            runId: `run_${crypto.randomBytes(6).toString("hex")}`,
+            botId: dispatch.sourceBotId,
+            source: "event",
+            triggerId: `dispatch:${dispatch.dispatchId}`,
+            status: "failed",
+            summary: settleResultText(reason, { surface: "triggerEventSummary" }) ?? "",
+            ...(callbackThreadId ? { threadId: callbackThreadId } : {}),
+            ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
+            createdAt: nowIso,
+          },
+          retryability === "permanent"
+            ? { settlementStatus: "failed", settledAt: nowIso }
+            : undefined,
+        );
+      },
+      onMissingThread: async ({ dispatch, reason }) => {
+        const bot = this.botStore.getBot(dispatch.sourceBotId);
+        if (bot) {
+          await this.notifyMissingDispatchCallbackThread(bot, dispatch, reason);
+        }
+      },
+      onPermanentOrExhaustedFailure: async ({
+        dispatch,
+        callbackThreadId,
+        reason,
+        nowIso,
+        paseo,
+      }) => {
+        const target = callbackThreadId
+          ? { ...dispatch, sourceThreadId: callbackThreadId }
+          : dispatch;
+        await this.dispatchWakeupHooks?.onUnavailable?.(target, reason, paseo, nowIso);
+      },
+    });
     this.getPolicies = options.getPolicies;
     this.onWorkspaceAssigned = options.onWorkspaceAssigned;
     this.onPrimaryPersonalBotChanged = options.onPrimaryPersonalBotChanged;
@@ -3500,6 +3599,7 @@ export class BotRuntime {
 
   dispose(): void {
     this.disposed = true;
+    this.dispatchCallbackChannel.dispose();
     for (const cancel of Array.from(this.activeReconcileCancels)) {
       cancel();
     }
@@ -9451,6 +9551,112 @@ export class BotRuntime {
     }
   }
 
+  startDispatchCallbackRetry(paseo?: PaseoApi | null): number | null {
+    return this.dispatchCallbackChannel.start(paseo);
+  }
+
+  retryPendingDispatchCallbacks(
+    paseo: PaseoApi | null | undefined = this.getPaseo?.(),
+    nowMs: number = Date.now(),
+  ): Promise<{ retried: number; delivered: number }> {
+    return this.dispatchCallbackChannel.retryPending(paseo, nowMs);
+  }
+
+  private prepareDispatchCallbackMessage(
+    dispatch: BotDispatchRecord,
+    textOverride?: string | null,
+    nowMs: number = Date.now(),
+  ):
+    | { ok: true; callbackThreadId: string; text: string }
+    | {
+        ok: false;
+        reason: string;
+        retryability: "permanent" | "retryable";
+        missingThread?: boolean;
+      } {
+    const bot = this.botStore.getBot(dispatch.sourceBotId);
+    if (!bot) {
+      return {
+        ok: false,
+        reason: `Source bot '${dispatch.sourceBotId}' was not found`,
+        retryability: "permanent",
+      };
+    }
+    const triggerId = `dispatch:${dispatch.dispatchId}`;
+    const scheduler = this.getScheduler?.();
+    if (scheduler) {
+      const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs, {
+        skipHourlyRateLimit: true,
+      });
+      if (blocked) {
+        return {
+          ok: false,
+          reason: blocked.summary || `Blocked by guardrail (${blocked.status})`,
+          retryability: "permanent",
+        };
+      }
+    } else if (bot.guardrails.pausedByGuardrail) {
+      return {
+        ok: false,
+        reason: `Bot '${bot.id}' is paused by guardrail`,
+        retryability: "permanent",
+      };
+    }
+    const callbackTarget = this.resolveDispatchCallbackThread(bot, dispatch);
+    if (callbackTarget.kind === "missing") {
+      const prefix = dispatch.status === "closed" ? "Dispatch close callback" : "Dispatch callback";
+      return {
+        ok: false,
+        reason: `${prefix} '${dispatch.dispatchId}' for agent '${dispatch.targetAgentId}' is missing an active source thread; refusing to fall back to primary thread.`,
+        retryability: "permanent",
+        missingThread: true,
+      };
+    }
+    const callbackThreadId = callbackTarget.threadId;
+    const activeThread = this.memoryStore
+      .listThreads(bot.id)
+      .find((thr) => thr.threadId === callbackThreadId);
+    if (!activeThread) {
+      return {
+        ok: false,
+        reason: `Target thread '${callbackThreadId}' is archived or unavailable; skipped automated callback to avoid cross-routing`,
+        retryability: "permanent",
+      };
+    }
+    if (textOverride && textOverride.trim()) {
+      return { ok: true, callbackThreadId, text: textOverride };
+    }
+    if (dispatch.status === "closed") {
+      const lines = [
+        "[Dispatched Agent Closed]",
+        `Dispatch ID: ${dispatch.dispatchId}`,
+        ...(dispatch.taskId ? [`Task ID: ${dispatch.taskId}`] : []),
+        `Agent ID: ${dispatch.targetAgentId}`,
+        ...(dispatch.workspaceId ? [`Workspace ID: ${dispatch.workspaceId}`] : []),
+        "Status: closed",
+        "Summary: Target agent was closed or archived before completing its active turn.",
+      ];
+      return { ok: true, callbackThreadId, text: lines.join("\n") };
+    }
+    const settledCallbackSummary =
+      settleDelegationResultWithOverflow({
+        raw: dispatch.resultSummary,
+        scopeKey: dispatch.dispatchId,
+        overflowDir: this.resolveOverflowDir(),
+        surface: "dispatchCallbackSummary",
+      }).text || "(no summary)";
+    const lines = [
+      "[Dispatched Agent Result]",
+      `Dispatch ID: ${dispatch.dispatchId}`,
+      ...(dispatch.taskId ? [`Task ID: ${dispatch.taskId}`] : []),
+      `Agent ID: ${dispatch.targetAgentId}`,
+      ...(dispatch.workspaceId ? [`Workspace ID: ${dispatch.workspaceId}`] : []),
+      `Status: ${dispatch.status}`,
+      `Summary:\n${settledCallbackSummary}`,
+    ];
+    return { ok: true, callbackThreadId, text: lines.join("\n") };
+  }
+
   async handleDispatchedAgentTurnAfter(params: {
     agentId: string;
     workspaceId?: string | null;
@@ -9543,52 +9749,6 @@ export class BotRuntime {
     if (!dispatch.notifyOnComplete) {
       return;
     }
-    if (!params.paseo?.agents?.ref) {
-      await this.dispatchWakeupHooks?.onUnavailable?.(
-        updatedDispatch,
-        "Paseo agents API is unavailable",
-        params.paseo,
-        nowIso,
-      );
-      return;
-    }
-    const bot = this.botStore.getBot(dispatch.sourceBotId);
-    if (!bot) {
-      await this.dispatchWakeupHooks?.onUnavailable?.(
-        updatedDispatch,
-        `Source bot '${dispatch.sourceBotId}' was not found`,
-        params.paseo,
-        nowIso,
-      );
-      return;
-    }
-    const triggerId = `dispatch:${dispatch.dispatchId}`;
-    const scheduler = this.getScheduler?.();
-    if (scheduler) {
-      const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs, {
-        skipHourlyRateLimit: true,
-      });
-      if (blocked) {
-        await this.dispatchWakeupHooks?.onUnavailable?.(
-          updatedDispatch,
-          blocked.summary || `Blocked by guardrail (${blocked.status})`,
-          params.paseo,
-          nowIso,
-        );
-        return;
-      }
-    } else if (bot.guardrails.pausedByGuardrail) {
-      await this.dispatchWakeupHooks?.onUnavailable?.(
-        updatedDispatch,
-        `Bot '${bot.id}' is paused by guardrail`,
-        params.paseo,
-        nowIso,
-      );
-      return;
-    }
-    if (!this.memoryStore.deliveryGate.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
-      return;
-    }
     const filesList = (params.changedFiles ?? []).slice(0, 8);
     const workspaceId = params.workspaceId ?? dispatch.workspaceId;
     const settledCallbackSummary =
@@ -9609,85 +9769,12 @@ export class BotRuntime {
       ...(filesList.length > 0 ? [`Changed Files: ${filesList.join(", ")}`] : []),
       `Summary:\n${settledCallbackSummary}`,
     ];
-    const callbackTarget = this.resolveDispatchCallbackThread(bot, dispatch);
-    if (callbackTarget.kind === "missing") {
-      const errMsg = `Dispatch callback '${dispatch.dispatchId}' for agent '${dispatch.targetAgentId}' is missing an active source thread; refusing to fall back to primary thread.`;
-      this.memoryStore.recordTriggerRun(
-        {
-          runId: `run_${crypto.randomBytes(6).toString("hex")}`,
-          botId: bot.id,
-          source: "event",
-          triggerId,
-          status: "failed",
-          summary:
-            settleResultText(errMsg, { surface: "triggerEventSummary" }) ??
-            "Dispatch callback missing source thread",
-          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
-          createdAt: nowIso,
-        },
-        { settlementStatus: "failed", settledAt: nowIso },
-      );
-      await this.notifyMissingDispatchCallbackThread(bot, dispatch, errMsg);
-      await this.dispatchWakeupHooks?.onUnavailable?.(
-        updatedDispatch,
-        errMsg,
-        params.paseo,
-        nowIso,
-      );
-      return;
-    }
-    const callbackThreadId = callbackTarget.threadId;
-    this.dispatchWakeupHooks?.onQueued?.(callbackThreadId, dispatch.dispatchId, nowIso);
-    try {
-      await this.sendAutomatedMessage(bot.id, lines.join("\n"), params.paseo, {
-        threadId: callbackThreadId,
-        strictThreadId: true,
-      });
-      this.memoryStore.recordTriggerRun(
-        {
-          runId: `run_${crypto.randomBytes(6).toString("hex")}`,
-          botId: bot.id,
-          source: "event",
-          triggerId,
-          status: "completed",
-          summary:
-            settleResultText(
-              `Dispatch callback for agent ${dispatch.targetAgentId} (${nextStatus})`,
-              {
-                surface: "triggerEventSummary",
-              },
-            ) ?? "",
-          threadId: callbackThreadId,
-          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
-          createdAt: nowIso,
-        },
-        {
-          threadId: callbackThreadId,
-          settlementStatus: "completed",
-          settledAt: nowIso,
-        },
-      );
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      this.dispatchWakeupHooks?.onCleared?.(callbackThreadId, dispatch.dispatchId);
-      this.memoryStore.recordTriggerRun({
-        runId: `run_${crypto.randomBytes(6).toString("hex")}`,
-        botId: bot.id,
-        source: "event",
-        triggerId,
-        status: "failed",
-        summary: settleResultText(errMsg, { surface: "triggerEventSummary" }) ?? "",
-        threadId: callbackThreadId,
-        ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
-        createdAt: nowIso,
-      });
-      await this.dispatchWakeupHooks?.onUnavailable?.(
-        { ...updatedDispatch, sourceThreadId: callbackThreadId },
-        errMsg,
-        params.paseo,
-        nowIso,
-      );
-    }
+    await this.dispatchCallbackChannel.deliverTerminalCallback({
+      dispatch: updatedDispatch,
+      nowIso,
+      paseo: params.paseo,
+      textOverride: lines.join("\n"),
+    });
   }
 
   getLastOrphanSweepMs(): number {
@@ -9722,130 +9809,11 @@ export class BotRuntime {
       if (!dispatch.notifyOnComplete) {
         continue;
       }
-      if (!paseo?.agents?.ref) {
-        await this.dispatchWakeupHooks?.onUnavailable?.(
-          updatedDispatch,
-          "Paseo agents API is unavailable",
-          paseo,
-          nowIso,
-        );
-        continue;
-      }
-      const bot = this.botStore.getBot(dispatch.sourceBotId);
-      if (!bot) {
-        await this.dispatchWakeupHooks?.onUnavailable?.(
-          updatedDispatch,
-          `Source bot '${dispatch.sourceBotId}' was not found`,
-          paseo,
-          nowIso,
-        );
-        continue;
-      }
-      const triggerId = `dispatch:${dispatch.dispatchId}`;
-      const scheduler = this.getScheduler?.();
-      if (scheduler) {
-        const blocked = scheduler.checkAutoRunGuardrailsForSource(bot, "event", triggerId, nowMs, {
-          skipHourlyRateLimit: true,
-        });
-        if (blocked) {
-          await this.dispatchWakeupHooks?.onUnavailable?.(
-            updatedDispatch,
-            blocked.summary || `Blocked by guardrail (${blocked.status})`,
-            paseo,
-            nowIso,
-          );
-          continue;
-        }
-      } else if (bot.guardrails.pausedByGuardrail) {
-        await this.dispatchWakeupHooks?.onUnavailable?.(
-          updatedDispatch,
-          `Bot '${bot.id}' is paused by guardrail`,
-          paseo,
-          nowIso,
-        );
-        continue;
-      }
-      if (!this.memoryStore.deliveryGate.claimBotDispatchDelivery(dispatch.dispatchId, nowIso)) {
-        continue;
-      }
-      const lines = [
-        "[Dispatched Agent Closed]",
-        `Dispatch ID: ${dispatch.dispatchId}`,
-        ...(dispatch.taskId ? [`Task ID: ${dispatch.taskId}`] : []),
-        `Agent ID: ${dispatch.targetAgentId}`,
-        ...(dispatch.workspaceId ? [`Workspace ID: ${dispatch.workspaceId}`] : []),
-        "Status: closed",
-        "Summary: Target agent was closed or archived before completing its active turn.",
-      ];
-      const callbackTarget = this.resolveDispatchCallbackThread(bot, dispatch);
-      if (callbackTarget.kind === "missing") {
-        const errMsg = `Dispatch close callback '${dispatch.dispatchId}' for agent '${dispatch.targetAgentId}' is missing an active source thread; refusing to fall back to primary thread.`;
-        this.memoryStore.recordTriggerRun(
-          {
-            runId: `run_${crypto.randomBytes(6).toString("hex")}`,
-            botId: bot.id,
-            source: "event",
-            triggerId,
-            status: "failed",
-            summary: settleResultText(errMsg, { surface: "triggerEventSummary" }) ?? "",
-            ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
-            createdAt: nowIso,
-          },
-          { settlementStatus: "failed", settledAt: nowIso },
-        );
-        await this.notifyMissingDispatchCallbackThread(bot, dispatch, errMsg);
-        await this.dispatchWakeupHooks?.onUnavailable?.(updatedDispatch, errMsg, paseo, nowIso);
-        continue;
-      }
-      const callbackThreadId = callbackTarget.threadId;
-      this.dispatchWakeupHooks?.onQueued?.(callbackThreadId, dispatch.dispatchId, nowIso);
-      try {
-        await this.sendAutomatedMessage(bot.id, lines.join("\n"), paseo, {
-          threadId: callbackThreadId,
-          strictThreadId: true,
-        });
-        this.memoryStore.recordTriggerRun(
-          {
-            runId: `run_${crypto.randomBytes(6).toString("hex")}`,
-            botId: bot.id,
-            source: "event",
-            triggerId,
-            status: "completed",
-            summary:
-              settleResultText(`Dispatched agent ${dispatch.targetAgentId} closed/archived`, {
-                surface: "triggerEventSummary",
-              }) ?? "",
-            threadId: callbackThreadId,
-            ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
-            createdAt: nowIso,
-          },
-          {
-            threadId: callbackThreadId,
-            settlementStatus: "completed",
-            settledAt: nowIso,
-          },
-        );
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        this.dispatchWakeupHooks?.onCleared?.(callbackThreadId, dispatch.dispatchId);
-        this.memoryStore.recordTriggerRun({
-          runId: `run_${crypto.randomBytes(6).toString("hex")}`,
-          botId: bot.id,
-          source: "event",
-          triggerId,
-          status: "failed",
-          summary: settleResultText(errMsg, { surface: "triggerEventSummary" }) ?? "",
-          threadId: callbackThreadId,
-          ...(dispatch.taskId ? { taskId: dispatch.taskId } : {}),
-          createdAt: nowIso,
-        });
-        await this.dispatchWakeupHooks?.onUnavailable?.(
-          { ...updatedDispatch, sourceThreadId: callbackThreadId },
-          errMsg,
-          paseo,
-          nowIso,
-        );
-      }
+      await this.dispatchCallbackChannel.deliverTerminalCallback({
+        dispatch: updatedDispatch,
+        nowIso,
+        paseo,
+      });
     }
   }
 

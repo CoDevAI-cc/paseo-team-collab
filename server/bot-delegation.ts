@@ -143,6 +143,8 @@ type SyncWaitEvent =
 interface SyncWaiterEntry {
   resolve: (event: SyncWaitEvent) => void;
   timer: ReturnType<typeof setTimeout>;
+  aborted?: boolean;
+  signal?: AbortSignal;
 }
 
 const DEFAULT_SYNC_TIMEOUT_SEC = 60;
@@ -223,6 +225,7 @@ export class BotDelegationCoordinator {
     { actorMemberId: string | null; depth: number; delegationChain: string[] }
   >();
   private readonly syncWaiters = new Map<string, SyncWaiterEntry>();
+  private disposed = false;
   private readonly planGateTimeoutMs: number;
   private readonly activePlanGatesByRequestId = new Map<
     string,
@@ -685,6 +688,49 @@ export class BotDelegationCoordinator {
     return this.callbackChannel.retryPending(paseo, nowMs);
   }
 
+  private isSyncWaiterUsable(waiter: SyncWaiterEntry | undefined): waiter is SyncWaiterEntry {
+    if (!waiter || this.disposed) {
+      return false;
+    }
+    return !waiter.aborted && !waiter.signal?.aborted;
+  }
+
+  private consumeSyncWaiterForTerminal(
+    delegationId: string,
+    nowIso: string,
+  ): SyncWaiterEntry | null {
+    const waiter = this.syncWaiters.get(delegationId);
+    if (!waiter) {
+      return null;
+    }
+    if (this.disposed || waiter.aborted || waiter.signal?.aborted) {
+      clearTimeout(waiter.timer);
+      this.syncWaiters.delete(delegationId);
+      this.memoryStore.markDelegationSyncFallback(delegationId);
+      return null;
+    }
+    if (!this.memoryStore.deliveryGate.claimDelegationDelivery(delegationId, nowIso)) {
+      return null;
+    }
+    clearTimeout(waiter.timer);
+    this.syncWaiters.delete(delegationId);
+    return waiter;
+  }
+
+  private consumeSyncWaiterForPaused(delegationId: string): SyncWaiterEntry | null {
+    const waiter = this.syncWaiters.get(delegationId);
+    if (!waiter) {
+      return null;
+    }
+    clearTimeout(waiter.timer);
+    this.syncWaiters.delete(delegationId);
+    if (!this.isSyncWaiterUsable(waiter)) {
+      this.memoryStore.markDelegationSyncFallback(delegationId);
+      return null;
+    }
+    return waiter;
+  }
+
   private recordTriggerAudit(params: {
     botId: string;
     callerAgentId: string;
@@ -868,13 +914,8 @@ export class BotDelegationCoordinator {
     this.markThreadSettledIfIdle(parentDel.botThreadId, parentDel.botAgentId, nowIso);
     this.resumeAncestorsIfUnblocked(parentDel, nowIso);
 
-    const parentWaiter = this.syncWaiters.get(parentDel.delegationId);
-    if (
-      parentWaiter &&
-      this.memoryStore.deliveryGate.claimDelegationDelivery(parentDel.delegationId, nowIso)
-    ) {
-      clearTimeout(parentWaiter.timer);
-      this.syncWaiters.delete(parentDel.delegationId);
+    const parentWaiter = this.consumeSyncWaiterForTerminal(parentDel.delegationId, nowIso);
+    if (parentWaiter) {
       parentWaiter.resolve({
         kind: "terminal",
         status: "failed",
@@ -983,10 +1024,8 @@ export class BotDelegationCoordinator {
         ...(note ? { resultSummary: note } : {}),
         updatedAt: nowIso,
       });
-      const waiter = this.syncWaiters.get(parent.delegationId);
+      const waiter = this.consumeSyncWaiterForPaused(parent.delegationId);
       if (waiter) {
-        clearTimeout(waiter.timer);
-        this.syncWaiters.delete(parent.delegationId);
         waiter.resolve({
           kind: "paused",
           status: pauseStatus,
@@ -1930,21 +1969,10 @@ export class BotDelegationCoordinator {
             if (typeof (timer as { unref?: () => void }).unref === "function") {
               (timer as { unref: () => void }).unref();
             }
-            onAbort = () => {
-              this.clearTurnMutatedTasks(context.agent.id);
-              clearTimeout(timer);
-              cleanup();
-              resolve({ kind: "aborted" });
-            };
-            if (context.signal.aborted) {
-              clearTimeout(timer);
-              cleanup();
-              resolve({ kind: "aborted" });
-              return;
-            }
-            context.signal.addEventListener("abort", onAbort, { once: true });
-            this.syncWaiters.set(delegationId, {
+            const entry: SyncWaiterEntry = {
               timer,
+              aborted: false,
+              signal: context.signal,
               resolve: (event) => {
                 if (onAbort) {
                   context.signal.removeEventListener("abort", onAbort);
@@ -1952,7 +1980,25 @@ export class BotDelegationCoordinator {
                 }
                 resolve(event);
               },
-            });
+            };
+            onAbort = () => {
+              entry.aborted = true;
+              this.memoryStore.markDelegationSyncFallback(delegationId);
+              this.clearTurnMutatedTasks(context.agent.id);
+              clearTimeout(timer);
+              cleanup();
+              resolve({ kind: "aborted" });
+            };
+            if (context.signal.aborted) {
+              entry.aborted = true;
+              this.memoryStore.markDelegationSyncFallback(delegationId);
+              clearTimeout(timer);
+              cleanup();
+              resolve({ kind: "aborted" });
+              return;
+            }
+            context.signal.addEventListener("abort", onAbort, { once: true });
+            this.syncWaiters.set(delegationId, entry);
           });
         }
 
@@ -2809,11 +2855,9 @@ export class BotDelegationCoordinator {
         threadId: del.botThreadId,
       })
       .catch(() => false);
-    const waiter = this.syncWaiters.get(del.delegationId);
+    const waiter = this.consumeSyncWaiterForPaused(del.delegationId);
     let waiterResolved = false;
     if (waiter) {
-      clearTimeout(waiter.timer);
-      this.syncWaiters.delete(del.delegationId);
       waiter.resolve({
         kind: "paused",
         status: "needs_input",
@@ -2896,10 +2940,8 @@ export class BotDelegationCoordinator {
     this.botTaskService?.notifyDelegationUpdated({ ...del, status: "failed" }, nowIso);
     this.markThreadSettledIfIdle(del.botThreadId, del.botAgentId, nowIso);
     this.resumeAncestorsIfUnblocked(del, nowIso);
-    const waiter = this.syncWaiters.get(del.delegationId);
-    if (waiter && this.memoryStore.deliveryGate.claimDelegationDelivery(del.delegationId, nowIso)) {
-      clearTimeout(waiter.timer);
-      this.syncWaiters.delete(del.delegationId);
+    const waiter = this.consumeSyncWaiterForTerminal(del.delegationId, nowIso);
+    if (waiter) {
       waiter.resolve({
         kind: "terminal",
         status: "failed",
@@ -2932,10 +2974,8 @@ export class BotDelegationCoordinator {
     this.botTaskService?.notifyDelegationUpdated({ ...del, status }, nowIso);
     this.markThreadSettledIfIdle(del.botThreadId, del.botAgentId, nowIso);
     this.resumeAncestorsIfUnblocked(del, nowIso);
-    const waiter = this.syncWaiters.get(del.delegationId);
-    if (waiter && this.memoryStore.deliveryGate.claimDelegationDelivery(del.delegationId, nowIso)) {
-      clearTimeout(waiter.timer);
-      this.syncWaiters.delete(del.delegationId);
+    const waiter = this.consumeSyncWaiterForTerminal(del.delegationId, nowIso);
+    if (waiter) {
       waiter.resolve({
         kind: "terminal",
         status,
@@ -3414,10 +3454,8 @@ export class BotDelegationCoordinator {
         threadId: active.botThreadId,
       })
       .catch(() => false);
-    const waiter = this.syncWaiters.get(active.delegationId);
+    const waiter = this.consumeSyncWaiterForPaused(active.delegationId);
     if (waiter) {
-      clearTimeout(waiter.timer);
-      this.syncWaiters.delete(active.delegationId);
       waiter.resolve({
         kind: "paused",
         status: "waiting_permission",
@@ -3731,10 +3769,8 @@ export class BotDelegationCoordinator {
         .catch(() => false);
     }
 
-    const waiter = this.syncWaiters.get(del.delegationId);
-    if (waiter && this.memoryStore.deliveryGate.claimDelegationDelivery(del.delegationId, nowIso)) {
-      clearTimeout(waiter.timer);
-      this.syncWaiters.delete(del.delegationId);
+    const waiter = this.consumeSyncWaiterForTerminal(del.delegationId, nowIso);
+    if (waiter) {
       waiter.resolve({
         kind: "terminal",
         status: nextStatus,
@@ -3834,9 +3870,9 @@ export class BotDelegationCoordinator {
     this.botTaskService?.notifyDelegationUpdated({ ...record, status: "canceled" }, nowIso);
     this.markThreadSettledIfIdle(record.botThreadId, record.botAgentId, nowIso);
     this.resumeAncestorsIfUnblocked(record, nowIso);
-    const waiter = this.syncWaiters.get(record.delegationId);
     if (suppressCallback) {
       this.memoryStore.deliveryGate.claimDelegationDelivery(record.delegationId, nowIso);
+      const waiter = this.syncWaiters.get(record.delegationId);
       if (waiter) {
         clearTimeout(waiter.timer);
         this.syncWaiters.delete(record.delegationId);
@@ -3849,12 +3885,8 @@ export class BotDelegationCoordinator {
       }
       return;
     }
-    if (
-      waiter &&
-      this.memoryStore.deliveryGate.claimDelegationDelivery(record.delegationId, nowIso)
-    ) {
-      clearTimeout(waiter.timer);
-      this.syncWaiters.delete(record.delegationId);
+    const waiter = this.consumeSyncWaiterForTerminal(record.delegationId, nowIso);
+    if (waiter) {
       waiter.resolve({
         kind: "terminal",
         status: "canceled",
@@ -4570,11 +4602,17 @@ export class BotDelegationCoordinator {
   }
 
   dispose(): void {
-    this.callbackChannel.dispose();
-    for (const entry of this.syncWaiters.values()) {
+    this.disposed = true;
+    for (const [delegationId, entry] of this.syncWaiters.entries()) {
+      entry.aborted = true;
+      const existing = this.memoryStore.getDelegation(delegationId);
+      if (existing && this.isActiveDelegationStatus(existing.status)) {
+        this.memoryStore.markDelegationSyncFallback(delegationId);
+      }
       clearTimeout(entry.timer);
     }
     this.syncWaiters.clear();
+    this.callbackChannel.dispose();
     this.openedSignatureByAgent.clear();
     this.pendingReloadAgents.clear();
     this.pendingOpenContextByThreadId.clear();

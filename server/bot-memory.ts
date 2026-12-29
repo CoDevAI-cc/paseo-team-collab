@@ -186,6 +186,11 @@ export interface BotDispatchRecord {
   status: BotDispatchStatus;
   notifyOnComplete: boolean;
   callbackDelivered: boolean;
+  callbackDeliveredAt: string | null;
+  callbackAttempts: number;
+  callbackLastError: string | null;
+  callbackRetryability: BotDelegationCallbackRetryability | null;
+  callbackNextRetryAt: string | null;
   promptPreview: string;
   resultSummary: string | null;
   taskId: string | null;
@@ -565,7 +570,7 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-export const BOT_MEMORY_SCHEMA_VERSION = 16;
+export const BOT_MEMORY_SCHEMA_VERSION = 17;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -746,6 +751,11 @@ export class BotMemoryStore {
         status TEXT NOT NULL,
         notify_on_complete INTEGER NOT NULL DEFAULT 1,
         callback_delivered INTEGER NOT NULL DEFAULT 0,
+        callback_delivered_at TEXT,
+        callback_attempts INTEGER NOT NULL DEFAULT 0,
+        callback_last_error TEXT,
+        callback_retryability TEXT,
+        callback_next_retry_at TEXT,
         prompt_preview TEXT NOT NULL DEFAULT '',
         result_summary TEXT,
         turn_id TEXT,
@@ -1035,6 +1045,35 @@ export class BotMemoryStore {
     if (!existingDispatchCols.has("queued_behind_turn_id")) {
       this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN queued_behind_turn_id TEXT`);
     }
+    let addedV17DispatchCols = false;
+    if (!existingDispatchCols.has("callback_delivered")) {
+      this.db.exec(
+        `ALTER TABLE bot_dispatches ADD COLUMN callback_delivered INTEGER NOT NULL DEFAULT 0`,
+      );
+      addedV17DispatchCols = true;
+    }
+    if (!existingDispatchCols.has("callback_attempts")) {
+      this.db.exec(
+        `ALTER TABLE bot_dispatches ADD COLUMN callback_attempts INTEGER NOT NULL DEFAULT 0`,
+      );
+      addedV17DispatchCols = true;
+    }
+    if (!existingDispatchCols.has("callback_last_error")) {
+      this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN callback_last_error TEXT`);
+      addedV17DispatchCols = true;
+    }
+    if (!existingDispatchCols.has("callback_retryability")) {
+      this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN callback_retryability TEXT`);
+      addedV17DispatchCols = true;
+    }
+    if (!existingDispatchCols.has("callback_next_retry_at")) {
+      this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN callback_next_retry_at TEXT`);
+      addedV17DispatchCols = true;
+    }
+    if (!existingDispatchCols.has("callback_delivered_at")) {
+      this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN callback_delivered_at TEXT`);
+      addedV17DispatchCols = true;
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_task_id
         ON bot_dispatches(task_id) WHERE task_id IS NOT NULL;
@@ -1045,6 +1084,16 @@ export class BotMemoryStore {
         ON bot_dispatches(status, created_at ASC)
         WHERE status = 'running';
     `);
+    if (existingDispatchCols.has("notify_on_complete")) {
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_bot_dispatches_pending_callback
+          ON bot_dispatches(callback_next_retry_at, updated_at ASC)
+          WHERE status IN ('completed', 'failed', 'aborted', 'closed')
+            AND notify_on_complete = 1
+            AND callback_delivered = 0
+            AND COALESCE(callback_retryability, '') != 'permanent';
+      `);
+    }
 
     const existingTriggerRunCols = new Set(
       (this.db.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>).map(
@@ -1279,6 +1328,7 @@ export class BotMemoryStore {
       addedCooldownCol ||
       addedCallerCols ||
       addedV16DelegationCols ||
+      addedV17DispatchCols ||
       currentUserVersion < BOT_MEMORY_SCHEMA_VERSION
     ) {
       this.db.exec("BEGIN IMMEDIATE");
@@ -3658,6 +3708,9 @@ export class BotMemoryStore {
       statusRaw === "closed"
         ? statusRaw
         : "running";
+    const rawRetryability = row.callback_retryability;
+    const callbackRetryability: BotDelegationCallbackRetryability | null =
+      rawRetryability === "permanent" || rawRetryability === "retryable" ? rawRetryability : null;
     return {
       dispatchId: String(row.dispatch_id ?? ""),
       sourceBotId: String(row.source_bot_id ?? ""),
@@ -3668,6 +3721,14 @@ export class BotMemoryStore {
       status,
       notifyOnComplete: Number(row.notify_on_complete ?? 1) === 1,
       callbackDelivered: Number(row.callback_delivered ?? 0) === 1,
+      callbackDeliveredAt:
+        typeof row.callback_delivered_at === "string" ? row.callback_delivered_at : null,
+      callbackAttempts: Number(row.callback_attempts ?? 0) || 0,
+      callbackLastError:
+        typeof row.callback_last_error === "string" ? row.callback_last_error : null,
+      callbackRetryability,
+      callbackNextRetryAt:
+        typeof row.callback_next_retry_at === "string" ? row.callback_next_retry_at : null,
       promptPreview: typeof row.prompt_preview === "string" ? row.prompt_preview : "",
       resultSummary: typeof row.result_summary === "string" ? row.result_summary : null,
       taskId: typeof row.task_id === "string" && row.task_id.trim() ? row.task_id.trim() : null,
@@ -3713,6 +3774,11 @@ export class BotMemoryStore {
       status: "running",
       notifyOnComplete: input.notifyOnComplete !== false,
       callbackDelivered: false,
+      callbackDeliveredAt: null,
+      callbackAttempts: 0,
+      callbackLastError: null,
+      callbackRetryability: null,
+      callbackNextRetryAt: null,
       promptPreview: (input.promptPreview ?? "").trim().slice(0, 240),
       resultSummary: null,
       taskId,
@@ -3873,6 +3939,40 @@ export class BotMemoryStore {
         `SELECT * FROM bot_dispatches
          WHERE status = 'running'
          ORDER BY created_at ASC, rowid ASC
+         LIMIT ?`,
+      )
+      .all(bounded) as Record<string, unknown>[];
+    return rows.map((row) => this.mapBotDispatchRow(row));
+  }
+
+  listUndeliveredTerminalDispatches(options?: {
+    maxAttempts?: number;
+    limit?: number;
+  }): BotDispatchRecord[] {
+    if (this.closed) return [];
+    const bounded = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 100)));
+    if (options?.maxAttempts !== undefined) {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM bot_dispatches
+           WHERE status IN ('completed', 'failed', 'aborted', 'closed')
+             AND notify_on_complete = 1
+             AND callback_delivered = 0
+             AND callback_attempts < ?
+             AND COALESCE(callback_retryability, '') != 'permanent'
+           ORDER BY COALESCE(callback_next_retry_at, updated_at) ASC, updated_at ASC, rowid ASC
+           LIMIT ?`,
+        )
+        .all(Math.max(1, Math.floor(options.maxAttempts)), bounded) as Record<string, unknown>[];
+      return rows.map((row) => this.mapBotDispatchRow(row));
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_dispatches
+         WHERE status IN ('completed', 'failed', 'aborted', 'closed')
+           AND notify_on_complete = 1
+           AND callback_delivered = 0
+         ORDER BY updated_at ASC, rowid ASC
          LIMIT ?`,
       )
       .all(bounded) as Record<string, unknown>[];

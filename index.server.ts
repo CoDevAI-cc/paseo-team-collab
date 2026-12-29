@@ -532,6 +532,7 @@ export default function contribute(
   }, botTaskCacheAbort.signal);
   const daemonStartedAtMs = Date.now();
   let botDelegationRef: BotDelegationCoordinator | null = null;
+  let botRuntimeRef: BotRuntime | null = null;
   let routingEscalationRef: RoutingEscalationService | null = null;
   const capturePaseo = (paseo: PluginHookContext["paseo"] | null | undefined) => {
     if (hostServicePaseo) return;
@@ -540,6 +541,9 @@ export default function contribute(
     latestPaseo = paseo;
     if (wasMissing && botScheduler) {
       void botScheduler.flushBufferedEvents(paseo).catch(() => {});
+    }
+    if (wasMissing && botRuntimeRef) {
+      botRuntimeRef.startDispatchCallbackRetry(paseo);
     }
     if (wasMissing && botDelegationRef) {
       botDelegationRef.startCallbackRetry(paseo);
@@ -1216,6 +1220,7 @@ export default function contribute(
     attributionGuard,
     botNotifier,
     daemonStartedAtMs,
+    getPaseo: () => resolveServicePaseo(),
     getScheduler: () => botScheduler ?? null,
     getPolicies,
     onWorkspaceAssigned: (workspaceId, paseo) => {
@@ -1456,8 +1461,10 @@ export default function contribute(
     hostSnapshotService,
   });
   botDelegationRef = botDelegation;
+  botRuntimeRef = botRuntime;
   const initialCallbackPaseo = resolveServicePaseo();
   if (initialCallbackPaseo) {
+    botRuntime.startDispatchCallbackRetry(initialCallbackPaseo);
     botDelegation.startCallbackRetry(initialCallbackPaseo);
   }
   botRuntime.setBeforeDeleteBotHook((botId, paseo) => {
