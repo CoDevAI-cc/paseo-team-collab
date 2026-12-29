@@ -52,7 +52,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   return {
     Icon: ({ name }: { name?: string }) =>
       ReactMod.createElement(RnMod.View, { accessibilityLabel: `icon:${name ?? "unknown"}` }),
-    TextInput: (props: Record<string, unknown>) => ReactMod.createElement(RnMod.TextInput, props),
+    TextInput: (props: Record<string, unknown>) => ReactMod.createElement(RnMod.View, props),
     useToast: () => ({ show: mocks.toastShow, error: mocks.toastError }),
   };
 });
@@ -712,6 +712,161 @@ describe("BotDelegationTimelineCard", () => {
     const cardId = `bot-delegation-card-${scenario.data.delegationId}`;
     const degraded = renderer.root.findByProps({ testID: `${cardId}-degraded` });
     expect(textOf(degraded)).toContain("Status not synced");
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("treats waiting_approval as running for InPlaceQuickReplyPanel steer/queue semantics", async () => {
+    const scenario = SHOWCASE_DELEGATION_CARD_SCENARIOS[1]!;
+    let renderer!: TestRenderer.ReactTestRenderer;
+
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          agentId="ag-acme-main"
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          timestamp={new Date()}
+          initialTaskDetail={scenario.detail}
+          initialPermission={scenario.permission}
+          initialOwner={scenario.owner}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: scenario.data,
+          }}
+        />,
+      );
+    });
+
+    const quickReplyBtn = renderer.root
+      .findAll((n) => n.props?.accessibilityLabel === enMessages.delegationCard.quickReplyAction)
+      .find((n) => typeof n.props?.onPress === "function");
+    expect(quickReplyBtn).toBeTruthy();
+    await act(async () => {
+      quickReplyBtn!.props.onPress();
+    });
+
+    const inlineReplyBtn = renderer.root
+      .findAll((n) => n.props?.accessibilityLabel === enMessages.inPlace.inlineReplyAction)
+      .find((n) => typeof n.props?.onPress === "function");
+    expect(inlineReplyBtn).toBeTruthy();
+    await act(async () => {
+      inlineReplyBtn!.props.onPress();
+    });
+
+    const renderedText = textOf(renderer.root);
+    expect(renderedText).toContain(enMessages.inPlace.behaviorSteer);
+    expect(renderedText).toContain(enMessages.inPlace.behaviorQueue);
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("refetches the next pending permission after completing the first instead of showing fallback hint", async () => {
+    const scenario = SHOWCASE_DELEGATION_CARD_SCENARIOS[1]!;
+    const perm1 = {
+      id: "perm_seq_1",
+      kind: "tool",
+      name: "Bash",
+      title: "First migration step",
+      description: "Run preflight check",
+      detail: { type: "shell", command: "echo step-one" },
+      actions: [
+        { id: "allow_once", label: "Allow once", behavior: "allow" as const, isPersistent: false },
+        { id: "deny", label: "Deny", behavior: "deny" as const, isPersistent: false },
+      ],
+    };
+    const perm2 = {
+      id: "perm_seq_2",
+      kind: "tool",
+      name: "Bash",
+      title: "Second migration step",
+      description: "Apply schema index",
+      detail: { type: "shell", command: "echo step-two" },
+      actions: [
+        { id: "allow_once", label: "Allow once", behavior: "allow" as const, isPersistent: false },
+        { id: "deny", label: "Deny", behavior: "deny" as const, isPersistent: false },
+      ],
+    };
+    let pending = [perm1, perm2];
+    const respondToPermission = vi.fn(async ({ requestId }: { requestId: string }) => {
+      pending = pending.filter((req) => req.id !== requestId);
+    });
+    const refresh = vi.fn(async () => ({
+      agent: {
+        id: "ag-acme-bot-wait",
+        cwd: "/tmp/acme",
+        lastUserMessageAt: null,
+        activeTurn: { id: "turn_1" },
+        pendingPermissions: pending,
+      },
+    }));
+    (mocks.getPaseoClient as ReturnType<typeof vi.fn>).mockReturnValue({
+      agents: {
+        ref: () => ({
+          refresh,
+          respondToPermission,
+          send: vi.fn(async () => {}),
+        }),
+      },
+    });
+
+    const flush = async () => {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          agentId="ag-acme-main"
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          timestamp={new Date()}
+          initialTaskDetail={scenario.detail}
+          initialOwner={scenario.owner}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: scenario.data,
+          }}
+        />,
+      );
+    });
+    await flush();
+
+    expect(textOf(renderer.root)).toContain("echo step-one");
+
+    const allowBtn = renderer.root
+      .findAll((n) => n.props?.accessibilityLabel === "Allow once")
+      .find((n) => typeof n.props?.onPress === "function");
+    expect(allowBtn).toBeTruthy();
+    await act(async () => {
+      await allowBtn!.props.onPress();
+    });
+    await flush();
+
+    expect(respondToPermission).toHaveBeenCalledWith(
+      expect.objectContaining({ requestId: "perm_seq_1" }),
+    );
+    const updatedText = textOf(renderer.root);
+    expect(updatedText).toContain("echo step-two");
+    expect(updatedText).not.toContain(enMessages.delegationCard.approvalFallbackHint);
+
     await act(async () => {
       renderer.unmount();
     });

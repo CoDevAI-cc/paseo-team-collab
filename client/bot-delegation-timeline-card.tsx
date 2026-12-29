@@ -176,6 +176,7 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
   const [nowMs, setNowMs] = useState<number>(() => nowMsOverride ?? Date.now());
   const [showRawCall, setShowRawCall] = useState(defaultShowRawCall);
   const [quickReplyOpen, setQuickReplyOpen] = useState(false);
+  const [permissionRefreshNonce, setPermissionRefreshNonce] = useState(0);
   const [liveInfo, setLiveInfo] = useState<LiveAgentPermissionInfo>({
     permission: initialPermission,
     lastUserMessageAt: null,
@@ -186,6 +187,7 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
   const fetchSeqRef = useRef(0);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevTerminalRef = useRef<boolean | null>(null);
+  const waitingApprovalRef = useRef(false);
 
   const resolvedHostId = useMemo(() => {
     const direct = hostId?.trim();
@@ -220,6 +222,8 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
     }
     return !viewModel.isTerminal;
   });
+
+  waitingApprovalRef.current = viewModel.status === "waiting_approval";
 
   // Auto-collapse once when transitioning from non-terminal into terminal state.
   useEffect(() => {
@@ -341,6 +345,9 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
       }
       clearDebounce();
       void fetchTaskDetail();
+      if (waitingApprovalRef.current) {
+        setPermissionRefreshNonce((n) => n + 1);
+      }
     });
 
     return () => {
@@ -400,7 +407,13 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
     return () => {
       cancelled = true;
     };
-  }, [initialPermission, resolvedHostId, viewModel.status, viewModel.targetAgentId]);
+  }, [
+    initialPermission,
+    permissionRefreshNonce,
+    resolvedHostId,
+    viewModel.status,
+    viewModel.targetAgentId,
+  ]);
 
   const handleOpenThread = useCallback(() => {
     if (!viewModel.botId || !viewModel.threadId) return;
@@ -838,6 +851,7 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
               layout={layout}
               onCompleted={() => {
                 setLiveInfo((prev) => ({ ...prev, permission: null }));
+                setPermissionRefreshNonce((n) => n + 1);
                 void fetchTaskDetail();
               }}
             />
@@ -857,7 +871,11 @@ export const BotDelegationTimelineCard = memo(function BotDelegationTimelineCard
               hostId={resolvedHostId}
               agentId={viewModel.targetAgentId}
               workspaceId={viewModel.targetWorkspaceId}
-              status={viewModel.status === "running" ? "running" : "idle"}
+              status={
+                viewModel.status === "running" || viewModel.status === "waiting_approval"
+                  ? "running"
+                  : "idle"
+              }
               nudgeKind={null}
               nudgeQuote={null}
               expectedLastUserMessageAt={liveInfo.lastUserMessageAt}
