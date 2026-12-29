@@ -6592,7 +6592,9 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
     expect(memoryStore.getTriggerRunTracking("run_cw_unsettled_1")?.settlementStatus).toBe(
       "canceled",
     );
-    expect(memoryStore.getTriggerRunTracking("run_cw_unsettled_2")?.settlementStatus).toBe("failed");
+    expect(memoryStore.getTriggerRunTracking("run_cw_unsettled_2")?.settlementStatus).toBe(
+      "failed",
+    );
     // Unrelated trigger on same thread still settles independently as failed
     expect(memoryStore.getTriggerRunTracking("run_other_1")?.settlementStatus).toBe("failed");
   });
@@ -6662,7 +6664,6 @@ describe("Team Bots Phase 3: cron/interval schedules, events, cooldown, and circ
       getRosterMembers: () => [
         { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
       ],
-      getBotRuntime: () => runtime,
     });
     const auditScheduler = new BotScheduler({
       botStore,

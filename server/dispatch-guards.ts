@@ -206,13 +206,19 @@ export function formatToolCallBudgetGuidance(
     );
   }
   if (maxTurns !== null) {
-    lines.push(
-      isScout
-        ? `Soft-limited turns: ${maxTurns} turns in this session (maxTurns=${maxTurns}) for scout preset. Exceeding this logs a warning without aborting.`
-        : options?.readonly === false
-          ? `Max turns: at most ${maxTurns} turns in this session (maxTurns=${maxTurns}). Exceeding hard limits stops further tool calls (budget exceeded).`
-          : `Max turns: at most ${maxTurns} turns in this session (maxTurns=${maxTurns}). Exceeding hard limits triggers an abort (NO_APPROVE / budget exceeded).`,
-    );
+    if (isScout) {
+      lines.push(
+        `Soft-limited turns: ${maxTurns} turns in this session (maxTurns=${maxTurns}) for scout preset. Exceeding this logs a warning without aborting.`,
+      );
+    } else if (options?.readonly === false) {
+      lines.push(
+        `Max turns: at most ${maxTurns} turns in this session (maxTurns=${maxTurns}). Exceeding hard limits stops further tool calls (budget exceeded).`,
+      );
+    } else {
+      lines.push(
+        `Max turns: at most ${maxTurns} turns in this session (maxTurns=${maxTurns}). Exceeding hard limits triggers an abort (NO_APPROVE / budget exceeded).`,
+      );
+    }
   }
   return lines.join("\n");
 }
