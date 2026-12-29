@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, StyleSheet, Switch, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
@@ -23,6 +23,9 @@ import {
   type BotWebhookChannel,
   type BotWebhookProvider,
   type BotWritePolicy,
+  type BuiltinSkillInstallStatus,
+  type BuiltinSkillStatusItem,
+  type BuiltinSkillToolGroup,
 } from "../shared/contracts.js";
 import { pickReadableForeground } from "./appearance.js";
 import { AgentTextAssist } from "./agent-text-assist.js";
@@ -86,6 +89,38 @@ function getToolGroupLabelKey(group: BotBuiltinToolGroup) {
   if (group === "orchestration") return "bots.toolGroupOrchestration" as const;
   if (group === "ops") return "bots.toolGroupOps" as const;
   return "bots.toolGroupNotify" as const;
+}
+
+function getBuiltinToolGroupLabelKey(group: BuiltinSkillToolGroup) {
+  if (group === "delegation") return "bots.builtinSkillsGroupDelegation" as const;
+  if (group === "setup") return "bots.builtinSkillsGroupSetup" as const;
+  return "bots.builtinSkillsGroupAlways" as const;
+}
+
+function getBuiltinInstallStatusMeta(
+  status: BuiltinSkillInstallStatus,
+  theme: PluginTheme,
+): {
+  labelKey:
+    | "bots.builtinSkillsStatusInstalled"
+    | "bots.builtinSkillsStatusUpdatable"
+    | "bots.builtinSkillsStatusOverridden"
+    | "bots.builtinSkillsStatusNotInstalled";
+  color: string;
+} {
+  if (status === "installed") {
+    return { labelKey: "bots.builtinSkillsStatusInstalled", color: theme.colors.statusSuccess };
+  }
+  if (status === "updatable") {
+    return { labelKey: "bots.builtinSkillsStatusUpdatable", color: theme.colors.accent };
+  }
+  if (status === "overridden") {
+    return { labelKey: "bots.builtinSkillsStatusOverridden", color: theme.colors.statusWarning };
+  }
+  return {
+    labelKey: "bots.builtinSkillsStatusNotInstalled",
+    color: theme.colors.foregroundMuted,
+  };
 }
 
 function getWebhookProviderLabelKey(provider: BotWebhookProvider) {
@@ -158,6 +193,50 @@ export function BotSkillsTriggersPanels({
   useEffect(() => {
     setPromoteProposal(null);
   }, [bot.id]);
+
+  // Built-in baseline skills status & read-only preview state
+  const mountedRef = useRef(true);
+  const builtinStatusSeqRef = useRef(0);
+  const builtinReadSeqRef = useRef(0);
+  const [builtinStatusTargetDir, setBuiltinStatusTargetDir] = useState<string | null>(null);
+  const [builtinStatusItems, setBuiltinStatusItems] = useState<BuiltinSkillStatusItem[]>([]);
+  const [builtinStatusError, setBuiltinStatusError] = useState<string | null>(null);
+  const [builtinInstalling, setBuiltinInstalling] = useState(false);
+  const [expandedBuiltinSkillId, setExpandedBuiltinSkillId] = useState<string | null>(null);
+  const [builtinPreviewContent, setBuiltinPreviewContent] = useState<string>("");
+  const [builtinPreviewLoading, setBuiltinPreviewLoading] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setExpandedBuiltinSkillId(null);
+    setBuiltinPreviewContent("");
+    setBuiltinStatusError(null);
+    if (activeTab !== "skills" || !hostEntry.getBuiltinSkillsStatus) {
+      return;
+    }
+    const seq = ++builtinStatusSeqRef.current;
+    void hostEntry
+      .getBuiltinSkillsStatus({
+        actorMemberId: actorMemberId ?? undefined,
+        botId: bot.id,
+      })
+      .then((res) => {
+        if (!mountedRef.current || builtinStatusSeqRef.current !== seq) return;
+        setBuiltinStatusTargetDir(res.targetDir);
+        setBuiltinStatusItems(res.skills);
+        setBuiltinStatusError(null);
+      })
+      .catch((error) => {
+        if (!mountedRef.current || builtinStatusSeqRef.current !== seq) return;
+        setBuiltinStatusError(error instanceof Error ? error.message : String(error));
+      });
+  }, [activeTab, actorMemberId, bot.id, hostEntry]);
 
   // Private skill draft & bundle reference management
   const [newSkillId, setNewSkillId] = useState("");
@@ -293,6 +372,107 @@ export function BotSkillsTriggersPanels({
       );
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleToggleBuiltinSkillDisabled = async (skillId: string) => {
+    if (!canEdit || !actorMemberId || !hostEntry.updateBot) return;
+    const current = bot.disabledBuiltinSkillIds ?? [];
+    const isDisabled = current.includes(skillId);
+    const nextIds = isDisabled ? current.filter((id) => id !== skillId) : [...current, skillId];
+    setBusy(true);
+    try {
+      await hostEntry.updateBot({
+        botId: bot.id,
+        actorMemberId,
+        disabledBuiltinSkillIds: nextIds,
+      });
+      await onRefreshBrain();
+    } catch (error) {
+      toast.error(
+        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+      );
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const handleInstallBuiltinSkills = async () => {
+    if (!canEdit || !actorMemberId || !hostEntry.installBuiltinSkills) return;
+    const seq = ++builtinStatusSeqRef.current;
+    setBuiltinInstalling(true);
+    try {
+      const res = await hostEntry.installBuiltinSkills({
+        actorMemberId,
+        force: false,
+      });
+      if (!mountedRef.current) return;
+      if (builtinStatusSeqRef.current === seq) {
+        setBuiltinStatusTargetDir(res.targetDir);
+        setBuiltinStatusItems(res.skills);
+        setBuiltinStatusError(null);
+      }
+      toast.show(
+        t("bots.builtinSkillsToastInstalled", {
+          installed: res.installed.length,
+          updated: res.updated.length,
+          unchanged: res.unchanged.length,
+        }),
+        { variant: "success" },
+      );
+      const customSkipped = res.skipped.filter((s) => s.reason === "overridden_by_custom_skill");
+      if (customSkipped.length > 0) {
+        toast.show(t("bots.builtinSkillsToastSkipped", { count: customSkipped.length }), {
+          variant: "info",
+        });
+      }
+      await onRefreshBrain();
+    } catch (error) {
+      if (mountedRef.current) {
+        toast.error(
+          t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+        );
+      }
+    } finally {
+      if (mountedRef.current) setBuiltinInstalling(false);
+    }
+  };
+
+  const handleToggleBuiltinPreview = async (skillId: string) => {
+    if (expandedBuiltinSkillId === skillId) {
+      builtinReadSeqRef.current += 1;
+      setExpandedBuiltinSkillId(null);
+      setBuiltinPreviewContent("");
+      setBuiltinPreviewLoading(false);
+      return;
+    }
+    if (!hostEntry.readBotSkillFile) return;
+    const seq = ++builtinReadSeqRef.current;
+    setExpandedBuiltinSkillId(skillId);
+    setBuiltinPreviewContent("");
+    setBuiltinPreviewLoading(true);
+    try {
+      const res = await hostEntry.readBotSkillFile({
+        botId: bot.id,
+        skillId,
+        relPath: "SKILL.md",
+        actorMemberId: actorMemberId ?? undefined,
+      });
+      if (!mountedRef.current || builtinReadSeqRef.current !== seq) return;
+      if (res.found) {
+        setBuiltinPreviewContent(res.content);
+      } else {
+        setBuiltinPreviewContent(
+          res.disabled ? t("bots.builtinSkillsStatusDisabled") : t("bots.builtinSkillsLoadFailed"),
+        );
+      }
+    } catch (error) {
+      if (!mountedRef.current || builtinReadSeqRef.current !== seq) return;
+      setBuiltinPreviewContent(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (mountedRef.current && builtinReadSeqRef.current === seq) {
+        setBuiltinPreviewLoading(false);
+      }
     }
   };
 
@@ -973,6 +1153,32 @@ export function BotSkillsTriggersPanels({
       .filter((s) => recommendedSkillIds.has(s.id) && !s.enabled)
       .map((s) => s.id);
     const privateSkills = skills.filter((s) => s.source === "private");
+    const builtinSkills = skills.filter((s) => s.source === "builtin");
+    const builtinStatusById = new Map(builtinStatusItems.map((item) => [item.id, item]));
+    const disabledBuiltinSet = new Set(bot.disabledBuiltinSkillIds ?? []);
+    const showBuiltinSection = builtinSkills.length > 0 || builtinStatusItems.length > 0;
+    const builtinRows =
+      builtinSkills.length > 0
+        ? builtinSkills.map((sk) => ({
+            id: sk.id,
+            name: sk.name,
+            description: sk.description,
+            version: sk.builtinVersion ?? builtinStatusById.get(sk.id)?.version ?? "1.0.0",
+            toolGroup: (sk.builtinToolGroup ??
+              builtinStatusById.get(sk.id)?.toolGroup ??
+              "always") as BuiltinSkillToolGroup,
+            disabled: sk.builtinDisabled === true || disabledBuiltinSet.has(sk.id),
+            installStatus: builtinStatusById.get(sk.id)?.installStatus ?? null,
+          }))
+        : builtinStatusItems.map((item) => ({
+            id: item.id,
+            name: item.name,
+            description: item.description,
+            version: item.version,
+            toolGroup: item.toolGroup,
+            disabled: item.disabled === true || disabledBuiltinSet.has(item.id),
+            installStatus: item.installStatus,
+          }));
     const pendingSkillProposals = evolutionProposals.filter(
       (p) => p.status === "pending" && p.target === "private_skill",
     );
@@ -1067,6 +1273,230 @@ export function BotSkillsTriggersPanels({
             );
           })}
         </View>
+
+        {showBuiltinSection ? (
+          <View
+            testID="builtin-skills-section"
+            style={[
+              styles.card,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                gap: 8,
+              },
+            ]}
+          >
+            <View style={[styles.rowBetween, { flexWrap: "wrap", rowGap: 8 }]}>
+              <View style={{ flex: 1, minWidth: 160, gap: 2 }}>
+                <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                  {t("bots.builtinSkillsTitle")}
+                </Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  {t("bots.builtinSkillsSubtitle")}
+                </Text>
+                {builtinStatusTargetDir ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}
+                  >
+                    {t("bots.builtinSkillsTargetHint", { dir: builtinStatusTargetDir })}
+                  </Text>
+                ) : null}
+              </View>
+              {canEdit && hostEntry.installBuiltinSkills ? (
+                <Pressable
+                  testID="builtin-skills-install-btn"
+                  accessibilityRole="button"
+                  disabled={busy || builtinInstalling}
+                  onPress={() => void handleInstallBuiltinSkills()}
+                  style={[
+                    styles.chipBtn,
+                    {
+                      backgroundColor: theme.colors.surface2,
+                      borderColor: theme.colors.accent,
+                      opacity: busy || builtinInstalling ? 0.6 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "500" }}>
+                    {builtinInstalling
+                      ? t("bots.builtinSkillsInstalling")
+                      : t("bots.builtinSkillsInstallAction")}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+
+            {builtinStatusError ? (
+              <Text style={{ color: theme.colors.statusDanger, fontSize: 11 }}>
+                {t("bots.builtinSkillsStatusError", { error: builtinStatusError })}
+              </Text>
+            ) : null}
+
+            <View style={{ gap: 8 }}>
+              {builtinRows.map((item) => {
+                const isExpanded = expandedBuiltinSkillId === item.id;
+                const installMeta = item.installStatus
+                  ? getBuiltinInstallStatusMeta(item.installStatus, theme)
+                  : null;
+                return (
+                  <View
+                    key={item.id}
+                    testID={`builtin-skill-row-${item.id}`}
+                    style={{
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface0,
+                      borderRadius: 8,
+                      padding: 12,
+                      gap: 8,
+                    }}
+                  >
+                    <View style={[styles.rowBetween, { alignItems: "flex-start", gap: 8 }]}>
+                      <View style={[styles.flexCol, { gap: 4 }]}>
+                        <View style={[styles.chipRow, { alignItems: "center", gap: 8 }]}>
+                          <Text
+                            style={{
+                              color: item.disabled
+                                ? theme.colors.foregroundMuted
+                                : theme.colors.foreground,
+                              fontSize: 12,
+                              fontWeight: "600",
+                            }}
+                          >
+                            {item.name}
+                          </Text>
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+                            v{item.version}
+                          </Text>
+                          <View
+                            style={[
+                              styles.fallbackBadge,
+                              {
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface1,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.fallbackBadgeText,
+                                { color: theme.colors.foregroundMuted, fontWeight: "500" },
+                              ]}
+                            >
+                              {t(getBuiltinToolGroupLabelKey(item.toolGroup))}
+                            </Text>
+                          </View>
+                          {item.disabled ? (
+                            <View
+                              style={[
+                                styles.fallbackBadge,
+                                {
+                                  borderColor: theme.colors.border,
+                                  backgroundColor: theme.colors.surface2,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.fallbackBadgeText,
+                                  { color: theme.colors.foregroundMuted, fontWeight: "500" },
+                                ]}
+                              >
+                                {t("bots.builtinSkillsStatusDisabled")}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {installMeta ? (
+                            <View
+                              style={[
+                                styles.fallbackBadge,
+                                {
+                                  borderColor: installMeta.color,
+                                  backgroundColor: theme.colors.surface1,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.fallbackBadgeText,
+                                  { color: installMeta.color, fontWeight: "500" },
+                                ]}
+                              >
+                                {t(installMeta.labelKey)}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        {item.description ? (
+                          <Text
+                            numberOfLines={2}
+                            style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                          >
+                            {item.description}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <View style={[styles.rowActions, { gap: 8 }]}>
+                        {hostEntry.readBotSkillFile ? (
+                          <Pressable
+                            testID={`builtin-skill-view-${item.id}`}
+                            accessibilityRole="button"
+                            disabled={busy}
+                            onPress={() => void handleToggleBuiltinPreview(item.id)}
+                            style={[
+                              styles.chipBtn,
+                              {
+                                backgroundColor: isExpanded
+                                  ? theme.colors.surface2
+                                  : theme.colors.surface1,
+                                borderColor: isExpanded ? theme.colors.accent : theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                              {isExpanded
+                                ? t("bots.builtinSkillsHideAction")
+                                : t("bots.builtinSkillsViewAction")}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        <Switch
+                          testID={`builtin-skill-switch-${item.id}`}
+                          value={!item.disabled}
+                          disabled={!canEdit || busy}
+                          onValueChange={() => void handleToggleBuiltinSkillDisabled(item.id)}
+                          accessibilityLabel={item.name}
+                          trackColor={{ false: theme.colors.border, true: theme.colors.accent }}
+                        />
+                      </View>
+                    </View>
+                    {isExpanded ? (
+                      <View
+                        style={{
+                          borderTopWidth: 1,
+                          borderTopColor: theme.colors.border,
+                          paddingTop: 8,
+                        }}
+                      >
+                        <Text
+                          selectable
+                          style={{
+                            color: theme.colors.foregroundMuted,
+                            fontSize: 11,
+                            lineHeight: 16,
+                          }}
+                        >
+                          {builtinPreviewLoading ? "…" : builtinPreviewContent}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+          </View>
+        ) : null}
 
         <View style={styles.rowBetween}>
           <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>

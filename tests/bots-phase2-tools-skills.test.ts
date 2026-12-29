@@ -409,10 +409,14 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(savedSkill.skills.map((s) => `${s.source}:${s.id}:${s.enabled}`)).toEqual([
       "host:release-gate:true",
       "private:custom-check:true",
+      "builtin:team-collab-delegation:true",
+      "builtin:team-collab-tasks:true",
+      "builtin:team-collab-memory-knowledge:true",
+      "builtin:team-collab-setup:true",
     ]);
 
     const brain = runtime.readBrain({ botId: "conductor", actorMemberId: "jerry" });
-    expect(brain.skills).toHaveLength(2);
+    expect(brain.skills).toHaveLength(6);
     expect(brain.recentRuns satisfies BotTriggerRunRecord[]).toEqual([]);
 
     // Inject tools & skills on agent.open.before

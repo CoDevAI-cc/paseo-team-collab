@@ -70,6 +70,8 @@ import {
   BotThreadSummarySchema,
   BotTriggerRunRecordSchema,
   BotWebhookChannelSchema,
+  BuiltinSkillInstallStatusSchema,
+  BuiltinSkillToolGroupSchema,
   TextOptimizeFieldKindSchema,
 } from "./bots.js";
 
@@ -158,6 +160,7 @@ export const TeamCollabBotsCreateInputSchema = z.object({
   knowledgePolicy: BotKnowledgePolicySchema.optional(),
   mcpBindings: z.array(BotMcpBindingSchema).max(32).optional(),
   enabledHostSkillIds: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
+  disabledBuiltinSkillIds: z.array(BotIdSchema).max(50).optional(),
   enabledBuiltinToolGroups: z.array(BotBuiltinToolGroupSchema).max(10).optional(),
   webhooks: z.array(BotWebhookChannelSchema).max(20).optional(),
   schedules: z.array(BotScheduleSchema).max(20).optional(),
@@ -206,6 +209,7 @@ export const teamCollabBotsUpdateRpc = definePermittedRpc({
     knowledgePolicy: BotKnowledgePolicySchema.optional(),
     mcpBindings: z.array(BotMcpBindingSchema).max(32).optional(),
     enabledHostSkillIds: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
+    disabledBuiltinSkillIds: z.array(BotIdSchema).max(50).optional(),
     enabledBuiltinToolGroups: z.array(BotBuiltinToolGroupSchema).max(10).optional(),
     webhooks: z.array(BotWebhookChannelSchema).max(20).optional(),
     schedules: z.array(BotScheduleSchema).max(20).optional(),
@@ -1073,11 +1077,83 @@ export const teamCollabBotsSkillFileReadRpc = definePermittedRpc({
     content: z.string(),
     referenceFiles: z.array(z.string()).default([]),
     scriptFiles: z.array(z.string()).default([]),
+    source: z.enum(["private", "builtin"]).optional(),
+    disabled: z.boolean().optional(),
   }),
 });
 export type TeamCollabBotsSkillFileReadInput = z.infer<typeof teamCollabBotsSkillFileReadRpc.input>;
 export type TeamCollabBotsSkillFileReadOutput = z.infer<
   typeof teamCollabBotsSkillFileReadRpc.output
+>;
+
+export const BuiltinSkillStatusItemSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  name: z.string().trim().min(1).max(120),
+  description: z.string().max(400),
+  version: z.string().max(32),
+  sha256: z.string().max(128),
+  toolGroup: BuiltinSkillToolGroupSchema,
+  installStatus: BuiltinSkillInstallStatusSchema,
+  targetFilePath: z.string().min(1),
+  installedSha256: z.string().nullable(),
+  installedVersion: z.string().nullable(),
+  disabled: z.boolean().optional(),
+});
+export type BuiltinSkillStatusItem = z.infer<typeof BuiltinSkillStatusItemSchema>;
+
+export const teamCollabBotsBuiltinSkillsStatusRpc = definePermittedRpc({
+  name: "team_collab.bots.builtin_skills_status.request",
+  permissions: ["workspace.read"],
+  input: z
+    .object({
+      actorMemberId: ActorMemberIdInput,
+      botId: BotIdSchema.optional(),
+      targetDir: z.string().trim().min(1).max(512).optional(),
+    })
+    .optional(),
+  output: z.object({
+    targetDir: z.string(),
+    defaultTargetDir: z.string(),
+    skills: z.array(BuiltinSkillStatusItemSchema),
+  }),
+});
+export type TeamCollabBotsBuiltinSkillsStatusInput = z.infer<
+  typeof teamCollabBotsBuiltinSkillsStatusRpc.input
+>;
+export type TeamCollabBotsBuiltinSkillsStatusOutput = z.infer<
+  typeof teamCollabBotsBuiltinSkillsStatusRpc.output
+>;
+
+export const teamCollabBotsBuiltinSkillsInstallRpc = definePermittedRpc({
+  name: "team_collab.bots.builtin_skills_install.request",
+  permissions: ["daemon.manage"],
+  input: z.object({
+    actorMemberId: z.string().trim().min(1).max(64),
+    targetDir: z.string().trim().min(1).max(512).optional(),
+    force: z.boolean().optional(),
+    skillIds: z.array(BotIdSchema).max(50).optional(),
+    skipIds: z.array(BotIdSchema).max(50).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    targetDir: z.string(),
+    installed: z.array(z.string()),
+    updated: z.array(z.string()),
+    unchanged: z.array(z.string()),
+    skipped: z.array(
+      z.object({
+        id: z.string(),
+        reason: z.string(),
+      }),
+    ),
+    skills: z.array(BuiltinSkillStatusItemSchema),
+  }),
+});
+export type TeamCollabBotsBuiltinSkillsInstallInput = z.infer<
+  typeof teamCollabBotsBuiltinSkillsInstallRpc.input
+>;
+export type TeamCollabBotsBuiltinSkillsInstallOutput = z.infer<
+  typeof teamCollabBotsBuiltinSkillsInstallRpc.output
 >;
 
 export const teamCollabBotsSkillFileSaveRpc = definePermittedRpc({

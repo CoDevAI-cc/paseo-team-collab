@@ -101,6 +101,10 @@ import type {
   TeamCollabBotsSkillFileSaveOutput,
   TeamCollabBotsSkillSaveInput,
   TeamCollabBotsSkillSaveOutput,
+  TeamCollabBotsBuiltinSkillsInstallInput,
+  TeamCollabBotsBuiltinSkillsInstallOutput,
+  TeamCollabBotsBuiltinSkillsStatusInput,
+  TeamCollabBotsBuiltinSkillsStatusOutput,
   TeamCollabBotsThreadCreateInput,
   TeamCollabBotsThreadCreateOutput,
   TeamCollabBotsThreadsBatchArchiveInput,
@@ -374,6 +378,12 @@ export interface TeamCollabHostEntry {
   readBotSkillFile?(
     input: TeamCollabBotsSkillFileReadInput,
   ): Promise<TeamCollabBotsSkillFileReadOutput>;
+  getBuiltinSkillsStatus?(
+    input?: TeamCollabBotsBuiltinSkillsStatusInput,
+  ): Promise<TeamCollabBotsBuiltinSkillsStatusOutput>;
+  installBuiltinSkills?(
+    input: TeamCollabBotsBuiltinSkillsInstallInput,
+  ): Promise<TeamCollabBotsBuiltinSkillsInstallOutput>;
   saveBotSkillFile?(
     input: TeamCollabBotsSkillFileSaveInput,
   ): Promise<TeamCollabBotsSkillFileSaveOutput>;
@@ -657,6 +667,12 @@ export interface RegisterTeamCollabHostInput {
   readBotSkillFile?(
     input: TeamCollabBotsSkillFileReadInput,
   ): Promise<TeamCollabBotsSkillFileReadOutput>;
+  getBuiltinSkillsStatus?(
+    input?: TeamCollabBotsBuiltinSkillsStatusInput,
+  ): Promise<TeamCollabBotsBuiltinSkillsStatusOutput>;
+  installBuiltinSkills?(
+    input: TeamCollabBotsBuiltinSkillsInstallInput,
+  ): Promise<TeamCollabBotsBuiltinSkillsInstallOutput>;
   saveBotSkillFile?(
     input: TeamCollabBotsSkillFileSaveInput,
   ): Promise<TeamCollabBotsSkillFileSaveOutput>;
@@ -1167,6 +1183,10 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.saveBotSkill ? { saveBotSkill: entry.saveBotSkill } : {}),
     ...(entry.deleteBotSkill ? { deleteBotSkill: entry.deleteBotSkill } : {}),
     ...(entry.readBotSkillFile ? { readBotSkillFile: entry.readBotSkillFile } : {}),
+    ...(entry.getBuiltinSkillsStatus
+      ? { getBuiltinSkillsStatus: entry.getBuiltinSkillsStatus }
+      : {}),
+    ...(entry.installBuiltinSkills ? { installBuiltinSkills: entry.installBuiltinSkills } : {}),
     ...(entry.saveBotSkillFile ? { saveBotSkillFile: entry.saveBotSkillFile } : {}),
     ...(entry.deleteBotSkillFile ? { deleteBotSkillFile: entry.deleteBotSkillFile } : {}),
     ...(entry.getBotProfile ? { getBotProfile: entry.getBotProfile } : {}),
@@ -1724,6 +1744,12 @@ export function registerTeamCollabHost(
     ...(input.saveBotSkill ? { saveBotSkill: (i) => input.saveBotSkill!(i) } : {}),
     ...(input.deleteBotSkill ? { deleteBotSkill: (i) => input.deleteBotSkill!(i) } : {}),
     ...(input.readBotSkillFile ? { readBotSkillFile: (i) => input.readBotSkillFile!(i) } : {}),
+    ...(input.getBuiltinSkillsStatus
+      ? { getBuiltinSkillsStatus: (i) => input.getBuiltinSkillsStatus!(i) }
+      : {}),
+    ...(input.installBuiltinSkills
+      ? { installBuiltinSkills: (i) => input.installBuiltinSkills!(i) }
+      : {}),
     ...(input.saveBotSkillFile ? { saveBotSkillFile: (i) => input.saveBotSkillFile!(i) } : {}),
     ...(input.deleteBotSkillFile
       ? { deleteBotSkillFile: (i) => input.deleteBotSkillFile!(i) }

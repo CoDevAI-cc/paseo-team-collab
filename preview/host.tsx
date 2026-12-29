@@ -74,6 +74,7 @@ import {
   SHOWCASE_BOT_KNOWLEDGE_DOCS,
   SHOWCASE_BOT_MCP_TEMPLATES,
   SHOWCASE_BOT_SKILLS,
+  SHOWCASE_BUILTIN_SKILLS_STATUS,
   SHOWCASE_BOT_TASKS,
   SHOWCASE_BOT_TASK_DECISIONS,
   SHOWCASE_HANDOFF_DETAIL,
@@ -1525,16 +1526,54 @@ export function initShowcaseHostRegistry(): void {
       }),
       saveBotSkill: async () => ({ ok: true, skills: SHOWCASE_BOT_SKILLS }),
       deleteBotSkill: async () => ({ ok: true, deleted: true, skills: SHOWCASE_BOT_SKILLS }),
-      readBotSkillFile: async (input) => ({
-        found: true,
-        skillId: input.skillId,
-        relPath: input.relPath ?? "SKILL.md",
-        content:
-          input.relPath && input.relPath !== "SKILL.md"
-            ? "# Checklist\n- Verify release notes\n- Confirm QA signoff"
-            : "---\nname: Shift Handoff Summary\nwhen_to_use: Shift changes\n---\nCompile blocked PRs.",
-        referenceFiles: ["references/checklist.md"],
-        scriptFiles: ["scripts/verify-handoff.sh"],
+      readBotSkillFile: async (input) => {
+        const builtinHit = SHOWCASE_BUILTIN_SKILLS_STATUS.find((s) => s.id === input.skillId);
+        if (builtinHit) {
+          return {
+            found: true,
+            skillId: input.skillId,
+            relPath: input.relPath ?? "SKILL.md",
+            source: "builtin" as const,
+            content: `---\nname: ${builtinHit.name}\ndescription: ${builtinHit.description}\n---\n\n# ${builtinHit.name}\n\n- Built-in baseline preview (${builtinHit.version}).\n- Install to ~/.agents/skills via the Install / Update button.`,
+            referenceFiles: [],
+            scriptFiles: [],
+          };
+        }
+        return {
+          found: true,
+          skillId: input.skillId,
+          relPath: input.relPath ?? "SKILL.md",
+          source: "private" as const,
+          content:
+            input.relPath && input.relPath !== "SKILL.md"
+              ? "# Checklist\n- Verify release notes\n- Confirm QA signoff"
+              : "---\nname: Shift Handoff Summary\nwhen_to_use: Shift changes\n---\nCompile blocked PRs.",
+          referenceFiles: ["references/checklist.md"],
+          scriptFiles: ["scripts/verify-handoff.sh"],
+        };
+      },
+      getBuiltinSkillsStatus: async () => ({
+        targetDir: "~/.agents/skills",
+        defaultTargetDir: "~/.agents/skills",
+        skills: SHOWCASE_BUILTIN_SKILLS_STATUS,
+      }),
+      installBuiltinSkills: async () => ({
+        ok: true,
+        targetDir: "~/.agents/skills",
+        installed: ["team-collab-memory-knowledge"],
+        updated: ["team-collab-tasks"],
+        unchanged: ["team-collab-delegation"],
+        skipped: [{ id: "team-collab-setup", reason: "overridden_by_custom_skill" }],
+        skills: SHOWCASE_BUILTIN_SKILLS_STATUS.map((s) =>
+          s.installStatus === "not_installed" || s.installStatus === "updatable"
+            ? {
+                ...s,
+                installStatus: "installed" as const,
+                installedSha256: s.sha256,
+                installedVersion: s.version,
+              }
+            : s,
+        ),
       }),
       saveBotSkillFile: async () => ({ ok: true, skills: SHOWCASE_BOT_SKILLS }),
       deleteBotSkillFile: async () => ({ ok: true, deleted: true, skills: SHOWCASE_BOT_SKILLS }),

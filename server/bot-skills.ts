@@ -3,6 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import type { BotDefinition, BotSkillSummary } from "../shared/contracts.js";
 import type { BotStore } from "./bot-store.js";
+import {
+  BUILTIN_SKILLS,
+  isBuiltinSkillDisabledForBot,
+  matchBuiltinSkillToolGroup,
+  type BuiltinSkillMatchContext,
+} from "./builtin-skills/index.js";
 
 const MAX_DISCOVERED_HOST_SKILLS = 200;
 const MAX_INJECTED_SKILLS_PROMPT_BYTES = 16 * 1024;
@@ -347,10 +353,35 @@ function stripFrontmatter(markdown: string): string {
   return normalized.slice(fmMatch[0].length).trim();
 }
 
+export interface ResolveBotSkillsOptions {
+  /**
+   * Optional explicit set of tool names actually mounted for this session.
+   * When provided, `delegation` built-in skills bind only if `team_bot_delegate`
+   * or `bot_dispatch_agent` is present.
+   */
+  enabledToolNames?: ReadonlySet<string> | readonly string[];
+  /**
+   * Optional flag indicating the session/actor is a host admin (enables `setup` built-in skill).
+   */
+  isHostAdmin?: boolean;
+}
+
+/**
+ * Resolve effective skills for a bot.
+ *
+ * Layering & precedence (highest -> lowest):
+ * 1. Bot private skills (`skills/<id>/SKILL.md`, `source: "private"`) — override host & builtin.
+ * 2. Enabled host skills (`~/.agents/skills/<id>/SKILL.md`, etc., `source: "host"`) — override builtin.
+ * 3. Read-only built-in baseline skills (`source: "builtin"`, auto-mounted by toolGroup unless disabled).
+ *
+ * Note: This repository only stores `private` and `host` skills (no `team`/`member` skill store);
+ * the 4-layer hierarchy (`host -> team -> member -> bot`) applies to `knowledge/` only.
+ */
 export function resolveBotSkills(
   bot: BotDefinition,
   botStore: BotStore,
   hostSkillRoots?: readonly string[],
+  options?: ResolveBotSkillsOptions,
 ): { summaries: BotSkillSummary[]; promptBlock: string | null } {
   const enabledHostSet = new Set(bot.enabledHostSkillIds);
   const hostSkills = discoverHostSkills(hostSkillRoots);
@@ -358,9 +389,12 @@ export function resolveBotSkills(
 
   const summaries: BotSkillSummary[] = [];
   const enabledHostEntries: DiscoveredSkillEntry[] = [];
+  const privateIdSet = new Set(privateSkills.map((priv) => priv.id));
+  const enabledHostIdSet = new Set<string>();
 
   for (const hostSkill of hostSkills) {
     const enabled = enabledHostSet.has(hostSkill.id);
+    const shadowedByPrivate = privateIdSet.has(hostSkill.id);
     summaries.push({
       id: hostSkill.id,
       name: hostSkill.name,
@@ -369,8 +403,9 @@ export function resolveBotSkills(
       filePath: hostSkill.filePath,
       enabled,
     });
-    if (enabled) {
+    if (enabled && !shadowedByPrivate) {
       enabledHostEntries.push(hostSkill);
+      enabledHostIdSet.add(hostSkill.id);
     }
   }
 
@@ -416,7 +451,52 @@ export function resolveBotSkills(
     }
   }
 
-  if (enabledHostEntries.length === 0 && privateIndexLines.length === 0) {
+  const matchContext: BuiltinSkillMatchContext = {
+    templateId: bot.templateId,
+    enabledBuiltinToolGroups: bot.enabledBuiltinToolGroups,
+    enabledToolNames: options?.enabledToolNames,
+    isPrimaryPersonalBot: bot.isPrimaryPersonalBot,
+    scope: bot.scope,
+    allowedDelegateBotIds: bot.allowedDelegateBotIds,
+    isHostAdmin: options?.isHostAdmin,
+  };
+
+  const builtinIndexLines: string[] = [];
+  for (const builtin of BUILTIN_SKILLS) {
+    const disabled = isBuiltinSkillDisabledForBot(bot, builtin.id);
+    const shadowed = privateIdSet.has(builtin.id) || enabledHostIdSet.has(builtin.id);
+    const groupMatched = matchBuiltinSkillToolGroup(builtin, matchContext);
+    const effectiveEnabled = !disabled && !shadowed && groupMatched;
+    summaries.push({
+      id: builtin.id,
+      name: builtin.name,
+      description: builtin.description,
+      whenToUse: builtin.whenToUse,
+      source: "builtin",
+      filePath: builtin.virtualPath,
+      enabled: effectiveEnabled,
+      builtinVersion: builtin.version,
+      builtinToolGroup: builtin.toolGroup,
+      builtinDisabled: disabled,
+    });
+    if (effectiveEnabled) {
+      let descPart = "";
+      if (builtin.whenToUse) {
+        descPart = ` — when: ${builtin.whenToUse}`;
+      } else if (builtin.description) {
+        descPart = ` — ${builtin.description}`;
+      }
+      builtinIndexLines.push(
+        `- ${builtin.name} (${builtin.id})${descPart} [v${builtin.version}, ${builtin.toolGroup}]`,
+      );
+    }
+  }
+
+  if (
+    enabledHostEntries.length === 0 &&
+    privateIndexLines.length === 0 &&
+    builtinIndexLines.length === 0
+  ) {
     return { summaries, promptBlock: null };
   }
 
@@ -439,6 +519,16 @@ export function resolveBotSkills(
       "Private skill packages (call bot_skill_read(skillId, relPath?) to load SKILL.md or references/*.md on demand):",
     );
     lines.push(...privateIndexLines);
+  }
+
+  if (builtinIndexLines.length > 0) {
+    if (enabledHostEntries.length > 0 || privateIndexLines.length > 0) {
+      lines.push("");
+    }
+    lines.push(
+      "Built-in baseline skills (call bot_skill_read(skillId) to load SKILL.md on demand):",
+    );
+    lines.push(...builtinIndexLines);
   }
 
   if (alwaysLoadBlocks.length > 0) {

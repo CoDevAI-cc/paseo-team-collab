@@ -6,6 +6,7 @@ import {
   type PluginHookContext,
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { resolveBuiltinSkillReadResult } from "./builtin-skills/index.js";
 
 type PaseoApi = PluginHookContext["paseo"];
 import {
@@ -3774,9 +3775,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
 
     const skillReadTool = defineAgentTool({
       name: "bot_skill_read",
-      title: "Read Private Skill Package",
+      title: "Read Bot Skill Package",
       description:
-        "Read a private skill package's SKILL.md or references/*.md file on demand, and inspect its bundle file list.",
+        "Read a private or built-in skill package's SKILL.md (or private references/*.md) on demand, and inspect its bundle file list.",
       input: z.object({
         skillId: BotIdSchema,
         relPath: z
@@ -3793,6 +3794,24 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         if (targetRel === "SKILL.md") {
           const content = botStore.readPrivateSkill(liveBot.id, skillId);
           if (content === null) {
+            const builtin = resolveBuiltinSkillReadResult(skillId, liveBot);
+            if (builtin.status === "disabled") {
+              return { isError: true, text: `Built-in skill is disabled for this bot: ${skillId}` };
+            }
+            if (builtin.status === "found") {
+              return {
+                text: builtin.skill.markdown,
+                structuredContent: {
+                  skillId,
+                  relPath: "SKILL.md",
+                  content: builtin.skill.markdown,
+                  source: "builtin",
+                  version: builtin.skill.version,
+                  referenceFiles: [],
+                  scriptFiles: [],
+                },
+              };
+            }
             return { isError: true, text: `Private skill not found: ${skillId}` };
           }
           const bundle = botStore.listPrivateSkillBundleFiles(liveBot.id, skillId);
