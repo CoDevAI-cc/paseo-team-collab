@@ -53,6 +53,7 @@ import { LabelColorsReader } from "./server/label-colors.js";
 import { MemberPrefsStore } from "./server/member-prefs-store.js";
 import { recommendModelPool } from "./server/model-pool-recommender.js";
 import { ModelRouter } from "./server/model-router.js";
+import { RoutingExecutionKernel } from "./server/routing-execution-kernel.js";
 import { RoutingEscalationService } from "./server/routing-escalation.js";
 import {
   buildChildRelayKey,
@@ -1206,6 +1207,16 @@ export default function contribute(
     getHostId: () => cachedHostId ?? "local",
   });
   routingEscalationRef = routingEscalation;
+  const routingKernel = new RoutingExecutionKernel({
+    botStore,
+    memoryStore: botMemoryStore,
+    modelRouter,
+    routingFailover,
+    usageLedger,
+    botTaskService,
+    getHostModelRoutingSettings: () => cachedSettings.modelRouting,
+    getHostId: () => cachedHostId ?? "local",
+  });
   const botRuntime: BotRuntime = new BotRuntime({
     botStore,
     memoryStore: botMemoryStore,
@@ -1217,6 +1228,7 @@ export default function contribute(
     modelRouter,
     routingFailover,
     routingEscalation,
+    routingKernel,
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
