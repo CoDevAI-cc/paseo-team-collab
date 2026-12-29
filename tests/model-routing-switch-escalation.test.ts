@@ -2202,4 +2202,307 @@ describe("model routing switching, plan step-down, and auto-escalation (PR-3)", 
     expect(res).toMatchObject({ escalated: false, reason: "same_model_noop" });
     expect(createSpy).not.toHaveBeenCalled();
   });
+
+  it("auto-recovers max_escalation_steps_reached blocked tasks on healthy completion or new dispatch without overriding manual or failed blocks", async () => {
+    const recDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-escalation-recovery-"));
+    const h = createHarness(recDir);
+    const notifyTaskUpdated = vi.fn();
+    const fakeTaskService = {
+      beginPluginDispatchCreate: vi.fn(),
+      endPluginDispatchCreate: vi.fn(),
+      notifyTaskUpdated,
+    };
+    const escWithTaskService = new RoutingEscalationService({
+      botStore: h.botStore,
+      memoryStore: h.memoryStore,
+      modelRouter: h.modelRouter,
+      usageLedger: h.usageLedger,
+      botNotifier: h.botNotifier,
+      botTaskService: fakeTaskService as never,
+      getScheduler: () => h.botScheduler,
+      getHostModelRoutingSettings: () => h.hostSettings,
+      getHostId: () => "host-1",
+    });
+    openCleanups.push(() => {
+      escWithTaskService.dispose();
+      h.routingEscalation.dispose();
+      h.routingFailover.dispose();
+      h.memoryStore.close();
+      h.usageLedger.close();
+      fs.rmSync(recDir, { recursive: true, force: true });
+    });
+
+    const mockPaseo = {
+      ...makeSnapshot([{ provider: "claude", models: [{ id: "sonnet" }, { id: "opus" }] }]),
+      agents: { ref: () => ({ archive: async () => {} }) },
+      workspaces: {
+        ref: () => ({
+          agents: { create: async () => ({ id: "ag_esc_rec_adv" }) },
+        }),
+      },
+    };
+
+    const blockViaStepLimit = async (taskId: string, baseMs: number) => {
+      await escWithTaskService.escalateTask({
+        taskId,
+        mode: "advisor",
+        trigger: "loop:repeat:read_file:1",
+        sourceAgentId: "ag_orig",
+        workspaceId: "ws_1",
+        currentBlocker: "looping",
+        paseo: mockPaseo as never,
+        nowMs: baseMs,
+      });
+      await escWithTaskService.escalateTask({
+        taskId,
+        mode: "advisor",
+        trigger: "loop:repeat:read_file:2",
+        sourceAgentId: "ag_orig",
+        workspaceId: "ws_1",
+        currentBlocker: "still looping",
+        paseo: mockPaseo as never,
+        nowMs: baseMs + 1000,
+      });
+      expect(h.memoryStore.getTask(taskId)?.status).toBe("blocked");
+    };
+
+    const t0 = Date.parse("2026-12-29T09:17:45.000Z");
+
+    // 1. Linked dispatch completes cleanly (even after dispatch status already flipped to completed
+    // and pre-block failure exists before the block event) -> auto-recovers once and emits notifyTaskUpdated.
+    const tRecoverComplete = h.memoryStore.createTask({
+      title: "Recover on clean completion",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+    });
+    const oldFailedDsp = h.memoryStore.createBotDispatch({
+      sourceBotId: h.bot.id,
+      targetAgentId: "ag_old_fail",
+      workspaceId: "ws_1",
+      action: "create",
+      taskId: tRecoverComplete.taskId,
+      createdAt: new Date(t0 - 60_000).toISOString(),
+    });
+    h.memoryStore.updateBotDispatchStatus(oldFailedDsp.dispatchId, {
+      status: "failed",
+      completedAt: new Date(t0 - 30_000).toISOString(),
+      updatedAt: new Date(t0 - 30_000).toISOString(),
+    });
+    await blockViaStepLimit(tRecoverComplete.taskId, t0);
+
+    const healthyDsp = h.memoryStore.createBotDispatch({
+      sourceBotId: h.bot.id,
+      targetAgentId: "ag_impl_clean",
+      workspaceId: "ws_1",
+      action: "create",
+      taskId: tRecoverComplete.taskId,
+      createdAt: new Date(t0 + 2000).toISOString(),
+    });
+    h.memoryStore.updateBotDispatchStatus(healthyDsp.dispatchId, {
+      status: "completed",
+      completedAt: new Date(t0 + 5000).toISOString(),
+      updatedAt: new Date(t0 + 5000).toISOString(),
+    });
+
+    // Read-only advisor completion must NOT auto-recover
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_esc_rec_adv",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      metadata: {
+        [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(
+          makeRoutingMeta({
+            triggerSource: "escalation",
+            escalationMode: "advisor",
+            readonly: true,
+          }),
+        ),
+        [TEAM_COLLAB_TASK_ID_META_KEY]: tRecoverComplete.taskId,
+      },
+      paseo: mockPaseo as never,
+      nowMs: t0 + 4000,
+    });
+    expect(h.memoryStore.getTask(tRecoverComplete.taskId)?.status).toBe("blocked");
+
+    // Healthy implementation completion recovers task
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_impl_clean",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      paseo: mockPaseo as never,
+      nowMs: t0 + 5000,
+    });
+    const recoveredTask = h.memoryStore.getTask(tRecoverComplete.taskId);
+    expect(recoveredTask?.status).toBe("in_progress");
+    expect(recoveredTask?.blockedReason).toBeNull();
+    expect(
+      h.memoryStore.countTaskRoutingEvents(tRecoverComplete.taskId, "escalation_recovered"),
+    ).toBe(1);
+    expect(notifyTaskUpdated).toHaveBeenCalledWith(
+      tRecoverComplete.taskId,
+      h.bot.id,
+      new Date(t0 + 5000).toISOString(),
+    );
+
+    // Second healthy completion is an idempotent no-op
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_impl_clean",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      paseo: mockPaseo as never,
+      nowMs: t0 + 6000,
+    });
+    expect(
+      h.memoryStore.countTaskRoutingEvents(tRecoverComplete.taskId, "escalation_recovered"),
+    ).toBe(1);
+
+    // 2. Direct dispatch_started recovery helper succeeds when healthy dispatch starts after block
+    const tRecoverDispatch = h.memoryStore.createTask({
+      title: "Recover on dispatch start",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+    });
+    await blockViaStepLimit(tRecoverDispatch.taskId, t0);
+    const dispRecover = h.memoryStore.recoverAutoEscalationBlockedTask({
+      taskId: tRecoverDispatch.taskId,
+      actorId: `bot:${h.bot.id}`,
+      trigger: "dispatch_started",
+      nowIso: new Date(t0 + 3000).toISOString(),
+    });
+    expect(dispRecover?.task.status).toBe("in_progress");
+    expect(dispRecover?.task.blockedReason).toBeNull();
+
+    // 3. Negative guard: manual member block is NEVER auto-recovered
+    const tManual = h.memoryStore.createTask({
+      title: "Manual block",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_manual_ok", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    h.memoryStore.updateTask(tManual.taskId, {
+      status: "blocked",
+      blockedReason: "Waiting on vendor key",
+      eventKind: "status_changed",
+      eventActorKind: "member",
+      eventActorId: "alex",
+      eventSummary: "Waiting on vendor key",
+    });
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_manual_ok",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      paseo: mockPaseo as never,
+      nowMs: t0 + 8000,
+    });
+    expect(h.memoryStore.getTask(tManual.taskId)?.status).toBe("blocked");
+    expect(h.memoryStore.getTask(tManual.taskId)?.blockedReason).toBe("Waiting on vendor key");
+
+    // 4. Negative guard: manually edited blockedReason after escalation_blocked is NOT recovered
+    const tEdited = h.memoryStore.createTask({
+      title: "Edited block reason",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_edited_ok", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    await blockViaStepLimit(tEdited.taskId, t0);
+    h.memoryStore.updateTask(tEdited.taskId, {
+      blockedReason: "Human took over: wait for staging DB",
+      eventKind: "updated",
+      eventActorKind: "member",
+      eventActorId: "alex",
+      eventSummary: "Updated blocked reason",
+    });
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_edited_ok",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      paseo: mockPaseo as never,
+      nowMs: t0 + 9000,
+    });
+    expect(h.memoryStore.getTask(tEdited.taskId)?.status).toBe("blocked");
+
+    // 5. Negative guard: failure at or after escalation_blocked prevents auto-recovery
+    const tNewFail = h.memoryStore.createTask({
+      title: "Post-block failure",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_after_fail_ok", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    await blockViaStepLimit(tNewFail.taskId, t0);
+    const postBlockFailedDsp = h.memoryStore.createBotDispatch({
+      sourceBotId: h.bot.id,
+      targetAgentId: "ag_post_fail",
+      workspaceId: "ws_1",
+      action: "create",
+      taskId: tNewFail.taskId,
+      createdAt: new Date(t0 + 1500).toISOString(),
+    });
+    h.memoryStore.updateBotDispatchStatus(postBlockFailedDsp.dispatchId, {
+      status: "failed",
+      completedAt: new Date(t0 + 2000).toISOString(),
+      updatedAt: new Date(t0 + 2000).toISOString(),
+    });
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_after_fail_ok",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      paseo: mockPaseo as never,
+      nowMs: t0 + 5000,
+    });
+    expect(h.memoryStore.getTask(tNewFail.taskId)?.status).toBe("blocked");
+
+    // 6. Negative guard: budget_exceeded / escalated_session_failed are NOT auto-recovered
+    const tEscFail = h.memoryStore.createTask({
+      title: "Escalated failure stays blocked",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_esc_fail_x", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    h.memoryStore.appendTaskEvent({
+      taskId: tEscFail.taskId,
+      eventKind: "updated",
+      actorKind: "system",
+      actorId: `bot:${h.bot.id}`,
+      summary: "already escalated",
+      detailJson: JSON.stringify({ routingEvent: "escalated" }),
+    });
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_esc_fail_x",
+      workspaceId: "ws_1",
+      outcomeKind: "failed",
+      stopKind: "failed",
+      errorMessage: "fatal",
+      metadata: {
+        [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(
+          makeRoutingMeta({ triggerSource: "escalation", escalationMode: "takeover" }),
+        ),
+      },
+      paseo: mockPaseo as never,
+      nowMs: t0 + 1000,
+    });
+    expect(h.memoryStore.getTask(tEscFail.taskId)?.status).toBe("blocked");
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_esc_fail_x",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      paseo: mockPaseo as never,
+      nowMs: t0 + 4000,
+    });
+    expect(h.memoryStore.getTask(tEscFail.taskId)?.status).toBe("blocked");
+  });
 });

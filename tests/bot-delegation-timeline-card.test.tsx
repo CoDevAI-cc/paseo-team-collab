@@ -368,6 +368,7 @@ describe("shared/delegation-card-model", () => {
     expect(isDelegationCardTerminalStatus("completed")).toBe(true);
     expect(isDelegationCardTerminalStatus("failed")).toBe(true);
     expect(isDelegationCardTerminalStatus("cancelled")).toBe(true);
+    expect(isDelegationCardTerminalStatus("blocked")).toBe(false);
     expect(isDelegationCardTerminalStatus("running")).toBe(false);
     expect(isDelegationCardTerminalStatus("waiting_approval")).toBe(false);
 
@@ -2525,6 +2526,102 @@ describe("BotDelegationTimelineCard", () => {
 });
 
 describe("Hermes safety static guard", () => {
+  it("maps blocked task status to non-terminal warning state instead of Failed and renders blockedReason", async () => {
+    const theme = previewHost.getPreviewTheme();
+    const layout = { compact: false, platform: "web" as const };
+    const host = { id: "mac-studio-01", label: "mac-studio-01" };
+    const blockedScenario = SHOWCASE_DELEGATION_CARD_SCENARIOS.find((s) => s.id === "blocked")!;
+    const failedScenario = SHOWCASE_DELEGATION_CARD_SCENARIOS.find((s) => s.id === "failed")!;
+    expect(blockedScenario).toBeDefined();
+    expect(failedScenario).toBeDefined();
+    expect(zhCNMessages.delegationCard.statusBlocked).toBe("受阻");
+    expect(enMessages.delegationCard.statusBlocked).toBe("Blocked");
+
+    const blockedVm = buildDelegationCardViewModel(blockedScenario.data, blockedScenario.detail, {
+      nowMs: Date.now(),
+    });
+    expect(blockedVm.status).toBe("blocked");
+    expect(blockedVm.healthState).toBe("waiting");
+    expect(blockedVm.isTerminal).toBe(false);
+    expect(blockedVm.blockedReason).toContain("Escalation step limit reached");
+
+    const failedVm = buildDelegationCardViewModel(failedScenario.data, failedScenario.detail, {
+      nowMs: Date.now(),
+    });
+    expect(failedVm.status).toBe("failed");
+    expect(failedVm.healthState).toBe("terminal");
+    expect(failedVm.isTerminal).toBe(true);
+
+    let blockedRenderer!: TestRenderer.ReactTestRenderer;
+    let failedRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      blockedRenderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          agentId="ag_caller"
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          timestamp={new Date()}
+          initialTaskDetail={blockedScenario.detail}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: blockedScenario.data,
+          }}
+        />,
+      );
+      failedRenderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          agentId="ag_caller"
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          timestamp={new Date()}
+          initialTaskDetail={failedScenario.detail}
+          defaultExpanded
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: failedScenario.data,
+          }}
+        />,
+      );
+    });
+
+    const blockedCardId = `bot-delegation-card-${blockedScenario.data.delegationId}`;
+    const blockedText = textOf(blockedRenderer.root);
+    expect(blockedText).toContain(enMessages.delegationCard.statusBlocked);
+    expect(blockedText).not.toContain(enMessages.delegationCard.statusFailed);
+    expect(blockedText).toContain("Escalation step limit reached");
+    // Stays expanded by default since blocked is non-terminal
+    expect(
+      blockedRenderer.root.findAll((n) => n.props?.testID === `${blockedCardId}-body`).length,
+    ).toBeGreaterThan(0);
+    // Uses warning accent, never danger red
+    const blockedCardNode = blockedRenderer.root.find(
+      (n) => n.props?.testID === blockedCardId && n.props?.style?.borderLeftColor,
+    );
+    expect(blockedCardNode.props.style.borderLeftColor).toBe(theme.colors.statusWarning);
+
+    const failedCardId = `bot-delegation-card-${failedScenario.data.delegationId}`;
+    expect(textOf(failedRenderer.root)).toContain(enMessages.delegationCard.statusFailed);
+    const failedCardNode = failedRenderer.root.find(
+      (n) => n.props?.testID === failedCardId && n.props?.style?.borderLeftColor,
+    );
+    expect(failedCardNode.props.style.borderLeftColor).toBe(theme.colors.statusDanger);
+
+    await act(async () => {
+      blockedRenderer.unmount();
+      failedRenderer.unmount();
+    });
+  });
+
   it("forbids for/for-of/for-in loops in delegation card modules", () => {
     const files = [
       "shared/delegation-card-model.ts",

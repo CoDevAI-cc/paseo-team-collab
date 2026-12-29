@@ -3444,6 +3444,7 @@
     "statusRunning": "运行中",
     "statusWaitingApproval": "待审批",
     "statusWaitingInput": "待回复",
+    "statusBlocked": "受阻",
     "statusCompleted": "已完成",
     "statusFailed": "已失败",
     "statusCancelled": "已取消",
