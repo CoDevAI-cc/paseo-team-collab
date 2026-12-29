@@ -7557,13 +7557,35 @@ export class BotMemoryStore {
     const failedDelegation = this.db
       .prepare(
         `SELECT 1 FROM bot_delegations
-         WHERE task_id = ?
+         WHERE (task_id = ? OR caller_task_id = ?)
            AND status = 'failed'
            AND COALESCE(completed_at, updated_at) >= ?
          LIMIT 1`,
       )
-      .get(cleanTaskId, cleanSince);
+      .get(cleanTaskId, cleanTaskId, cleanSince);
     return Boolean(failedDelegation);
+  }
+
+  hasHealthyDispatchForAgentSince(
+    taskId: string,
+    targetAgentId: string,
+    sinceIso: string,
+  ): boolean {
+    const cleanTaskId = taskId.trim();
+    const cleanAgentId = targetAgentId.trim();
+    const cleanSince = sinceIso.trim();
+    if (this.closed || !cleanTaskId || !cleanAgentId || !cleanSince) return false;
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM bot_dispatches
+         WHERE task_id = ?
+           AND target_agent_id = ?
+           AND status IN ('running', 'completed')
+           AND COALESCE(completed_at, updated_at) >= ?
+         LIMIT 1`,
+      )
+      .get(cleanTaskId, cleanAgentId, cleanSince);
+    return Boolean(row);
   }
 
   /**
@@ -7577,6 +7599,7 @@ export class BotMemoryStore {
     actorId: string;
     trigger: "dispatch_started" | "linked_turn_completed";
     nowIso?: string;
+    requireHealthyDispatchForAgentId?: string;
     extraDetail?: Record<string, unknown>;
   }): { task: BotTaskDbRow; previousBlockedReason: string } | null {
     const cleanTaskId = params.taskId.trim();
@@ -7612,6 +7635,16 @@ export class BotMemoryStore {
       return null;
     }
     if (latestStatusEvent.summary.trim() !== blockedReason) {
+      return null;
+    }
+    if (
+      params.requireHealthyDispatchForAgentId &&
+      !this.hasHealthyDispatchForAgentSince(
+        cleanTaskId,
+        params.requireHealthyDispatchForAgentId,
+        latestStatusEvent.createdAt,
+      )
+    ) {
       return null;
     }
     if (this.hasTaskFailedExecutionSince(cleanTaskId, latestStatusEvent.createdAt)) {

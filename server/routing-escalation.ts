@@ -1005,17 +1005,23 @@ export class RoutingEscalationService {
 
     const stopKind = input.stopKind ?? "";
     const isCleanCompletion =
-      input.outcomeKind === "completed" && stopKind !== "failed" && stopKind !== "quota";
+      input.outcomeKind === "completed" &&
+      !input.userInterrupted &&
+      stopKind !== "failed" &&
+      stopKind !== "quota" &&
+      stopKind !== "canceled";
     const taskIds = this.collectLinkedTaskIds({
       agentId: input.agentId,
       metadata: input.metadata,
     });
+    const dispatchOnlyTaskIds = new Set<string>();
     if (isCleanCompletion) {
       const seen = new Set(taskIds);
       for (const id of this.memoryStore.listDistinctDispatchTaskIdsByTargetAgentId(input.agentId)) {
         if (!seen.has(id)) {
           seen.add(id);
           taskIds.push(id);
+          dispatchOnlyTaskIds.add(id);
         }
       }
     }
@@ -1081,7 +1087,10 @@ export class RoutingEscalationService {
 
     if (isCleanCompletion) {
       for (const taskId of taskIds) {
-        this.failureStreakByTaskId.delete(taskId);
+        const isDispatchOnly = dispatchOnlyTaskIds.has(taskId);
+        if (!isDispatchOnly) {
+          this.failureStreakByTaskId.delete(taskId);
+        }
         const task = this.memoryStore.getTask(taskId);
         if (!task || task.status !== "blocked") {
           continue;
@@ -1093,12 +1102,14 @@ export class RoutingEscalationService {
           actorId,
           trigger: "linked_turn_completed",
           nowIso,
+          ...(isDispatchOnly ? { requireHealthyDispatchForAgentId: input.agentId } : {}),
           extraDetail: {
             agentId: input.agentId,
             workspaceId: input.workspaceId ?? null,
           },
         });
         if (recovered) {
+          this.failureStreakByTaskId.delete(taskId);
           this.botTaskService?.notifyTaskUpdated(taskId, recovered.task.ownerBotId, nowIso);
         }
       }

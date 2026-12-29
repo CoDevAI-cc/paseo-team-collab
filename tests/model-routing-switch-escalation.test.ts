@@ -2504,5 +2504,159 @@ describe("model routing switching, plan step-down, and auto-escalation (PR-3)", 
       nowMs: t0 + 4000,
     });
     expect(h.memoryStore.getTask(tEscFail.taskId)?.status).toBe("blocked");
+
+    // 7. Negative guard: outbound failed delegation via caller_task_id after block prevents recovery
+    const tCallerTask = h.memoryStore.createTask({
+      title: "Parent task with failed outbound delegation",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_parent_ok", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    await blockViaStepLimit(tCallerTask.taskId, t0);
+    h.memoryStore.createDelegation({
+      delegationId: "del_caller_fail_1",
+      callerAgentId: "ag_parent_ok",
+      callerWorkspaceId: "ws_1",
+      callerTitle: "Parent",
+      callerBotId: h.bot.id,
+      callerTaskId: tCallerTask.taskId,
+      botId: "child-bot",
+      botName: "Child Bot",
+      botThreadId: "thr_child_fail_1",
+      botAgentId: "ag_child_fail_1",
+      actorMemberId: "alex",
+      taskSummary: "Run verification",
+      intent: "task",
+      mode: "async",
+      status: "failed",
+      resultSummary: "Child failed",
+      callbackDelivered: true,
+      taskId: "tsk_child_other_1",
+      createdAt: new Date(t0 + 1500).toISOString(),
+      updatedAt: new Date(t0 + 2500).toISOString(),
+      completedAt: new Date(t0 + 2500).toISOString(),
+    });
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_parent_ok",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      paseo: mockPaseo as never,
+      nowMs: t0 + 5000,
+    });
+    expect(h.memoryStore.getTask(tCallerTask.taskId)?.status).toBe("blocked");
+
+    // 8. Negative guard: reused worker completing unrelated T_new must NOT recover T_old
+    // whose only completed dispatch happened strictly before T_old was blocked
+    const tOldBlocked = h.memoryStore.createTask({
+      title: "Old blocked task",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+    });
+    const tNewUnrelated = h.memoryStore.createTask({
+      title: "New unrelated task",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+    });
+    const preBlockOldDsp = h.memoryStore.createBotDispatch({
+      sourceBotId: h.bot.id,
+      targetAgentId: "ag_reused_worker",
+      workspaceId: "ws_1",
+      action: "create",
+      taskId: tOldBlocked.taskId,
+      createdAt: new Date(t0 - 20_000).toISOString(),
+    });
+    h.memoryStore.updateBotDispatchStatus(preBlockOldDsp.dispatchId, {
+      status: "completed",
+      completedAt: new Date(t0 - 10_000).toISOString(),
+      updatedAt: new Date(t0 - 10_000).toISOString(),
+    });
+    await blockViaStepLimit(tOldBlocked.taskId, t0);
+    const newDsp = h.memoryStore.createBotDispatch({
+      sourceBotId: h.bot.id,
+      targetAgentId: "ag_reused_worker",
+      workspaceId: "ws_1",
+      action: "send",
+      taskId: tNewUnrelated.taskId,
+      createdAt: new Date(t0 + 2000).toISOString(),
+    });
+    h.memoryStore.updateBotDispatchStatus(newDsp.dispatchId, {
+      status: "completed",
+      completedAt: new Date(t0 + 5000).toISOString(),
+      updatedAt: new Date(t0 + 5000).toISOString(),
+    });
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_reused_worker",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      paseo: mockPaseo as never,
+      nowMs: t0 + 5000,
+    });
+    expect(h.memoryStore.getTask(tOldBlocked.taskId)?.status).toBe("blocked");
+
+    // 9. Negative guard: userInterrupted=true and stopKind='canceled' never trigger auto-recovery
+    const tInterrupted = h.memoryStore.createTask({
+      title: "Interrupted completion",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_int_worker", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    await blockViaStepLimit(tInterrupted.taskId, t0);
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_int_worker",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      userInterrupted: true,
+      paseo: mockPaseo as never,
+      nowMs: t0 + 4000,
+    });
+    expect(h.memoryStore.getTask(tInterrupted.taskId)?.status).toBe("blocked");
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_int_worker",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "canceled",
+      paseo: mockPaseo as never,
+      nowMs: t0 + 5000,
+    });
+    expect(h.memoryStore.getTask(tInterrupted.taskId)?.status).toBe("blocked");
+
+    // 10. Negative guard: budget_exceeded block is NOT auto-recovered
+    const tBudgetBlocked = h.memoryStore.createTask({
+      title: "Budget blocked task",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_budget_worker", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    const budgetMsg = "Daily budget exceeded for escalation.";
+    h.memoryStore.updateTask(tBudgetBlocked.taskId, {
+      status: "blocked",
+      blockedReason: budgetMsg,
+      eventKind: "status_changed",
+      eventActorKind: "system",
+      eventActorId: `bot:${h.bot.id}`,
+      eventSummary: budgetMsg,
+      eventDetailJson: JSON.stringify({
+        routingEvent: "escalation_blocked",
+        reason: "budget_exceeded",
+      }),
+    });
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_budget_worker",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "completed",
+      paseo: mockPaseo as never,
+      nowMs: t0 + 6000,
+    });
+    expect(h.memoryStore.getTask(tBudgetBlocked.taskId)?.status).toBe("blocked");
   });
 });

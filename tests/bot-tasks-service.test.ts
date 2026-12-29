@@ -9016,6 +9016,53 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
     expect(keptManualRes.task.status).toBe("blocked");
     expect(keptManualRes.task.blockedReason).toBe("Waiting on product sign-off");
 
+    // 2c. ensureTaskForDispatch implicit reused branch (no dispatch.taskId, linked by agent)
+    const implicitBlockedTask = memoryStore.createTask({
+      title: "Implicit reused auto-blocked task",
+      status: "in_progress",
+      ownerBotId: teamBot.id,
+      autoCreated: false,
+      initialLinks: [
+        {
+          kind: "agent",
+          targetId: "ag_implicit_reused",
+          workspaceId: "ws-explicit",
+          targetBotId: teamBot.id,
+        },
+      ],
+    });
+    const implicitBlockMsg = `Escalation step limit reached for task '${implicitBlockedTask.taskId}' (1/1); blocked for human intervention.`;
+    memoryStore.updateTask(implicitBlockedTask.taskId, {
+      status: "blocked",
+      blockedReason: implicitBlockMsg,
+      eventKind: "status_changed",
+      eventActorKind: "system",
+      eventActorId: `bot:${teamBot.id}`,
+      eventSummary: implicitBlockMsg,
+      eventDetailJson: JSON.stringify({
+        routingEvent: "escalation_blocked",
+        reason: "max_escalation_steps_reached",
+      }),
+    });
+    const dispImplicitReuse = memoryStore.createBotDispatch({
+      sourceBotId: teamBot.id,
+      sourceThreadId: null,
+      targetAgentId: "ag_implicit_reused",
+      workspaceId: "ws-explicit",
+      action: "send",
+      promptPreview: "Continue on linked task",
+    });
+    const implicitReusedRes = await taskService.ensureTaskForDispatch({
+      bot: teamBot,
+      dispatchId: dispImplicitReuse.dispatchId,
+      promptPreview: "Continue on linked task",
+      paseo: fakePaseo as never,
+    });
+    expect(implicitReusedRes.autoCreated).toBe(false);
+    expect(implicitReusedRes.taskId).toBe(implicitBlockedTask.taskId);
+    expect(implicitReusedRes.task.status).toBe("in_progress");
+    expect(implicitReusedRes.task.blockedReason).toBeNull();
+
     // 3. ensureTaskForDelegation triggers setBotTaskTurnMutatedHook & applies parentDelegationCallerBotId
     const mutated: Array<{ agentId: string; taskId: string }> = [];
     taskService.setBotTaskTurnMutatedHook((agentId, taskId) => {

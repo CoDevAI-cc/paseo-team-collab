@@ -2523,13 +2523,8 @@ describe("BotDelegationTimelineCard", () => {
       footerRenderer.unmount();
     });
   });
-});
 
-describe("Hermes safety static guard", () => {
   it("maps blocked task status to non-terminal warning state instead of Failed and renders blockedReason", async () => {
-    const theme = previewHost.getPreviewTheme();
-    const layout = { compact: false, platform: "web" as const };
-    const host = { id: "mac-studio-01", label: "mac-studio-01" };
     const blockedScenario = SHOWCASE_DELEGATION_CARD_SCENARIOS.find((s) => s.id === "blocked")!;
     const failedScenario = SHOWCASE_DELEGATION_CARD_SCENARIOS.find((s) => s.id === "failed")!;
     expect(blockedScenario).toBeDefined();
@@ -2621,7 +2616,9 @@ describe("Hermes safety static guard", () => {
       failedRenderer.unmount();
     });
   });
+});
 
+describe("Hermes safety static guard", () => {
   it("forbids for/for-of/for-in loops in delegation card modules", () => {
     const files = [
       "shared/delegation-card-model.ts",
