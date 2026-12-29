@@ -528,7 +528,7 @@ describe("ThreadPicker & Inspector Drawer UI safety", () => {
       ];
       await act(async () => {
         notifyTeamBotsChanged();
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        await new Promise((resolve) => setTimeout(resolve, 240));
       });
       await openPicker();
       expect(collectLocalText(wbRenderer!.root)).toContain("Delegate · Active Worker");

@@ -91,6 +91,8 @@ type CompactContextRibbonKind =
 
 export const MAX_TOPBAR_BOT_ACTIONS = 4;
 export const DESKTOP_OVERLAY_INSPECTOR_MAX_WIDTH = 820;
+const WORKBENCH_EVENT_DEBOUNCE_MS = 200;
+const WORKBENCH_EVENT_MAX_WAIT_MS = 1_000;
 
 function resolveThreadStatusColor(
   status: BotRuntimeStatus | undefined,
@@ -536,23 +538,44 @@ export function BotWorkbenchScreen({ theme, host, layout, params, navigation }: 
     }
   }, []);
 
-  useEffect(
-    () =>
-      subscribeTeamBotsChanged(() => {
-        if (selfNotifyRef.current) return;
-        setRefreshSeq((n) => n + 1);
-      }),
-    [],
-  );
-
-  useEffect(
-    () =>
-      subscribeBotTasksChanged(() => {
-        if (selfNotifyRef.current) return;
-        setRefreshSeq((n) => n + 1);
-      }),
-    [],
-  );
+  useEffect(() => {
+    let disposed = false;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let maxWaitTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearTimers = () => {
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (maxWaitTimer !== null) {
+        clearTimeout(maxWaitTimer);
+        maxWaitTimer = null;
+      }
+    };
+    const flushRefresh = () => {
+      clearTimers();
+      if (disposed) return;
+      setRefreshSeq((n) => n + 1);
+    };
+    const scheduleRefresh = () => {
+      if (disposed || selfNotifyRef.current) return;
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+      }
+      debounceTimer = setTimeout(flushRefresh, WORKBENCH_EVENT_DEBOUNCE_MS);
+      if (maxWaitTimer === null) {
+        maxWaitTimer = setTimeout(flushRefresh, WORKBENCH_EVENT_MAX_WAIT_MS);
+      }
+    };
+    const unsubBots = subscribeTeamBotsChanged(scheduleRefresh);
+    const unsubTasks = subscribeBotTasksChanged(scheduleRefresh);
+    return () => {
+      disposed = true;
+      clearTimers();
+      unsubBots();
+      unsubTasks();
+    };
+  }, []);
 
   const loadData = useCallback(async () => {
     if (!mountedRef.current || activeTargetKeyRef.current !== targetKey) return;

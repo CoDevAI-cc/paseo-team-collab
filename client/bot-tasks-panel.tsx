@@ -567,6 +567,8 @@ const EMPTY_COUNTS: BotTaskListCounts = {
 };
 
 const POLL_INTERVAL_MS = 10_000;
+const TASKS_EVENT_DEBOUNCE_MS = 200;
+const TASKS_EVENT_MAX_WAIT_MS = 1_000;
 const TASKS_PAGE_LIMIT = 100;
 const MAX_AUTO_PAGINATED_PAGES = 5;
 const UNLINKED_THREAD_GROUP_KEY = "__unlinked__";
@@ -731,6 +733,11 @@ export function BotTasksPanel({
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
+  const inFlightLoadSeqsRef = useRef<Set<number>>(new Set());
+  const tasksEventDirtyRef = useRef(false);
+  const tasksEventTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tasksEventMaxWaitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadTasksRef = useRef<(options?: { silent?: boolean }) => Promise<void>>(async () => {});
   const detailSeqRef = useRef(0);
   const detailEpochRef = useRef(0);
   const detailLatestSeqByTaskRef = useRef<Map<string, number>>(new Map());
@@ -753,18 +760,56 @@ export function BotTasksPanel({
   const activeTargetRef = useRef(activeTargetKey);
   activeTargetRef.current = activeTargetKey;
 
+  const clearTasksEventTimer = useCallback(() => {
+    if (tasksEventTimerRef.current !== null) {
+      clearTimeout(tasksEventTimerRef.current);
+      tasksEventTimerRef.current = null;
+    }
+    if (tasksEventMaxWaitTimerRef.current !== null) {
+      clearTimeout(tasksEventMaxWaitTimerRef.current);
+      tasksEventMaxWaitTimerRef.current = null;
+    }
+  }, []);
+
+  const runSilentRefreshNow = useCallback(() => {
+    clearTasksEventTimer();
+    if (!mountedRef.current) return;
+    if (inFlightLoadSeqsRef.current.size > 0) {
+      tasksEventDirtyRef.current = true;
+      return;
+    }
+    void loadTasksRef.current({ silent: true });
+  }, [clearTasksEventTimer]);
+
+  const scheduleSilentRefresh = useCallback(() => {
+    if (!mountedRef.current) return;
+    if (tasksEventTimerRef.current !== null) {
+      clearTimeout(tasksEventTimerRef.current);
+    }
+    tasksEventTimerRef.current = setTimeout(runSilentRefreshNow, TASKS_EVENT_DEBOUNCE_MS);
+    if (tasksEventMaxWaitTimerRef.current === null) {
+      tasksEventMaxWaitTimerRef.current = setTimeout(runSilentRefreshNow, TASKS_EVENT_MAX_WAIT_MS);
+    }
+  }, [runSilentRefreshNow]);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      clearTasksEventTimer();
+      tasksEventDirtyRef.current = false;
+      inFlightLoadSeqsRef.current.clear();
     };
-  }, []);
+  }, [clearTasksEventTimer]);
 
   useEffect(() => {
     if (prevTargetKeyRef.current !== activeTargetKey) {
       prevTargetKeyRef.current = activeTargetKey;
       prevHasThreadContextRef.current = hasThreadContext;
       pendingFocusTaskIdRef.current = focusedTaskId?.trim() || null;
+      clearTasksEventTimer();
+      tasksEventDirtyRef.current = false;
+      inFlightLoadSeqsRef.current.clear();
       loadSeqRef.current += 1;
       detailSeqRef.current += 1;
       detailEpochRef.current += 1;
@@ -972,6 +1017,8 @@ export function BotTasksPanel({
           ? Math.max(1, Math.min(MAX_AUTO_PAGINATED_PAGES, loadedPageCountRef.current))
           : 1;
       try {
+        inFlightLoadSeqsRef.current.add(seq);
+        tasksEventDirtyRef.current = false;
         const filterParams = buildListFilterParams();
         const baseRequest = {
           actorMemberId: actorMemberId ?? undefined,
@@ -1066,12 +1113,15 @@ export function BotTasksPanel({
             : tRef.current("bots.tasksLoadErrorFallback"),
         );
       } finally {
-        if (
-          mountedRef.current &&
-          seq === loadSeqRef.current &&
-          activeTargetRef.current === capturedTargetKey
-        ) {
-          setLoading(false);
+        inFlightLoadSeqsRef.current.delete(seq);
+        if (mountedRef.current && activeTargetRef.current === capturedTargetKey) {
+          if (seq === loadSeqRef.current) {
+            setLoading(false);
+          }
+          if (tasksEventDirtyRef.current && inFlightLoadSeqsRef.current.size === 0) {
+            tasksEventDirtyRef.current = false;
+            void loadTasksRef.current({ silent: true });
+          }
         }
       }
     },
@@ -1086,6 +1136,7 @@ export function BotTasksPanel({
       searchQuery,
     ],
   );
+  loadTasksRef.current = loadTasks;
 
   const loadMoreTasks = useCallback(async () => {
     if (!hostEntry.listBotTasks || !nextCursor || loading || loadingMore) {
@@ -1166,15 +1217,15 @@ export function BotTasksPanel({
     () =>
       subscribeBotTasksChanged(() => {
         if (selfNotifyRef.current) return;
-        void loadTasks({ silent: true });
+        scheduleSilentRefresh();
       }),
-    [loadTasks],
+    [scheduleSilentRefresh],
   );
 
   useEffect(() => {
     const pollIfVisible = () => {
       if (isWebDocumentHidden()) return;
-      void loadTasks({ silent: true });
+      runSilentRefreshNow();
     };
     const timer = setInterval(pollIfVisible, POLL_INTERVAL_MS);
     const unsubscribeVisibility = subscribeWebVisibilityChange(pollIfVisible);
@@ -1182,7 +1233,7 @@ export function BotTasksPanel({
       clearInterval(timer);
       unsubscribeVisibility();
     };
-  }, [loadTasks]);
+  }, [runSilentRefreshNow]);
 
   const loadTaskDetail = useCallback(
     async (taskId: string, options?: { force?: boolean }) => {

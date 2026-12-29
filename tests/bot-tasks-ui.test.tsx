@@ -5069,6 +5069,7 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       shouldFail = true;
       await act(async () => {
         notifyBotTasksChanged();
+        await new Promise((resolve) => setTimeout(resolve, 240));
       });
       await flushUi();
       expect(findAllByTestIdUnique(panelRenderer.root, "bot-tasks-load-error-banner")).toHaveLength(
@@ -6304,6 +6305,219 @@ describe("Team Bots Phase 2 UI: TimelineCard, TasksPanel, TaskEditorModal, Workb
       await act(async () => {
         panelRenderer.unmount();
       });
+      reg.dispose();
+    }
+  });
+
+  it("debounces rapid task event pulses, folds concurrent in-flight refreshes into one trailing rerun, and isolates targetKey switches and unmount", async () => {
+    vi.useFakeTimers();
+    const emptyCounts = {
+      total: 0,
+      active: 0,
+      pending: 0,
+      inProgress: 0,
+      waiting: 0,
+      blocked: 0,
+      done: 0,
+      cancelled: 0,
+      driftAlert: 0,
+      pendingConfirm: 0,
+      waitingPermission: 0,
+      receivedActive: 0,
+      outboundActive: 0,
+    };
+    const makeRes = () => ({ hostId: "m4", tasks: [], counts: emptyCounts, nextCursor: null });
+    type ListRes = ReturnType<typeof makeRes>;
+    const pendingResolvers: Array<{ botId?: string; resolve: (val: ListRes) => void }> = [];
+    let holdNext = false;
+    let callCount = 0;
+
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async (input) => {
+          callCount += 1;
+          if (holdNext) {
+            holdNext = false;
+            return new Promise<ListRes>((resolve) => {
+              pendingResolvers.push({ botId: input?.botId, resolve });
+            });
+          }
+          return makeRes();
+        },
+      }),
+    );
+
+    const botA = SAMPLE_BOT_SUMMARY.bot;
+    const botB = { ...SAMPLE_BOT_SUMMARY.bot, id: "bot-b", name: "Bot B" };
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotTasksPanel
+            theme={TEST_THEME}
+            hostEntry={reg.entry}
+            bot={botA}
+            actorMemberId="jerry"
+            canEdit
+          />,
+        );
+        await Promise.resolve();
+      });
+      expect(callCount).toBe(1);
+
+      // 1. 10 rapid event pulses coalesce into 1 silent loadTasks after 200ms
+      await act(async () => {
+        Array.from({ length: 10 }).forEach(() => {
+          notifyBotTasksChanged();
+        });
+        await vi.advanceTimersByTimeAsync(199);
+      });
+      expect(callCount).toBe(1);
+
+      holdNext = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+        await Promise.resolve();
+      });
+      expect(callCount).toBe(2);
+      expect(pendingResolvers).toHaveLength(1);
+
+      // 2. While call #2 is in-flight, pulses past 200ms mark dirty without issuing a concurrent call
+      await act(async () => {
+        Array.from({ length: 10 }).forEach(() => {
+          notifyBotTasksChanged();
+        });
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(callCount).toBe(2);
+
+      // Resolving call #2 triggers exactly 1 follow-up silent refresh
+      await act(async () => {
+        pendingResolvers.shift()!.resolve(makeRes());
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(callCount).toBe(3);
+
+      // 3. Switching targetKey while an old request is in-flight + dirty clears dirty and ignores old finally
+      holdNext = true;
+      await act(async () => {
+        notifyBotTasksChanged();
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(callCount).toBe(4);
+      const oldBotAResolver = pendingResolvers.shift()!;
+      expect(oldBotAResolver.botId).toBe(botA.id);
+
+      await act(async () => {
+        notifyBotTasksChanged();
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(callCount).toBe(4);
+
+      await act(async () => {
+        renderer.update(
+          <BotTasksPanel
+            theme={TEST_THEME}
+            hostEntry={reg.entry}
+            bot={botB}
+            actorMemberId="jerry"
+            canEdit
+          />,
+        );
+        await Promise.resolve();
+      });
+      expect(callCount).toBe(5);
+
+      await act(async () => {
+        oldBotAResolver.resolve(makeRes());
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(callCount).toBe(5);
+
+      // 4. Unmount clears pending debounce timer so no leaked call fires later
+      await act(async () => {
+        notifyBotTasksChanged();
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      await act(async () => {
+        renderer.unmount();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(callCount).toBe(5);
+    } finally {
+      vi.useRealTimers();
+      reg.dispose();
+    }
+  });
+
+  it("flushes sustained task event pulses at maxWait=1000ms and cleans up timers on unmount", async () => {
+    vi.useFakeTimers();
+    const emptyCounts = {
+      total: 0,
+      active: 0,
+      pending: 0,
+      inProgress: 0,
+      waiting: 0,
+      blocked: 0,
+      done: 0,
+      cancelled: 0,
+      driftAlert: 0,
+      pendingConfirm: 0,
+      waitingPermission: 0,
+      receivedActive: 0,
+      outboundActive: 0,
+    };
+    let callCount = 0;
+    const reg = registerTeamCollabHost(
+      makeBaseHostInput({
+        listBotTasks: async () => {
+          callCount += 1;
+          return { hostId: "m4", tasks: [], counts: emptyCounts, nextCursor: null };
+        },
+      }),
+    );
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotTasksPanel
+            theme={TEST_THEME}
+            hostEntry={reg.entry}
+            bot={SAMPLE_BOT_SUMMARY.bot}
+            actorMemberId="jerry"
+            canEdit
+          />,
+        );
+        await Promise.resolve();
+      });
+      expect(callCount).toBe(1);
+
+      await act(async () => {
+        await Array.from({ length: 12 }).reduce<Promise<void>>(async (prev, _item, idx) => {
+          await prev;
+          notifyBotTasksChanged();
+          if (idx < 11) {
+            await vi.advanceTimersByTimeAsync(100);
+          }
+        }, Promise.resolve());
+      });
+      expect(callCount).toBeGreaterThanOrEqual(2);
+      const countAfterStorm = callCount;
+
+      await act(async () => {
+        renderer.unmount();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(callCount).toBe(countAfterStorm);
+    } finally {
+      vi.useRealTimers();
       reg.dispose();
     }
   });
