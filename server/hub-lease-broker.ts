@@ -396,6 +396,9 @@ export interface LeaseAuditLogEvent {
   leaseKind: "hub" | "git_gitea";
   leaseId?: string;
   approvalId?: string;
+  botId?: string;
+  actorMemberId?: string;
+  sessionMode?: string;
   repoSlug?: string;
   repoCount?: number;
   ttlSec?: number;

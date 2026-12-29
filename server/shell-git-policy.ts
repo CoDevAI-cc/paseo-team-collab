@@ -3128,12 +3128,18 @@ function extractTargetsFromParsed(
         pushUnique(targetDirs, gitParsed.gitDirForCmd);
         const remoteArgs = parseGitRemoteSubcommandArgs(gitParsed.subArgs);
         let flagSlug: string | null = null;
+        let hasUnresolvedFlagRepo = false;
         let positionalSlug: string | null = null;
 
         for (const candidate of remoteArgs.flagRepoValues) {
           const slug = parseRemoteRepoSlug(candidate, normalizedHost, normalizeRepoSlug);
           if (slug) {
             flagSlug = slug;
+            hasUnresolvedFlagRepo = false;
+          } else {
+            // Later dynamic or unresolvable `--repo` overrides earlier static values (fail closed).
+            flagSlug = null;
+            hasUnresolvedFlagRepo = true;
           }
           pushUnique(explicitHosts, normalizeHostnameToken(candidate));
         }
@@ -3151,7 +3157,7 @@ function extractTargetsFromParsed(
         let resolvedSlug: string | null = null;
         if (positionalSlug) {
           resolvedSlug = positionalSlug;
-        } else if (!hasNamedPositionalRemote && flagSlug) {
+        } else if (!hasNamedPositionalRemote && flagSlug && !hasUnresolvedFlagRepo) {
           resolvedSlug = flagSlug;
         }
 
@@ -3174,22 +3180,34 @@ function extractTargetsFromParsed(
         pushUnique(explicitHosts, normalizeHostnameToken(h));
       }
       let invocationRepoSlug: string | null = null;
+      let hasUnresolvedRepoFlag = false;
       for (const candidate of forge.repoFlagValues) {
         const slug = extractRepoCandidate(candidate, normalizedHost, normalizeRepoSlug);
         if (slug) {
           invocationRepoSlug = slug;
+          hasUnresolvedRepoFlag = false;
+        } else {
+          // A later dynamic or unparseable `--repo` overrides earlier static values and
+          // must NOT fall back to a previous flag or `GITEA_CLI_REPO` (fail closed).
+          invocationRepoSlug = null;
+          hasUnresolvedRepoFlag = true;
         }
       }
       if (forge.isWrite) {
-        // Only `gt` reads `GITEA_CLI_REPO`; `tea` ignores it and falls back to cwd.
-        const envFallback = inv.bin === "gt" ? effectiveEnvRepoSlug : null;
-        const resolvedWriteSlug = invocationRepoSlug ?? envFallback;
-        if (resolvedWriteSlug) {
-          pushUnique(writeRepoSlugs, resolvedWriteSlug);
-        } else {
+        if (hasUnresolvedRepoFlag) {
           hasImplicitWriteTarget = true;
+        } else if (invocationRepoSlug) {
+          pushUnique(writeRepoSlugs, invocationRepoSlug);
+        } else {
+          // Only `gt` reads `GITEA_CLI_REPO`; `tea` ignores it and falls back to cwd.
+          const envFallback = inv.bin === "gt" ? effectiveEnvRepoSlug : null;
+          if (envFallback) {
+            pushUnique(writeRepoSlugs, envFallback);
+          } else {
+            hasImplicitWriteTarget = true;
+          }
         }
-      } else if (invocationRepoSlug) {
+      } else if (invocationRepoSlug && !hasUnresolvedRepoFlag) {
         pushUnique(readRepoSlugs, invocationRepoSlug);
       }
       pushUnique(targetDirs, inv.currentDir);

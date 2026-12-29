@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1297,5 +1297,77 @@ describe("GitConfigurator (real git init + git worktree)", () => {
         "credential.https://git.ezcloud.cc.useHttpPath",
       ]),
     ).toBe("true");
+  });
+
+  it("enforces strict runtime repoSlug and host validation in shared UDS helper templates", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tc-uds-script-check-"));
+    try {
+      const store = new SecretStore({
+        dataDir: path.join(tmpRoot, "data"),
+        hostTeaConfigPaths: [],
+        hostGtConfigDirs: [],
+      });
+      const configurator = new GitConfigurator({ secretStore: store });
+      const { gitCredUdsPath, giteaCliUdsPath } = configurator.ensureStaticUdsHelpers();
+
+      // git-cred-uds.mjs rejects malformed repo path on strict host before even checking IPC
+      const badCred = spawnSync(process.execPath, [gitCredUdsPath, "get"], {
+        input: "protocol=https\nhost=git.ezcloud.cc\npath=acme/allowed/../../secret\n\n",
+        env: { ...process.env, TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc" },
+        encoding: "utf8",
+      });
+      expect(badCred.status).toBe(1);
+      expect(badCred.stderr).toContain("[team-collab/git-cred-uds]");
+      expect(badCred.stderr).toContain("INVALID_REPO_SLUG");
+
+      // git-cred-uds.mjs preserves MISSING_SESSION_IPC on valid repo path
+      const missingIpcCred = spawnSync(process.execPath, [gitCredUdsPath, "get"], {
+        input: "protocol=https\nhost=git.ezcloud.cc\npath=acme/app.git\n\n",
+        env: {
+          PATH: process.env.PATH ?? "",
+          TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc",
+        },
+        encoding: "utf8",
+      });
+      expect(missingIpcCred.status).toBe(1);
+      expect(missingIpcCred.stderr).toContain("MISSING_SESSION_IPC");
+
+      // gitea-cli-uds.mjs rejects wildcard/traversal --repo and host mismatch
+      const badCliRepo = spawnSync(
+        process.execPath,
+        [giteaCliUdsPath, "gt", "", "", "pr", "list", "--repo", "acme/*"],
+        {
+          env: { ...process.env, TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc" },
+          encoding: "utf8",
+        },
+      );
+      expect(badCliRepo.status).toBe(1);
+      expect(badCliRepo.stderr).toContain("[team-collab/gitea-cli-uds]");
+      expect(badCliRepo.stderr).toContain("INVALID_REPO_SLUG");
+
+      const hostMismatchCli = spawnSync(
+        process.execPath,
+        [
+          giteaCliUdsPath,
+          "gt",
+          "",
+          "",
+          "pr",
+          "list",
+          "--host",
+          "git.ezcloud.cc",
+          "--repo",
+          "https://other.example.com/acme/app",
+        ],
+        {
+          env: { ...process.env, TEAM_COLLAB_GITEA_STRICT_HOSTS: "git.ezcloud.cc" },
+          encoding: "utf8",
+        },
+      );
+      expect(hostMismatchCli.status).toBe(1);
+      expect(hostMismatchCli.stderr).toContain("HOST_NOT_ALLOWED");
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

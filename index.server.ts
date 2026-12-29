@@ -35,6 +35,12 @@ import {
   runLegacyGiteaLocalCleanup,
   type LegacyWorktreeSweepEntry,
 } from "./server/gitea-legacy-cleanup.js";
+import { formatGiteaLeaseAuthPrompt } from "./server/gitea-lease-prompt.js";
+import {
+  DEFAULT_BOT_MAIN_SCOPED_LEASE_PURPOSE,
+  OPS_MAIN_GIT_LEASE_TTL_SEC,
+  clampScopedGitLeaseTtlSec,
+} from "./server/gitea-session-bootstrap.js";
 import { createGiteaLeaseVerifier, GiteaUdsServer } from "./server/gitea-uds-server.js";
 import {
   addWorkspaceHandoffAnnotation,
@@ -47,7 +53,7 @@ import {
 } from "./server/handoff-file-mirror.js";
 import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-discovery.js";
 import { loadHubCredentials } from "./server/hub-credentials.js";
-import { HubLeaseBroker } from "./server/hub-lease-broker.js";
+import { HubLeaseBroker, maskLeaseIdForLog } from "./server/hub-lease-broker.js";
 import { LabelColorsReader } from "./server/label-colors.js";
 import { MemberPrefsStore } from "./server/member-prefs-store.js";
 import { recommendModelPool } from "./server/model-pool-recommender.js";
@@ -610,6 +616,7 @@ export default function contribute(
     }
   };
 
+  let giteaUdsServerRef: GiteaUdsServer | null = null;
   const unsubscribeSettings = settingsHandle.subscribe((state) => {
     if (state.status === "ready") {
       const prevSettings = cachedSettings;
@@ -622,6 +629,20 @@ export default function contribute(
       cachedSoundSettingsRevision = state.revision;
       if (hasBaselineSettings) {
         recordPolicyDiffAudit(prevSettings, nextSettings);
+        if (giteaUdsServerRef) {
+          const prevById = new Map(prevSettings.members.map((m) => [m.id, m]));
+          const nextById = new Map(nextSettings.members.map((m) => [m.id, m]));
+          for (const [memberId, prevMember] of prevById) {
+            const nextMember = nextById.get(memberId);
+            if (
+              !nextMember ||
+              nextMember.enabled === false ||
+              nextMember.hubUserId !== prevMember.hubUserId
+            ) {
+              giteaUdsServerRef.invalidateScopedSessionsForMember(memberId);
+            }
+          }
+        }
       } else {
         hasBaselineSettings = true;
       }
@@ -951,7 +972,34 @@ export default function contribute(
     getRoster: () => secretStore.getEffectiveRoster(cachedSettings.members),
     getHubUrl: resolveHostHubUrl,
     getHostId: () => cachedHostId ?? "local",
+    onAuditLog: (entry) => {
+      try {
+        usageLedger.recordAuditEvent({
+          timestamp: new Date().toISOString(),
+          category: "policy_guard",
+          action: `gitea.lease.${entry.event}`,
+          riskLevel: entry.ok === false || entry.event === "revoke" ? "medium" : "info",
+          actorSource: "system",
+          actorId: entry.actorMemberId ?? null,
+          summary: `Gitea lease ${entry.event} (${entry.repoSlug ?? "unknown"})`,
+          detail: JSON.stringify({
+            leaseKind: entry.leaseKind,
+            ...(entry.leaseId ? { maskedLeaseId: maskLeaseIdForLog(entry.leaseId) } : {}),
+            ...(entry.approvalId ? { maskedApprovalId: maskLeaseIdForLog(entry.approvalId) } : {}),
+            ...(entry.botId ? { botId: entry.botId } : {}),
+            ...(entry.actorMemberId ? { actorMemberId: entry.actorMemberId } : {}),
+            ...(entry.repoSlug ? { repoSlug: entry.repoSlug } : {}),
+            ...(entry.ttlSec !== undefined ? { ttlSec: entry.ttlSec } : {}),
+            ...(entry.code ? { code: entry.code } : {}),
+            ...(entry.source ? { source: entry.source } : {}),
+          }),
+        });
+      } catch {
+        // Never allow audit persistence failures to disrupt UDS credential mediation
+      }
+    },
   });
+  giteaUdsServerRef = giteaUdsServer;
   try {
     gitConfigurator.ensureStaticUdsHelpers();
   } catch (err) {
@@ -964,6 +1012,56 @@ export default function contribute(
     hubLeaseBroker,
     getSessionByAgentId: (agentId) => giteaUdsServer.getSessionByAgentId(agentId),
     getHubUrl: resolveHostHubUrl,
+    onScopedLeaseMissing: async ({
+      session,
+      memberId,
+      memberUserId,
+      repoSlug,
+      targetHost,
+      hubUrlFallback,
+    }) => {
+      const ttlSec = clampScopedGitLeaseTtlSec(session.maxTtlSec ?? OPS_MAIN_GIT_LEASE_TTL_SEC);
+      const botId = session.botId?.trim() || `agent:${session.agentId}`;
+      const result = await hubLeaseBroker
+        .resolveGitLease({
+          botId,
+          memberUserId,
+          hostId: cachedHostId ?? "local",
+          repoSlugs: [repoSlug],
+          ttlSec,
+          purpose: DEFAULT_BOT_MAIN_SCOPED_LEASE_PURPOSE,
+          ...(session.botName ? { botName: session.botName } : {}),
+          ...(session.workspaceName ? { workspaceName: session.workspaceName } : {}),
+          ...(session.taskTitle ? { taskTitle: session.taskTitle } : {}),
+        })
+        .catch(() => null);
+      if (!result) {
+        return null;
+      }
+      if (result.status === "active") {
+        giteaUdsServer.trackScopedLeaseForAgent(session.agentId, result.leaseId);
+        return {
+          ok: true,
+          leaseId: result.leaseId,
+          leaseMemberUserId: result.memberUserId,
+        };
+      }
+      if (result.status === "pending_approval") {
+        const prompt = formatGiteaLeaseAuthPrompt({
+          code: "LEASE_PENDING_APPROVAL",
+          memberId,
+          repoSlug,
+          targetHost,
+          hubUrl: result.hubUrl ?? hubUrlFallback,
+          approvalId: result.approvalId,
+          approvalExpiresAt: result.approvalExpiresAt,
+          expiresAt: result.expiresAt,
+          ttlSec: result.ttlSec ?? ttlSec,
+        });
+        return { ok: false, code: prompt.code, message: prompt.message };
+      }
+      return null;
+    },
   });
   const attributionGuard: AttributionGuard = new AttributionGuard({
     secretStore,
@@ -1353,6 +1451,7 @@ export default function contribute(
     botDelegation.startCallbackRetry(initialCallbackPaseo);
   }
   botRuntime.setBeforeDeleteBotHook((botId, paseo) => {
+    giteaUdsServer.invalidateScopedSessionsForBot(botId);
     botDelegation.cancelDelegationsForBot(botId, paseo);
   });
   botRuntime.setDispatchWakeupHooks({
@@ -2856,6 +2955,7 @@ export default function contribute(
     await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
     const res = await botRuntime.deleteBot(input, servicePaseo);
+    giteaUdsServer.invalidateScopedSessionsForBot(input.botId);
     invalidateSnapshotCache();
     rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
     triageMonitor.bumpRevision();
@@ -3104,6 +3204,7 @@ export default function contribute(
   server.handle(teamCollabBotsHubDetachRpc, async (input) => {
     await initialSettingsReady;
     const res = await botRuntime.detachHubBinding(input);
+    giteaUdsServer.invalidateScopedSessionsForBot(input.botId);
     rpcReadCache.invalidateBuckets(BOT_PROFILE_CACHE_BUCKETS);
     return res;
   });

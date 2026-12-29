@@ -1140,4 +1140,79 @@ describe("server/shell-git-policy (unified zero-I/O lexer and 3-view policy)", (
     expect(commitMsg.writeRepoSlugs).toEqual([]);
     expect(commitMsg.hasImplicitWriteTarget).toBe(false);
   });
+
+  it("never falls back to an earlier static --repo or GITEA_CLI_REPO when a later --repo is dynamic", () => {
+    const cases: Array<{
+      cmd: string;
+      expectedWrite: string[];
+      expectedRead: string[];
+      expectedImplicit: boolean;
+    }> = [
+      {
+        cmd: 'GITEA_CLI_REPO=acme/allowed gt pr create --repo="$VAR"',
+        expectedWrite: [],
+        expectedRead: [],
+        expectedImplicit: true,
+      },
+      {
+        cmd: 'gt pr create --repo=acme/allowed --repo="$VAR"',
+        expectedWrite: [],
+        expectedRead: [],
+        expectedImplicit: true,
+      },
+      {
+        cmd: 'gt pr create --repo=acme/allowed --repo="acme/allowed$(echo 2)"',
+        expectedWrite: [],
+        expectedRead: [],
+        expectedImplicit: true,
+      },
+      {
+        cmd: "gt pr create --repo=acme/allowed --repo=`echo acme/other`",
+        expectedWrite: [],
+        expectedRead: [],
+        expectedImplicit: true,
+      },
+      {
+        cmd: 'tea pr create --repo=acme/allowed --repo="$VAR"',
+        expectedWrite: [],
+        expectedRead: [],
+        expectedImplicit: true,
+      },
+      {
+        cmd: 'git push --repo=https://git.ezcloud.cc/acme/a.git --repo="$VAR"',
+        expectedWrite: [],
+        expectedRead: [],
+        expectedImplicit: true,
+      },
+      {
+        cmd: "gt pr create --repo=acme/allowed --repo=acme/other",
+        expectedWrite: ["acme/other"],
+        expectedRead: ["acme/other"],
+        expectedImplicit: false,
+      },
+      {
+        cmd: "GITEA_CLI_REPO=acme/allowed gt pr create --repo=acme/other",
+        expectedWrite: ["acme/other"],
+        expectedRead: ["acme/other"],
+        expectedImplicit: false,
+      },
+      {
+        cmd: 'gt pr list --repo=acme/allowed --repo="$VAR"',
+        expectedWrite: [],
+        expectedRead: [],
+        expectedImplicit: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      const res = extractGitTargetReposFromCommand(
+        tc.cmd,
+        TARGET_HOST,
+        normalizeAndValidateRepoSlug,
+      );
+      expect(res.writeRepoSlugs, tc.cmd).toEqual(tc.expectedWrite);
+      expect(res.repoSlugs, tc.cmd).toEqual(tc.expectedRead);
+      expect(res.hasImplicitWriteTarget, tc.cmd).toBe(tc.expectedImplicit);
+    }
+  });
 });

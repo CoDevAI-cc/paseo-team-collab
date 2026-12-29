@@ -10,16 +10,19 @@ import {
   verifyWorkspaceArchiveResult,
 } from "../shared/batch-archive.js";
 import {
-  applyGiteaShimToEnv,
   DEFAULT_GITEA_STRICT_HOST,
-  formatGitLeaseResultAuthPrompt,
-  mapLatestGitLeaseStatusCode,
   stripGiteaAndCredEnv,
   type AttributionGuard,
   type ManagedBotPermissionActorInfo,
 } from "./attribution-guard.js";
 import type { GitConfigurator } from "./git-configurator.js";
 import { formatApprovalRemainingLabel, formatGiteaLeaseAuthPrompt } from "./gitea-lease-prompt.js";
+import {
+  DEFAULT_BOT_MAIN_SCOPED_LEASE_PURPOSE,
+  OPS_MAIN_GIT_LEASE_TTL_SEC,
+  bootstrapGiteaSession,
+  computeScopedGiteaRepoSlugs,
+} from "./gitea-session-bootstrap.js";
 import { parseRepoSlugFromRemoteUrl, type GiteaUdsServer } from "./gitea-uds-server.js";
 import {
   buildBotPromptInstructions,
@@ -67,12 +70,7 @@ import {
   type ApplyBlueprintForBotResult,
   type PreviewBlueprintForBotResult,
 } from "./hub-blueprint-sync.js";
-import {
-  DEFAULT_GIT_LEASE_TTL_SEC,
-  type GitLeaseResult,
-  type HubLeaseBroker,
-  type HubLeaseResult,
-} from "./hub-lease-broker.js";
+import { type HubLeaseBroker, type HubLeaseResult } from "./hub-lease-broker.js";
 import { promoteSkillForBot, type PromoteSkillForBotResult } from "./hub-skill-promoter.js";
 import {
   appendToolCallBudgetSystemPrompt,
@@ -11640,7 +11638,6 @@ export class BotRuntime {
           : null) ?? this.getHubUrl();
       const targetHostForPrompt =
         giteaStrictTargetHost ?? Array.from(this.giteaStrictHosts)[0] ?? DEFAULT_GITEA_STRICT_HOST;
-      const primaryRepoSlug = giteaStrictRepoSlugs[0] ?? null;
 
       if (isGiteaStrictWorkspace) {
         const wsOwnerInfo = this.attributionGuard
@@ -11652,194 +11649,135 @@ export class BotRuntime {
           : { found: false, owner: null };
         const wsOwner = wsOwnerInfo.owner;
 
-        if (isScheduledRun || !triggeredByMemberId) {
-          // Option A: NEVER register valid write lease or fall back to bot.ownerMemberId.
+        const bootstrapResult = await bootstrapGiteaSession(
+          {
+            dataDir: this.secretStore.dataDir,
+            giteaStrictHosts: this.giteaStrictHosts,
+            getRoster: () => this.getRosterMembers(),
+            gitConfigurator: this.gitConfigurator,
+            getMemberSecrets: (memberId) => this.secretStore.getMemberSecrets(memberId),
+            giteaUdsServer: this.giteaUdsServer,
+            hubLeaseBroker: this.hubLeaseBroker,
+          },
+          {
+            mode: "workspace_strict",
+            agentId: reqAgentId ?? null,
+            workspaceId: payload.request.workspaceId ?? null,
+            cwd: reqCwd,
+            purpose: payload.request.purpose,
+            isInternalRequest,
+            isScheduledRun,
+            botId: bot.id,
+            botScope: bot.scope,
+            botOwnerMemberId: bot.ownerMemberId?.trim() || null,
+            actorMemberId: triggeredByMemberId ?? null,
+            workspaceOwnerId: wsOwner?.id ?? null,
+            workspaceOwnerKind: wsOwner?.kind ?? null,
+            workspaceOwnerFound: wsOwnerInfo.found,
+            targetHost: targetHostForPrompt,
+            repoSlugs: giteaStrictRepoSlugs,
+            leasePurpose: "Bot 会话启动申请 Gitea 仓库读写租约",
+            metadata: {
+              ...(leaseBotName ? { botName: leaseBotName } : {}),
+              ...(leaseWorkspaceName ? { workspaceName: leaseWorkspaceName } : {}),
+              ...(leaseTaskTitle ? { taskTitle: leaseTaskTitle } : {}),
+            },
+            prewarmLeaseOnOpen: true,
+            openTimeoutMs: this.gitLeaseOpenTimeoutMs,
+            hostId: this.getHostId(),
+            hubUrlFallback,
+            ...(bot.hubBinding?.state === "attached" ? { hubBinding: bot.hubBinding } : {}),
+            nextEnv,
+          },
+        );
+        appendAuthNotice(bootstrapResult.authNotice);
+      } else if (isScheduledRun || (bot.scope === "team" && !triggeredByMemberId)) {
+        if (this.giteaUdsServer) {
+          // Option A pause prompt even when a team bot / scheduled run starts in its bot dir without a triggering member.
           appendAuthNotice(
             formatGiteaLeaseAuthPrompt({
               code: "MISSING_TRIGGERED_BY_MEMBER",
               memberId: null,
-              workspaceOwnerId: wsOwner?.kind === "member" ? wsOwner.id : null,
-              repoSlug: primaryRepoSlug,
+              workspaceOwnerId: null,
+              repoSlug: null,
               targetHost: targetHostForPrompt,
               hubUrl: hubUrlFallback,
             }).message,
           );
-        } else {
-          const member = this.getRosterMembers().find((m) => m.id === triggeredByMemberId) ?? null;
-          if (!member || member.enabled === false) {
-            appendAuthNotice(
-              formatGiteaLeaseAuthPrompt({
-                code: "MEMBER_INACTIVE",
-                memberId: triggeredByMemberId,
-                workspaceOwnerId: wsOwner?.kind === "member" ? wsOwner.id : null,
-                repoSlug: primaryRepoSlug,
-                targetHost: targetHostForPrompt,
-                hubUrl: hubUrlFallback,
-              }).message,
-            );
-          } else if (!wsOwnerInfo.found || !wsOwner || wsOwner.kind !== "member") {
-            appendAuthNotice(
-              formatGiteaLeaseAuthPrompt({
-                code: wsOwner?.kind === "bot" ? "SYSTEM_BOT_FORBIDDEN" : "WORKSPACE_UNCLAIMED",
-                memberId: member.id,
-                workspaceOwnerId: wsOwner?.id ?? null,
-                repoSlug: primaryRepoSlug,
-                targetHost: targetHostForPrompt,
-                hubUrl: hubUrlFallback,
-                detail: !wsOwnerInfo.found ? "未匹配到工作区归属记录" : "工作区尚未认领成员身份",
-              }).message,
-            );
-          } else if (wsOwner.id !== member.id) {
-            appendAuthNotice(
-              formatGiteaLeaseAuthPrompt({
-                code: "ACTOR_OWNER_MISMATCH",
-                memberId: member.id,
-                workspaceOwnerId: wsOwner.id,
-                repoSlug: primaryRepoSlug,
-                targetHost: targetHostForPrompt,
-                hubUrl: hubUrlFallback,
-              }).message,
-            );
-          } else {
-            const verifiedWorkspaceOwnerId = wsOwner.id;
-            const shims = this.gitConfigurator?.ensureMemberShims(
-              member,
-              this.secretStore.getMemberSecrets(member.id),
-            );
-            const shimDir = shims?.cliShimDir ?? shims?.teaShimDir;
-            applyGiteaShimToEnv(nextEnv, this.secretStore.dataDir, shimDir, shims?.zdotdir);
-            nextEnv.TEAM_COLLAB_GITEA_STRICT_HOSTS = Array.from(this.giteaStrictHosts).join(",");
-
-            if (this.giteaUdsServer && reqAgentId) {
-              const sockPath =
-                this.giteaUdsServer.socketPath ??
-                (await this.giteaUdsServer.start().catch(() => null));
-              const reg = this.giteaUdsServer.registerSession({
-                agentId: reqAgentId,
-                workspaceId: payload.request.workspaceId ?? null,
-                workspaceOwnerId: verifiedWorkspaceOwnerId,
-                actorMemberId: member.id,
-                botId: bot.id,
-                ...(leaseBotName ? { botName: leaseBotName } : {}),
-                botScope: bot.scope,
-                ownerMemberId: bot.ownerMemberId?.trim() || null,
-                ...(leaseWorkspaceName ? { workspaceName: leaseWorkspaceName } : {}),
-                ...(leaseTaskTitle ? { taskTitle: leaseTaskTitle } : {}),
-                isScheduledRun: false,
-                ...(giteaStrictRepoSlugs.length > 0 ? { repoSlugs: giteaStrictRepoSlugs } : {}),
-                cwd: reqCwd,
-              });
-              const boundSock = reg.socketPath ?? sockPath;
-              if (boundSock) {
-                nextEnv.TEAM_COLLAB_CRED_SOCK = boundSock;
-                nextEnv.TEAM_COLLAB_CRED_IPC_TOKEN = reg.ipcToken;
-              }
-            }
-
-            if (
-              typeof member.hubUserId !== "number" ||
-              !Number.isSafeInteger(member.hubUserId) ||
-              member.hubUserId <= 0
-            ) {
-              appendAuthNotice(
-                formatGiteaLeaseAuthPrompt({
-                  code: "HUB_USER_UNBOUND",
-                  memberId: member.id,
-                  workspaceOwnerId: verifiedWorkspaceOwnerId,
-                  repoSlug: primaryRepoSlug,
-                  targetHost: targetHostForPrompt,
-                  hubUrl: hubUrlFallback,
-                }).message,
-              );
-            } else if (this.hubLeaseBroker && giteaStrictRepoSlugs.length > 0) {
-              const resolvePromise = this.hubLeaseBroker
-                .resolveGitLease({
-                  ...(bot.hubBinding?.state === "attached" ? { hubBinding: bot.hubBinding } : {}),
-                  botId: bot.id,
-                  memberUserId: member.hubUserId,
-                  hostId: this.getHostId(),
-                  repoSlugs: giteaStrictRepoSlugs,
-                  purpose: "Bot 会话启动申请 Gitea 仓库读写租约",
-                  ...(leaseBotName ? { botName: leaseBotName } : {}),
-                  ...(leaseWorkspaceName ? { workspaceName: leaseWorkspaceName } : {}),
-                  ...(leaseTaskTitle ? { taskTitle: leaseTaskTitle } : {}),
-                })
-                .catch(
-                  (): GitLeaseResult => ({
-                    status: "error",
-                    code: "LEASE_RESOLVE_EXCEPTION",
-                  }),
-                );
-
-              let timer: ReturnType<typeof setTimeout> | null = null;
-              const raced = await Promise.race([
-                resolvePromise.then((value) => ({ timedOut: false as const, value })),
-                new Promise<{ timedOut: true }>((resolve) => {
-                  timer = setTimeout(() => resolve({ timedOut: true }), this.gitLeaseOpenTimeoutMs);
-                  timer.unref?.();
-                }),
-              ]).finally(() => {
-                if (timer !== null) {
-                  clearTimeout(timer);
-                }
-              });
-
-              if (!raced.timedOut) {
-                appendAuthNotice(
-                  formatGitLeaseResultAuthPrompt({
-                    result: raced.value,
-                    memberId: member.id,
-                    workspaceOwnerId: verifiedWorkspaceOwnerId,
-                    repoSlug: primaryRepoSlug,
-                    targetHost: targetHostForPrompt,
-                    hubUrlFallback,
-                  }),
-                );
-              } else {
-                const active = this.hubLeaseBroker.getActiveGitLease({
-                  memberUserId: member.hubUserId,
-                  ...(primaryRepoSlug ? { repoSlug: primaryRepoSlug } : {}),
-                });
-                if (!active) {
-                  const latest = this.hubLeaseBroker.getLatestGitLeaseStatus({
-                    memberUserId: member.hubUserId,
-                    ...(primaryRepoSlug ? { repoSlug: primaryRepoSlug } : {}),
-                  });
-                  appendAuthNotice(
-                    formatGiteaLeaseAuthPrompt({
-                      code: mapLatestGitLeaseStatusCode(latest),
-                      memberId: member.id,
-                      workspaceOwnerId: verifiedWorkspaceOwnerId,
-                      repoSlug: primaryRepoSlug,
-                      targetHost: targetHostForPrompt,
-                      hubUrl: latest?.hubUrl ?? hubUrlFallback,
-                      approvalId: latest?.approvalId,
-                      approvalExpiresAt: latest?.approvalExpiresAt,
-                      expiresAt: latest?.expiresAt,
-                      ttlSec: latest?.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
-                      detail: latest?.message,
-                    }).message,
-                  );
-                }
-              }
-            }
-          }
         }
       } else if (
         this.giteaUdsServer &&
-        (isScheduledRun || (bot.scope === "team" && !triggeredByMemberId))
+        this.gitConfigurator &&
+        this.attributionGuard &&
+        reqAgentId &&
+        sourceThread?.isPrimary === true &&
+        triggeredByMemberId &&
+        triggeredByMemberId !== SYSTEM_BOT_MEMBER_ID
       ) {
-        // Option A pause prompt even when a team bot / scheduled run starts in its bot dir without a triggering member.
-        appendAuthNotice(
-          formatGiteaLeaseAuthPrompt({
-            code: "MISSING_TRIGGERED_BY_MEMBER",
-            memberId: null,
-            workspaceOwnerId: null,
-            repoSlug: null,
-            targetHost: targetHostForPrompt,
-            hubUrl: hubUrlFallback,
-          }).message,
-        );
+        // Controlled OPS / Bot main-session scoped lease path (on-demand, short TTL, no open popup).
+        let ownedWorkspaces =
+          this.attributionGuard.listOwnedWorkspaceCandidatesForMember(triggeredByMemberId);
+        if (ownedWorkspaces.length === 0 && context?.paseo) {
+          await this.attributionGuard
+            .syncWorkspacesFromPaseo(context.paseo, { syncLabels: false })
+            .catch(() => {});
+          ownedWorkspaces =
+            this.attributionGuard.listOwnedWorkspaceCandidatesForMember(triggeredByMemberId);
+        }
+        const scoped = await computeScopedGiteaRepoSlugs({
+          workspaces: ownedWorkspaces,
+          triggeredByMemberId,
+          guardrails: bot.guardrails,
+          giteaStrictHosts: this.giteaStrictHosts,
+          listRemoteUrls: (cwd) => this.gitConfigurator!.listRemoteUrls(cwd),
+          extractHostnameFromRemoteUrl: (url) =>
+            this.gitConfigurator!.extractHostnameFromRemoteUrl(url),
+          parseRepoSlugFromRemoteUrl,
+        });
+        if (scoped.repoSlugs.length > 0 && scoped.targetHost) {
+          await bootstrapGiteaSession(
+            {
+              dataDir: this.secretStore.dataDir,
+              giteaStrictHosts: this.giteaStrictHosts,
+              getRoster: () => this.getRosterMembers(),
+              gitConfigurator: this.gitConfigurator,
+              getMemberSecrets: (memberId) => this.secretStore.getMemberSecrets(memberId),
+              giteaUdsServer: this.giteaUdsServer,
+              hubLeaseBroker: this.hubLeaseBroker,
+            },
+            {
+              mode: "bot_main_scoped",
+              agentId: reqAgentId,
+              workspaceId: payload.request.workspaceId ?? null,
+              cwd: reqCwd,
+              purpose: payload.request.purpose,
+              isInternalRequest,
+              isScheduledRun: false,
+              botId: bot.id,
+              botScope: bot.scope,
+              botOwnerMemberId: bot.ownerMemberId?.trim() || null,
+              actorMemberId: triggeredByMemberId,
+              workspaceOwnerId: triggeredByMemberId,
+              workspaceOwnerKind: "member",
+              workspaceOwnerFound: true,
+              targetHost: scoped.targetHost,
+              repoSlugs: scoped.repoSlugs,
+              leaseTtlSec: OPS_MAIN_GIT_LEASE_TTL_SEC,
+              leasePurpose: DEFAULT_BOT_MAIN_SCOPED_LEASE_PURPOSE,
+              metadata: {
+                ...(leaseBotName ? { botName: leaseBotName } : {}),
+                ...(leaseWorkspaceName ? { workspaceName: leaseWorkspaceName } : {}),
+                ...(leaseTaskTitle ? { taskTitle: leaseTaskTitle } : {}),
+              },
+              prewarmLeaseOnOpen: false,
+              openTimeoutMs: this.gitLeaseOpenTimeoutMs,
+              hostId: this.getHostId(),
+              hubUrlFallback,
+              ...(bot.hubBinding?.state === "attached" ? { hubBinding: bot.hubBinding } : {}),
+              nextEnv,
+            },
+          );
+        }
       }
     }
     if (

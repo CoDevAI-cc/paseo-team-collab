@@ -3187,4 +3187,427 @@ describe("Gitea L2 UDS Helper, gt/tea Shim, Dual agent.open.before & PR-1 LOW Ha
     );
     expect(udsServer.getSessionByAgentId("ag_human_meta_err")?.workspaceName).toBeNull();
   });
+
+  it("supports OPS bot_main_scoped session: no eager popup, on-demand approval, push redeem, and close revocation", async () => {
+    const opsTmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tc-ops-scoped-e2e-"));
+    const dataDir = path.join(opsTmpRoot, "data");
+    const botDataDir = path.join(opsTmpRoot, "bots", "bot-ops");
+    fs.mkdirSync(botDataDir, { recursive: true });
+    const repoDir = path.join(opsTmpRoot, "repos", "app");
+    const wtDir = path.join(opsTmpRoot, "wt-ops-app");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.name", "Init"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "init@ezcloud.cc"], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# app\n");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+    execFileSync("git", ["remote", "add", "origin", "https://git.ezcloud.cc/acme/app.git"], {
+      cwd: repoDir,
+    });
+    execFileSync("git", ["worktree", "add", "-b", "feat/ops", wtDir], { cwd: repoDir });
+
+    const alice = {
+      id: "alice",
+      name: "Alice Chen",
+      email: "alice@ezcloud.cc",
+      enabled: true,
+      hubUserId: 42,
+    };
+    const secretStore = new SecretStore({
+      dataDir,
+      hostTeaConfigPaths: [],
+      hostGtConfigDirs: [],
+    });
+    secretStore.upsertMember(alice);
+    const gitConfigurator = new GitConfigurator({ secretStore });
+    gitConfigurator.ensureStaticUdsHelpers();
+    await gitConfigurator.applyOwnerToWorktree(wtDir, alice, null);
+
+    let approved = false;
+    const approvedPoll = { resolve: () => {} };
+    const approvedPollWait = new Promise<void>((resolve) => {
+      approvedPoll.resolve = resolve;
+    });
+    const postBodies: Array<Record<string, unknown>> = [];
+    const revokedIds: string[] = [];
+    const mockNow = Date.now();
+    const hubLeaseBroker = new HubLeaseBroker({
+      now: () => mockNow,
+      pollRetryDelayMs: 10,
+      loadCredentials: () => ({
+        ok: true,
+        hub: {
+          hubUrl: "https://hub.ezcloud.cc",
+          envId: 1,
+          envSlug: "dev-1",
+          envCredential: "cdah_env_ops_e2e",
+        },
+      }),
+      fetchImpl: (async (url, init) => {
+        const method = init?.method ?? "GET";
+        if (method === "DELETE") {
+          revokedIds.push(decodeURIComponent(String(url).split("/").pop() ?? ""));
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (method === "GET" && String(url).includes("/ephemeral-keys/apr_ops_app")) {
+          if (!approved) {
+            await approvedPollWait;
+          }
+          return new Response(
+            JSON.stringify({
+              status: "active",
+              lease_id: "lse_ops_app",
+              approval_id: "apr_ops_app",
+              redeem_token: "rt_ops_app",
+              expires_at: new Date(mockNow + 1800_000).toISOString(),
+              repo_scopes: ["acme/app"],
+            }),
+            { status: 200 },
+          );
+        }
+        if (method === "POST" && String(url).endsWith("/ephemeral-keys")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          postBodies.push(body);
+          if (!approved) {
+            return new Response(
+              JSON.stringify({
+                status: "approval_pending",
+                approval_id: "apr_ops_app",
+                expires_at: new Date(mockNow + 1800_000).toISOString(),
+                approval_expires_at: new Date(mockNow + 600_000).toISOString(),
+              }),
+              { status: 202 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              status: "active",
+              lease_id: "lse_ops_app",
+              approval_id: "apr_ops_app",
+              redeem_token: "rt_ops_app",
+              expires_at: new Date(mockNow + 1800_000).toISOString(),
+              repo_scopes: ["acme/app"],
+            }),
+            { status: 200 },
+          );
+        }
+        if (method === "POST" && String(url).includes("/redeem")) {
+          return new Response(
+            JSON.stringify({
+              username: "alice",
+              token: "gta_ops_redeemed_1",
+              expires_at: new Date(mockNow + 600_000).toISOString(),
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ status: "expired" }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const udsServer = new GiteaUdsServer({
+      dataDir,
+      hubLeaseBroker,
+      getRoster: () => [alice],
+      giteaStrictHosts: ["git.ezcloud.cc"],
+      getHubUrl: () => "https://hub.ezcloud.cc",
+      getHostId: () => "host-ops",
+      now: () => mockNow,
+    });
+    await udsServer.start();
+    const botStore = new BotStore({ dataDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    try {
+      const baseGuardrails = makeBotDefinition({
+        id: "tmp-base",
+        name: "tmp",
+        scope: "team",
+      }).guardrails;
+      const opsBot = botStore.upsertBot(
+        makeBotDefinition({
+          id: "bot-ops",
+          name: "OPS",
+          scope: "team",
+          ownerMemberId: "bob", // Must NEVER be used as fallback
+          guardrails: {
+            ...baseGuardrails,
+            allowedProjectKeys: ["app"],
+          },
+        }),
+      );
+      const ts = new Date(mockNow).toISOString();
+      memoryStore.upsertThread({
+        threadId: "thr_ops_main",
+        botId: opsBot.id,
+        agentId: "ag_ops_main",
+        title: "OPS",
+        isPrimary: true,
+        kind: "human",
+        createdByMemberId: "alice",
+        createdAt: ts,
+        lastActivityAt: ts,
+      });
+
+      const fakePaseo = {
+        workspaces: {
+          list: async () => ({
+            entries: [
+              {
+                id: "ws_ops_app",
+                name: "app",
+                workspaceDirectory: wtDir,
+                metadata: {
+                  [TEAM_COLLAB_OWNER_META_KEY]: {
+                    id: "alice",
+                    name: "Alice Chen",
+                    email: "alice@ezcloud.cc",
+                    kind: "member",
+                    assignedAt: ts,
+                  },
+                },
+              },
+            ],
+            pageInfo: { hasMore: false },
+          }),
+          ref: () => ({
+            current: () => ({ name: "app", workspaceDirectory: wtDir }),
+            refresh: async () => null,
+            setMetadata: async () => {},
+          }),
+        },
+      } as unknown as PluginHookContext["paseo"];
+
+      const guard = new AttributionGuard({
+        secretStore,
+        gitConfigurator,
+        getPolicies: () =>
+          ({
+            enforceWorktreeOnCreate: true,
+            blockUnclaimedGitCommitPush: true,
+            allowSharedLocalCheckoutCommit: false,
+            retentionDays: 90,
+          }) as TeamCollabPolicies,
+        getSettingsMembers: () => [alice],
+        hubLeaseBroker,
+        giteaUdsServer: udsServer,
+        getHostId: () => "host-ops",
+        getHubUrl: () => "https://hub.ezcloud.cc",
+      });
+
+      const runtime = new BotRuntime({
+        botStore,
+        memoryStore,
+        secretStore,
+        gitConfigurator,
+        attributionGuard: guard,
+        getRosterMembers: () => [alice],
+        hubLeaseBroker,
+        giteaUdsServer: udsServer,
+        getHostId: () => "host-ops",
+        getHubUrl: () => "https://hub.ezcloud.cc",
+      });
+
+      // Case 1: Interactive session with real triggeredByMemberId -> bot_main_scoped, ZERO eager POST
+      const opened = await runtime.handleAgentOpenBefore(
+        {
+          request: {
+            agentId: "ag_ops_main",
+            workspaceId: null,
+            provider: "codex",
+            cwd: botDataDir,
+            reason: "create",
+            purpose: "interactive",
+            title: "OPS",
+            background: false,
+            labels: {},
+            metadata: {
+              [TEAM_COLLAB_BOT_ID_META_KEY]: opsBot.id,
+              [TEAM_COLLAB_BOT_SCOPE_META_KEY]: "team",
+              [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_ops_main",
+              [TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY]: "alice",
+            },
+            tools: [],
+            env: { PATH: "/usr/bin:/bin" },
+            mcpServers: {},
+          },
+        },
+        { signal: new AbortController().signal, paseo: fakePaseo },
+      );
+      expect(opened?.env?.TEAM_COLLAB_CRED_SOCK).toBeTruthy();
+      expect(opened?.env?.TEAM_COLLAB_CRED_IPC_TOKEN).toBeTruthy();
+      expect(postBodies).toHaveLength(0);
+      const sess = udsServer.getSessionByAgentId("ag_ops_main");
+      expect(sess?.sessionMode).toBe("bot_main_scoped");
+      expect(sess?.repoSlugs).toEqual(["acme/app"]);
+      expect(sess?.maxTtlSec).toBe(1800);
+
+      // Case 2: First UDS request -> single-repo pending approval w/ approvalUrl
+      const firstReq = await udsServer.handleRequest({
+        ipcToken: opened!.env!.TEAM_COLLAB_CRED_IPC_TOKEN!,
+        kind: "git_http",
+        host: "git.ezcloud.cc",
+        repoSlug: "acme/app",
+      });
+      expect(firstReq.ok).toBe(false);
+      if (!firstReq.ok) {
+        expect(firstReq.code).toBe("LEASE_PENDING_APPROVAL");
+        expect(firstReq.approvalUrl).toContain("apr_ops_app");
+      }
+      expect(postBodies).toHaveLength(1);
+      expect(postBodies[0]).toMatchObject({
+        repo_slugs: ["acme/app"],
+        ttl_sec: 1800,
+        bot_name: "OPS",
+      });
+
+      // Case 3: Human approves -> background poll settles active -> retry succeeds & returns short-lived token
+      approved = true;
+      approvedPoll.resolve();
+      for (let i = 0; i < 40; i += 1) {
+        if (hubLeaseBroker.getActiveGitLease({ memberUserId: 42, repoSlug: "acme/app" })) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const afterApprove = await udsServer.handleRequest({
+        ipcToken: opened!.env!.TEAM_COLLAB_CRED_IPC_TOKEN!,
+        kind: "git_http",
+        host: "git.ezcloud.cc",
+        repoSlug: "acme/app",
+      });
+      expect(afterApprove.ok).toBe(true);
+
+      // Case 4: Close session -> forgets session & revokes scoped lease best-effort
+      udsServer.forgetAgent("ag_ops_main");
+      expect(udsServer.getSessionByAgentId("ag_ops_main")).toBeNull();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(revokedIds).toContain("lse_ops_app");
+
+      // Case 5: Missing triggeredByMemberId (team bot) must NOT fall back to ownerMemberId="bob"
+      const noTriggerOpened = await runtime.handleAgentOpenBefore(
+        {
+          request: {
+            agentId: "ag_ops_no_trigger",
+            workspaceId: null,
+            provider: "codex",
+            cwd: botDataDir,
+            reason: "create",
+            purpose: "interactive",
+            title: "OPS",
+            background: false,
+            labels: {},
+            metadata: {
+              [TEAM_COLLAB_BOT_ID_META_KEY]: opsBot.id,
+              [TEAM_COLLAB_BOT_SCOPE_META_KEY]: "team",
+            },
+            tools: [],
+            env: { PATH: "/usr/bin:/bin" },
+            mcpServers: {},
+          },
+        },
+        { signal: new AbortController().signal, paseo: fakePaseo },
+      );
+      expect(noTriggerOpened?.env?.TEAM_COLLAB_CRED_SOCK).toBeUndefined();
+      expect(udsServer.getSessionByAgentId("ag_ops_no_trigger")).toBeNull();
+
+      // Case 6: Scheduled run must NOT register bot_main_scoped
+      memoryStore.upsertThread({
+        threadId: "thr_ops_sched",
+        botId: opsBot.id,
+        agentId: "ag_ops_sched",
+        title: "OPS Scheduled",
+        isPrimary: false,
+        kind: "schedule",
+        createdByMemberId: "alice",
+        createdAt: ts,
+        lastActivityAt: ts,
+      });
+      const schedOpened = await runtime.handleAgentOpenBefore(
+        {
+          request: {
+            agentId: "ag_ops_sched",
+            workspaceId: null,
+            provider: "codex",
+            cwd: botDataDir,
+            reason: "create",
+            purpose: "interactive",
+            title: "OPS Scheduled",
+            background: false,
+            labels: {},
+            metadata: {
+              [TEAM_COLLAB_BOT_ID_META_KEY]: opsBot.id,
+              [TEAM_COLLAB_BOT_SCOPE_META_KEY]: "team",
+              [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_ops_sched",
+              [TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY]: "alice",
+            },
+            tools: [],
+            env: { PATH: "/usr/bin:/bin" },
+            mcpServers: {},
+          },
+        },
+        { signal: new AbortController().signal, paseo: fakePaseo },
+      );
+      expect(schedOpened?.env?.TEAM_COLLAB_CRED_SOCK).toBeUndefined();
+      expect(udsServer.getSessionByAgentId("ag_ops_sched")).toBeNull();
+
+      // Case 7: Non-matching allowedProjectKeys (empty scopedRepoSlugs) must NOT register UDS or inject IPC
+      const emptyBot = botStore.upsertBot(
+        makeBotDefinition({
+          id: "bot-ops-empty",
+          name: "OPS Empty",
+          scope: "team",
+          ownerMemberId: "alice",
+          guardrails: {
+            ...baseGuardrails,
+            allowedProjectKeys: ["unrelated-project"],
+          },
+        }),
+      );
+      memoryStore.upsertThread({
+        threadId: "thr_ops_empty",
+        botId: emptyBot.id,
+        agentId: "ag_ops_empty",
+        title: "OPS Empty",
+        isPrimary: true,
+        kind: "human",
+        createdByMemberId: "alice",
+        createdAt: ts,
+        lastActivityAt: ts,
+      });
+      const emptyOpened = await runtime.handleAgentOpenBefore(
+        {
+          request: {
+            agentId: "ag_ops_empty",
+            workspaceId: null,
+            provider: "codex",
+            cwd: botDataDir,
+            reason: "create",
+            purpose: "interactive",
+            title: "OPS Empty",
+            background: false,
+            labels: {},
+            metadata: {
+              [TEAM_COLLAB_BOT_ID_META_KEY]: emptyBot.id,
+              [TEAM_COLLAB_BOT_SCOPE_META_KEY]: "team",
+              [TEAM_COLLAB_BOT_THREAD_ID_META_KEY]: "thr_ops_empty",
+              [TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY]: "alice",
+            },
+            tools: [],
+            env: { PATH: "/usr/bin:/bin" },
+            mcpServers: {},
+          },
+        },
+        { signal: new AbortController().signal, paseo: fakePaseo },
+      );
+      expect(emptyOpened?.env?.TEAM_COLLAB_CRED_SOCK).toBeUndefined();
+      expect(emptyOpened?.env?.TEAM_COLLAB_CRED_IPC_TOKEN).toBeUndefined();
+      expect(udsServer.getSessionByAgentId("ag_ops_empty")).toBeNull();
+    } finally {
+      memoryStore.close();
+      await udsServer.dispose();
+      await hubLeaseBroker.dispose();
+      fs.rmSync(opsTmpRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -46,14 +46,17 @@ import {
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
 import { buildSshCommand, parseGiteaEndpoint, type GitConfigurator } from "./git-configurator.js";
-import { formatGiteaLeaseAuthPrompt } from "./gitea-lease-prompt.js";
-import { parseRepoSlugFromRemoteUrl, type GiteaUdsServer } from "./gitea-uds-server.js";
 import {
-  DEFAULT_GIT_LEASE_PURPOSE,
-  DEFAULT_GIT_LEASE_TTL_SEC,
-  type GitLeaseResult,
-  type HubLeaseBroker,
-} from "./hub-lease-broker.js";
+  applyGiteaShimToEnv,
+  awaitWithTimeout,
+  bootstrapGiteaSession,
+  formatGitLeaseResultAuthPrompt,
+  mapLatestGitLeaseStatusCode,
+  type OwnedWorkspaceRepoCandidate,
+} from "./gitea-session-bootstrap.js";
+import { parseRepoSlugFromRemoteUrl, type GiteaUdsServer } from "./gitea-uds-server.js";
+import { DEFAULT_GIT_LEASE_PURPOSE, type HubLeaseBroker } from "./hub-lease-broker.js";
+export { applyGiteaShimToEnv, formatGitLeaseResultAuthPrompt, mapLatestGitLeaseStatusCode };
 import { resolveEffectivePlatformCredentials, type SecretStore } from "./secret-store.js";
 import {
   inspectProtectedGitWriteCommand,
@@ -136,28 +139,6 @@ interface WorkspaceLookupOptions {
 }
 
 const DEFAULT_BLOCKING_PERMISSION_REFRESH_TIMEOUT_MS = 150;
-
-async function awaitWithTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-): Promise<{ timedOut: false; value: T } | { timedOut: true }> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    return await Promise.race([
-      promise.then((value) => ({ timedOut: false as const, value })),
-      new Promise<{ timedOut: true }>((resolve) => {
-        timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
-        if (typeof timer.unref === "function") {
-          timer.unref();
-        }
-      }),
-    ]);
-  } finally {
-    if (timer !== null) {
-      clearTimeout(timer);
-    }
-  }
-}
 
 const MANAGED_SESSION_ENV_KEYS = [
   "GIT_AUTHOR_NAME",
@@ -536,38 +517,6 @@ function restoreZdotdirFromEnv(env: Record<string, string>, dataDir: string): vo
   delete env.TEAM_COLLAB_USER_ZDOTDIR;
 }
 
-export function applyGiteaShimToEnv(
-  env: Record<string, string>,
-  dataDir: string,
-  shimDir: string | null | undefined,
-  zdotdir?: string | null,
-): void {
-  if (!shimDir) {
-    return;
-  }
-  const resolvedShimDir = path.resolve(shimDir);
-  const basePath = env.PATH || process.env.PATH || "";
-  const parts = basePath.split(path.delimiter).filter(Boolean);
-  env.PATH = [resolvedShimDir, ...parts.filter((p) => path.resolve(p) !== resolvedShimDir)].join(
-    path.delimiter,
-  );
-  env.TEAM_COLLAB_SHIM_DIR = resolvedShimDir;
-  if (zdotdir) {
-    const resolvedWrapper = path.resolve(zdotdir);
-    const managedRoot = path.resolve(dataDir, "zdotdir");
-    const existingZdotdir = env.ZDOTDIR ?? process.env.ZDOTDIR;
-    if (
-      typeof existingZdotdir === "string" &&
-      existingZdotdir.trim() &&
-      !isPathInsideDir(existingZdotdir, managedRoot) &&
-      !isPathInsideDir(existingZdotdir, resolvedWrapper)
-    ) {
-      env.TEAM_COLLAB_ORIG_ZDOTDIR = existingZdotdir;
-    }
-    env.ZDOTDIR = resolvedWrapper;
-  }
-}
-
 export function stripGiteaAndCredEnv(
   env: Record<string, string>,
   dataDir: string,
@@ -698,110 +647,6 @@ const DEFAULT_INTERRUPT_WAIT_TIMEOUT_MS = 5_000;
 const DEFAULT_INTERRUPT_POLL_INTERVAL_MS = 50;
 const DEFAULT_GIT_LEASE_OPEN_TIMEOUT_MS = 1_500;
 
-export function mapLatestGitLeaseStatusCode(
-  latest: { status?: string; code?: string } | null | undefined,
-): string {
-  if (!latest) {
-    return "LEASE_MISSING";
-  }
-  if (latest.status === "pending_approval") {
-    return "LEASE_PENDING_APPROVAL";
-  }
-  if (latest.status === "expired") {
-    return "LEASE_EXPIRED";
-  }
-  if (latest.status === "revoked") {
-    return "LEASE_REVOKED";
-  }
-  return latest.code ?? "LEASE_MISSING";
-}
-
-export function formatGitLeaseResultAuthPrompt(params: {
-  result: GitLeaseResult;
-  memberId: string;
-  workspaceOwnerId: string | null;
-  repoSlug: string | null;
-  targetHost: string;
-  hubUrlFallback: string | null;
-  nowMs?: number;
-}): string | null {
-  const { result, memberId, workspaceOwnerId, repoSlug, targetHost, hubUrlFallback, nowMs } =
-    params;
-  if (result.status === "active") {
-    return null;
-  }
-  if (result.status === "pending_approval") {
-    return formatGiteaLeaseAuthPrompt({
-      code: "LEASE_PENDING_APPROVAL",
-      memberId,
-      workspaceOwnerId,
-      repoSlug,
-      targetHost,
-      hubUrl: result.hubUrl ?? hubUrlFallback,
-      approvalId: result.approvalId,
-      approvalExpiresAt: result.approvalExpiresAt,
-      expiresAt: result.expiresAt,
-      ttlSec: result.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
-      ...(nowMs !== undefined ? { nowMs } : {}),
-    }).message;
-  }
-  if (result.status === "expired") {
-    return formatGiteaLeaseAuthPrompt({
-      code: result.code === "APPROVAL_EXPIRED" ? "APPROVAL_EXPIRED" : "LEASE_EXPIRED",
-      memberId,
-      workspaceOwnerId,
-      repoSlug,
-      targetHost,
-      hubUrl: result.hubUrl ?? hubUrlFallback,
-      ttlSec: DEFAULT_GIT_LEASE_TTL_SEC,
-      ...(nowMs !== undefined ? { nowMs } : {}),
-      detail: result.message,
-    }).message;
-  }
-  if (result.status === "revoked") {
-    return formatGiteaLeaseAuthPrompt({
-      code: "LEASE_REVOKED",
-      memberId,
-      workspaceOwnerId,
-      repoSlug,
-      targetHost,
-      hubUrl: result.hubUrl ?? hubUrlFallback,
-      ttlSec: DEFAULT_GIT_LEASE_TTL_SEC,
-      ...(nowMs !== undefined ? { nowMs } : {}),
-      detail: result.message,
-    }).message;
-  }
-
-  let code = "LEASE_MISSING";
-  let hubUrl = hubUrlFallback;
-  let approvalId: string | undefined;
-  let detail: string | undefined;
-
-  if (result.status === "standalone") {
-    code = "LEASE_MISSING";
-    detail = result.reason;
-  } else if (result.status === "cluster_mode_required") {
-    code = result.code;
-  } else {
-    code = result.code ?? "LEASE_MISSING";
-    hubUrl = result.hubUrl ?? hubUrlFallback;
-    approvalId = result.approvalId;
-    detail = result.message;
-  }
-
-  return formatGiteaLeaseAuthPrompt({
-    code,
-    memberId,
-    workspaceOwnerId,
-    repoSlug,
-    targetHost,
-    hubUrl,
-    approvalId,
-    ttlSec: DEFAULT_GIT_LEASE_TTL_SEC,
-    detail,
-  }).message;
-}
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -892,6 +737,29 @@ export class AttributionGuard {
       return { found: false, owner: null };
     }
     return { found: true, owner: entry.owner };
+  }
+
+  listOwnedWorkspaceCandidatesForMember(memberId: string): OwnedWorkspaceRepoCandidate[] {
+    const cleanId = memberId.trim();
+    if (!cleanId || cleanId === SYSTEM_BOT_MEMBER_ID) {
+      return [];
+    }
+    const out: OwnedWorkspaceRepoCandidate[] = [];
+    for (const entry of this.workspaceById.values()) {
+      if (!entry.owner || entry.owner.kind !== "member" || entry.owner.id !== cleanId) {
+        continue;
+      }
+      if (!entry.cwd) {
+        continue;
+      }
+      out.push({
+        workspaceId: entry.workspaceId,
+        cwd: entry.cwd,
+        name: entry.name ?? null,
+        owner: { kind: entry.owner.kind, id: entry.owner.id },
+      });
+    }
+    return out;
   }
 
   private async acquireLane<T>(
@@ -1097,6 +965,13 @@ export class AttributionGuard {
     if (targetLabel && !hasTarget) {
       await handle.setLabel(targetLabel, { assigned: true }).catch(() => {});
     }
+  }
+
+  async syncWorkspacesFromPaseo(
+    paseo: PaseoApiType | null | undefined,
+    options?: { syncLabels?: boolean },
+  ): Promise<void> {
+    await this.syncWorkspacesFromDaemon(paseo, options);
   }
 
   private async syncWorkspacesFromDaemon(
@@ -1875,6 +1750,12 @@ export class AttributionGuard {
       }
 
       await this.propagateOwnerToWorkspaceAgents(input.workspaceId, workspaceCwd, nextOwner, paseo);
+      if (
+        previousOwner?.kind === "member" &&
+        (nextOwner?.kind !== "member" || nextOwner.id !== previousOwner.id)
+      ) {
+        this.giteaUdsServer?.invalidateScopedSessionsForMember(previousOwner.id);
+      }
 
       return {
         workspaceId: input.workspaceId,
@@ -2103,6 +1984,12 @@ export class AttributionGuard {
     }
 
     await this.propagateOwnerToWorkspaceAgents(input.workspaceId, workspaceCwd, nextOwner, paseo);
+    if (
+      previousOwner?.kind === "member" &&
+      (nextOwner?.kind !== "member" || nextOwner.id !== previousOwner.id)
+    ) {
+      this.giteaUdsServer?.invalidateScopedSessionsForMember(previousOwner.id);
+    }
 
     return {
       ok: true,
@@ -2973,14 +2860,10 @@ export class AttributionGuard {
 
       if (
         isGiteaStrictWorkspace &&
+        giteaStrictTargetHost &&
         member.enabled !== false &&
         member.id !== SYSTEM_BOT_MEMBER_ID
       ) {
-        const shims = this.gitConfigurator.ensureMemberShims(member, secrets);
-        const shimDir = shims.cliShimDir ?? shims.teaShimDir;
-        applyGiteaShimToEnv(nextEnv, this.secretStore.dataDir, shimDir, shims.zdotdir);
-        nextEnv.TEAM_COLLAB_GITEA_STRICT_HOSTS = Array.from(this.giteaStrictHosts).join(",");
-
         const effectiveWsId = workspaceId ?? request.workspaceId ?? null;
         const workspaceDisplayName = (() => {
           if (!effectiveWsId) return undefined;
@@ -2996,106 +2879,44 @@ export class AttributionGuard {
             return undefined;
           }
         })();
-        if (this.giteaUdsServer) {
-          const sockPath =
-            this.giteaUdsServer.socketPath ?? (await this.giteaUdsServer.start().catch(() => null));
-          const reg = this.giteaUdsServer.registerSession({
+        const bootstrapResult = await bootstrapGiteaSession(
+          {
+            dataDir: this.secretStore.dataDir,
+            giteaStrictHosts: this.giteaStrictHosts,
+            getRoster: () => this.getRoster(),
+            gitConfigurator: this.gitConfigurator,
+            getMemberSecrets: (memberId) => this.secretStore.getMemberSecrets(memberId),
+            giteaUdsServer: this.giteaUdsServer,
+            hubLeaseBroker: this.hubLeaseBroker,
+          },
+          {
+            mode: "workspace_strict",
             agentId: request.agentId,
             workspaceId: effectiveWsId,
-            workspaceOwnerId: owner.id,
-            actorMemberId: member.id,
+            cwd: request.cwd || null,
+            purpose: request.purpose,
+            isInternalRequest,
+            isScheduledRun: false,
             botId: null,
             botScope: null,
-            ownerMemberId: owner.id,
-            ...(workspaceDisplayName ? { workspaceName: workspaceDisplayName } : {}),
-            isScheduledRun: false,
-            ...(giteaStrictRepoSlugs.length > 0 ? { repoSlugs: giteaStrictRepoSlugs } : {}),
-            cwd: request.cwd || null,
-          });
-          const boundSock = reg.socketPath ?? sockPath;
-          if (boundSock) {
-            nextEnv.TEAM_COLLAB_CRED_SOCK = boundSock;
-            nextEnv.TEAM_COLLAB_CRED_IPC_TOKEN = reg.ipcToken;
-          }
-        }
-
-        if (request.purpose !== "history" && !isInternalRequest) {
-          const hubUrlFallback = this.getHubUrl();
-          const primaryRepoSlug = giteaStrictRepoSlugs[0] ?? null;
-          if (
-            typeof member.hubUserId !== "number" ||
-            !Number.isSafeInteger(member.hubUserId) ||
-            member.hubUserId <= 0
-          ) {
-            const prompt = formatGiteaLeaseAuthPrompt({
-              code: "HUB_USER_UNBOUND",
-              memberId: member.id,
-              workspaceOwnerId: owner.id,
-              repoSlug: primaryRepoSlug,
-              targetHost: giteaStrictTargetHost,
-              hubUrl: hubUrlFallback,
-            });
-            nextAppendPrompt = [...(nextAppendPrompt ?? []), prompt.message];
-          } else if (this.hubLeaseBroker && giteaStrictRepoSlugs.length > 0) {
-            const leaseBotId = effectiveWsId?.trim()
-              ? `workspace:${effectiveWsId.trim()}`
-              : `agent:${request.agentId.trim()}`;
-            const resolvePromise = this.hubLeaseBroker
-              .resolveGitLease({
-                botId: leaseBotId,
-                memberUserId: member.hubUserId,
-                hostId: this.getHostId(),
-                repoSlugs: giteaStrictRepoSlugs,
-                purpose: DEFAULT_GIT_LEASE_PURPOSE,
-                ...(workspaceDisplayName ? { workspaceName: workspaceDisplayName } : {}),
-              })
-              .catch(
-                (): GitLeaseResult => ({
-                  status: "error",
-                  code: "LEASE_RESOLVE_EXCEPTION",
-                }),
-              );
-            const raced = await awaitWithTimeout(resolvePromise, this.gitLeaseOpenTimeoutMs);
-            let authPromptMsg: string | null = null;
-            if (!raced.timedOut) {
-              authPromptMsg = formatGitLeaseResultAuthPrompt({
-                result: raced.value,
-                memberId: member.id,
-                workspaceOwnerId: owner.id,
-                repoSlug: primaryRepoSlug,
-                targetHost: giteaStrictTargetHost!,
-                hubUrlFallback,
-              });
-            } else {
-              const active = this.hubLeaseBroker.getActiveGitLease({
-                memberUserId: member.hubUserId,
-                ...(primaryRepoSlug ? { repoSlug: primaryRepoSlug } : {}),
-              });
-              if (!active) {
-                const latest = this.hubLeaseBroker.getLatestGitLeaseStatus({
-                  memberUserId: member.hubUserId,
-                  ...(primaryRepoSlug ? { repoSlug: primaryRepoSlug } : {}),
-                });
-                const code = mapLatestGitLeaseStatusCode(latest);
-                authPromptMsg = formatGiteaLeaseAuthPrompt({
-                  code,
-                  memberId: member.id,
-                  workspaceOwnerId: owner.id,
-                  repoSlug: primaryRepoSlug,
-                  targetHost: giteaStrictTargetHost,
-                  hubUrl: latest?.hubUrl ?? hubUrlFallback,
-                  approvalId: latest?.approvalId,
-                  approvalExpiresAt: latest?.approvalExpiresAt,
-                  expiresAt: latest?.expiresAt,
-                  ttlSec: latest?.ttlSec ?? DEFAULT_GIT_LEASE_TTL_SEC,
-                  detail: latest?.message,
-                }).message;
-              }
-            }
-            if (authPromptMsg) {
-              nextAppendPrompt = [...(nextAppendPrompt ?? []), authPromptMsg];
-            }
-          }
+            botOwnerMemberId: owner.id,
+            actorMemberId: member.id,
+            workspaceOwnerId: owner.id,
+            workspaceOwnerKind: owner.kind,
+            workspaceOwnerFound: true,
+            targetHost: giteaStrictTargetHost,
+            repoSlugs: giteaStrictRepoSlugs,
+            leasePurpose: DEFAULT_GIT_LEASE_PURPOSE,
+            metadata: workspaceDisplayName ? { workspaceName: workspaceDisplayName } : {},
+            prewarmLeaseOnOpen: true,
+            openTimeoutMs: this.gitLeaseOpenTimeoutMs,
+            hostId: this.getHostId(),
+            hubUrlFallback: this.getHubUrl(),
+            nextEnv,
+          },
+        );
+        if (bootstrapResult.authNotice) {
+          nextAppendPrompt = [...(nextAppendPrompt ?? []), bootstrapResult.authNotice];
         }
       }
 
