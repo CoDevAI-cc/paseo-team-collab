@@ -65,18 +65,24 @@ import { resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import type { BotTaskChangeEvent, BotTaskDetail } from "../shared/bot-tasks.js";
 import {
   buildDelegationCardViewModel,
+  buildDelegationFooterCardItem,
+  DELEGATION_CARD_TIMELINE_MAX_BYTES,
   DELEGATION_STALL_THRESHOLD_MS,
+  DelegationCardTimelineDataSchema,
   formatDelegationElapsed,
   isDelegationCardTerminalStatus,
   isDelegationLiveDetailAtLeastAsFresh,
+  measureJsonUtf8Bytes,
   parseDelegationToolCall,
   sanitizeSafeHttpUrl,
   TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
   TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
   TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
   transformDelegationToolCallItem,
+  truncateToUtf8Bytes,
   type DelegationCardTimelineData,
 } from "../shared/delegation-card-model.js";
+import { deriveConciseDelegationTitle } from "../shared/bots.js";
 import type { BotDelegationRecord } from "../shared/bots.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -673,6 +679,207 @@ describe("shared/delegation-card-model", () => {
     expect(Object.keys(zhCNMessages.delegationCard).sort()).toEqual(
       Object.keys(enMessages.delegationCard).sort(),
     );
+  });
+
+  it("hides tool_call rows strictly newer than footerCutoffAtMs and preserves history", () => {
+    const cutoffMs = Date.parse("2026-12-29T10:00:00.000Z");
+    const makeItem = (extra?: Record<string, unknown>) => ({
+      type: "tool_call",
+      callId: "call_cut_1",
+      name: "team_bot_delegate",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: { botId: "cto", task: "## 目标\n修复登录态过期" },
+        output: {
+          structuredContent: {
+            delegationId: "del_cut_1",
+            taskId: "tsk_cut_1",
+            botId: "cto",
+            status: "running",
+          },
+        },
+      },
+      ...extra,
+    });
+
+    // Strictly newer (ISO, ms epoch, seconds epoch, metadata.createdAt) => hidden
+    expect(
+      transformDelegationToolCallItem(makeItem({ timestamp: "2026-12-29T10:00:00.001Z" }), {
+        footerCutoffAtMs: cutoffMs,
+      }),
+    ).toEqual({ items: [] });
+    expect(
+      transformDelegationToolCallItem(makeItem({ createdAt: cutoffMs + 5_000 }), {
+        footerCutoffAtMs: cutoffMs,
+      }),
+    ).toEqual({ items: [] });
+    expect(
+      transformDelegationToolCallItem(makeItem({ startedAt: Math.floor(cutoffMs / 1000) + 10 }), {
+        footerCutoffAtMs: cutoffMs,
+      }),
+    ).toEqual({ items: [] });
+    expect(
+      transformDelegationToolCallItem(
+        makeItem({ metadata: { createdAt: "2026-12-29T10:05:00.000Z" } }),
+        { footerCutoffAtMs: cutoffMs },
+      ),
+    ).toEqual({ items: [] });
+
+    // Older, equal, missing/invalid timestamp, or disabled cutoff => rendered in place
+    expect(
+      transformDelegationToolCallItem(makeItem({ timestamp: cutoffMs - 1 }), {
+        footerCutoffAtMs: cutoffMs,
+      })?.items,
+    ).toHaveLength(1);
+    expect(
+      transformDelegationToolCallItem(makeItem({ timestamp: cutoffMs }), {
+        footerCutoffAtMs: cutoffMs,
+      })?.items,
+    ).toHaveLength(1);
+    expect(
+      transformDelegationToolCallItem(makeItem(), { footerCutoffAtMs: cutoffMs })?.items,
+    ).toHaveLength(1);
+    expect(
+      transformDelegationToolCallItem(makeItem({ timestamp: "not-a-date" }), {
+        footerCutoffAtMs: cutoffMs,
+      })?.items,
+    ).toHaveLength(1);
+    expect(
+      transformDelegationToolCallItem(makeItem({ timestamp: cutoffMs + 5_000 }), {
+        footerCutoffAtMs: null,
+      })?.items,
+    ).toHaveLength(1);
+    expect(
+      transformDelegationToolCallItem(makeItem({ timestamp: cutoffMs + 5_000 }), {
+        footerCutoffAtMs: 0,
+      })?.items,
+    ).toHaveLength(1);
+    expect(
+      transformDelegationToolCallItem(makeItem({ timestamp: cutoffMs + 5_000 }), {
+        footerCutoffAtMs: Number.NaN,
+      })?.items,
+    ).toHaveLength(1);
+    expect(
+      transformDelegationToolCallItem(
+        {
+          type: "tool_call",
+          callId: "call_read",
+          name: "read_file",
+          status: "completed",
+          timestamp: cutoffMs + 5_000,
+        },
+        { footerCutoffAtMs: cutoffMs },
+      ),
+    ).toBeUndefined();
+  });
+
+  it("builds deterministic footer card items with schema defaults and 64KB UTF-8 guard", () => {
+    // Relaxed schema accepts omitted/empty callId and toolName.
+    const minimalParsed = DelegationCardTimelineDataSchema.parse({});
+    expect(minimalParsed.callId).toBe("");
+    expect(minimalParsed.toolName).toBe("");
+
+    // Deterministic ID, default toolName, static no-taskId payload, concise title.
+    const staticItem = buildDelegationFooterCardItem({
+      delegationId: "del_footer_01",
+      botId: "cto",
+      botName: "CTO",
+      rawTask: "## 目标\n修复移动端优惠券幂等校验\n\n## 背景\n线上重试偶发双扣。",
+      initialStatus: "running",
+      rawCall: {
+        secret: "sk-1234567890abcdefghijklmnop",
+        task: "## 目标\n修复移动端优惠券幂等校验",
+      },
+    });
+    expect(staticItem.id).toBe("dcard_del_footer_01");
+    expect(staticItem.data.toolName).toBe("team_bot_delegate");
+    expect(staticItem.data.callId).toBe("");
+    expect(staticItem.data.taskId).toBeNull();
+    expect(staticItem.data.initialStatus).toBe("running");
+    expect(staticItem.data.title).toBe("修复移动端优惠券幂等校验");
+    expect(staticItem.data.rawCallJson).not.toContain("sk-1234567890abcdefghijklmnop");
+    expect(DelegationCardTimelineDataSchema.safeParse(staticItem.data).success).toBe(true);
+    expect(measureJsonUtf8Bytes(staticItem.data)).toBeLessThanOrEqual(
+      DELEGATION_CARD_TIMELINE_MAX_BYTES,
+    );
+
+    const staticVm = buildDelegationCardViewModel(staticItem.data, null, { nowMs: Date.now() });
+    expect(staticVm.status).toBe("running");
+    expect(staticVm.isDegraded).toBe(true);
+    expect(staticVm.degradedReason).toBe("missing_task_id");
+    expect(staticVm.title).toBe("修复移动端优惠券幂等校验");
+
+    // Fallback ID when delegationId is omitted.
+    const fallbackItem = buildDelegationFooterCardItem({
+      taskId: "tsk_only_1",
+      title: "Fallback card",
+      initialStatus: "completed",
+    });
+    expect(fallbackItem.id).toBe("dcard_tsk_only_1");
+    expect(fallbackItem.data.toolStatus).toBe("completed");
+
+    // Long CJK + emoji + control chars rawCallJson stays strictly <= 65536 UTF-8 bytes.
+    const hugeRaw = `${'中文🚀"\\\n\x00'.repeat(25_000)}`;
+    const boundedItem = buildDelegationFooterCardItem({
+      delegationId: "del_huge_01",
+      botId: "qa",
+      botName: "QA",
+      title: "超大原始调用护栏测试",
+      initialStatus: "completed",
+      rawCallJson: hugeRaw,
+    });
+    const actualBytes = Buffer.byteLength(JSON.stringify(boundedItem.data), "utf8");
+    expect(actualBytes).toBeLessThanOrEqual(DELEGATION_CARD_TIMELINE_MAX_BYTES);
+    expect(measureJsonUtf8Bytes(boundedItem.data)).toBe(actualBytes);
+    expect(DelegationCardTimelineDataSchema.safeParse(boundedItem.data).success).toBe(true);
+
+    // truncateToUtf8Bytes never splits emoji surrogate pairs.
+    const truncEmoji = truncateToUtf8Bytes("🚀".repeat(100), 15);
+    expect(Buffer.byteLength(truncEmoji, "utf8")).toBeLessThanOrEqual(15);
+    expect(truncEmoji.endsWith("…")).toBe(true);
+  });
+
+  it("aligns card title derivation with deriveConciseDelegationTitle and avoids CTO · 目标", () => {
+    const rawTask = "## 目标\n修复登录态过期问题\n\n## 背景\n token 刷新后未重置定时器。";
+    const expected = deriveConciseDelegationTitle(rawTask, 120);
+    expect(expected).toBe("修复登录态过期问题");
+
+    const parsed = parseDelegationToolCall({
+      type: "tool_call",
+      callId: "call_title_1",
+      name: "team_bot_delegate",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: {
+          botId: "cto",
+          task: `${rawTask} sk-1234567890abcdefghijklmnop`,
+        },
+        output: {
+          structuredContent: {
+            delegationId: "del_title_1",
+            taskId: "tsk_title_1",
+            botId: "cto",
+            botName: "CTO",
+            status: "running",
+          },
+        },
+      },
+    });
+    expect(parsed?.title).toBe("修复登录态过期问题");
+
+    // Legacy card whose stored title is bare stopword "目标" falls back to detail.task.title.
+    const legacyDetail = makeBaseTaskDetail();
+    legacyDetail.task.title = "修复登录态过期问题";
+    const legacyVm = buildDelegationCardViewModel(
+      { ...SHOWCASE_DELEGATION_CARD_SCENARIOS[0]!.data, title: "目标", threadTitle: null },
+      legacyDetail,
+      { nowMs: Date.now() },
+    );
+    expect(legacyVm.title).toBe("修复登录态过期问题");
   });
 });
 
@@ -1714,6 +1921,63 @@ describe("BotDelegationTimelineCard", () => {
       await Promise.resolve();
     });
     void resolvePending;
+  });
+
+  it("renders static footer card with empty callId/toolName, no taskId, and raw call toggle", async () => {
+    const footerItem = buildDelegationFooterCardItem({
+      delegationId: null,
+      callId: "",
+      toolName: "",
+      taskId: null,
+      botId: "cto",
+      botName: "CTO",
+      rawTask: "## 目标\n修复移动端优惠券幂等校验",
+      initialStatus: "running",
+      rawCall: {
+        name: "team_bot_delegate",
+        input: { task: "## 目标\n修复移动端优惠券幂等校验" },
+      },
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <BotDelegationTimelineCard
+          theme={theme}
+          layout={layout}
+          host={host}
+          agentId="ag-acme-main"
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          timestamp={new Date()}
+          item={{
+            type: "plugin",
+            kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+            version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+            data: { ...footerItem.data, toolName: "" },
+          }}
+        />,
+      );
+    });
+
+    const cardId = "bot-delegation-card-cto";
+    const card = renderer.root.findByProps({ testID: cardId });
+    const fullText = textOf(card);
+    expect(fullText).toContain("CTO");
+    expect(fullText).toContain("修复移动端优惠券幂等校验");
+    expect(fullText).not.toContain("CTO · 目标");
+    expect(renderer.root.findAllByProps({ testID: `${cardId}-degraded` })).toHaveLength(1);
+
+    await act(async () => {
+      renderer.root.findByProps({ testID: `${cardId}-raw-toggle` }).props.onPress();
+    });
+    expect(renderer.root.findAllByProps({ testID: `${cardId}-raw-call` })).toHaveLength(1);
+    expect(textOf(renderer.root.findByProps({ testID: `${cardId}-raw-call` }))).toContain(
+      "team_bot_delegate",
+    );
+
+    await act(async () => {
+      renderer.unmount();
+    });
   });
 });
 

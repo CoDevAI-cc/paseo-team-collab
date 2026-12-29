@@ -71,7 +71,10 @@ import {
   type WorkspaceOwnerMetadata,
   WorkspaceHandoffBrief,
 } from "../shared/contracts";
-import type { DelegationCardTimelineData } from "../shared/delegation-card-model";
+import {
+  buildDelegationFooterCardItem,
+  type DelegationCardTimelineData,
+} from "../shared/delegation-card-model";
 import type { TriagePermissionSummary } from "../shared/permission-view";
 
 // Keep relative timestamps grounded to the current render clock so live countdowns
@@ -9045,7 +9048,9 @@ export interface ShowcaseDelegationCardScenario {
   fetchError?: boolean;
   permission?: TriagePermissionSummary | null;
   owner?: WorkspaceOwnerMetadata | null;
+  defaultExpanded?: boolean;
   defaultConfirmCancel?: boolean;
+  defaultShowRawCall?: boolean;
   initialNudgeCooldownMs?: number;
 }
 
@@ -9951,5 +9956,71 @@ export const SHOWCASE_DELEGATION_CARD_SCENARIOS: ShowcaseDelegationCardScenario[
         },
       ],
     },
+  },
+  {
+    id: "footer-static-no-task",
+    label: "Footer Static (No Task ID)",
+    data: buildDelegationFooterCardItem({
+      delegationId: "del_acme_footer_08",
+      callId: "",
+      taskId: null,
+      botId: "cto-office",
+      botName: "CTO",
+      threadId: "thr_acme_footer_08",
+      threadTitle: "移动端优惠券幂等",
+      intent: "review_changes",
+      mode: "async",
+      rawTask: "## 目标\n修复移动端优惠券幂等校验\n\n## 背景\n重试时偶发重复抵扣。",
+      initialStatus: "running",
+      rawCall: {
+        name: "team_bot_delegate",
+        input: {
+          botId: "cto-office",
+          task: "## 目标\n修复移动端优惠券幂等校验",
+          apiKey: "sk-acme-demo-secret-1234567890",
+        },
+        output: {
+          delegationId: "del_acme_footer_08",
+          status: "running",
+        },
+      },
+    }).data,
+    detail: null,
+    defaultExpanded: true,
+  },
+  {
+    id: "footer-anchor-raw",
+    label: "Footer Anchor (Raw Call)",
+    data: buildDelegationFooterCardItem({
+      delegationId: "del_acme_footer_09",
+      callId: "",
+      taskId: null,
+      botId: "qa-sentinel",
+      botName: "QA Sentinel",
+      threadId: "thr_acme_footer_09",
+      threadTitle: "支付回调重试校验",
+      intent: "task",
+      mode: "sync",
+      rawTask: "目标：补充支付回调 5xx 退避重试单测\n\n前置授权：仅改 tests/ 目录。",
+      initialStatus: "completed",
+      verdict: "approve",
+      resultSummary: "已补齐 6 条退避重试单测，全部通过。",
+      rawCall: {
+        name: "team_bot_delegate",
+        input: {
+          botId: "qa-sentinel",
+          task: "目标：补充支付回调 5xx 退避重试单测",
+          token: "sk-acme-demo-redacted-9876543210",
+        },
+        output: {
+          delegationId: "del_acme_footer_09",
+          status: "completed",
+          verdict: "approve",
+        },
+      },
+    }).data,
+    detail: null,
+    defaultExpanded: true,
+    defaultShowRawCall: true,
   },
 ];

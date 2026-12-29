@@ -1,5 +1,10 @@
 import { z } from "zod";
-import type { BotDelegationCallbackRetryability, BotDelegationRecord } from "./bots.js";
+import {
+  deriveConciseDelegationTitle,
+  isDelegationTitleStopword,
+  type BotDelegationCallbackRetryability,
+  type BotDelegationRecord,
+} from "./bots.js";
 import type {
   BotTaskDelegationRun,
   BotTaskDetail,
@@ -17,6 +22,9 @@ export const TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION = 1 as const;
 export const DELEGATION_CARD_RAW_JSON_MAX_CHARS = 8000 as const;
 export const DELEGATION_CARD_LAST_NOTE_MAX_CHARS = 180 as const;
 export const DELEGATION_CARD_TITLE_MAX_CHARS = 120 as const;
+// Matches Paseo host PLUGIN_TIMELINE_DATA_MAX_BYTES (64 * 1024).
+export const DELEGATION_CARD_TIMELINE_MAX_BYTES = 65_536 as const;
+export const DELEGATION_CARD_TIMELINE_TARGET_BYTES = 60_000 as const;
 export const DELEGATION_STALL_THRESHOLD_MS = 5 * 60_000;
 export const DELEGATION_CALLBACK_FAILURE_THRESHOLD = 3;
 
@@ -24,8 +32,8 @@ export const DelegationToolStatusSchema = z.enum(["running", "completed", "faile
 export type DelegationToolStatus = z.infer<typeof DelegationToolStatusSchema>;
 
 export const DelegationCardTimelineDataSchema = z.object({
-  callId: z.string().min(1),
-  toolName: z.string().min(1),
+  callId: z.string().default(""),
+  toolName: z.string().default(""),
   delegationId: z.string().nullable().default(null),
   taskId: z.string().nullable().default(null),
   botId: z.string().nullable().default(null),
@@ -122,6 +130,175 @@ export interface ToolCallItemLike {
   input?: unknown;
   output?: unknown;
   result?: unknown;
+  timestamp?: unknown;
+  createdAt?: unknown;
+  startedAt?: unknown;
+}
+
+export interface TransformDelegationToolCallOptions {
+  footerCutoffAtMs?: number | null;
+}
+
+export interface BuildDelegationFooterCardInput {
+  delegationId?: string | null;
+  callId?: string | null;
+  toolName?: string | null;
+  taskId?: string | null;
+  botId?: string | null;
+  botName?: string | null;
+  threadId?: string | null;
+  threadTitle?: string | null;
+  intent?: string | null;
+  mode?: string | null;
+  title?: string | null;
+  taskSummary?: string | null;
+  rawTask?: string | null;
+  toolStatus?: DelegationToolStatus | null;
+  initialStatus?: string | null;
+  status?: string | null;
+  verdict?: string | null;
+  resultSummary?: string | null;
+  isError?: boolean;
+  rawCall?: unknown;
+  rawCallJson?: string | null;
+}
+
+export interface DelegationCardPluginTimelineItem {
+  type: "plugin";
+  id: string;
+  kind: typeof TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND;
+  version: typeof TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION;
+  data: DelegationCardTimelineData;
+}
+
+const utf8Encoder = new TextEncoder();
+
+export function measureJsonUtf8Bytes(value: unknown): number {
+  return utf8Encoder.encode(JSON.stringify(value)).length;
+}
+
+export function truncateToUtf8Bytes(raw: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !raw) {
+    return "";
+  }
+  if (utf8Encoder.encode(raw).length <= maxBytes) {
+    return raw;
+  }
+  const ellipsis = "…";
+  const ellipsisBytes = utf8Encoder.encode(ellipsis).length;
+  if (maxBytes <= ellipsisBytes) {
+    return "";
+  }
+  const budget = maxBytes - ellipsisBytes;
+  let low = 0;
+  let high = raw.length;
+  let best = 0;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    let sliceEnd = mid;
+    if (sliceEnd > 0) {
+      const code = raw.charCodeAt(sliceEnd - 1);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        sliceEnd -= 1;
+      }
+    }
+    if (utf8Encoder.encode(raw.slice(0, sliceEnd)).length <= budget) {
+      best = sliceEnd;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return `${raw.slice(0, best)}${ellipsis}`;
+}
+
+function sliceWithoutSplitSurrogate(raw: string, maxUnits: number): string {
+  if (maxUnits <= 0 || !raw) {
+    return "";
+  }
+  if (raw.length <= maxUnits) {
+    return raw;
+  }
+  let end = Math.max(0, maxUnits - 1);
+  if (end > 0) {
+    const code = raw.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return `${raw.slice(0, end)}…`;
+}
+
+function fitRawCallJsonToTimelineBudget(
+  data: DelegationCardTimelineData,
+  maxBytes: number = DELEGATION_CARD_TIMELINE_MAX_BYTES,
+): DelegationCardTimelineData {
+  const safeLimit = Math.min(maxBytes, DELEGATION_CARD_TIMELINE_MAX_BYTES);
+  const targetLimit = Math.min(DELEGATION_CARD_TIMELINE_TARGET_BYTES, safeLimit);
+  const redactedRaw = redactSecrets(data.rawCallJson || "{}");
+  const fullCandidate: DelegationCardTimelineData = { ...data, rawCallJson: redactedRaw };
+  if (measureJsonUtf8Bytes(fullCandidate) <= targetLimit) {
+    return fullCandidate;
+  }
+
+  // Binary-search serialized JSON UTF-8 bytes so escaping (quotes, newlines,
+  // control chars) and multi-byte CJK/emoji sequences never push data past 64KB.
+  const ellipsis = "…";
+  let low = 0;
+  let high = redactedRaw.length;
+  let best = 0;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    let sliceEnd = mid;
+    if (sliceEnd > 0) {
+      const code = redactedRaw.charCodeAt(sliceEnd - 1);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        sliceEnd -= 1;
+      }
+    }
+    const trial: DelegationCardTimelineData = {
+      ...data,
+      rawCallJson:
+        sliceEnd < redactedRaw.length
+          ? `${redactedRaw.slice(0, sliceEnd)}${ellipsis}`
+          : redactedRaw,
+    };
+    if (measureJsonUtf8Bytes(trial) <= targetLimit) {
+      best = sliceEnd;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+
+  const fitted: DelegationCardTimelineData = {
+    ...data,
+    rawCallJson:
+      best < redactedRaw.length ? `${redactedRaw.slice(0, best)}${ellipsis}` : redactedRaw,
+  };
+  if (measureJsonUtf8Bytes(fitted) <= safeLimit) {
+    return fitted;
+  }
+
+  const minimal: DelegationCardTimelineData = { ...data, rawCallJson: "{}" };
+  if (measureJsonUtf8Bytes(minimal) <= safeLimit) {
+    return minimal;
+  }
+  return {
+    ...minimal,
+    resultSummary: minimal.resultSummary ? truncateToUtf8Bytes(minimal.resultSummary, 512) : null,
+    title: minimal.title ? truncateToUtf8Bytes(minimal.title, 256) : null,
+    threadTitle: minimal.threadTitle ? truncateToUtf8Bytes(minimal.threadTitle, 256) : null,
+    botName: minimal.botName ? truncateToUtf8Bytes(minimal.botName, 128) : null,
+  };
+}
+
+function deriveCardTitle(raw: string | null | undefined, maxChars: number): string | null {
+  const clean = readNonEmptyString(raw);
+  if (!clean) {
+    return null;
+  }
+  return deriveConciseDelegationTitle(redactSecrets(clean), maxChars);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -537,11 +714,12 @@ export function parseDelegationToolCall(
       null;
     const mode =
       readNonEmptyString(structured?.mode) ?? readNonEmptyString(effectiveInput?.mode) ?? null;
-    const explicitTitle = truncateSingleLine(
-      readNonEmptyString(effectiveInput?.title),
-      DELEGATION_CARD_TITLE_MAX_CHARS,
-    );
-    const taskSnippet = truncateSingleLine(
+    const explicitTitleRaw = readNonEmptyString(effectiveInput?.title);
+    const explicitTitle = explicitTitleRaw
+      ? (deriveCardTitle(explicitTitleRaw, DELEGATION_CARD_TITLE_MAX_CHARS) ??
+        truncateSingleLine(explicitTitleRaw, DELEGATION_CARD_TITLE_MAX_CHARS))
+      : null;
+    const taskSnippet = deriveCardTitle(
       readNonEmptyString(effectiveInput?.task),
       DELEGATION_CARD_TITLE_MAX_CHARS,
     );
@@ -577,7 +755,7 @@ export function parseDelegationToolCall(
       error: rawItem.error ?? null,
     };
 
-    const candidate = {
+    const candidate: DelegationCardTimelineData = fitRawCallJsonToTimelineBudget({
       callId,
       toolName: effectiveToolName,
       delegationId,
@@ -595,7 +773,7 @@ export function parseDelegationToolCall(
       resultSummary,
       isError,
       rawCallJson: safeJsonStringify(rawCallPayload, DELEGATION_CARD_RAW_JSON_MAX_CHARS),
-    };
+    });
 
     const parsed = DelegationCardTimelineDataSchema.safeParse(candidate);
     return parsed.success ? parsed.data : null;
@@ -604,26 +782,200 @@ export function parseDelegationToolCall(
   }
 }
 
-export function transformDelegationToolCallItem(rawItem: ToolCallItemLike | null | undefined):
-  | {
-      items: Array<{
-        type: "plugin";
-        id: string;
-        kind: typeof TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND;
-        version: typeof TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION;
-        data: DelegationCardTimelineData;
-      }>;
+function parseLooseTimestampMs(value: unknown): number | null {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) {
+      return null;
     }
-  | undefined {
+    // Unix seconds (< 1e11) convert to ms; values >= 1e11 are already ms (post-1973).
+    return value < 1e11 ? value * 1000 : value;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return null;
+    }
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      return parseLooseTimestampMs(Number(trimmed));
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function extractToolCallTimestampMs(rawItem: ToolCallItemLike): number | null {
+  const metaRec = asRecord(rawItem.metadata);
+  const candidates = [
+    rawItem.timestamp,
+    rawItem.createdAt,
+    rawItem.startedAt,
+    metaRec?.timestamp,
+    metaRec?.createdAt,
+    metaRec?.startedAt,
+  ];
+  let resolved: number | null = null;
+  candidates.forEach((candidate) => {
+    if (resolved === null) {
+      resolved = parseLooseTimestampMs(candidate);
+    }
+  });
+  return resolved;
+}
+
+function inferToolStatusFromInitialStatus(
+  initialStatus: string | null,
+  explicitToolStatus: DelegationToolStatus | null | undefined,
+): DelegationToolStatus {
+  if (
+    explicitToolStatus === "running" ||
+    explicitToolStatus === "completed" ||
+    explicitToolStatus === "failed" ||
+    explicitToolStatus === "canceled"
+  ) {
+    return explicitToolStatus;
+  }
+  const normalized = initialStatus?.trim().toLowerCase();
+  if (
+    normalized === "completed" ||
+    normalized === "done" ||
+    normalized === "succeeded" ||
+    normalized === "ok"
+  ) {
+    return "completed";
+  }
+  if (normalized === "failed" || normalized === "error" || normalized === "aborted") {
+    return "failed";
+  }
+  if (normalized === "canceled" || normalized === "cancelled") {
+    return "canceled";
+  }
+  return "running";
+}
+
+/**
+ * Build a schema-validated, UTF-8 byte-bounded delegation footer card timeline item.
+ * Always emits a deterministic `dcard_<delegationId>` ID (with safe fallback) and
+ * preserves concise stopword-free titles and redacted `rawCallJson`.
+ */
+export function buildDelegationFooterCardItem(
+  input: BuildDelegationFooterCardInput,
+): DelegationCardPluginTimelineItem {
+  const delegationId = readNonEmptyString(input.delegationId);
+  const taskId = readNonEmptyString(input.taskId);
+  const threadId = readNonEmptyString(input.threadId);
+  const callId = readNonEmptyString(input.callId) ?? "";
+  const toolName = readNonEmptyString(input.toolName) ?? "team_bot_delegate";
+  const initialStatus =
+    readNonEmptyString(input.initialStatus ?? input.status)?.toLowerCase() ?? null;
+  const toolStatus = inferToolStatusFromInitialStatus(initialStatus, input.toolStatus);
+  const isError = Boolean(input.isError) || toolStatus === "failed";
+  const explicitTitleRaw = readNonEmptyString(input.title);
+  const explicitTitle = explicitTitleRaw
+    ? (deriveCardTitle(explicitTitleRaw, DELEGATION_CARD_TITLE_MAX_CHARS) ??
+      truncateSingleLine(explicitTitleRaw, DELEGATION_CARD_TITLE_MAX_CHARS))
+    : null;
+  const threadTitle = truncateSingleLine(
+    readNonEmptyString(input.threadTitle),
+    DELEGATION_CARD_TITLE_MAX_CHARS,
+  );
+  const taskTitle =
+    deriveCardTitle(readNonEmptyString(input.rawTask), DELEGATION_CARD_TITLE_MAX_CHARS) ??
+    deriveCardTitle(readNonEmptyString(input.taskSummary), DELEGATION_CARD_TITLE_MAX_CHARS);
+  const title = explicitTitle ?? taskTitle ?? threadTitle ?? null;
+  const resultSummary = truncateSingleLine(
+    readNonEmptyString(input.resultSummary),
+    DELEGATION_CARD_LAST_NOTE_MAX_CHARS,
+  );
+
+  const rawCallSource =
+    typeof input.rawCallJson === "string" && input.rawCallJson.trim().length > 0
+      ? sliceWithoutSplitSurrogate(
+          redactSecrets(input.rawCallJson.trim()),
+          DELEGATION_CARD_RAW_JSON_MAX_CHARS,
+        )
+      : safeJsonStringify(
+          input.rawCall ?? {
+            callId,
+            name: toolName,
+            status: toolStatus,
+            input: {
+              botId: readNonEmptyString(input.botId),
+              title,
+              intent: readNonEmptyString(input.intent),
+              mode: readNonEmptyString(input.mode),
+              task: readNonEmptyString(input.rawTask) ?? readNonEmptyString(input.taskSummary),
+            },
+            output: {
+              delegationId,
+              taskId,
+              status: initialStatus,
+              verdict: readNonEmptyString(input.verdict)?.toLowerCase() ?? null,
+              resultSummary,
+            },
+          },
+          DELEGATION_CARD_RAW_JSON_MAX_CHARS,
+        );
+
+  const fitted = fitRawCallJsonToTimelineBudget(
+    {
+      callId,
+      toolName,
+      delegationId,
+      taskId,
+      botId: readNonEmptyString(input.botId),
+      botName: readNonEmptyString(input.botName),
+      threadId,
+      threadTitle,
+      intent: readNonEmptyString(input.intent),
+      mode: readNonEmptyString(input.mode),
+      title,
+      toolStatus,
+      initialStatus,
+      verdict: readNonEmptyString(input.verdict)?.toLowerCase() ?? null,
+      resultSummary,
+      isError,
+      rawCallJson: rawCallSource,
+    },
+    DELEGATION_CARD_TIMELINE_MAX_BYTES,
+  );
+
+  const data = DelegationCardTimelineDataSchema.parse(fitted);
+  const idSuffix = delegationId || taskId || callId || threadId || "unknown";
+  return {
+    type: "plugin",
+    id: `dcard_${idSuffix}`,
+    kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
+    version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
+    data,
+  };
+}
+
+export function transformDelegationToolCallItem(
+  rawItem: ToolCallItemLike | null | undefined,
+  options?: TransformDelegationToolCallOptions,
+): { items: DelegationCardPluginTimelineItem[] } | undefined {
   const data = parseDelegationToolCall(rawItem);
   if (!data) {
     return undefined;
   }
+  const cutoffMs = options?.footerCutoffAtMs;
+  if (rawItem && typeof cutoffMs === "number" && Number.isFinite(cutoffMs) && cutoffMs > 0) {
+    const itemTimestampMs = extractToolCallTimestampMs(rawItem);
+    if (itemTimestampMs !== null && itemTimestampMs > cutoffMs) {
+      return { items: [] };
+    }
+  }
+  const cardAnchor = data.callId || data.delegationId || data.taskId || "unknown";
   return {
     items: [
       {
         type: "plugin",
-        id: `delegation-card:${data.callId}`,
+        id: `delegation-card:${cardAnchor}`,
         kind: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_KIND,
         version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
         data,
@@ -1234,7 +1586,34 @@ export function buildDelegationCardViewModel(
   const targetBotId = freshOverride?.botId || detail?.task.ownerBotId || data.botId || null;
   const botName =
     freshOverride?.botName || detail?.task.ownerBotName || data.botName || targetBotId || "";
-  const title = data.title || detail?.task.title || data.threadTitle || data.taskId || "";
+  const rawDataTitle = readNonEmptyString(data.title);
+  const rawDetailTitle = readNonEmptyString(detail?.task.title);
+  const rawThreadTitle = readNonEmptyString(data.threadTitle);
+  const cleanedDataTitle = rawDataTitle
+    ? (deriveCardTitle(rawDataTitle, DELEGATION_CARD_TITLE_MAX_CHARS) ??
+      truncateSingleLine(rawDataTitle, DELEGATION_CARD_TITLE_MAX_CHARS))
+    : null;
+  const cleanedDetailTitle = rawDetailTitle
+    ? (deriveCardTitle(rawDetailTitle, DELEGATION_CARD_TITLE_MAX_CHARS) ??
+      truncateSingleLine(rawDetailTitle, DELEGATION_CARD_TITLE_MAX_CHARS))
+    : null;
+  const cleanedThreadTitle = rawThreadTitle
+    ? (deriveCardTitle(rawThreadTitle, DELEGATION_CARD_TITLE_MAX_CHARS) ??
+      truncateSingleLine(rawThreadTitle, DELEGATION_CARD_TITLE_MAX_CHARS))
+    : null;
+  const title =
+    (cleanedDataTitle && !isDelegationTitleStopword(cleanedDataTitle) ? cleanedDataTitle : null) ||
+    (cleanedDetailTitle && !isDelegationTitleStopword(cleanedDetailTitle)
+      ? cleanedDetailTitle
+      : null) ||
+    (cleanedThreadTitle && !isDelegationTitleStopword(cleanedThreadTitle)
+      ? cleanedThreadTitle
+      : null) ||
+    cleanedDataTitle ||
+    cleanedDetailTitle ||
+    cleanedThreadTitle ||
+    data.taskId ||
+    "";
   const threadId =
     freshOverride?.botThreadId ||
     matchedDelegation?.botThreadId ||

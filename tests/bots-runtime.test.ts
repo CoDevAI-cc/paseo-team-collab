@@ -34,6 +34,7 @@ import {
   computeBotDockTogglePin,
   DEFAULT_BOT_KNOWLEDGE_POLICY,
   deriveConciseDelegationTitle,
+  isDelegationTitleStopword,
   detectBotThreadModeDrift,
   formatAutoThreadTitleFromMessage,
   formatDelegationThreadTitle,
@@ -7682,6 +7683,41 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       );
     }
     expect(deriveConciseDelegationTitle("...\n**...**\n修复登录", 30)).toBe("修复登录");
+
+    // 8b. Generic section-heading stopwords (CN/EN): skip standalone, strip prefixes, fallback when all stopwords
+    expect(deriveConciseDelegationTitle("## 目标\n修复登录态过期问题", 30)).toBe(
+      "修复登录态过期问题",
+    );
+    expect(
+      deriveConciseDelegationTitle(
+        "目标：\n**Background**\n> Notes\n最小上下文：仅涉及 auth 刷新链路",
+        40,
+      ),
+    ).toBe("仅涉及 auth 刷新链路");
+    expect(deriveConciseDelegationTitle("目标：修复登录态过期。补充单测", 30)).toBe(
+      "修复登录态过期",
+    );
+    expect(deriveConciseDelegationTitle("Goal - fix login timeout\nNext", 30)).toBe(
+      "fix login timeout",
+    );
+    expect(deriveConciseDelegationTitle("Background — stale token cache", 30)).toBe(
+      "stale token cache",
+    );
+    expect(deriveConciseDelegationTitle("目标-修复优惠券重复抵扣", 30)).toBe("修复优惠券重复抵扣");
+    expect(deriveConciseDelegationTitle("task-runner 优化队列吞吐", 30)).toBe(
+      "task-runner 优化队列吞吐",
+    );
+    expect(deriveConciseDelegationTitle("期望交付物：\n前置授权：\n## Deliverables\n", 30)).toBe(
+      "期望交付物",
+    );
+    expect(deriveConciseDelegationTitle("## 目标\n背景：\n**Overview**", 30)).toBe("目标");
+    expect(deriveConciseDelegationTitle("## 目标\n目标：背景", 30)).toBe("目标");
+    expect(deriveConciseDelegationTitle("## 目标\n```ts\nconst fixed = 1;\n```", 30)).toBe(
+      "const fixed = 1",
+    );
+    expect(isDelegationTitleStopword("目标：")).toBe(true);
+    expect(isDelegationTitleStopword("  Background ")).toBe(true);
+    expect(isDelegationTitleStopword("修复登录态过期")).toBe(false);
 
     // 9. Active reuse_caller and per_task threads preserve existing titles on follow-up
     const reuseInitial = await runtime.ensureDelegationThread({

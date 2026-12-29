@@ -300,7 +300,9 @@ function SingleView({
               initialFetchError={Boolean(scenario.fetchError)}
               initialPermission={scenario.permission ?? null}
               initialOwner={scenario.owner ?? null}
+              defaultExpanded={scenario.defaultExpanded}
               defaultConfirmCancel={Boolean(scenario.defaultConfirmCancel)}
+              defaultShowRawCall={Boolean(scenario.defaultShowRawCall)}
               initialNudgeCooldownMs={scenario.initialNudgeCooldownMs ?? 0}
               fetchDelegation={async ({ delegationId }) => ({
                 found: true,

@@ -1005,12 +1005,19 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
+  // Reserved for PR-B: wire server-provided `delegationFooterCutoffAt` here once the
+  // daemon starts appending live footer cards so historical pre-cutoff items stay visible.
+  const getDelegationFooterCutoffAtMs = (): number | null => null;
+
   if (typeof client.addTimelineTransformer === "function") {
     cleanups.push(
       client.addTimelineTransformer({
         id: TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
         query: { itemType: "tool_call" },
-        transform: ({ item }) => transformDelegationToolCallItem(item),
+        transform: ({ item }) =>
+          transformDelegationToolCallItem(item, {
+            footerCutoffAtMs: getDelegationFooterCutoffAtMs(),
+          }),
       }),
     );
   }
