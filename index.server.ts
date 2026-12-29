@@ -123,6 +123,8 @@ import {
   teamCollabBotsCreateRpc,
   teamCollabBotsDelegationCancelRpc,
   teamCollabBotsDelegationFetchRpc,
+  teamCollabBotsDelegationFooterEventsSubscription,
+  teamCollabBotsDelegationFooterStateRpc,
   teamCollabBotsDelegationNudgeRpc,
   teamCollabBotsDeleteRpc,
   teamCollabBotsEnsurePrimaryRpc,
@@ -3440,6 +3442,16 @@ export default function contribute(
     const res = await botDelegation.nudgeDelegationForMember(input, servicePaseo);
     invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
+  });
+  server.handle(teamCollabBotsDelegationFooterStateRpc, async (_input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(servicePaseo);
+    return botDelegation.getDelegationFooterState();
+  });
+  server.handle(teamCollabBotsDelegationFooterEventsSubscription, (_input, { push, signal }) => {
+    botDelegation.subscribeDelegationFooterState(push, signal);
   });
   server.handle(teamCollabBotsTasksEventsSubscription, (input, { push, signal }) => {
     botTaskService.addSubscriber(push, signal, input?.botId);

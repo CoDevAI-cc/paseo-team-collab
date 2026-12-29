@@ -86,6 +86,8 @@ import {
   TEAM_COLLAB_BOT_TASK_TIMELINE_VERSION,
   TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_KIND,
   TEAM_COLLAB_PROGRESS_REPORT_TIMELINE_VERSION,
+  teamCollabBotsDelegationFooterEventsSubscription,
+  teamCollabBotsDelegationFooterStateRpc,
   teamCollabBotsListRpc,
   teamCollabSidebarSnapshotRpc,
 } from "../shared/contracts.js";
@@ -1202,5 +1204,174 @@ describe("strict PluginClientContext contribution ID validation", () => {
     expect(assertPaseoBareId("decision.next", "action id")).toBe("decision.next");
     harness.cleanupAll();
     expect(harness.registered.screens.size).toBe(0);
+  });
+
+  it("syncs delegation footer state on initial pull, live subscription events, and reconnect with clean teardown", async () => {
+    const subCallbacks: {
+      push?: (ev: unknown) => void;
+      onClosed?: () => void;
+    } = {};
+    let subReleased = false;
+    let rpcCount = 0;
+
+    const strict = createStrictPluginClientContext({
+      rpc: createTeamCollabRpcMock((contract) => {
+        if (contract.name === teamCollabBotsDelegationFooterStateRpc.name) {
+          rpcCount += 1;
+          if (rpcCount === 1) {
+            return {
+              hostId: "srv_test",
+              revision: 1,
+              footerCutoffAtMs: 1_700_000_000, // seconds -> normalized to ms
+              footerDelegationIds: ["del_client_1"],
+              footerCallIds: ["call_client_1"],
+            };
+          }
+          return {
+            hostId: "srv_test",
+            revision: 3,
+            footerCutoffAtMs: 1_700_000_000_000,
+            footerDelegationIds: ["del_client_1", "del_client_2", "del_client_3"],
+            footerCallIds: ["call_client_1", "call_client_2", "call_client_3"],
+          };
+        }
+        return undefined;
+      }),
+      subscribe: ((
+        contract: { name?: string },
+        _input: unknown,
+        onEvent: (ev: unknown) => void,
+        options?: { onClosed?: () => void },
+      ) => {
+        if (contract.name === teamCollabBotsDelegationFooterEventsSubscription.name) {
+          subCallbacks.push = onEvent;
+          subCallbacks.onClosed = options?.onClosed;
+          return Object.assign(
+            () => {
+              subReleased = true;
+            },
+            {
+              ready: Promise.resolve(),
+              release: async () => {
+                subReleased = true;
+              },
+            },
+          );
+        }
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      }) as never,
+    });
+
+    const cleanup = contributeClient(strict.client);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const transformer1 = strict.registered.timelineTransformers.get(
+      TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
+    )!;
+    expect(transformer1).toBeDefined();
+
+    // Hit via footerDelegationIds => hidden
+    expect(
+      transformer1.transform({
+        phase: "complete",
+        item: {
+          type: "tool_call",
+          callId: "call_unlisted",
+          name: "team_bot_delegate",
+          status: "completed",
+          detail: {
+            type: "unknown",
+            input: { botId: "cto", task: "Test" },
+            output: { structuredContent: { delegationId: "del_client_1", botId: "cto" } },
+          },
+        } as never,
+      }),
+    ).toEqual({ items: [] });
+
+    // Timestamp-less historical item => rendered in place
+    expect(
+      transformer1.transform({
+        phase: "complete",
+        item: {
+          type: "tool_call",
+          callId: "call_hist",
+          name: "team_bot_delegate",
+          status: "completed",
+          detail: {
+            type: "unknown",
+            input: { botId: "cto", task: "Historical" },
+            output: { structuredContent: { delegationId: "del_hist", botId: "cto" } },
+          },
+        } as never,
+      })?.items,
+    ).toHaveLength(1);
+
+    // Live event push updates sets and re-registers transformer
+    subCallbacks.push?.({
+      hostId: "srv_test",
+      revision: 2,
+      footerCutoffAtMs: 1_700_000_000_000,
+      footerDelegationIds: ["del_client_1", "del_client_2"],
+      footerCallIds: ["call_client_1", "call_client_2"],
+    });
+    const transformer2 = strict.registered.timelineTransformers.get(
+      TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
+    )!;
+    expect(transformer2).not.toBe(transformer1);
+    expect(
+      transformer2.transform({
+        phase: "complete",
+        item: {
+          type: "tool_call",
+          callId: "call_client_2",
+          name: "team_bot_delegate",
+          status: "completed",
+          detail: {
+            type: "unknown",
+            input: { botId: "cto", task: "Live 2" },
+            output: { structuredContent: { delegationId: "del_other", botId: "cto" } },
+          },
+        } as never,
+      }),
+    ).toEqual({ items: [] });
+
+    // Stream close triggers reconnect refetch
+    subCallbacks.onClosed?.();
+    await new Promise((resolve) => setTimeout(resolve, 460));
+    expect(rpcCount).toBe(2);
+    const transformer3 = strict.registered.timelineTransformers.get(
+      TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
+    )!;
+    expect(
+      transformer3.transform({
+        phase: "complete",
+        item: {
+          type: "tool_call",
+          callId: "call_client_3",
+          name: "team_bot_delegate",
+          status: "completed",
+          detail: {
+            type: "unknown",
+            input: { botId: "cto", task: "Reconnect 3" },
+            output: { structuredContent: { delegationId: "del_other", botId: "cto" } },
+          },
+        } as never,
+      }),
+    ).toEqual({ items: [] });
+
+    cleanup();
+    expect(subReleased).toBe(true);
+    expect(
+      strict.registered.timelineTransformers.has(TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID),
+    ).toBe(false);
+    // Re-adding after cleanup works (confirming transformer ID was freed)
+    expect(() =>
+      strict.client.addTimelineTransformer({
+        id: TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
+        query: { itemType: "tool_call" },
+        transform: () => undefined,
+      }),
+    ).not.toThrow();
+    strict.cleanupAll();
   });
 });

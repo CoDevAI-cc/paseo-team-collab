@@ -25,6 +25,7 @@ export const DELEGATION_CARD_TITLE_MAX_CHARS = 120 as const;
 // Matches Paseo host PLUGIN_TIMELINE_DATA_MAX_BYTES (64 * 1024).
 export const DELEGATION_CARD_TIMELINE_MAX_BYTES = 65_536 as const;
 export const DELEGATION_CARD_TIMELINE_TARGET_BYTES = 60_000 as const;
+export const DELEGATION_FOOTER_STATE_MAX_IDS = 2_000 as const;
 export const DELEGATION_STALL_THRESHOLD_MS = 5 * 60_000;
 export const DELEGATION_CALLBACK_FAILURE_THRESHOLD = 3;
 
@@ -48,9 +49,26 @@ export const DelegationCardTimelineDataSchema = z.object({
   verdict: z.string().nullable().default(null),
   resultSummary: z.string().nullable().default(null),
   isError: z.boolean().default(false),
+  isFooterCard: z.boolean().optional(),
   rawCallJson: z.string().default("{}"),
 });
 export type DelegationCardTimelineData = z.infer<typeof DelegationCardTimelineDataSchema>;
+
+export function normalizeDelegationFooterCutoffAtMs(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return null;
+  }
+  return value < 1e11 ? Math.round(value * 1000) : Math.round(value);
+}
+
+export const DelegationFooterStateSnapshotSchema = z.object({
+  hostId: z.string().default("local"),
+  revision: z.number().int().nonnegative().default(0),
+  footerCutoffAtMs: z.number().nullable().default(null),
+  footerDelegationIds: z.array(z.string()).max(DELEGATION_FOOTER_STATE_MAX_IDS).default([]),
+  footerCallIds: z.array(z.string()).max(DELEGATION_FOOTER_STATE_MAX_IDS).default([]),
+});
+export type DelegationFooterStateSnapshot = z.infer<typeof DelegationFooterStateSnapshotSchema>;
 
 export type DelegationCardStatus =
   | "running"
@@ -137,6 +155,8 @@ export interface ToolCallItemLike {
 
 export interface TransformDelegationToolCallOptions {
   footerCutoffAtMs?: number | null;
+  footerDelegationIds?: ReadonlySet<string> | readonly string[] | null;
+  footerCallIds?: ReadonlySet<string> | readonly string[] | null;
 }
 
 export interface BuildDelegationFooterCardInput {
@@ -229,16 +249,126 @@ function sliceWithoutSplitSurrogate(raw: string, maxUnits: number): string {
   return `${raw.slice(0, end)}…`;
 }
 
-function fitRawCallJsonToTimelineBudget(
+function capOptionalUtf8Bytes(raw: string | null | undefined, maxBytes: number): string | null {
+  if (raw == null || !raw) {
+    return null;
+  }
+  if (maxBytes <= 0) {
+    return null;
+  }
+  if (utf8Encoder.encode(raw).length <= maxBytes) {
+    return raw;
+  }
+  const truncated = truncateToUtf8Bytes(raw, maxBytes);
+  return truncated || null;
+}
+
+function capRequiredUtf8Bytes(raw: string | null | undefined, maxBytes: number): string {
+  if (!raw || maxBytes <= 0) {
+    return "";
+  }
+  if (utf8Encoder.encode(raw).length <= maxBytes) {
+    return raw;
+  }
+  return truncateToUtf8Bytes(raw, maxBytes);
+}
+
+interface FieldBudgetTier {
+  resultSummary: number;
+  title: number;
+  threadTitle: number;
+  botName: number;
+  toolName: number;
+  enumBytes: number;
+  idBytes: number;
+}
+
+const INITIAL_ABUSE_FIELD_BUDGET: FieldBudgetTier = {
+  resultSummary: 2048,
+  title: 1024,
+  threadTitle: 1024,
+  botName: 512,
+  toolName: 256,
+  enumBytes: 128,
+  idBytes: 512,
+};
+
+const FALLBACK_FIELD_BUDGET_TIERS: readonly FieldBudgetTier[] = [
+  {
+    resultSummary: 512,
+    title: 256,
+    threadTitle: 256,
+    botName: 128,
+    toolName: 128,
+    enumBytes: 64,
+    idBytes: 256,
+  },
+  {
+    resultSummary: 256,
+    title: 128,
+    threadTitle: 128,
+    botName: 64,
+    toolName: 64,
+    enumBytes: 32,
+    idBytes: 128,
+  },
+  {
+    resultSummary: 64,
+    title: 64,
+    threadTitle: 64,
+    botName: 32,
+    toolName: 32,
+    enumBytes: 16,
+    idBytes: 64,
+  },
+  {
+    resultSummary: 0,
+    title: 0,
+    threadTitle: 0,
+    botName: 0,
+    toolName: 16,
+    enumBytes: 0,
+    idBytes: 24,
+  },
+];
+
+function applyFieldBudgetTier(
+  data: DelegationCardTimelineData,
+  tier: FieldBudgetTier,
+  rawCallJson: string,
+): DelegationCardTimelineData {
+  return {
+    ...data,
+    callId: capRequiredUtf8Bytes(data.callId, tier.idBytes),
+    toolName: capRequiredUtf8Bytes(data.toolName, tier.toolName),
+    delegationId: capOptionalUtf8Bytes(data.delegationId, tier.idBytes),
+    taskId: capOptionalUtf8Bytes(data.taskId, tier.idBytes),
+    botId: capOptionalUtf8Bytes(data.botId, tier.idBytes),
+    botName: capOptionalUtf8Bytes(data.botName, tier.botName),
+    threadId: capOptionalUtf8Bytes(data.threadId, tier.idBytes),
+    threadTitle: capOptionalUtf8Bytes(data.threadTitle, tier.threadTitle),
+    intent: capOptionalUtf8Bytes(data.intent, tier.enumBytes),
+    mode: capOptionalUtf8Bytes(data.mode, tier.enumBytes),
+    title: capOptionalUtf8Bytes(data.title, tier.title),
+    initialStatus: capOptionalUtf8Bytes(data.initialStatus, tier.enumBytes),
+    verdict: capOptionalUtf8Bytes(data.verdict, tier.enumBytes),
+    resultSummary: capOptionalUtf8Bytes(data.resultSummary, tier.resultSummary),
+    rawCallJson,
+  };
+}
+
+export function fitRawCallJsonToTimelineBudget(
   data: DelegationCardTimelineData,
   maxBytes: number = DELEGATION_CARD_TIMELINE_MAX_BYTES,
 ): DelegationCardTimelineData {
   const safeLimit = Math.min(maxBytes, DELEGATION_CARD_TIMELINE_MAX_BYTES);
   const targetLimit = Math.min(DELEGATION_CARD_TIMELINE_TARGET_BYTES, safeLimit);
   const redactedRaw = redactSecrets(data.rawCallJson || "{}");
-  const fullCandidate: DelegationCardTimelineData = { ...data, rawCallJson: redactedRaw };
-  if (measureJsonUtf8Bytes(fullCandidate) <= targetLimit) {
-    return fullCandidate;
+  // Preserve all normal UUIDs/IDs (<= 512B) and status/intent tokens (<= 128B) untouched,
+  // while bounding obviously abusive/malicious multi-kilobyte field payloads upfront.
+  const baseData = applyFieldBudgetTier(data, INITIAL_ABUSE_FIELD_BUDGET, redactedRaw);
+  if (measureJsonUtf8Bytes(baseData) <= targetLimit) {
+    return baseData;
   }
 
   // Binary-search serialized JSON UTF-8 bytes so escaping (quotes, newlines,
@@ -257,7 +387,7 @@ function fitRawCallJsonToTimelineBudget(
       }
     }
     const trial: DelegationCardTimelineData = {
-      ...data,
+      ...baseData,
       rawCallJson:
         sliceEnd < redactedRaw.length
           ? `${redactedRaw.slice(0, sliceEnd)}${ellipsis}`
@@ -272,7 +402,7 @@ function fitRawCallJsonToTimelineBudget(
   }
 
   const fitted: DelegationCardTimelineData = {
-    ...data,
+    ...baseData,
     rawCallJson:
       best < redactedRaw.length ? `${redactedRaw.slice(0, best)}${ellipsis}` : redactedRaw,
   };
@@ -280,16 +410,44 @@ function fitRawCallJsonToTimelineBudget(
     return fitted;
   }
 
-  const minimal: DelegationCardTimelineData = { ...data, rawCallJson: "{}" };
+  const minimal: DelegationCardTimelineData = { ...baseData, rawCallJson: "{}" };
   if (measureJsonUtf8Bytes(minimal) <= safeLimit) {
     return minimal;
   }
+
+  let matchedFallback: DelegationCardTimelineData | null = null;
+  FALLBACK_FIELD_BUDGET_TIERS.forEach((tier) => {
+    if (matchedFallback) {
+      return;
+    }
+    const candidate = applyFieldBudgetTier(baseData, tier, "{}");
+    if (measureJsonUtf8Bytes(candidate) <= safeLimit) {
+      matchedFallback = candidate;
+    }
+  });
+  if (matchedFallback) {
+    return matchedFallback;
+  }
+
   return {
-    ...minimal,
-    resultSummary: minimal.resultSummary ? truncateToUtf8Bytes(minimal.resultSummary, 512) : null,
-    title: minimal.title ? truncateToUtf8Bytes(minimal.title, 256) : null,
-    threadTitle: minimal.threadTitle ? truncateToUtf8Bytes(minimal.threadTitle, 256) : null,
-    botName: minimal.botName ? truncateToUtf8Bytes(minimal.botName, 128) : null,
+    callId: "",
+    toolName: "",
+    delegationId: null,
+    taskId: null,
+    botId: null,
+    botName: null,
+    threadId: null,
+    threadTitle: null,
+    intent: null,
+    mode: null,
+    title: null,
+    toolStatus: baseData.toolStatus,
+    initialStatus: null,
+    verdict: null,
+    resultSummary: null,
+    isError: baseData.isError,
+    ...(baseData.isFooterCard ? { isFooterCard: true } : {}),
+    rawCallJson: "{}",
   };
 }
 
@@ -939,6 +1097,7 @@ export function buildDelegationFooterCardItem(
       verdict: readNonEmptyString(input.verdict)?.toLowerCase() ?? null,
       resultSummary,
       isError,
+      isFooterCard: true,
       rawCallJson: rawCallSource,
     },
     DELEGATION_CARD_TIMELINE_MAX_BYTES,
@@ -955,6 +1114,43 @@ export function buildDelegationFooterCardItem(
   };
 }
 
+function hasStringInIdCollection(
+  collection: ReadonlySet<string> | readonly string[] | null | undefined,
+  candidate: string | null | undefined,
+): boolean {
+  const clean = readNonEmptyString(candidate);
+  if (!clean || !collection) {
+    return false;
+  }
+  if (typeof (collection as ReadonlySet<string>).has === "function") {
+    return (collection as ReadonlySet<string>).has(clean);
+  }
+  if (Array.isArray(collection)) {
+    return collection.some((entry) => typeof entry === "string" && entry.trim() === clean);
+  }
+  return false;
+}
+
+export function isDelegationSupersededByFooterState(params: {
+  delegationId: string | null | undefined;
+  callId: string | null | undefined;
+  footerDelegationIds?: ReadonlySet<string> | readonly string[] | null;
+  footerCallIds?: ReadonlySet<string> | readonly string[] | null;
+}): boolean {
+  if (hasStringInIdCollection(params.footerDelegationIds, params.delegationId)) {
+    return true;
+  }
+  const cleanCallId = readNonEmptyString(params.callId);
+  if (
+    cleanCallId &&
+    cleanCallId !== "unknown-call" &&
+    hasStringInIdCollection(params.footerCallIds, cleanCallId)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function transformDelegationToolCallItem(
   rawItem: ToolCallItemLike | null | undefined,
   options?: TransformDelegationToolCallOptions,
@@ -963,8 +1159,19 @@ export function transformDelegationToolCallItem(
   if (!data) {
     return undefined;
   }
-  const cutoffMs = options?.footerCutoffAtMs;
-  if (rawItem && typeof cutoffMs === "number" && Number.isFinite(cutoffMs) && cutoffMs > 0) {
+  const explicitRawCallId = readNonEmptyString(rawItem?.callId);
+  if (
+    isDelegationSupersededByFooterState({
+      delegationId: data.delegationId,
+      callId: explicitRawCallId ?? data.callId,
+      footerDelegationIds: options?.footerDelegationIds,
+      footerCallIds: options?.footerCallIds,
+    })
+  ) {
+    return { items: [] };
+  }
+  const cutoffMs = normalizeDelegationFooterCutoffAtMs(options?.footerCutoffAtMs);
+  if (rawItem && cutoffMs !== null) {
     const itemTimestampMs = extractToolCallTimestampMs(rawItem);
     if (itemTimestampMs !== null && itemTimestampMs > cutoffMs) {
       return { items: [] };

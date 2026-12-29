@@ -28,6 +28,7 @@ import {
   BotGraphTaskFlowPayloadSchema,
   BotGraphTopologyPayloadSchema,
 } from "./bot-graph-model.js";
+import { DelegationFooterStateSnapshotSchema } from "./delegation-card-model.js";
 import {
   BotAttachmentRoleSchema,
   BotAutoAttachModeSchema,
@@ -1864,4 +1865,27 @@ export type TeamCollabBotsDelegationNudgeInput = z.infer<
 >;
 export type TeamCollabBotsDelegationNudgeOutput = z.infer<
   typeof teamCollabBotsDelegationNudgeRpc.output
+>;
+
+export const teamCollabBotsDelegationFooterStateRpc = definePermittedRpc({
+  name: "team-collab.bots.delegation-footer-state.request",
+  permissions: ["workspace.read"],
+  input: z.object({}).optional().default({}),
+  output: DelegationFooterStateSnapshotSchema,
+});
+export type TeamCollabBotsDelegationFooterStateInput = z.infer<
+  typeof teamCollabBotsDelegationFooterStateRpc.input
+>;
+export type TeamCollabBotsDelegationFooterStateOutput = z.infer<
+  typeof teamCollabBotsDelegationFooterStateRpc.output
+>;
+
+export const teamCollabBotsDelegationFooterEventsSubscription = definePermittedSubscription({
+  name: "team-collab.bots.delegation-footer-state.events",
+  permissions: ["workspace.read"],
+  input: z.object({}).optional().default({}),
+  event: DelegationFooterStateSnapshotSchema,
+});
+export type TeamCollabBotsDelegationFooterEventsSubscriptionEvent = z.infer<
+  typeof teamCollabBotsDelegationFooterEventsSubscription.event
 >;

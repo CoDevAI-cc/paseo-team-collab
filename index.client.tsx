@@ -43,6 +43,8 @@ import {
   teamCollabBotsCreateRpc,
   teamCollabBotsDelegationCancelRpc,
   teamCollabBotsDelegationFetchRpc,
+  teamCollabBotsDelegationFooterEventsSubscription,
+  teamCollabBotsDelegationFooterStateRpc,
   teamCollabBotsDelegationNudgeRpc,
   teamCollabBotsDeleteRpc,
   teamCollabBotsEnsurePrimaryRpc,
@@ -162,7 +164,10 @@ import {
 import { BotTaskTimelineCard } from "./client/bot-task-timeline-card.js";
 import { ProgressReportCard } from "./client/progress-report-card.js";
 import { BotGraphScreen } from "./client/bot-graph-screen.js";
-import { BotDelegationTimelineCard } from "./client/bot-delegation-timeline-card.js";
+import {
+  createDelegationFooterStateController,
+  GuardedBotDelegationTimelineCard,
+} from "./client/delegation-footer-sync.js";
 import { BotLearningTab } from "./client/bot-learning-tab.js";
 import { BotTasksScreen } from "./client/bot-tasks-screen.js";
 import { BotWorkbenchScreen } from "./client/bot-workbench-screen.js";
@@ -1005,22 +1010,64 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
-  // Reserved for PR-B: wire server-provided `delegationFooterCutoffAt` here once the
-  // daemon starts appending live footer cards so historical pre-cutoff items stay visible.
-  const getDelegationFooterCutoffAtMs = (): number | null => null;
+  let removeDelegationTransformer: (() => void) | null = null;
+  let delegationFooterDisposed = false;
+  const registerDelegationTransformer = (): (() => void) | null => {
+    if (delegationFooterDisposed || typeof client.addTimelineTransformer !== "function") {
+      return null;
+    }
+    return client.addTimelineTransformer({
+      id: TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
+      query: { itemType: "tool_call" },
+      transform: ({ item }) => {
+        const footerState = delegationFooterController.getState();
+        return transformDelegationToolCallItem(item, {
+          footerCutoffAtMs: getDelegationFooterCutoffAtMs(),
+          footerDelegationIds: footerState.footerDelegationIds,
+          footerCallIds: footerState.footerCallIds,
+        });
+      },
+    });
+  };
 
-  if (typeof client.addTimelineTransformer === "function") {
-    cleanups.push(
-      client.addTimelineTransformer({
-        id: TEAM_COLLAB_DELEGATION_CARD_TRANSFORMER_ID,
-        query: { itemType: "tool_call" },
-        transform: ({ item }) =>
-          transformDelegationToolCallItem(item, {
-            footerCutoffAtMs: getDelegationFooterCutoffAtMs(),
-          }),
-      }),
-    );
-  }
+  const delegationFooterController = createDelegationFooterStateController({
+    fetchFooterState:
+      typeof client.rpc === "function"
+        ? () => client.rpc(teamCollabBotsDelegationFooterStateRpc, {})
+        : undefined,
+    subscribeFooterEvents:
+      typeof client.subscribe === "function"
+        ? (onEvent, subOptions) =>
+            client.subscribe(
+              teamCollabBotsDelegationFooterEventsSubscription,
+              {},
+              onEvent,
+              subOptions,
+            )
+        : undefined,
+    onHostId: (nextHostId) => {
+      if (nextHostId && !resolvedHostId) {
+        publishResolvedHostId(nextHostId);
+      }
+    },
+    onStateChanged: () => {
+      if (delegationFooterDisposed || typeof client.addTimelineTransformer !== "function") {
+        return;
+      }
+      removeDelegationTransformer?.();
+      removeDelegationTransformer = registerDelegationTransformer();
+    },
+  });
+  const getDelegationFooterCutoffAtMs = (): number | null =>
+    delegationFooterController.getFooterCutoffAtMs();
+
+  removeDelegationTransformer = registerDelegationTransformer();
+  cleanups.push(() => {
+    delegationFooterDisposed = true;
+    delegationFooterController.dispose();
+    removeDelegationTransformer?.();
+    removeDelegationTransformer = null;
+  });
 
   if (typeof client.addTimelineRenderer === "function") {
     cleanups.push(
@@ -1037,8 +1084,9 @@ export default function contribute(client: PluginClientContext) {
         version: TEAM_COLLAB_DELEGATION_CARD_TIMELINE_VERSION,
         schema: DelegationCardTimelineDataSchema,
         Component: (props) => (
-          <BotDelegationTimelineCard
+          <GuardedBotDelegationTimelineCard
             {...props}
+            footerController={delegationFooterController}
             hostId={resolvedHostId}
             getBotTask={(input) => client.rpc(teamCollabBotsTaskGetRpc, input)}
             fetchDelegation={(input) => client.rpc(teamCollabBotsDelegationFetchRpc, input)}

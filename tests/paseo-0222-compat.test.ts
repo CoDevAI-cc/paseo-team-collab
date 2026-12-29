@@ -16,6 +16,8 @@ import {
   TEAM_COLLAB_MIGRATED_TO_META_KEY,
   teamCollabBotsDecisionConfirmRpc,
   teamCollabBotsDecisionOverrideRpc,
+  teamCollabBotsDelegationFooterEventsSubscription,
+  teamCollabBotsDelegationFooterStateRpc,
   teamCollabBotsEvolutionBatchDecideRpc,
   teamCollabBotsEvolutionListHistoryRpc,
   teamCollabBotsEvolutionRollbackRpc,
@@ -190,8 +192,8 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
 
     expect(coreRpcs).toHaveLength(46);
     expect(coreSubs).toHaveLength(1);
-    expect(botRpcs).toHaveLength(65);
-    expect(botSubs).toHaveLength(1);
+    expect(botRpcs).toHaveLength(66);
+    expect(botSubs).toHaveLength(2);
 
     const allContracts = [...coreContracts, ...botContracts];
     const seenNames = new Set<string>();
@@ -209,7 +211,7 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
         );
       }
     }
-    expect(seenNames.size).toBe(113);
+    expect(seenNames.size).toBe(115);
 
     expect(teamCollabModelRoutingPoolInspectRpc.permissions).toEqual(["daemon.read"]);
     expect(teamCollabModelRoutingPreviewRpc.permissions).toEqual(["daemon.read"]);
@@ -219,6 +221,10 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
     expect(teamCollabBotsTriggerRunRpc.permissions).toEqual(["automation.manage", "daemon.manage"]);
     expect(teamCollabSoundEventsSubscription.permissions).toEqual(["workspace.read"]);
     expect(teamCollabBotsTasksEventsSubscription.permissions).toEqual(["workspace.read"]);
+    expect(teamCollabBotsDelegationFooterStateRpc.permissions).toEqual(["workspace.read"]);
+    expect(teamCollabBotsDelegationFooterEventsSubscription.permissions).toEqual([
+      "workspace.read",
+    ]);
     expect(teamCollabBotsTaskDecisionsListRpc.permissions).toEqual(["workspace.read"]);
     expect(teamCollabBotsDecisionConfirmRpc.permissions).toEqual(["workspace.write"]);
     expect(teamCollabBotsDecisionOverrideRpc.permissions).toEqual(["workspace.write"]);

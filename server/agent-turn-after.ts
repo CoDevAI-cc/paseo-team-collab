@@ -632,6 +632,7 @@ async function settleManagedBotTurnAfter(params: {
         errorMessage: outcomeErrorMessage,
         turnId: turnId ?? null,
         turnStartedAtMs: recordedStartMs ?? null,
+        timelinePage: snapshot.timelinePage,
         paseo: servicePaseo,
       });
       try {
@@ -687,7 +688,11 @@ async function settleHumanOrDispatchedTurnAfter(params: {
     deps,
   } = params;
 
-  await deps.botDelegation.handleCallerTurnAfter(agent.id, servicePaseo);
+  await deps.botDelegation.handleCallerTurnAfter(agent.id, servicePaseo, {
+    turnId: turnId ?? null,
+    turnStartedAtMs: timing.recordedStartMs ?? null,
+    timelinePage: snapshot.timelinePage,
+  });
 
   // Async budget threshold evaluation (non-blocking)
   try {

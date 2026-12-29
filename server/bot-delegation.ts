@@ -77,7 +77,19 @@ import {
   type TeamMemberProfile,
 } from "../shared/contracts.js";
 import type { PermissionRequestLike } from "../shared/permission-view.js";
+import {
+  buildDelegationFooterCardItem,
+  parseDelegationToolCall,
+  type DelegationCardTimelineData,
+  type DelegationFooterStateSnapshot,
+  type ToolCallItemLike,
+} from "../shared/delegation-card-model.js";
 import { settleResultText, type ResultSurface } from "../shared/result-settlement.js";
+import { readTimelineEntries, unwrapTimelineItem } from "../shared/turn-classifier.js";
+import {
+  DelegationFooterCardStore,
+  type CommitAppendedFooterEntryInput,
+} from "./delegation-footer-store.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
 import type { AttributionGuard } from "./attribution-guard.js";
 import type { BotDispatchRecord, BotMemoryStore } from "./bot-memory.js";
@@ -266,10 +278,12 @@ export class BotDelegationCoordinator {
   private readonly failureAlertDeduper = new BoundedNotificationDeduper(512);
   private readonly nudgeCooldownByDelegationId = new Map<string, number>();
   private readonly nudgeInFlightIds = new Set<string>();
+  private readonly footerStore: DelegationFooterCardStore;
   private delegationSweepInFlight = false;
 
   constructor(options: BotDelegationCoordinatorOptions) {
     this.botStore = options.botStore;
+    this.footerStore = new DelegationFooterCardStore(this.botStore.botsRootDir);
     this.memoryStore = options.memoryStore;
     this.botRuntime = options.botRuntime;
     this.botTaskService = options.botTaskService;
@@ -2045,6 +2059,13 @@ export class BotDelegationCoordinator {
             text: envelope,
             paseo: context.paseo,
           });
+          this.footerStore.registerPendingDelegation({
+            delegationId,
+            callerAgentId: context.agent.id,
+            rawTask: rawInput.task,
+            title: explicitTitle ?? null,
+            createdAtMs: Date.now(),
+          });
           this.recordTriggerAudit({
             botId: bot.id,
             callerAgentId: context.agent.id,
@@ -3499,6 +3520,245 @@ export class BotDelegationCoordinator {
     this.resumeAncestorsIfUnblocked(active, nowIso);
   }
 
+  getDelegationFooterState(): DelegationFooterStateSnapshot {
+    return this.footerStore.getSnapshot(this.getHostId());
+  }
+
+  subscribeDelegationFooterState(
+    push: (snapshot: DelegationFooterStateSnapshot) => void,
+    signal: AbortSignal,
+  ): void {
+    this.footerStore.addSubscriber(() => this.getHostId(), push, signal);
+  }
+
+  hasAppendedDelegationFooterCard(delegationId: string): boolean {
+    return this.footerStore.hasAppended(delegationId);
+  }
+
+  private extractTurnDelegationToolCalls(
+    rawTimeline: unknown,
+    turnId: string | null | undefined,
+  ): {
+    byDelegationId: Map<string, { rawCallId: string | null; parsed: DelegationCardTimelineData }>;
+    turnDelegationIds: string[];
+  } {
+    const byDelegationId = new Map<
+      string,
+      { rawCallId: string | null; parsed: DelegationCardTimelineData }
+    >();
+    const turnDelegationIds: string[] = [];
+    const allEntries = readTimelineEntries(rawTimeline);
+    if (allEntries.length === 0) {
+      return { byDelegationId, turnDelegationIds };
+    }
+
+    for (const entry of allEntries) {
+      const item = unwrapTimelineItem(entry) as ToolCallItemLike;
+      if (item.type !== "tool_call") continue;
+      const parsed = parseDelegationToolCall(item);
+      if (!parsed?.delegationId) continue;
+      const rawCallId =
+        typeof item.callId === "string" && item.callId.trim().length > 0
+          ? item.callId.trim()
+          : null;
+      byDelegationId.set(parsed.delegationId, { rawCallId, parsed });
+    }
+
+    const cleanTurnId = typeof turnId === "string" ? turnId.trim() : "";
+    let selectedEntries: Record<string, unknown>[] = [];
+    if (cleanTurnId) {
+      selectedEntries = allEntries.filter(
+        (entry) => typeof entry.turnId === "string" && entry.turnId === cleanTurnId,
+      );
+    } else {
+      let lastUserIdx = -1;
+      for (let i = allEntries.length - 1; i >= 0; i -= 1) {
+        const item = unwrapTimelineItem(allEntries[i]!);
+        if (item.type === "user_message") {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      selectedEntries = lastUserIdx >= 0 ? allEntries.slice(lastUserIdx) : allEntries;
+    }
+
+    const seenTurnIds = new Set<string>();
+    for (const entry of selectedEntries) {
+      const item = unwrapTimelineItem(entry) as ToolCallItemLike;
+      if (item.type !== "tool_call") continue;
+      const parsed = parseDelegationToolCall(item);
+      if (!parsed?.delegationId || seenTurnIds.has(parsed.delegationId)) continue;
+      seenTurnIds.add(parsed.delegationId);
+      turnDelegationIds.push(parsed.delegationId);
+    }
+
+    return { byDelegationId, turnDelegationIds };
+  }
+
+  private async appendPendingCallerDelegationFooterCards(params: {
+    callerAgentId: string;
+    turnId?: string | null;
+    turnStartedAtMs?: number | null;
+    timelinePage?: unknown;
+    paseo: PaseoApi | null | undefined;
+  }): Promise<void> {
+    const callerAgentId = params.callerAgentId.trim();
+    if (!callerAgentId || !params.paseo?.agents?.ref) {
+      return;
+    }
+
+    const pendingList = this.footerStore.listPendingForCaller(callerAgentId);
+    let effectiveTimeline = params.timelinePage;
+    const initialExtracted = this.extractTurnDelegationToolCalls(effectiveTimeline, params.turnId);
+
+    if (pendingList.length === 0 && initialExtracted.turnDelegationIds.length === 0) {
+      return;
+    }
+
+    const handle = params.paseo.agents.ref(callerAgentId) as
+      | {
+          current?: () => { status?: unknown; archivedAt?: unknown } | null | undefined;
+          timeline?: {
+            append?: (item: unknown) => Promise<unknown>;
+            refetch?: (opts: {
+              direction: "tail";
+              limit: number;
+              wholeTurns: boolean;
+            }) => Promise<unknown>;
+          };
+        }
+      | null
+      | undefined;
+
+    const snap = handle?.current?.();
+    if (snap && (snap.status === "closed" || Boolean(snap.archivedAt))) {
+      return;
+    }
+    const timeline = handle?.timeline;
+    if (typeof timeline?.append !== "function") {
+      return;
+    }
+
+    if (
+      effectiveTimeline === undefined &&
+      pendingList.length > 0 &&
+      typeof timeline.refetch === "function"
+    ) {
+      effectiveTimeline = await timeline
+        .refetch({ direction: "tail", limit: 1, wholeTurns: true })
+        .catch(() => null);
+    }
+
+    const { byDelegationId, turnDelegationIds } =
+      effectiveTimeline === params.timelinePage
+        ? initialExtracted
+        : this.extractTurnDelegationToolCalls(effectiveTimeline, params.turnId);
+
+    const candidateIds: string[] = [];
+    const seenCandidates = new Set<string>();
+    for (const pending of pendingList) {
+      if (!seenCandidates.has(pending.delegationId)) {
+        seenCandidates.add(pending.delegationId);
+        candidateIds.push(pending.delegationId);
+      }
+    }
+    for (const timelineDelId of turnDelegationIds) {
+      if (seenCandidates.has(timelineDelId) || timelineDelId.startsWith("del_pg_")) {
+        continue;
+      }
+      const existingRec = this.memoryStore.getDelegation(timelineDelId);
+      if (existingRec && existingRec.callerAgentId !== callerAgentId) {
+        continue;
+      }
+      // Never append onto a delegated sub-bot's timeline for its own inbound delegation.
+      if (existingRec && existingRec.botAgentId === callerAgentId) {
+        continue;
+      }
+      seenCandidates.add(timelineDelId);
+      candidateIds.push(timelineDelId);
+    }
+
+    const claimedIds: string[] = [];
+    for (const delegationId of candidateIds) {
+      if (this.footerStore.tryBeginAppend(delegationId)) {
+        claimedIds.push(delegationId);
+      }
+    }
+    if (claimedIds.length === 0) {
+      return;
+    }
+
+    const succeededBatch: CommitAppendedFooterEntryInput[] = [];
+    const succeededSet = new Set<string>();
+    try {
+      for (const delegationId of claimedIds) {
+        const del = this.memoryStore.getDelegation(delegationId);
+        if (del && (del.callerAgentId !== callerAgentId || del.botAgentId === callerAgentId)) {
+          this.footerStore.abortAppend(delegationId);
+          continue;
+        }
+        const pending = this.footerStore.getPending(delegationId);
+        const toolMatch = byDelegationId.get(delegationId);
+        const parsedTool = toolMatch?.parsed ?? null;
+        const resolvedCallId =
+          toolMatch?.rawCallId ??
+          (parsedTool?.callId && parsedTool.callId !== "unknown-call" ? parsedTool.callId : "");
+        const threadRecord = del?.botThreadId ? this.memoryStore.getThread(del.botThreadId) : null;
+        const liveBot = del?.botId ? this.botStore.getBot(del.botId) : null;
+
+        const footerItem = buildDelegationFooterCardItem({
+          delegationId,
+          callId: resolvedCallId,
+          toolName: parsedTool?.toolName || "team_bot_delegate",
+          taskId: del?.taskId ?? parsedTool?.taskId ?? null,
+          botId: del?.botId ?? parsedTool?.botId ?? null,
+          botName: liveBot?.name ?? del?.botName ?? parsedTool?.botName ?? null,
+          threadId: del?.botThreadId ?? parsedTool?.threadId ?? null,
+          threadTitle: threadRecord?.title ?? parsedTool?.threadTitle ?? null,
+          intent: del?.intent ?? parsedTool?.intent ?? null,
+          mode: del?.mode ?? parsedTool?.mode ?? null,
+          title: pending?.title ?? parsedTool?.title ?? null,
+          rawTask: pending?.rawTask ?? null,
+          taskSummary: del?.taskSummary ?? null,
+          initialStatus: del?.status ?? parsedTool?.initialStatus ?? "running",
+          verdict: del?.verdict ?? parsedTool?.verdict ?? null,
+          resultSummary: del?.resultSummary ?? parsedTool?.resultSummary ?? null,
+          isError: parsedTool?.isError ?? del?.status === "failed",
+          rawCallJson: parsedTool?.rawCallJson ?? null,
+        });
+
+        try {
+          await timeline.append(footerItem);
+          const parsedCreatedAt = del?.createdAt ? Date.parse(del.createdAt) : Number.NaN;
+          succeededBatch.push({
+            delegationId,
+            callId: resolvedCallId || null,
+            createdAtMs: Number.isFinite(parsedCreatedAt)
+              ? parsedCreatedAt
+              : (pending?.createdAtMs ?? params.turnStartedAtMs ?? null),
+            appendedAtMs: Date.now(),
+          });
+          succeededSet.add(delegationId);
+        } catch (err) {
+          this.footerStore.abortAppend(delegationId);
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(
+            `[TeamCollab] Failed to append delegation footer card (${delegationId}) on caller '${callerAgentId}': ${msg}`,
+          );
+        }
+      }
+    } finally {
+      for (const delegationId of claimedIds) {
+        if (!succeededSet.has(delegationId)) {
+          this.footerStore.abortAppend(delegationId);
+        }
+      }
+      if (succeededBatch.length > 0) {
+        this.footerStore.commitAppendedBatch(succeededBatch, this.getHostId());
+      }
+    }
+  }
+
   async handleBotTurnAfter(params: {
     botAgentId: string;
     outcomeKind: string;
@@ -3508,9 +3768,17 @@ export class BotDelegationCoordinator {
     errorMessage?: string | null;
     turnId?: string | null;
     turnStartedAtMs?: number | null;
+    timelinePage?: unknown;
     paseo: PaseoApi | null | undefined;
   }): Promise<void> {
     try {
+      await this.appendPendingCallerDelegationFooterCards({
+        callerAgentId: params.botAgentId,
+        turnId: params.turnId ?? null,
+        turnStartedAtMs: params.turnStartedAtMs ?? null,
+        timelinePage: params.timelinePage,
+        paseo: params.paseo,
+      });
       await this.handleBotTurnAfterInner(params);
     } finally {
       this.clearTurnMutatedTasks(params.botAgentId);
@@ -3822,7 +4090,19 @@ export class BotDelegationCoordinator {
   async handleCallerTurnAfter(
     callerAgentId: string,
     paseo: PaseoApi | null | undefined,
+    options?: {
+      turnId?: string | null;
+      turnStartedAtMs?: number | null;
+      timelinePage?: unknown;
+    },
   ): Promise<void> {
+    await this.appendPendingCallerDelegationFooterCards({
+      callerAgentId,
+      turnId: options?.turnId ?? null,
+      turnStartedAtMs: options?.turnStartedAtMs ?? null,
+      timelinePage: options?.timelinePage,
+      paseo,
+    });
     if (!this.pendingReloadAgents.delete(callerAgentId)) {
       return;
     }
