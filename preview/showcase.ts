@@ -10138,11 +10138,11 @@ export const SHOWCASE_NAV_HISTORY_ENTRIES = [
   },
   {
     kind: "bot-thread" as const,
-    hostId: "linux-runner-eu",
-    botId: "qa-sentinel",
-    botName: "QA Sentinel",
-    threadId: "thr-qa-pay-del",
-    title: "Payment webhook retry verification",
+    hostId: "mac-studio-01",
+    botId: "release-conductor",
+    botName: "Release Conductor",
+    threadId: "thr-conductor-v23-hotfix",
+    title: "v2.3 Webhook Retry Hotfix",
     archived: true,
   },
   {

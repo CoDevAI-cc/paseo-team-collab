@@ -135,6 +135,7 @@ function PreviewModalRoot({
               {onOpenChange ? (
                 <Pressable
                   accessibilityRole="button"
+                  accessibilityLabel="Close"
                   onPress={() => onOpenChange(false)}
                   style={{ padding: 4 }}
                 >
