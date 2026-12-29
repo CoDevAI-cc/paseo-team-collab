@@ -85,6 +85,15 @@ import {
   clearDispatchToolCallBudget,
 } from "./dispatch-guards.js";
 import {
+  createDispatchSettlementGuard,
+  DEFAULT_TURN_AFTER_WAIT_TIMEOUT_MS,
+  DISPATCH_CLOSE_PROBE_TIMEOUT_MS,
+  SWEEP_CLOSED_GRACE_MS,
+  withSettlementTimeout,
+  type DispatchCloseReason,
+  type DispatchSettlementGuard,
+} from "./dispatch-settlement-guard.js";
+import {
   applySameProviderModelSwitch,
   type ModelRouter,
   type ProviderParamAdaptResult,
@@ -118,9 +127,12 @@ import { TEAM_COLLAB_BOT_TRIGGERED_BY_META_KEY } from "./attribution-guard.js";
 type PaseoApi = PluginHookContext["paseo"];
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import { isManagedBotDirectory, normalizeHubBaseUrl } from "../shared/bots.js";
-import { settleResultText } from "../shared/result-settlement.js";
+import { resolveResultText, settleResultText } from "../shared/result-settlement.js";
 import {
+  classifyTurnStop,
   extractMessageText,
+  extractTurnArtifacts,
+  parseIsoTimestampMs,
   readTimelineEntries,
   redactSecrets,
   truncateCodePoints,
@@ -485,6 +497,7 @@ export interface BotRuntimeOptions {
   daemonStartedAtMs?: number;
   getPaseo?: () => PaseoApi | null | undefined;
   callbackTimers?: CallbackTimerAdapter;
+  settlementGuard?: DispatchSettlementGuard;
   getScheduler?: () => BotScheduler | null;
   getPolicies?: () => {
     enforceWorktreeOnCreate: boolean;
@@ -1104,6 +1117,7 @@ export class BotRuntime {
   private activeRunTargetsHydrated = false;
   private readonly daemonStartedAtMs: number;
   private readonly getPaseo?: () => PaseoApi | null | undefined;
+  readonly settlementGuard: DispatchSettlementGuard;
   private readonly dispatchCallbackChannel: DispatchCallbackDeliveryChannel;
   private readonly failureAlertDeduper = new BoundedNotificationDeduper(512);
   private orphanDispatchSweepInFlight = false;
@@ -1202,6 +1216,7 @@ export class BotRuntime {
     this.hostSkillRoots = options.hostSkillRoots;
     this.daemonStartedAtMs = options.daemonStartedAtMs ?? Date.now();
     this.getPaseo = options.getPaseo;
+    this.settlementGuard = options.settlementGuard ?? createDispatchSettlementGuard();
     this.getScheduler = options.getScheduler;
     this.dispatchCallbackChannel = new DispatchCallbackDeliveryChannel({
       memoryStore: this.memoryStore,
@@ -3608,6 +3623,7 @@ export class BotRuntime {
   dispose(): void {
     this.disposed = true;
     this.dispatchCallbackChannel.dispose();
+    this.settlementGuard.clear();
     this.failureAlertDeduper.clear();
     for (const cancel of Array.from(this.activeReconcileCancels)) {
       cancel();
@@ -8394,6 +8410,7 @@ export class BotRuntime {
         if (archivedOld) return;
         archivedOld = true;
         for (const dsp of activeDispatches) {
+          this.settlementGuard.clearDispatchPaused(dsp.dispatchId);
           this.memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
             status: "aborted",
             resultSummary: redactSecrets(`Superseded by routing relay (${input.reason})`).slice(
@@ -9725,6 +9742,27 @@ export class BotRuntime {
     paseo: PaseoApi | null | undefined;
     nowMs?: number;
   }): Promise<void> {
+    return this.settlementGuard.withAgentLock(params.agentId, () =>
+      this.handleDispatchedAgentTurnAfterUnlocked(params),
+    );
+  }
+
+  private async handleDispatchedAgentTurnAfterUnlocked(params: {
+    agentId: string;
+    workspaceId?: string | null;
+    outcomeKind: string;
+    stopKind: string;
+    asksUser: boolean;
+    resultSummary?: string | null;
+    errorMessage?: string | null;
+    prUrl?: string | null;
+    changedFiles?: readonly string[];
+    turnId?: string | null;
+    turnStartedAtMs?: number | null;
+    dispatchId?: string | null;
+    paseo: PaseoApi | null | undefined;
+    nowMs?: number;
+  }): Promise<void> {
     const active = this.memoryStore.listActiveDispatchesByTargetAgentId(params.agentId);
     if (active.length === 0) {
       return;
@@ -9771,6 +9809,7 @@ export class BotRuntime {
     const rawSummary = params.resultSummary?.trim() || params.errorMessage?.trim() || null;
 
     if (params.asksUser || params.stopKind === "asks_user") {
+      this.settlementGuard.markDispatchPaused(dispatch.dispatchId);
       if (!dispatch.notifyOnComplete) {
         return;
       }
@@ -9785,6 +9824,7 @@ export class BotRuntime {
       return;
     }
 
+    this.settlementGuard.clearDispatchPaused(dispatch.dispatchId);
     let nextStatus: "completed" | "aborted" | "failed" = "failed";
     if (params.outcomeKind === "completed") {
       nextStatus = "completed";
@@ -9837,36 +9877,500 @@ export class BotRuntime {
     return this.orphanSweepCount;
   }
 
+  private async probeAgentForDispatchClose(
+    agentId: string,
+    paseo: PaseoApi | null | undefined,
+    deadlineMs: number,
+    options: { allowTimeline: boolean; requireUnarchivedForTimeline: boolean },
+  ): Promise<{
+    status: string | null;
+    archivedAt: string | null;
+    attentionReason: string | null;
+    lastActivityAt: string | null;
+    workspaceId: string | null;
+    timelinePage: unknown;
+  }> {
+    const empty = {
+      status: null,
+      archivedAt: null,
+      attentionReason: null,
+      lastActivityAt: null,
+      workspaceId: null,
+      timelinePage: null,
+    };
+    const ref = paseo?.agents?.ref?.(agentId) as
+      | {
+          refresh?: () => Promise<unknown>;
+          current?: () => Record<string, unknown> | null | undefined;
+          timeline?: {
+            refetch?: (opts: {
+              direction: "tail";
+              limit: number;
+              wholeTurns: boolean;
+            }) => Promise<unknown>;
+          };
+        }
+      | undefined;
+    if (!ref) {
+      return empty;
+    }
+
+    const remainingBeforeRefresh = deadlineMs - Date.now();
+    let snap: Record<string, unknown> | null = null;
+    if (remainingBeforeRefresh > 0 && typeof ref.refresh === "function") {
+      const refreshed = await withSettlementTimeout(
+        Promise.resolve().then(() => ref.refresh!()),
+        remainingBeforeRefresh,
+      );
+      if (refreshed && typeof refreshed === "object") {
+        const unwrapped = (refreshed as { agent?: unknown }).agent;
+        snap =
+          unwrapped && typeof unwrapped === "object"
+            ? (unwrapped as Record<string, unknown>)
+            : (refreshed as Record<string, unknown>);
+      }
+    }
+    if (!snap && typeof ref.current === "function") {
+      const current = ref.current();
+      if (current && typeof current === "object") {
+        snap = current;
+      }
+    }
+
+    const status =
+      typeof snap?.status === "string" && snap.status.trim()
+        ? snap.status.trim().toLowerCase()
+        : null;
+    const archivedAt =
+      typeof snap?.archivedAt === "string" && snap.archivedAt.trim()
+        ? snap.archivedAt.trim()
+        : null;
+    let rawAttentionReason = "";
+    if (typeof snap?.attentionReason === "string") {
+      rawAttentionReason = snap.attentionReason;
+    } else if (snap?.attention && typeof snap.attention === "object") {
+      const attnReason = (snap.attention as { reason?: unknown }).reason;
+      if (typeof attnReason === "string") {
+        rawAttentionReason = attnReason;
+      }
+    }
+    const attentionReason = rawAttentionReason.trim()
+      ? rawAttentionReason.trim().toLowerCase()
+      : null;
+    const lastActivityAt =
+      typeof snap?.lastActivityAt === "string" && snap.lastActivityAt.trim()
+        ? snap.lastActivityAt.trim()
+        : null;
+    const workspaceId =
+      typeof snap?.workspaceId === "string" && snap.workspaceId.trim()
+        ? snap.workspaceId.trim()
+        : null;
+
+    // Hard invariant: NEVER call timeline.refetch on closed agents (or when status is unknown),
+    // as refetching can wake a dormant provider session.
+    if (
+      !options.allowTimeline ||
+      !snap ||
+      !status ||
+      status === "closed" ||
+      typeof ref.timeline?.refetch !== "function"
+    ) {
+      return {
+        status,
+        archivedAt,
+        attentionReason,
+        lastActivityAt,
+        workspaceId,
+        timelinePage: null,
+      };
+    }
+    if (options.requireUnarchivedForTimeline && archivedAt) {
+      return {
+        status,
+        archivedAt,
+        attentionReason,
+        lastActivityAt,
+        workspaceId,
+        timelinePage: null,
+      };
+    }
+    const remainingBeforeTimeline = deadlineMs - Date.now();
+    if (remainingBeforeTimeline <= 0) {
+      return {
+        status,
+        archivedAt,
+        attentionReason,
+        lastActivityAt,
+        workspaceId,
+        timelinePage: null,
+      };
+    }
+
+    const timelinePage = await withSettlementTimeout(
+      Promise.resolve().then(() =>
+        ref.timeline!.refetch!({ direction: "tail", limit: 12, wholeTurns: true }),
+      ),
+      remainingBeforeTimeline,
+    );
+    return { status, archivedAt, attentionReason, lastActivityAt, workspaceId, timelinePage };
+  }
+
+  private evaluateTimelineForDispatch(
+    dispatch: BotDispatchRecord,
+    timelinePage: unknown,
+    lastActivityAt: string | null,
+  ):
+    | {
+        kind: "completed";
+        turnId: string | null;
+        resultSummary: string | null;
+        prUrl: string | null;
+        changedFiles: readonly string[];
+        latestTimestampMs: number | null;
+      }
+    | { kind: "asks_user" }
+    | { kind: "none" } {
+    const entries = readTimelineEntries(timelinePage);
+    if (entries.length === 0) {
+      return { kind: "none" };
+    }
+
+    const dispatchTurnId = dispatch.turnId?.trim() || null;
+    const artifacts = extractTurnArtifacts(timelinePage, dispatchTurnId, null);
+    if (!artifacts.turnMatched || !artifacts.hasAssistantMessage || artifacts.errorMessage) {
+      return { kind: "none" };
+    }
+
+    let selectedEntries: Record<string, unknown>[];
+    if (dispatchTurnId) {
+      selectedEntries = entries.filter(
+        (entry) => typeof entry.turnId === "string" && entry.turnId === dispatchTurnId,
+      );
+    } else {
+      let lastUserIdx = -1;
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const item = unwrapTimelineItem(entries[i]);
+        if (item.type === "user_message") {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      selectedEntries = lastUserIdx >= 0 ? entries.slice(lastUserIdx) : entries;
+    }
+
+    const selectedTurnId =
+      dispatchTurnId ??
+      selectedEntries
+        .map((entry) => (typeof entry.turnId === "string" ? entry.turnId.trim() : ""))
+        .filter(Boolean)
+        .at(-1) ??
+      null;
+
+    if (
+      !dispatchTurnId &&
+      dispatch.queuedBehindTurnId &&
+      selectedTurnId === dispatch.queuedBehindTurnId
+    ) {
+      return { kind: "none" };
+    }
+
+    const createdAtMs = parseIsoTimestampMs(dispatch.createdAt);
+    const lastActivityMs = parseIsoTimestampMs(lastActivityAt);
+
+    // Require the final effective business entry to be an assistant_message, and reject
+    // any incomplete/failed tool_call within the turn.
+    const INCOMPLETE_OR_FAILED_TOOL_STATUSES = new Set([
+      "running",
+      "in_progress",
+      "pending",
+      "failed",
+      "error",
+      "canceled",
+      "cancelled",
+      "aborted",
+      "queued",
+      "executing",
+    ]);
+    let lastBusinessType: string | null = null;
+    let latestAssistantTsMs: number | null = null;
+    for (const entry of selectedEntries) {
+      const item = unwrapTimelineItem(entry);
+      const itemType = typeof item.type === "string" ? item.type : "";
+      if (
+        itemType &&
+        itemType !== "thinking" &&
+        itemType !== "reasoning" &&
+        itemType !== "thought"
+      ) {
+        lastBusinessType = itemType;
+      }
+      if (itemType === "tool_call") {
+        const detail =
+          item.detail && typeof item.detail === "object"
+            ? (item.detail as Record<string, unknown>)
+            : null;
+        const statusRaw = [
+          item.status,
+          detail?.status,
+          entry.status,
+          item.state,
+          detail?.state,
+        ].find((val): val is string => typeof val === "string" && val.trim().length > 0);
+        const normalizedStatus = statusRaw ? statusRaw.trim().toLowerCase() : "";
+        if (
+          INCOMPLETE_OR_FAILED_TOOL_STATUSES.has(normalizedStatus) ||
+          item.isError === true ||
+          detail?.isError === true ||
+          Boolean(item.error) ||
+          Boolean(detail?.error)
+        ) {
+          return { kind: "none" };
+        }
+      }
+      if (itemType === "assistant_message") {
+        const candidates = [
+          entry.completedAt,
+          entry.timestamp,
+          entry.createdAt,
+          entry.updatedAt,
+          item.completedAt,
+          item.timestamp,
+          item.createdAt,
+          item.updatedAt,
+        ];
+        for (const candidate of candidates) {
+          let parsed: number | null = null;
+          if (typeof candidate === "number" && Number.isFinite(candidate)) {
+            parsed = candidate;
+          } else if (typeof candidate === "string") {
+            parsed = parseIsoTimestampMs(candidate);
+          }
+          if (parsed !== null && (latestAssistantTsMs === null || parsed > latestAssistantTsMs)) {
+            latestAssistantTsMs = parsed;
+          }
+        }
+      }
+    }
+    if (lastBusinessType !== "assistant_message") {
+      return { kind: "none" };
+    }
+
+    // For send dispatches without turnId, never fall back to agent-level lastActivityAt.
+    const isUntrackedSend = !dispatchTurnId && dispatch.action === "send";
+    const effectiveTsMs = isUntrackedSend
+      ? latestAssistantTsMs
+      : (latestAssistantTsMs ?? lastActivityMs);
+    if (createdAtMs !== null) {
+      if (effectiveTsMs !== null && effectiveTsMs < createdAtMs) {
+        return { kind: "none" };
+      }
+      if (isUntrackedSend && effectiveTsMs === null) {
+        return { kind: "none" };
+      }
+    }
+
+    const classification = classifyTurnStop({
+      outcomeKind: "completed",
+      assistantText: artifacts.assistantText,
+      toolCallCount: artifacts.toolCallCount,
+      hasAssistantMessage: artifacts.hasAssistantMessage,
+    });
+    if (classification.asksUser || classification.stopKind === "asks_user") {
+      return { kind: "asks_user" };
+    }
+    if (classification.stopKind !== "completed") {
+      return { kind: "none" };
+    }
+
+    return {
+      kind: "completed",
+      turnId: selectedTurnId,
+      resultSummary: resolveResultText(artifacts),
+      prUrl: artifacts.prUrl,
+      changedFiles: artifacts.changedFiles?.files ?? [],
+      latestTimestampMs: effectiveTsMs,
+    };
+  }
+
+  private isWithinSweepClosedGrace(
+    dispatch: BotDispatchRecord,
+    lastActivityAt: string | null,
+    nowMs: number,
+  ): boolean {
+    const createdAtMs = parseIsoTimestampMs(dispatch.createdAt);
+    const lastActivityMs = parseIsoTimestampMs(lastActivityAt);
+    const referenceMs = Math.max(createdAtMs ?? 0, lastActivityMs ?? 0);
+    return referenceMs > 0 && nowMs - referenceMs < SWEEP_CLOSED_GRACE_MS;
+  }
+
+  // Lock-order invariant: waitForInFlightTurnAfter MUST always run before withAgentLock.
+  // NEVER call waitForInFlightTurnAfter from inside withAgentLock (would deadlock).
   async handleDispatchedAgentClosedOrArchived(
     agentId: string,
     paseo: PaseoApi | null | undefined,
     nowMs: number = Date.now(),
-    options?: { dispatchId?: string | null },
+    options?: {
+      dispatchId?: string | null;
+      reason?: DispatchCloseReason;
+      relayInFlight?: boolean;
+    },
   ): Promise<void> {
-    const normalizedDispatchId = options?.dispatchId?.trim() || null;
-    const allActive = this.memoryStore.listActiveDispatchesByTargetAgentId(agentId);
-    const active = normalizedDispatchId
-      ? allActive.filter((d) => d.dispatchId === normalizedDispatchId)
-      : allActive;
-    if (active.length === 0) {
+    if (this.disposed) {
       return;
     }
-    const nowIso = new Date(nowMs).toISOString();
-    for (const dispatch of active) {
-      const updatedDispatch = this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
-        status: "closed",
-        completedAt: nowIso,
-        updatedAt: nowIso,
-      }) ?? { ...dispatch, status: "closed" as const };
-      if (!dispatch.notifyOnComplete) {
-        continue;
-      }
-      await this.dispatchCallbackChannel.deliverTerminalCallback({
-        dispatch: updatedDispatch,
-        nowIso,
-        paseo,
-      });
+    if (
+      options?.relayInFlight === true ||
+      this.routingFailover?.isRelayInFlight(buildChildRelayKey(agentId))
+    ) {
+      return;
     }
+
+    await this.settlementGuard.waitForInFlightTurnAfter(
+      agentId,
+      DEFAULT_TURN_AFTER_WAIT_TIMEOUT_MS,
+    );
+    if (this.disposed) {
+      return;
+    }
+    if (this.routingFailover?.isRelayInFlight(buildChildRelayKey(agentId))) {
+      return;
+    }
+
+    // Default to "archive" for backward compatibility with direct legacy callers omitting reason.
+    const reason: DispatchCloseReason = options?.reason ?? "archive";
+    const isCloseLike = reason === "close" || reason === "sweep_closed";
+    const normalizedDispatchId = options?.dispatchId?.trim() || null;
+
+    // Quick unlocked pre-check to skip external RPC probes when nothing is eligible.
+    const preActive = this.memoryStore.listActiveDispatchesByTargetAgentId(agentId);
+    const preFiltered = normalizedDispatchId
+      ? preActive.filter((d) => d.dispatchId === normalizedDispatchId)
+      : preActive;
+    const preEligible = isCloseLike
+      ? preFiltered.filter((d) => !this.settlementGuard.isDispatchPaused(d.dispatchId))
+      : preFiltered;
+    if (preEligible.length === 0) {
+      return;
+    }
+
+    // Probe outside withAgentLock so bounded network calls never stall turn settlement.
+    const probe = await this.probeAgentForDispatchClose(
+      agentId,
+      paseo,
+      Date.now() + DISPATCH_CLOSE_PROBE_TIMEOUT_MS,
+      {
+        allowTimeline: !isCloseLike,
+        requireUnarchivedForTimeline: false,
+      },
+    );
+    if (this.disposed) {
+      return;
+    }
+
+    const effectiveCloseLike = isCloseLike && !probe.archivedAt;
+    if (effectiveCloseLike && reason === "close") {
+      return;
+    }
+
+    await this.settlementGuard.withAgentLock(agentId, async () => {
+      if (this.disposed) {
+        return;
+      }
+      if (this.routingFailover?.isRelayInFlight(buildChildRelayKey(agentId))) {
+        return;
+      }
+
+      const allActive = this.memoryStore.listActiveDispatchesByTargetAgentId(agentId);
+      const active = normalizedDispatchId
+        ? allActive.filter((d) => d.dispatchId === normalizedDispatchId)
+        : allActive;
+      if (active.length === 0) {
+        return;
+      }
+
+      const eligible = isCloseLike
+        ? active.filter((d) => !this.settlementGuard.isDispatchPaused(d.dispatchId))
+        : active;
+      if (eligible.length === 0) {
+        return;
+      }
+
+      // Match explicit turnId dispatches first; within each tier preserve oldest-first order.
+      const ordered = [...eligible].sort((a, b) => {
+        const aHasTurn = Boolean(a.turnId?.trim());
+        const bHasTurn = Boolean(b.turnId?.trim());
+        if (aHasTurn !== bHasTurn) {
+          return aHasTurn ? -1 : 1;
+        }
+        return (parseIsoTimestampMs(a.createdAt) ?? 0) - (parseIsoTimestampMs(b.createdAt) ?? 0);
+      });
+
+      const claimedTurnKeys = new Set<string>();
+      const nowIso = new Date(nowMs).toISOString();
+
+      for (const dispatch of ordered) {
+        if (this.disposed) {
+          return;
+        }
+        if (effectiveCloseLike && this.settlementGuard.isDispatchPaused(dispatch.dispatchId)) {
+          continue;
+        }
+
+        const timelineVerdict = probe.timelinePage
+          ? this.evaluateTimelineForDispatch(dispatch, probe.timelinePage, probe.lastActivityAt)
+          : { kind: "none" as const };
+        if (timelineVerdict.kind === "completed") {
+          const claimKey = timelineVerdict.turnId?.trim() || "__latest_turn__";
+          if (!claimedTurnKeys.has(claimKey)) {
+            claimedTurnKeys.add(claimKey);
+            await this.handleDispatchedAgentTurnAfterUnlocked({
+              agentId: dispatch.targetAgentId,
+              dispatchId: dispatch.dispatchId,
+              workspaceId: probe.workspaceId ?? dispatch.workspaceId,
+              outcomeKind: "completed",
+              stopKind: "completed",
+              asksUser: false,
+              resultSummary: timelineVerdict.resultSummary,
+              prUrl: timelineVerdict.prUrl,
+              changedFiles: timelineVerdict.changedFiles,
+              turnId: timelineVerdict.turnId ?? dispatch.turnId,
+              turnStartedAtMs: timelineVerdict.latestTimestampMs,
+              paseo,
+              nowMs,
+            });
+            continue;
+          }
+        }
+
+        if (effectiveCloseLike) {
+          if (probe.attentionReason === "asks_user" || timelineVerdict.kind === "asks_user") {
+            this.settlementGuard.markDispatchPaused(dispatch.dispatchId);
+            continue;
+          }
+          if (reason === "close") {
+            continue;
+          }
+          if (this.isWithinSweepClosedGrace(dispatch, probe.lastActivityAt, nowMs)) {
+            continue;
+          }
+        }
+
+        this.settlementGuard.clearDispatchPaused(dispatch.dispatchId);
+        const updatedDispatch = this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
+          status: "closed",
+          completedAt: nowIso,
+          updatedAt: nowIso,
+        }) ?? { ...dispatch, status: "closed" as const };
+        if (!dispatch.notifyOnComplete) {
+          continue;
+        }
+        await this.dispatchCallbackChannel.deliverTerminalCallback({
+          dispatch: updatedDispatch,
+          nowIso,
+          paseo,
+        });
+      }
+    });
   }
 
   async sweepOrphanRunningDispatches(
@@ -9950,8 +10454,11 @@ export class BotRuntime {
         }
 
         let targetTerminalKind: "closed" | "completed" | null = null;
+        let sweepCloseReason: DispatchCloseReason | null = null;
         if (!liveTarget || liveTarget.archivedAt || liveTarget.status === "closed") {
           targetTerminalKind = "closed";
+          sweepCloseReason =
+            !liveTarget || liveTarget.archivedAt ? "sweep_missing" : "sweep_closed";
         } else if (
           liveTarget.status === "idle" &&
           !isLiveAgentActive(liveTarget) &&
@@ -9963,6 +10470,20 @@ export class BotRuntime {
         }
         if (!targetTerminalKind) {
           continue;
+        }
+        if (
+          targetTerminalKind === "closed" &&
+          this.routingFailover?.isRelayInFlight(buildChildRelayKey(dsp.targetAgentId))
+        ) {
+          continue;
+        }
+        if (sweepCloseReason === "sweep_closed") {
+          if (this.settlementGuard.isDispatchPaused(dsp.dispatchId)) {
+            continue;
+          }
+          if (this.isWithinSweepClosedGrace(dsp, liveTarget?.lastActivityAt ?? null, nowMs)) {
+            continue;
+          }
         }
 
         const sourceBot = this.botStore.getBot(dsp.sourceBotId);
@@ -10002,26 +10523,93 @@ export class BotRuntime {
         }
 
         if (shouldSilentClose) {
-          const resultSummary =
-            targetTerminalKind === "closed"
-              ? "Orphan dispatch target agent was closed, archived, or missing; silently reconciled."
-              : "Orphan dispatch target agent finished prior to daemon restart; silently reconciled.";
-          this.memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
-            status: targetTerminalKind,
-            resultSummary,
-            completedAt: nowIso,
-            updatedAt: nowIso,
+          let silentClosed = false;
+          await this.settlementGuard.waitForInFlightTurnAfter(
+            dsp.targetAgentId,
+            DEFAULT_TURN_AFTER_WAIT_TIMEOUT_MS,
+          );
+          if (this.disposed) {
+            return { scanned: candidates.length, recovered, silent, notified };
+          }
+          let probeForSilent: {
+            archivedAt: string | null;
+            attentionReason: string | null;
+            lastActivityAt: string | null;
+          } | null = null;
+          if (sweepCloseReason === "sweep_closed") {
+            probeForSilent = await this.probeAgentForDispatchClose(
+              dsp.targetAgentId,
+              paseo,
+              Date.now() + DISPATCH_CLOSE_PROBE_TIMEOUT_MS,
+              {
+                allowTimeline: false,
+                requireUnarchivedForTimeline: true,
+              },
+            );
+            if (this.disposed) {
+              return { scanned: candidates.length, recovered, silent, notified };
+            }
+          }
+          await this.settlementGuard.withAgentLock(dsp.targetAgentId, async () => {
+            if (this.disposed) {
+              return;
+            }
+            const current = this.memoryStore.getBotDispatch(dsp.dispatchId);
+            if (!current || current.status !== "running") {
+              return;
+            }
+            if (
+              targetTerminalKind === "closed" &&
+              this.routingFailover?.isRelayInFlight(buildChildRelayKey(dsp.targetAgentId))
+            ) {
+              return;
+            }
+            if (sweepCloseReason === "sweep_closed") {
+              if (this.settlementGuard.isDispatchPaused(dsp.dispatchId)) {
+                return;
+              }
+              if (probeForSilent && !probeForSilent.archivedAt) {
+                if (probeForSilent.attentionReason === "asks_user") {
+                  this.settlementGuard.markDispatchPaused(dsp.dispatchId);
+                  return;
+                }
+                if (
+                  this.isWithinSweepClosedGrace(
+                    current,
+                    probeForSilent.lastActivityAt ?? liveTarget?.lastActivityAt ?? null,
+                    nowMs,
+                  )
+                ) {
+                  return;
+                }
+              }
+            }
+            this.settlementGuard.clearDispatchPaused(dsp.dispatchId);
+            const resultSummary =
+              targetTerminalKind === "closed"
+                ? "Orphan dispatch target agent was closed, archived, or missing; silently reconciled."
+                : "Orphan dispatch target agent finished prior to daemon restart; silently reconciled.";
+            this.memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
+              status: targetTerminalKind,
+              resultSummary,
+              completedAt: nowIso,
+              updatedAt: nowIso,
+            });
+            this.memoryStore.deliveryGate.claimBotDispatchDelivery(dsp.dispatchId, nowIso);
+            this.memoryStore.markTaskLinksTerminalAt("dispatch", dsp.dispatchId, nowIso);
+            silentClosed = true;
           });
-          this.memoryStore.deliveryGate.claimBotDispatchDelivery(dsp.dispatchId, nowIso);
-          this.memoryStore.markTaskLinksTerminalAt("dispatch", dsp.dispatchId, nowIso);
-          recovered += 1;
-          silent += 1;
+          if (silentClosed) {
+            recovered += 1;
+            silent += 1;
+          }
           continue;
         }
 
         if (targetTerminalKind === "closed") {
           await this.handleDispatchedAgentClosedOrArchived(dsp.targetAgentId, paseo, nowMs, {
             dispatchId: dsp.dispatchId,
+            reason: sweepCloseReason ?? "sweep_missing",
           });
         } else {
           await this.handleDispatchedAgentTurnAfter({

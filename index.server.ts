@@ -54,7 +54,11 @@ import { MemberPrefsStore } from "./server/member-prefs-store.js";
 import { recommendModelPool } from "./server/model-pool-recommender.js";
 import { ModelRouter } from "./server/model-router.js";
 import { RoutingEscalationService } from "./server/routing-escalation.js";
-import { ProviderCircuitBreaker, RoutingFailoverManager } from "./server/routing-failover.js";
+import {
+  buildChildRelayKey,
+  ProviderCircuitBreaker,
+  RoutingFailoverManager,
+} from "./server/routing-failover.js";
 import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
 import { NamingManager } from "./server/naming-manager.js";
 import { readBotProgressReport } from "./server/progress-report.js";
@@ -4711,6 +4715,12 @@ export default function contribute(
 
   const removeAgentTurnAfter = server.addHook("agent.turn.after", async (payload, context) => {
     try {
+      const turnAgentId = payload.agent?.id;
+      if (turnAgentId) {
+        return await botRuntime.settlementGuard.trackTurnAfter(turnAgentId, () =>
+          handleAgentTurnAfter(payload, context),
+        );
+      }
       return await handleAgentTurnAfter(payload, context);
     } finally {
       hostSnapshotService.invalidateAgents();
@@ -4743,6 +4753,7 @@ export default function contribute(
     giteaUdsServer.forgetAgent(agent.id);
     namingManager.forgetAgent(agent.id);
     usageLedger.forgetAgent(agent.id);
+    const relayInFlight = routingFailover.isRelayInFlight(buildChildRelayKey(agent.id));
     routingFailover.forgetAgent(agent.id);
     clearDispatchToolCallBudget(agent.id);
     botDelegation.releaseAgentRuntimeState(agent.id);
@@ -4757,7 +4768,12 @@ export default function contribute(
         },
       );
     void Promise.allSettled([
-      botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, resolveServicePaseo(ctx?.paseo)),
+      botRuntime.handleDispatchedAgentClosedOrArchived(
+        agent.id,
+        resolveServicePaseo(ctx?.paseo),
+        Date.now(),
+        { reason: "close", relayInFlight },
+      ),
       botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id),
     ]).finally(() => invalidateAgentLifecycleCaches(isManagedClose, isTaskLinkedClose));
     botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "closed");
@@ -4777,6 +4793,7 @@ export default function contribute(
       giteaUdsServer.forgetAgent(agent.id);
       namingManager.forgetAgent(agent.id);
       usageLedger.forgetAgent(agent.id);
+      const relayInFlight = routingFailover.isRelayInFlight(buildChildRelayKey(agent.id));
       routingFailover.forgetAgent(agent.id);
       clearDispatchToolCallBudget(agent.id);
       modelRouter.forgetActiveRouting(agent.id);
@@ -4795,7 +4812,10 @@ export default function contribute(
           },
         );
       void Promise.allSettled([
-        botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, servicePaseo),
+        botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, servicePaseo, Date.now(), {
+          reason: "archive",
+          relayInFlight,
+        }),
         botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id),
       ]).finally(() => invalidateAgentLifecycleCaches(isManagedArchive, isTaskLinkedArchive));
       botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "archived");
