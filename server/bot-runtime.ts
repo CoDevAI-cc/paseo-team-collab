@@ -485,6 +485,7 @@ export interface BotRuntimeOptions {
   };
   onWorkspaceAssigned?: (workspaceId: string, paseo: PaseoApi | null | undefined) => void;
   onPrimaryPersonalBotChanged?: (event: PrimaryPersonalBotChangeEvent) => void;
+  onBrainStateChanged?: (botId: string) => void;
   executeWorkspaceHandoff?: (
     input: ExecuteWorkspaceHandoffInput,
     paseo: PaseoApi,
@@ -1066,6 +1067,12 @@ export class BotRuntime {
     paseo: PaseoApi | null | undefined,
   ) => void;
   private readonly onPrimaryPersonalBotChanged?: (event: PrimaryPersonalBotChangeEvent) => void;
+  private readonly onBrainStateChanged?: (botId: string) => void;
+  private readonly reconcileProbeCooldownUntilByBot = new Map<string, number>();
+  private readonly reconcileProbeInFlightByBot = new Map<string, Promise<void>>();
+  private readonly reconcileProbeCursorByBot = new Map<string, number>();
+  private readonly activeReconcileCancels = new Set<() => void>();
+  private disposed = false;
   private readonly executeWorkspaceHandoff?: (
     input: ExecuteWorkspaceHandoffInput,
     paseo: PaseoApi,
@@ -1187,6 +1194,7 @@ export class BotRuntime {
     this.getPolicies = options.getPolicies;
     this.onWorkspaceAssigned = options.onWorkspaceAssigned;
     this.onPrimaryPersonalBotChanged = options.onPrimaryPersonalBotChanged;
+    this.onBrainStateChanged = options.onBrainStateChanged;
     this.executeWorkspaceHandoff = options.executeWorkspaceHandoff;
     this.addWorkspaceHandoffAnnotation = options.addWorkspaceHandoffAnnotation;
   }
@@ -3489,16 +3497,81 @@ export class BotRuntime {
     };
   }
 
-  handleManagedAgentArchived(agentId: string, archivedAt?: string): void {
+  dispose(): void {
+    this.disposed = true;
+    for (const cancel of Array.from(this.activeReconcileCancels)) {
+      cancel();
+    }
+    this.activeReconcileCancels.clear();
+    this.reconcileProbeInFlightByBot.clear();
+    this.reconcileProbeCooldownUntilByBot.clear();
+    this.reconcileProbeCursorByBot.clear();
+  }
+
+  private async inspectManagedAgentRefreshStateWithTimeout(
+    agentId: string,
+    paseo: PaseoApi | null | undefined,
+    timeoutMs: number,
+  ): Promise<{
+    deleted: boolean;
+    archivedAt: string | null;
+    probeStatus: "confirmed_alive" | "confirmed_dead" | "transient_error" | "unavailable";
+    errorMessage?: string;
+  }> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let cancel: (() => void) | null = null;
+    const timeoutPromise = new Promise<{
+      deleted: false;
+      archivedAt: null;
+      probeStatus: "transient_error";
+      errorMessage: string;
+    }>((resolve) => {
+      let settled = false;
+      const settle = (errorMessage: string) => {
+        if (settled) return;
+        settled = true;
+        resolve({
+          deleted: false,
+          archivedAt: null,
+          probeStatus: "transient_error",
+          errorMessage,
+        });
+      };
+      cancel = () => settle("reconcile probe disposed");
+      this.activeReconcileCancels.add(cancel);
+      timer = setTimeout(() => settle(`refresh probe timed out after ${timeoutMs}ms`), timeoutMs);
+      if (typeof timer.unref === "function") {
+        timer.unref();
+      }
+    });
+    try {
+      return await Promise.race([
+        this.inspectManagedAgentRefreshState(agentId, paseo),
+        timeoutPromise,
+      ]);
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      if (cancel !== null) {
+        this.activeReconcileCancels.delete(cancel);
+      }
+    }
+  }
+
+  private markManagedAgentArchivedAndCheckChanged(agentId: string, archivedAt?: string): boolean {
     const cleanAgentId = agentId.trim();
     if (
       this.rolloverArchivingAgentIds.has(cleanAgentId) ||
       this.hostSyncArchivingAgentIds.has(cleanAgentId)
     ) {
-      return;
+      return false;
     }
     const existing = this.memoryStore.getThreadByAgentId(agentId);
-    if (!existing) return;
+    if (!existing) return false;
+    const wasAlreadyPaseoArchived = Boolean(
+      existing.archivedAt && existing.archivedReason === "paseo_archived",
+    );
     const bot = this.botStore.getBot(existing.botId);
     const forceFallback = Boolean(bot && bot.primaryAgentId === agentId);
     const res = this.memoryStore.markThreadArchivedByAgentIdWithFallback(
@@ -3506,10 +3579,15 @@ export class BotRuntime {
       archivedAt,
       forceFallback,
     );
-    if (!res.thread) return;
+    if (!res.thread) return false;
     if (bot && (res.wasPrimary || bot.primaryAgentId === agentId)) {
       this.syncBotPrimaryAgentId(bot.id, res.nextPrimary ? res.nextPrimary.agentId : null);
     }
+    return !wasAlreadyPaseoArchived && res.thread.archivedReason === "paseo_archived";
+  }
+
+  handleManagedAgentArchived(agentId: string, archivedAt?: string): void {
+    this.markManagedAgentArchivedAndCheckChanged(agentId, archivedAt);
   }
 
   handleManagedThreadDeleted(
@@ -3538,9 +3616,108 @@ export class BotRuntime {
     return { ...res, nextPrimary };
   }
 
+  private scheduleReconcileProbe(
+    botId: string,
+    missingThreads: readonly BotThreadSummary[],
+    paseo: PaseoApi,
+    nowMs: number,
+  ): void {
+    if (this.disposed || missingThreads.length === 0) {
+      return;
+    }
+    if (this.reconcileProbeInFlightByBot.has(botId)) {
+      return;
+    }
+    const cooldownUntil = this.reconcileProbeCooldownUntilByBot.get(botId) ?? 0;
+    if (nowMs < cooldownUntil) {
+      return;
+    }
+    const RECONCILE_PROBE_COOLDOWN_MS = 30_000;
+    const RECONCILE_PROBE_MAX_BATCH = 5;
+    const RECONCILE_PROBE_MAX_CONCURRENCY = 3;
+    const RECONCILE_PROBE_TIMEOUT_MS = 3_000;
+
+    this.reconcileProbeCooldownUntilByBot.set(botId, nowMs + RECONCILE_PROBE_COOLDOWN_MS);
+    const startIdx = (this.reconcileProbeCursorByBot.get(botId) ?? 0) % missingThreads.length;
+    const batchCount = Math.min(RECONCILE_PROBE_MAX_BATCH, missingThreads.length);
+    const batch: BotThreadSummary[] = [];
+    for (let i = 0; i < batchCount; i += 1) {
+      const candidate = missingThreads[(startIdx + i) % missingThreads.length];
+      if (candidate) {
+        batch.push(candidate);
+      }
+    }
+    this.reconcileProbeCursorByBot.set(botId, (startIdx + batchCount) % missingThreads.length);
+
+    let nextIndex = 0;
+    let anyChanged = false;
+    const workerCount = Math.min(RECONCILE_PROBE_MAX_CONCURRENCY, batch.length);
+    const probePromise = (async () => {
+      try {
+        const workers = Array.from({ length: workerCount }, async () => {
+          while (!this.disposed) {
+            const idx = nextIndex;
+            nextIndex += 1;
+            const thread = batch[idx];
+            if (!thread) {
+              return;
+            }
+            try {
+              const refreshState = await this.inspectManagedAgentRefreshStateWithTimeout(
+                thread.agentId,
+                paseo,
+                RECONCILE_PROBE_TIMEOUT_MS,
+              );
+              if (this.disposed) {
+                return;
+              }
+              if (refreshState.deleted) {
+                if (
+                  this.markManagedAgentArchivedAndCheckChanged(
+                    thread.agentId,
+                    new Date().toISOString(),
+                  )
+                ) {
+                  anyChanged = true;
+                }
+                continue;
+              }
+              if (refreshState.archivedAt) {
+                if (
+                  this.markManagedAgentArchivedAndCheckChanged(
+                    thread.agentId,
+                    refreshState.archivedAt,
+                  )
+                ) {
+                  anyChanged = true;
+                }
+              }
+            } catch {
+              // Swallow per-thread background probe failures to prevent unhandledRejection.
+            }
+          }
+        });
+        await Promise.all(workers);
+        if (anyChanged && !this.disposed) {
+          try {
+            this.onBrainStateChanged?.(botId);
+          } catch {
+            // Swallow cache invalidation callback failures.
+          }
+        }
+      } finally {
+        this.reconcileProbeInFlightByBot.delete(botId);
+      }
+    })();
+
+    this.reconcileProbeInFlightByBot.set(botId, probePromise);
+    void probePromise.catch(() => {});
+  }
+
   async reconcileArchivedThreads(
     botId: string,
     paseo: PaseoApi | null | undefined,
+    options?: { mode?: "sync" | "throttled_background"; nowMs?: number },
   ): Promise<Map<string, LiveAgentState>> {
     if (!paseo) return new Map();
     const candidates = this.memoryStore
@@ -3548,27 +3725,40 @@ export class BotRuntime {
       .filter((thread) => thread.archivedReason !== "paseo_archived");
     if (candidates.length === 0) return new Map();
 
+    const mode = options?.mode ?? "sync";
+    const nowMs = options?.nowMs ?? Date.now();
     const { map: liveMap, complete } = await this.fetchLiveAgentStatusSnapshot(paseo);
+    const missingThreads: BotThreadSummary[] = [];
+
     for (const thread of candidates) {
       const listedState = liveMap.get(thread.agentId);
       if (listedState) {
         if (listedState.archivedAt) {
-          this.handleManagedAgentArchived(thread.agentId, listedState.archivedAt);
+          this.markManagedAgentArchivedAndCheckChanged(thread.agentId, listedState.archivedAt);
         }
         continue;
       }
       if (!complete) {
         continue;
       }
+      if (mode === "throttled_background") {
+        missingThreads.push(thread);
+        continue;
+      }
       const refreshState = await this.inspectManagedAgentRefreshState(thread.agentId, paseo);
       if (refreshState.deleted) {
-        this.handleManagedAgentArchived(thread.agentId, new Date().toISOString());
+        this.markManagedAgentArchivedAndCheckChanged(thread.agentId, new Date().toISOString());
         continue;
       }
       if (refreshState.archivedAt) {
-        this.handleManagedAgentArchived(thread.agentId, refreshState.archivedAt);
+        this.markManagedAgentArchivedAndCheckChanged(thread.agentId, refreshState.archivedAt);
       }
     }
+
+    if (mode === "throttled_background" && missingThreads.length > 0 && !this.disposed) {
+      this.scheduleReconcileProbe(botId, missingThreads, paseo, nowMs);
+    }
+
     return liveMap;
   }
 

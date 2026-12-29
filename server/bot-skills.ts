@@ -7,6 +7,62 @@ import type { BotStore } from "./bot-store.js";
 const MAX_DISCOVERED_HOST_SKILLS = 200;
 const MAX_INJECTED_SKILLS_PROMPT_BYTES = 16 * 1024;
 const PROJECT_SKILL_AGENT_DIRS = new Set([".agents", ".claude", ".codex", ".paseo"]);
+const HOST_SKILLS_CACHE_TTL_MS = 10_000;
+const HOST_SKILLS_CACHE_MAX_ENTRIES = 64;
+
+interface HostSkillsRootSignature {
+  realPath: string;
+  mtimeMs: number;
+}
+
+interface HostSkillsCacheEntry {
+  expiresAt: number;
+  rootSignatures: readonly (HostSkillsRootSignature | null)[];
+  skills: readonly DiscoveredSkillEntry[];
+}
+
+const hostSkillsCache = new Map<string, HostSkillsCacheEntry>();
+
+export function invalidateHostSkillsCache(): void {
+  hostSkillsCache.clear();
+}
+
+function statHostSkillsRoot(rawRoot: string): HostSkillsRootSignature | null {
+  const realPath = tryRealpath(path.resolve(rawRoot));
+  if (!realPath) {
+    return null;
+  }
+  try {
+    const st = fs.statSync(realPath);
+    if (!st.isDirectory()) {
+      return null;
+    }
+    return { realPath, mtimeMs: st.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+function rootSignaturesMatch(
+  a: readonly (HostSkillsRootSignature | null)[],
+  b: readonly (HostSkillsRootSignature | null)[],
+): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    const sa = a[i];
+    const sb = b[i];
+    if (sa === null || sb === null) {
+      if (sa !== sb) return false;
+      continue;
+    }
+    if (sa.realPath !== sb.realPath || sa.mtimeMs !== sb.mtimeMs) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export interface DiscoverHostSkillsOptions {
   homeDir?: string;
@@ -162,20 +218,46 @@ export function discoverHostSkills(
   roots: readonly string[] = getDefaultHostSkillRoots(),
   options?: DiscoverHostSkillsOptions,
 ): DiscoveredSkillEntry[] {
+  const normalizedRoots = roots.map((rawRoot) => path.resolve(rawRoot));
+  const rawHomeDir = options?.homeDir ?? os.homedir();
+  const trimmedHomeDir = rawHomeDir.trim();
+  const normalizedHomeDir = trimmedHomeDir ? path.resolve(trimmedHomeDir) : "";
+  const normalizedTrustedRoots = (options?.trustedRoots ?? [])
+    .map((rawTrustedRoot) => rawTrustedRoot.trim())
+    .filter(Boolean)
+    .map((rawTrustedRoot) => path.resolve(rawTrustedRoot))
+    .sort();
+  const cacheKey = JSON.stringify({
+    roots: normalizedRoots,
+    homeDir: normalizedHomeDir,
+    trustedRoots: normalizedTrustedRoots,
+  });
+
+  const nowMs = Date.now();
+  const rootSignatures = normalizedRoots.map((root) => statHostSkillsRoot(root));
+  const cached = hostSkillsCache.get(cacheKey);
+  if (
+    cached &&
+    nowMs < cached.expiresAt &&
+    rootSignaturesMatch(cached.rootSignatures, rootSignatures)
+  ) {
+    // Refresh insertion order for simple bounded eviction.
+    hostSkillsCache.delete(cacheKey);
+    hostSkillsCache.set(cacheKey, cached);
+    return cached.skills.map((entry) => ({ ...entry }));
+  }
+
   const out: DiscoveredSkillEntry[] = [];
   const seenIds = new Set<string>();
 
   const validRoots: string[] = [];
-  for (const rawRoot of roots) {
-    const realRoot = tryRealpath(path.resolve(rawRoot));
-    if (realRoot) {
-      validRoots.push(realRoot);
+  for (const sig of rootSignatures) {
+    if (sig) {
+      validRoots.push(sig.realPath);
     }
   }
 
-  const rawHomeDir = options?.homeDir ?? os.homedir();
-  const trimmedHomeDir = rawHomeDir.trim();
-  const realHomeDir = trimmedHomeDir ? tryRealpath(path.resolve(trimmedHomeDir)) : null;
+  const realHomeDir = normalizedHomeDir ? tryRealpath(normalizedHomeDir) : null;
 
   const trustedRoots: string[] = [];
   if (realHomeDir) {
@@ -184,10 +266,8 @@ export function discoverHostSkills(
       trustedRoots.push(defaultVendorRoot);
     }
   }
-  for (const rawTrustedRoot of options?.trustedRoots ?? []) {
-    const trimmed = rawTrustedRoot.trim();
-    if (!trimmed) continue;
-    const realTrustedRoot = tryRealpath(path.resolve(trimmed));
+  for (const resolvedTrustedRoot of normalizedTrustedRoots) {
+    const realTrustedRoot = tryRealpath(resolvedTrustedRoot);
     if (realTrustedRoot) {
       trustedRoots.push(realTrustedRoot);
     }
@@ -236,6 +316,24 @@ export function discoverHostSkills(
       }
     }
   }
+
+  if (hostSkillsCache.size >= HOST_SKILLS_CACHE_MAX_ENTRIES) {
+    for (const [key, entry] of hostSkillsCache) {
+      if (entry.expiresAt <= nowMs) {
+        hostSkillsCache.delete(key);
+      }
+    }
+    while (hostSkillsCache.size >= HOST_SKILLS_CACHE_MAX_ENTRIES) {
+      const oldestKey = hostSkillsCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      hostSkillsCache.delete(oldestKey);
+    }
+  }
+  hostSkillsCache.set(cacheKey, {
+    expiresAt: nowMs + HOST_SKILLS_CACHE_TTL_MS,
+    rootSignatures,
+    skills: out.map((entry) => ({ ...entry })),
+  });
 
   return out;
 }

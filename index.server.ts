@@ -386,9 +386,11 @@ export default function contribute(
     "sidebar.snapshot",
     "triage.snapshot",
   ];
+  const BRAIN_READ_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = ["bots.brain_read"];
   const BOT_PROFILE_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
     "bots.list",
     "bots.get",
+    "bots.brain_read",
     "sidebar.snapshot",
   ];
   const AGENT_BOTS_CACHE_BUCKETS: readonly RpcReadCacheBucket[] = [
@@ -1151,6 +1153,9 @@ export default function contribute(
         updatedAt: nextTs,
       });
     },
+    onBrainStateChanged: () => {
+      rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
+    },
     executeWorkspaceHandoff: runWorkspaceHandoff,
     addWorkspaceHandoffAnnotation: runWorkspaceHandoffAnnotation,
   });
@@ -1558,7 +1563,7 @@ export default function contribute(
       }
     }
     invalidateSnapshotCache();
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     return synced;
   });
 
@@ -1592,7 +1597,7 @@ export default function contribute(
       // Ignore audit persistence failure
     }
     invalidateSnapshotCache();
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     return {
       member: updated,
       success: true,
@@ -1620,7 +1625,7 @@ export default function contribute(
       }
     }
     invalidateSnapshotCache();
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     return {
       memberId: input.memberId,
       removed,
@@ -2833,7 +2838,7 @@ export default function contribute(
     reconcileInitialMemberPrimaryBotsIfReady();
     const res = await botRuntime.createBot(input, servicePaseo);
     invalidateSnapshotCache();
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     triageMonitor.bumpRevision();
     return res;
   });
@@ -2845,7 +2850,7 @@ export default function contribute(
     reconcileInitialMemberPrimaryBotsIfReady();
     const res = await botRuntime.updateBot(input, servicePaseo);
     invalidateSnapshotCache();
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     triageMonitor.bumpRevision();
     return res;
   });
@@ -2857,7 +2862,7 @@ export default function contribute(
     reconcileInitialMemberPrimaryBotsIfReady();
     const res = await botRuntime.deleteBot(input, servicePaseo);
     invalidateSnapshotCache();
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     triageMonitor.bumpRevision();
     return res;
   });
@@ -2868,17 +2873,26 @@ export default function contribute(
     await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
     const res = await botRuntime.ensurePrimaryBot(input, servicePaseo);
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     return res;
   });
   server.handle(teamCollabBotsBrainReadRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
+    const actorMemberId = input.actorMemberId ?? null;
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
-    botRuntime.assertCanViewById(input.botId, input.actorMemberId);
-    const liveMap = await botRuntime.reconcileArchivedThreads(input.botId, servicePaseo);
-    return botRuntime.readBrain(input, liveMap);
+    botRuntime.assertCanViewById(input.botId, actorMemberId);
+    const cacheKey = buildCanonicalRpcCacheKey({
+      botId: input.botId,
+      actorMemberId,
+    });
+    return rpcReadCache.getOrLoad("bots.brain_read", cacheKey, async () => {
+      const liveMap = await botRuntime.reconcileArchivedThreads(input.botId, servicePaseo, {
+        mode: "throttled_background",
+      });
+      return botRuntime.readBrain(input, liveMap);
+    });
   });
   server.handle(teamCollabBotsMarkReadRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -2886,7 +2900,7 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botRuntime.markRead(input, servicePaseo);
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     return res;
   });
   server.handle(teamCollabBotsBrainSaveRpc, async (input) => {
@@ -2901,7 +2915,9 @@ export default function contribute(
   });
   server.handle(teamCollabBotsMemoryDeleteRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.deleteMemory(input);
+    const res = await botRuntime.deleteMemory(input);
+    rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsAvatarUploadRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -2918,7 +2934,7 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botRuntime.createThread(input, servicePaseo);
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     return res;
   });
   server.handle(teamCollabBotsSendRpc, async (input, { paseo }) => {
@@ -2927,7 +2943,7 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botRuntime.sendMessage(input, servicePaseo);
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     return res;
   });
   server.handle(teamCollabMcpRegistryListRpc, async () => {
@@ -2936,11 +2952,15 @@ export default function contribute(
   });
   server.handle(teamCollabMcpRegistryUpsertRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.upsertMcpTemplate(input);
+    const res = await botRuntime.upsertMcpTemplate(input);
+    rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabMcpRegistryRemoveRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.removeMcpTemplate(input);
+    const res = await botRuntime.removeMcpTemplate(input);
+    rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabMcpRegistryTestRpc, async (input) => {
     await initialSettingsReady;
@@ -2964,11 +2984,15 @@ export default function contribute(
   });
   server.handle(teamCollabBotsSkillFileSaveRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.savePrivateSkillFile(input);
+    const res = await botRuntime.savePrivateSkillFile(input);
+    rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsSkillFileDeleteRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.deletePrivateSkillFile(input);
+    const res = await botRuntime.deletePrivateSkillFile(input);
+    rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsProfileGetRpc, async (input) => {
     await initialSettingsReady;
@@ -2990,19 +3014,27 @@ export default function contribute(
   });
   server.handle(teamCollabBotsKnowledgeSaveRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.saveKnowledge(input);
+    const res = await botRuntime.saveKnowledge(input);
+    rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsKnowledgeDeleteRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.deleteKnowledge(input);
+    const res = await botRuntime.deleteKnowledge(input);
+    rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsKnowledgeMoveRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.moveKnowledge(input);
+    const res = await botRuntime.moveKnowledge(input);
+    rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsMemoryFoldRpc, async (input) => {
     await initialSettingsReady;
-    return botRuntime.foldDailyMemories(input);
+    const res = await botRuntime.foldDailyMemories(input);
+    rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
+    return res;
   });
   server.handle(teamCollabBotsTriggerRunRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
@@ -3010,7 +3042,7 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botScheduler.triggerManualRun(input, servicePaseo);
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     return res;
   });
   server.handle(teamCollabBotsGuardrailResetRpc, async (input, { paseo }) => {
@@ -3023,7 +3055,7 @@ export default function contribute(
       input.actorMemberId,
       servicePaseo,
     );
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     return res;
   });
   server.handle(teamCollabBotsWebhookTestRpc, async (input, { paseo }) => {
@@ -3039,7 +3071,7 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botRuntime.updateThread(input, servicePaseo);
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     return res;
   });
   server.handle(teamCollabBotsThreadsBatchArchiveRpc, async (input, { paseo }) => {
@@ -3048,7 +3080,7 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botRuntime.batchArchiveThreads(input, servicePaseo);
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets([...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]);
     return res;
   });
   server.handle(teamCollabBotsEvolutionListPendingRpc, async (input, { paseo }) => {
@@ -3858,7 +3890,11 @@ export default function contribute(
     }
     if (payload.agent.background || isManagedBotMetadata(payload.agent.metadata)) {
       hostSnapshotService.invalidateAgents();
-      rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+      rpcReadCache.invalidateBuckets(
+        isManagedBotMetadata(payload.agent.metadata)
+          ? [...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]
+          : ALL_READ_CACHE_BUCKETS,
+      );
       return;
     }
     triageMonitor.markAgentLive(payload.agent.id);
@@ -3954,6 +3990,7 @@ export default function contribute(
         return;
       }
       if (isManagedBot) {
+        rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
         const effectivePaseo = resolveServicePaseo(ctx?.paseo) ?? ctx.paseo;
         const guardDecision = await attributionGuard.handleAgentPermissionBefore(
           payload,
@@ -4217,6 +4254,7 @@ export default function contribute(
         isManagedBotDirectory(payload.agent.cwd)
       ) {
         botDelegation.handleBotPermissionResolved(payload.agent.id);
+        rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
         return;
       }
       if (
@@ -4500,6 +4538,12 @@ export default function contribute(
       return await handleAgentTurnAfter(payload, context);
     } finally {
       hostSnapshotService.invalidateAgents();
+      if (
+        payload.agent &&
+        (isManagedBotMetadata(payload.agent.metadata) || isManagedBotDirectory(payload.agent.cwd))
+      ) {
+        rpcReadCache.invalidateBuckets(BRAIN_READ_CACHE_BUCKETS);
+      }
     }
   });
 
@@ -4526,12 +4570,16 @@ export default function contribute(
     routingFailover.forgetAgent(agent.id);
     clearDispatchToolCallBudget(agent.id);
     botDelegation.releaseAgentRuntimeState(agent.id);
+    const isManagedClose = isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
+    const closeBuckets = isManagedClose
+      ? [...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]
+      : ALL_READ_CACHE_BUCKETS;
     void Promise.allSettled([
       botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, resolveServicePaseo(ctx?.paseo)),
       botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id),
-    ]).finally(() => rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS));
+    ]).finally(() => rpcReadCache.invalidateBuckets(closeBuckets));
     botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "closed");
-    rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+    rpcReadCache.invalidateBuckets(closeBuckets);
   });
 
   const removeAgentArchiveAfter = server.addHook(
@@ -4553,18 +4601,24 @@ export default function contribute(
       botRuntime.handleManagedAgentArchived(agent.id, archivedAt);
       const servicePaseo = resolveServicePaseo(ctx?.paseo);
       botDelegation.handleAgentArchived(agent.id, servicePaseo);
+      const isManagedArchive =
+        isManagedBotMetadata(agent.metadata) || isManagedBotDirectory(agent.cwd);
+      const archiveBuckets = isManagedArchive
+        ? [...ALL_READ_CACHE_BUCKETS, ...BRAIN_READ_CACHE_BUCKETS]
+        : ALL_READ_CACHE_BUCKETS;
       void Promise.allSettled([
         botRuntime.handleDispatchedAgentClosedOrArchived(agent.id, servicePaseo),
         botRuntime.handleScheduledRunAgentClosedOrArchived(agent.id),
-      ]).finally(() => rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS));
+      ]).finally(() => rpcReadCache.invalidateBuckets(archiveBuckets));
       botTaskService.handleLinkedAgentClosedOrArchived(agent.id, "archived");
-      rpcReadCache.invalidateBuckets(ALL_READ_CACHE_BUCKETS);
+      rpcReadCache.invalidateBuckets(archiveBuckets);
     },
   );
 
   return () => {
     serverDisposed = true;
     botTaskCacheAbort.abort();
+    botRuntime.dispose();
     rpcReadCache.dispose();
     hostSnapshotService.dispose();
     unsubscribeSettings();

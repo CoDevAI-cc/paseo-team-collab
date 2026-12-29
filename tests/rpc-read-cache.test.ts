@@ -208,6 +208,90 @@ describe("RpcReadCache", () => {
     expect(await cache.getOrLoad("bots.get", "b", async () => "vb-miss")).toBe("vb-new");
   });
 
+  it("caches bots.brain_read with 2s TTL, single-flight, canonical key isolation, and narrow invalidation", async () => {
+    let nowMs = 10_000;
+    let calls = 0;
+    const cache = new RpcReadCache({
+      defaultTtlMs: DEFAULT_RPC_READ_CACHE_TTL_MS,
+      now: () => nowMs,
+    });
+
+    const keyNull = buildCanonicalRpcCacheKey({ botId: "b1", actorMemberId: null });
+    const keyNullOtherOrder = buildCanonicalRpcCacheKey({ actorMemberId: null, botId: "b1" });
+    const keyOtherActor = buildCanonicalRpcCacheKey({ botId: "b1", actorMemberId: "alice" });
+    const keyOtherBot = buildCanonicalRpcCacheKey({ botId: "b2", actorMemberId: null });
+    expect(keyNull).toBe(keyNullOtherOrder);
+    expect(keyNull).not.toBe(keyOtherActor);
+    expect(keyNull).not.toBe(keyOtherBot);
+
+    const flight = createDeferred<{ rev: number }>();
+    const p1 = cache.getOrLoad("bots.brain_read", keyNull, () => {
+      calls += 1;
+      return flight.promise;
+    });
+    const p2 = cache.getOrLoad("bots.brain_read", keyNullOtherOrder, async () => {
+      calls += 1;
+      return { rev: 999 };
+    });
+    const pOtherActor = cache.getOrLoad("bots.brain_read", keyOtherActor, async () => {
+      calls += 1;
+      return { rev: 2 };
+    });
+    expect(calls).toBe(2);
+
+    flight.resolve({ rev: 1 });
+    expect(await Promise.all([p1, p2, pOtherActor])).toEqual([{ rev: 1 }, { rev: 1 }, { rev: 2 }]);
+
+    // Warm hit within 2s TTL
+    nowMs += DEFAULT_RPC_READ_CACHE_TTL_MS - 1;
+    expect(
+      await cache.getOrLoad("bots.brain_read", keyNull, async () => {
+        calls += 1;
+        return { rev: 3 };
+      }),
+    ).toEqual({ rev: 1 });
+    expect(calls).toBe(2);
+
+    // Other buckets stay unaffected when bots.brain_read is invalidated
+    await cache.getOrLoad("bots.tasks_list", "t1", async () => "tasks-v1");
+    await cache.getOrLoad("bots.list", "l1", async () => "list-v1");
+    cache.invalidateBuckets(["bots.brain_read"]);
+    expect(await cache.getOrLoad("bots.tasks_list", "t1", async () => "tasks-v2")).toBe("tasks-v1");
+    expect(await cache.getOrLoad("bots.list", "l1", async () => "list-v2")).toBe("list-v1");
+
+    // Invalidating unrelated buckets must NOT wipe bots.brain_read
+    await cache.getOrLoad("bots.brain_read", keyNull, async () => {
+      calls += 1;
+      return { rev: 4 };
+    });
+    expect(calls).toBe(3);
+    cache.invalidateBuckets(["bots.list", "bots.get", "bots.tasks_list", "sidebar.snapshot"]);
+    expect(
+      await cache.getOrLoad("bots.brain_read", keyNull, async () => {
+        calls += 1;
+        return { rev: 5 };
+      }),
+    ).toEqual({ rev: 4 });
+    expect(calls).toBe(3);
+
+    // invalidateAll bumps bots.brain_read generation and prevents stale in-flight population
+    const staleFlight = createDeferred<{ rev: number }>();
+    const staleRead = cache.getOrLoad("bots.brain_read", keyOtherBot, () => {
+      calls += 1;
+      return staleFlight.promise;
+    });
+    cache.invalidateAll();
+    staleFlight.resolve({ rev: 99 });
+    expect(await staleRead).toEqual({ rev: 99 });
+    expect(
+      await cache.getOrLoad("bots.brain_read", keyOtherBot, async () => {
+        calls += 1;
+        return { rev: 6 };
+      }),
+    ).toEqual({ rev: 6 });
+    expect(calls).toBe(5);
+  });
+
   it("clears cache and bypasses storage after dispose", async () => {
     let calls = 0;
     const cache = new RpcReadCache({ defaultTtlMs: 5_000 });
