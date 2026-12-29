@@ -453,7 +453,7 @@ export class DispatchExecutor {
   }
 
   private resolveRoutingKernel(activeModelRouter: ModelRouter | undefined): RoutingExecutionKernel {
-    if (this.deps.routingKernel) {
+    if (this.deps.routingKernel && activeModelRouter === this.deps.modelRouter) {
       return this.deps.routingKernel;
     }
     return new RoutingExecutionKernel({
@@ -906,6 +906,7 @@ export class DispatchExecutor {
         paseo: input.paseo,
         scope: "dispatched_child",
         reservationPrefix: "dispatch",
+        initialHop: 0,
         maxHops: MAX_DISPATCH_FAILOVER_HOPS + 1,
         beforeCreateWorkspaceId: session.workspaceId,
         resolveRoute: ({ hop, triedProviders: nextTried, plannedProvider }) =>
@@ -930,7 +931,8 @@ export class DispatchExecutor {
         }),
         createAgent: async (attempt, candidateMode, attemptDecision) => {
           const mergedLabels = mergeDispatchLabels(session.labels, attemptDecision);
-          const attemptReason = attempt.failoverReasonCode ?? "availability";
+          const attemptReason =
+            attempt.failoverReasonCode ?? attempt.failoverReason ?? "availability";
           const attemptPrompt =
             attempt.hop > 0
               ? `${redactSecrets(formatRoutingRelayHeadline(attempt.plannedProvider, attempt.actualProvider, attemptReason))}\n[dispatched by bot:${liveBot.id}] ${session.prompt}`
@@ -1237,7 +1239,7 @@ export class DispatchExecutor {
           if (attempt.hop >= MAX_DISPATCH_FAILOVER_HOPS) {
             return;
           }
-          const liveBot = this.deps.getLiveBot();
+          const liveBot = this.deps.botStore?.getBot(session.botId) ?? this.deps.getLiveBot();
           const { memoryStore, usageLedger, hostId } = this.deps;
           const activeModelRouter =
             this.deps.modelRouter ??

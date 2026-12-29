@@ -662,4 +662,142 @@ describe("DispatchExecutor (C6)", () => {
     expect(botToolsSrc).not.toContain("DispatchFirstByteWatchParams");
     expect(botToolsSrc).not.toContain("function armDispatchFirstByteWatch");
   });
+
+  it("does not reuse a modelRouter-less routingKernel when constructing an ephemeral ModelRouter", async () => {
+    const bot = makeBotDefinition({
+      id: "exec-ephemeral-bot",
+      provider: "claude",
+      model: "sonnet",
+    });
+    botStore.upsertBot(bot);
+    const settings = makeRoutingSettings();
+    const emptyKernel = new RoutingExecutionKernel({
+      botStore,
+      memoryStore,
+      getHostModelRoutingSettings: () => settings,
+      getHostId: () => "host-1",
+    });
+    const emptyKernelSpy = vi.spyOn(emptyKernel, "executeRoutedCreate");
+    const paseo = {
+      ...makeProviderSnapshot([
+        { provider: "claude", models: [{ id: "sonnet" }] },
+        { provider: "codex", models: [{ id: "gpt-5" }] },
+      ]),
+      workspaces: {
+        ref: (wsId: string) => ({
+          refresh: async () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          current: () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          agents: {
+            create: async (req: { config: { provider: string } }) => {
+              if (req.config.provider === "claude/sonnet") {
+                throw new Error("503 overloaded");
+              }
+              return { id: "ag_ephemeral_ok" };
+            },
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const executor = new DispatchExecutor({
+      hostId: "host-1",
+      botStore,
+      memoryStore,
+      usageLedger,
+      routingKernel: emptyKernel,
+      getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+      getHostModelRoutingSettings: () => settings,
+    });
+    const res = await executor.executeCreate({
+      workspaceId: "ws_1",
+      prompt: "Ephemeral router check",
+      profile: "impl",
+      notifyOnComplete: true,
+      paseo,
+    });
+    expect(res.isError).toBeFalsy();
+    expect(emptyKernelSpy).not.toHaveBeenCalled();
+  });
+
+  it("re-reads live bot config from botStore during first-byte timeout continuation", async () => {
+    vi.useFakeTimers();
+    const bot = makeBotDefinition({ id: "exec-livebot-bot", provider: "claude", model: "sonnet" });
+    botStore.upsertBot(bot);
+    const settings = makeRoutingSettings();
+    const failover = new RoutingFailoverManager({
+      getProviderConcurrencyLimits: () => settings.providerConcurrencyLimits,
+    });
+    const router = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+      routingFailover: failover,
+    });
+    const kernel = new RoutingExecutionKernel({
+      botStore,
+      memoryStore,
+      modelRouter: router,
+      routingFailover: failover,
+      usageLedger,
+      getHostModelRoutingSettings: () => settings,
+      getHostId: () => "host-1",
+    });
+    let seq = 0;
+    const paseo = {
+      ...makeProviderSnapshot([
+        { provider: "claude", models: [{ id: "sonnet" }] },
+        { provider: "codex", models: [{ id: "gpt-5" }] },
+      ]),
+      workspaces: {
+        ref: (wsId: string) => ({
+          refresh: async () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          current: () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          agents: {
+            create: async () => ({ id: `ag_live_${++seq}` }),
+          },
+        }),
+      },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { id, status: "running" } }),
+          current: () => ({ id, status: "running" }),
+          timeline: { refetch: async () => ({ entries: [] }) },
+          archive: async () => ({}),
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const getBotSpy = vi.spyOn(botStore, "getBot");
+    const executor = new DispatchExecutor({
+      hostId: "host-1",
+      botStore,
+      memoryStore,
+      usageLedger,
+      modelRouter: router,
+      routingFailover: failover,
+      routingKernel: kernel,
+      // Intentionally return stale bot object to prove armFirstByteWatch reads botStore directly.
+      getLiveBot: () => bot,
+      getHostModelRoutingSettings: () => settings,
+    });
+    await executor.executeCreate({
+      workspaceId: "ws_live",
+      prompt: "Watch live bot",
+      profile: "impl",
+      notifyOnComplete: true,
+      paseo,
+    });
+    const updatedBot = { ...bot, name: "Renamed Live Bot" };
+    botStore.upsertBot(updatedBot);
+    getBotSpy.mockClear();
+
+    await vi.advanceTimersByTimeAsync(5_500);
+    await vi.waitFor(() => {
+      expect(seq).toBe(2);
+    });
+    expect(getBotSpy).toHaveBeenCalledWith(bot.id);
+    const fallbackAudit = usageLedger
+      .queryAuditEvents({ category: "policy_guard", limit: 20 })
+      .events.find((e) => e.agentId === "ag_live_2" && e.action === "bot.routing.fallback");
+    expect(fallbackAudit?.actorName).toBe("Renamed Live Bot");
+    failover.dispose();
+  });
 });
