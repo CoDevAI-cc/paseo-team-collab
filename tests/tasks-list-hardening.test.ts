@@ -8,6 +8,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
 import { BOT_MEMORY_SCHEMA_VERSION, BotMemoryStore } from "../server/bot-memory.js";
+import { BotRuntime } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
 import { BotTaskService } from "../server/bot-task-service.js";
 import { HostSnapshotService } from "../server/host-snapshot-service.js";
@@ -15,11 +16,15 @@ import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
+  teamCollabBotsBrainReadRpc,
+  teamCollabBotsGetRpc,
+  teamCollabBotsListRpc,
   teamCollabBotsMarkReadRpc,
   teamCollabBotsTaskCreateRpc,
   teamCollabBotsTasksListRpc,
   teamCollabBotsTaskUpdateRpc,
   teamCollabBotsUpdateRpc,
+  teamCollabSidebarSnapshotRpc,
 } from "../shared/contracts.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
@@ -1394,5 +1399,126 @@ describe("index.server.ts direct tasks_list read path and narrow taskCountsCache
         ?.executionSummary.links.find((l) => l.kind === "delegation" && l.targetId === "del_perm_1")
         ?.runtimeStatus,
     ).toBe("running");
+  });
+
+  it("narrows unrelated agent lifecycle invalidation to snapshot buckets while keeping bot and task caches fresh", async () => {
+    const { server, handlers, hooks } = createTestPluginServer();
+    const res = contribute(server, { dataDir: tmpDir });
+    cleanup = typeof res === "function" ? res : undefined;
+
+    const paseo = makeFakePaseo([{ id: "bot1_ag_0", status: "idle" }]);
+    const ctx = { paseo };
+    const callRpc = (contract: PluginRpcContract, input: unknown) => {
+      const handler = handlers.get(contract.name);
+      if (!handler) throw new Error(`Missing handler for ${contract.name}`);
+      return handler(input, ctx);
+    };
+    const fireHook = async (name: string, payload: unknown) => {
+      for (const h of hooks.get(name) ?? []) {
+        await h(payload, ctx);
+      }
+    };
+
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    try {
+      botStore.upsertBot(
+        makeBotDefinition({
+          id: "bot-narrow",
+          name: "Bot Narrow",
+          scope: "personal",
+          ownerMemberId: "jerry",
+          primaryAgentId: "bot1_ag_0",
+        }),
+      );
+      memoryStore.upsertThread({
+        threadId: "thr_bot_narrow",
+        botId: "bot-narrow",
+        agentId: "bot1_ag_0",
+        title: "Main",
+        titleSource: "user",
+        isPrimary: true,
+        createdByMemberId: "jerry",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        lastActivityAt: "2026-12-20T00:00:00.000Z",
+      });
+    } finally {
+      memoryStore.close();
+    }
+
+    const listBotsSpy = vi.spyOn(BotRuntime.prototype, "listBots");
+    const getBotSpy = vi.spyOn(BotRuntime.prototype, "getBot");
+    const brainSpy = vi.spyOn(BotRuntime.prototype, "readBrain");
+    const invalidateCountsSpy = vi.spyOn(BotTaskService.prototype, "invalidateTaskCountsCache");
+    const listTasksSpy = vi.spyOn(BotTaskService.prototype, "listTasksForMember");
+
+    const warmAll = async () => {
+      await callRpc(teamCollabBotsListRpc, { actorMemberId: "jerry" });
+      await callRpc(teamCollabBotsGetRpc, { botId: "bot-narrow", actorMemberId: "jerry" });
+      await callRpc(teamCollabBotsBrainReadRpc, { botId: "bot-narrow", actorMemberId: "jerry" });
+      await callRpc(teamCollabBotsTasksListRpc, {
+        actorMemberId: "jerry",
+        direction: "received",
+      });
+      await callRpc(teamCollabSidebarSnapshotRpc, {});
+    };
+
+    await warmAll();
+    const afterWarm = {
+      listBots: listBotsSpy.mock.calls.length,
+      getBot: getBotSpy.mock.calls.length,
+      brain: brainSpy.mock.calls.length,
+      invalidateCounts: invalidateCountsSpy.mock.calls.length,
+      listTasks: listTasksSpy.mock.calls.length,
+    };
+
+    // Unrelated human/ordinary agent create/close/archive must NOT flush bots.list, bots.get,
+    // bots.brain_read, or call invalidateTaskCountsCache (snapshot buckets still invalidate;
+    // hostSnapshotService.invalidateAgents() also bumps liveSnapshotVersion for tasks_list).
+    await fireHook("agent.create.after", {
+      agent: { id: "unrelated-1", metadata: {}, labels: {} },
+    });
+    await fireHook("agent.close.after", { agent: { id: "unrelated-1", metadata: {}, labels: {} } });
+    await fireHook("agent.archive.after", {
+      agent: { id: "unrelated-1", metadata: {}, labels: {} },
+      archivedAt: new Date().toISOString(),
+    });
+    await warmAll();
+    expect(listBotsSpy.mock.calls.length).toBe(afterWarm.listBots);
+    expect(getBotSpy.mock.calls.length).toBe(afterWarm.getBot);
+    expect(brainSpy.mock.calls.length).toBe(afterWarm.brain);
+    expect(invalidateCountsSpy.mock.calls.length).toBe(afterWarm.invalidateCounts);
+    expect(listTasksSpy.mock.calls.length).toBe(afterWarm.listTasks + 1);
+
+    // Non-managed task-linked agent MUST invalidate taskCountsCache + bots.list + bots.get,
+    // while keeping bots.brain_read warm.
+    await fireHook("agent.close.after", {
+      agent: {
+        id: "task-linked-ag",
+        metadata: { [TEAM_COLLAB_TASK_ID_META_KEY]: "tsk_ext_1" },
+      },
+    });
+    await warmAll();
+    expect(invalidateCountsSpy.mock.calls.length).toBeGreaterThan(afterWarm.invalidateCounts);
+    expect(listBotsSpy.mock.calls.length).toBe(afterWarm.listBots + 1);
+    expect(getBotSpy.mock.calls.length).toBe(afterWarm.getBot + 1);
+    expect(brainSpy.mock.calls.length).toBe(afterWarm.brain);
+
+    // Managed bot lifecycle event MUST invalidate taskCountsCache + bots.list + bots.get + bots.brain_read.
+    const beforeManaged = {
+      listBots: listBotsSpy.mock.calls.length,
+      getBot: getBotSpy.mock.calls.length,
+      brain: brainSpy.mock.calls.length,
+      invalidateCounts: invalidateCountsSpy.mock.calls.length,
+    };
+    await fireHook("agent.archive.after", {
+      agent: { id: "bot1_ag_0", metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot-narrow" } },
+      archivedAt: new Date().toISOString(),
+    });
+    await warmAll();
+    expect(invalidateCountsSpy.mock.calls.length).toBeGreaterThan(beforeManaged.invalidateCounts);
+    expect(listBotsSpy.mock.calls.length).toBe(beforeManaged.listBots + 1);
+    expect(getBotSpy.mock.calls.length).toBe(beforeManaged.getBot + 1);
+    expect(brainSpy.mock.calls.length).toBe(beforeManaged.brain + 1);
   });
 });

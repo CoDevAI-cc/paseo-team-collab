@@ -533,10 +533,12 @@ export default function contribute(
   const invalidateAgentLifecycleCaches = (isManaged: boolean, isTaskLinked: boolean): void => {
     if (isManaged || isTaskLinked) {
       botTaskService.invalidateTaskCountsCache();
+      invalidateRpcReadCache(
+        isManaged ? PROFILE_AND_SNAPSHOT_CACHE_BUCKETS : BOT_AND_SNAPSHOT_CACHE_BUCKETS,
+      );
+      return;
     }
-    invalidateRpcReadCache(
-      isManaged ? PROFILE_AND_SNAPSHOT_CACHE_BUCKETS : BOT_AND_SNAPSHOT_CACHE_BUCKETS,
-    );
+    invalidateRpcReadCache(SNAPSHOT_CACHE_BUCKETS);
   };
 
   botTaskService.addSubscriber(() => {
