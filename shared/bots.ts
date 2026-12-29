@@ -557,6 +557,8 @@ export const BotGuardrailsSchema = z.object({
     .nullable()
     .catch(null)
     .optional(),
+  /** Explicit opt-in for read-only cross-bot `bot_task_list(scope="all")`. Missing/invalid defaults to false (deny). */
+  allowTaskListAll: z.boolean().catch(false).optional(),
   taskReconcileGraceMinutes: z.number().int().min(0).max(1440).catch(10).default(10),
   unattendedChildModeGuard: BotUnattendedModeGuardSchema.catch("coerce").default("coerce"),
   quietHoursStart: z.string().trim().regex(HHMM_REGEX).optional().catch(undefined),
