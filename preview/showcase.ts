@@ -8151,9 +8151,7 @@ export function buildShowcaseBotTopology(
       b.botId === "nightly-curator",
   );
   const bobBots = visibleBotNodes.filter((b) => b.botId === "qa-triage");
-  const needsReplyBotCount = visibleBotNodes.filter(
-    (b) => b.status === "needs_input" || (b.needsReplyThreadCount ?? 0) > 0,
-  ).length;
+  const needsReplyBotCount = visibleBotNodes.filter((b) => b.status === "needs_input").length;
   const needsReplyThreadCount = visibleThreads.filter((thr) => thr.needsReply).length;
 
   return {

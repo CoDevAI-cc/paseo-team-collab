@@ -1706,6 +1706,8 @@ describe("shared/bot-graph-model", () => {
     expect(formatCronHumanReadable("30 8 * * *", "zh")).toBe("每天 08:30");
     expect(formatCronHumanReadable("*/15 * * * *", "en")).toBe("Every 15 min");
     expect(formatCronHumanReadable("0 */2 * * *", "zh")).toBe("每 2 小时");
+    expect(formatCronHumanReadable("15 */2 * * *", "zh")).toBe("15 */2 * * *");
+    expect(formatCronHumanReadable("15 */2 * * *", "en")).toBe("15 */2 * * *");
     expect(formatCronHumanReadable("0 10 * * 0,6", "zh")).toBe("周末 10:00");
     expect(formatCronHumanReadable("0 8 * * 1", "zh")).toBe("每周一 08:00");
     expect(formatCronHumanReadable("0 8 1 * *", "en")).toBe("0 8 1 * *");

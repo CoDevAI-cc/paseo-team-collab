@@ -545,6 +545,7 @@ export function BotTopologyView({
       prevHostIdRef.current = topology.hostId;
       setEdgeFilter("all");
       setHoveredNodeKey(null);
+      setHoveredEdgeKey(null);
       setZoomMode("fit");
       setCustomScale(1);
     }
@@ -1852,13 +1853,19 @@ export function BotTopologyView({
             <View
               style={[
                 styles.filterRightFadeStep,
-                { backgroundColor: withColorAlpha(theme.colors.surface0, 0.35) },
+                { backgroundColor: withColorAlpha(theme.colors.surface0, 0.25) },
               ]}
             />
             <View
               style={[
                 styles.filterRightFadeStep,
-                { backgroundColor: withColorAlpha(theme.colors.surface0, 0.72) },
+                { backgroundColor: withColorAlpha(theme.colors.surface0, 0.65) },
+              ]}
+            />
+            <View
+              style={[
+                styles.filterRightFadeStep,
+                { backgroundColor: withColorAlpha(theme.colors.surface0, 0.92) },
               ]}
             />
             <View
@@ -1869,11 +1876,42 @@ export function BotTopologyView({
       </View>
 
       {topology.rootTaskChoices.length > 0 ? (
-        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-          <View testID="bot-topology-focus-roots-bar" style={styles.chipBarRow}>
-            {topology.rootTaskChoices.map(renderFocusRootChip)}
-          </View>
-        </ScrollView>
+        <View style={styles.filterBarFadeWrap}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+            <View testID="bot-topology-focus-roots-bar" style={styles.chipBarRowWithFade}>
+              {topology.rootTaskChoices.map(renderFocusRootChip)}
+            </View>
+          </ScrollView>
+          {!isWideCanvas ? (
+            <View
+              testID="bot-topology-roots-fade-hint"
+              pointerEvents="none"
+              style={styles.filterRightFadeStack}
+            >
+              <View
+                style={[
+                  styles.filterRightFadeStep,
+                  { backgroundColor: withColorAlpha(theme.colors.surface0, 0.25) },
+                ]}
+              />
+              <View
+                style={[
+                  styles.filterRightFadeStep,
+                  { backgroundColor: withColorAlpha(theme.colors.surface0, 0.65) },
+                ]}
+              />
+              <View
+                style={[
+                  styles.filterRightFadeStep,
+                  { backgroundColor: withColorAlpha(theme.colors.surface0, 0.92) },
+                ]}
+              />
+              <View
+                style={[styles.filterRightFadeStep, { backgroundColor: theme.colors.surface0 }]}
+              />
+            </View>
+          ) : null}
+        </View>
       ) : null}
 
       {renderLegendAndZoomBar()}
@@ -2102,7 +2140,12 @@ export function BotTopologyView({
                     {[
                       tr.botName,
                       formatCronHumanReadable(tr.schedule, isZhLocale ? "zh" : "en"),
-                      t("botGraph.recentRunsCompact", { count: tr.runs ?? tr.recentRunCount }),
+                      translateCount(
+                        t,
+                        tr.runs ?? tr.recentRunCount,
+                        "botGraph.recentRunsCompactOne",
+                        "botGraph.recentRunsCompact",
+                      ),
                     ]
                       .filter(Boolean)
                       .join(" · ")}
@@ -2692,7 +2735,12 @@ export function BotTopologyView({
                         [tr.botName, formatCronHumanReadable(tr.schedule, isZhLocale ? "zh" : "en")]
                           .filter(Boolean)
                           .join(" · "),
-                        t("botGraph.recentRunsCompact", { count: tr.runs ?? tr.recentRunCount }),
+                        translateCount(
+                          t,
+                          tr.runs ?? tr.recentRunCount,
+                          "botGraph.recentRunsCompactOne",
+                          "botGraph.recentRunsCompact",
+                        ),
                       ]
                         .filter(Boolean)
                         .join("\n")}
@@ -3543,14 +3591,14 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingRight: 24,
+    paddingRight: 32,
   },
   filterRightFadeStack: {
     position: "absolute",
     top: 0,
     right: 0,
     bottom: 0,
-    width: 24,
+    width: 32,
     flexDirection: "row",
   },
   filterRightFadeStep: {

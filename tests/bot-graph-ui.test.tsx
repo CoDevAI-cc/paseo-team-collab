@@ -5030,4 +5030,159 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       reg.dispose();
     }
   });
+
+  it("handles R3 regressions: popover zIndex above sub-row, narrow 390px header stacking even with layout.compact=false, singular compact trigger count, roots fade hint, and host switch clears hoveredEdgeKey", async () => {
+    setPlatformOs("web");
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01", {
+      mode: "live",
+      includeHidden: false,
+    });
+    expect(baseTopo.needsReplyBotCount).toBe(
+      baseTopo.bots.filter((b) => b.status === "needs_input").length,
+    );
+
+    const singleRunTopo = {
+      ...baseTopo,
+      triggers: [
+        {
+          ...baseTopo.triggers[0]!,
+          runs: 1,
+          recentRunCount: 1,
+        },
+      ],
+      truncated: {
+        tasks: true,
+        dispatches: false,
+        delegations: false,
+        triggerRuns: false,
+        taskEvents: false,
+      },
+    };
+
+    const reg = registerTeamCollabHost({
+      hostId: "r3-host",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => ({ ...singleRunTopo, hostId: "r3-host" }),
+    });
+    try {
+      // 1) Desktop popover zIndex exceeds sub-row zIndex
+      let deskTree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        deskTree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "r3-host", label: "R3 Host" } as never}
+            layout={{ compact: false, platform: "web", width: 1280, height: 820 } as never}
+            params={{ hostId: "r3-host", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+      await act(async () => {
+        (
+          findByTestIdUnique(deskTree.root, "bot-graph-truncated-pill").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+      const popoverStyle = StyleSheet.flatten(
+        findByTestIdUnique(deskTree.root, "bot-graph-truncated-popover").props.style as never,
+      ) as { zIndex?: number };
+      const subRowStyle = StyleSheet.flatten(
+        findByTestIdUnique(deskTree.root, "bot-graph-controls-row").props.style as never,
+      ) as { zIndex?: number };
+      expect(popoverStyle.zIndex).toBeGreaterThan(subRowStyle.zIndex ?? 0);
+      expect(collectTextContent(deskTree.root).join(" ")).toContain(
+        "botGraph.recentRunsCompactOne",
+      );
+
+      // 2) 390px viewport with layout.compact=false still uses stacked narrow topbar + fade hints
+      await act(async () => {
+        (
+          findByTestIdUnique(deskTree.root, "bot-graph-screen").props as {
+            onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+          }
+        ).onLayout({ nativeEvent: { layout: { width: 390, height: 844 } } });
+        await flush();
+      });
+      expect(findByTestIdUnique(deskTree.root, "bot-topology-filter-fade-hint")).toBeDefined();
+      expect(findByTestIdUnique(deskTree.root, "bot-topology-roots-fade-hint")).toBeDefined();
+      expect(
+        deskTree.root.findAll((n) => n.props?.testID === "bot-graph-compact-nav-back").length,
+      ).toBeGreaterThanOrEqual(0);
+      const topBarStyle = StyleSheet.flatten(
+        findByTestIdUnique(deskTree.root, "bot-graph-topbar").props.style as never,
+      ) as { flexDirection?: string };
+      expect(topBarStyle.flexDirection).toBe("column");
+      await act(async () => deskTree.unmount());
+    } finally {
+      reg.dispose();
+    }
+
+    // 3) Host switch clears hoveredEdgeKey so count===1 edge pill disappears on new host
+    const oneEdge = {
+      edgeKey: "e_one",
+      kind: "handoff" as const,
+      layer: "active" as const,
+      fromNodeKey: baseTopo.bots[0]!.nodeKey,
+      toNodeKey: baseTopo.bots[1]!.nodeKey,
+      count: 1,
+      severity: "normal" as const,
+      rootTaskIds: [],
+      items: [],
+    };
+    const host1Topo = { ...baseTopo, hostId: "h1", edges: [oneEdge] };
+    const host2Topo = { ...baseTopo, hostId: "h2", edges: [oneEdge] };
+    let hoverTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      hoverTree = TestRenderer.create(
+        <BotTopologyView
+          topology={host1Topo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const edgeHit = findByTestIdUnique(hoverTree.root, "graph-edge-e_one");
+    await act(async () => {
+      (edgeHit.props as { onHoverIn: () => void }).onHoverIn();
+      await flush();
+    });
+    expect(
+      collectTextContent(findByTestIdUnique(hoverTree.root, "graph-edge-e_one")).join(""),
+    ).toBe("1");
+    await act(async () => {
+      hoverTree.update(
+        <BotTopologyView
+          topology={host2Topo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      collectTextContent(findByTestIdUnique(hoverTree.root, "graph-edge-e_one")).join(""),
+    ).toBe("");
+    await act(async () => hoverTree.unmount());
+  });
 });

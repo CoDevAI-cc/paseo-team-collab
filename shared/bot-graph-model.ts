@@ -1164,7 +1164,7 @@ export function formatCronHumanReadable(
     }
   }
   // Every N hours: 0 */N * * *
-  if (/^\d+$/.test(min!) && hour!.startsWith("*/") && dom === "*" && mon === "*" && dow === "*") {
+  if (min === "0" && hour!.startsWith("*/") && dom === "*" && mon === "*" && dow === "*") {
     const step = Number(hour!.slice(2));
     if (Number.isInteger(step) && step > 0) {
       return isZh ? `每 ${step} 小时` : `Every ${step} hr`;

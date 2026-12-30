@@ -850,6 +850,7 @@ export function BotGraphScreen({
   }, [selection, topology, flow, viewMode]);
 
   const wideDesktop = containerWidth >= 1100;
+  const isNarrowTopBar = layout.compact || containerWidth < 760;
   const selectedKey = getSelectionKey(resolvedSelection);
   const selectableHostEntries = useMemo(
     () =>
@@ -1100,14 +1101,14 @@ export function BotGraphScreen({
         testID="bot-graph-topbar"
         style={[
           styles.topBar,
-          layout.compact && styles.topBarCompact,
+          isNarrowTopBar && styles.topBarCompact,
           {
             borderBottomColor: theme.colors.border,
             backgroundColor: theme.colors.surface1,
           },
         ]}
       >
-        {layout.compact ? (
+        {isNarrowTopBar ? (
           <>
             <View style={styles.compactTitleRow}>
               <View style={styles.compactTitleLeft}>
@@ -1133,7 +1134,7 @@ export function BotGraphScreen({
                 icon="RefreshCw"
                 variant="outline"
                 compactSize
-                hitSlop={5}
+                hitSlop={layout.compact ? 5 : undefined}
                 theme={theme}
                 compactLayout
                 style={styles.compactRefreshBtn}
@@ -1145,7 +1146,7 @@ export function BotGraphScreen({
                 }}
               />
             </View>
-            {renderHostPills(true)}
+            {renderHostPills(layout.compact)}
             <View
               testID="bot-graph-controls-row"
               style={[styles.controlsRow, styles.controlsRowCompact]}
@@ -1163,8 +1164,8 @@ export function BotGraphScreen({
               />
               {viewMode === "topology" ? (
                 <View style={styles.compactToggleGroup}>
-                  {renderHiddenToggle(true)}
-                  {renderHistoryToggle(true)}
+                  {renderHiddenToggle(layout.compact)}
+                  {renderHistoryToggle(layout.compact)}
                 </View>
               ) : null}
             </View>
@@ -1388,6 +1389,8 @@ const styles = StyleSheet.create({
     flexDirection: "column",
   },
   desktopTopBarRow: {
+    position: "relative",
+    zIndex: 80,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -1397,12 +1400,16 @@ const styles = StyleSheet.create({
     minHeight: 48,
   },
   desktopRightCluster: {
+    position: "relative",
+    zIndex: 85,
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
     flexShrink: 0,
   },
   desktopSubRow: {
+    position: "relative",
+    zIndex: 30,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -1503,7 +1510,7 @@ const styles = StyleSheet.create({
   },
   truncatedAnchorWrap: {
     position: "relative",
-    zIndex: 60,
+    zIndex: 85,
   },
   popoverBackdrop: {
     position: "absolute",
@@ -1524,7 +1531,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 10,
     gap: 8,
-    zIndex: 70,
+    zIndex: 90,
   },
   truncatedPopoverCompact: {
     right: undefined,
