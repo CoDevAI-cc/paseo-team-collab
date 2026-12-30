@@ -236,7 +236,7 @@ export function extractSafeErrorCode(body: unknown, secretCredential: string): s
   return trimmed;
 }
 
-function extractSafeEtag(rawEtag: string | null, secretCredential: string): string | null {
+export function extractSafeEtag(rawEtag: string | null, secretCredential: string): string | null {
   if (!rawEtag) {
     return null;
   }
@@ -270,7 +270,7 @@ function isValidBlueprintIdentifier(rawId: string): boolean {
   return true;
 }
 
-function formatIfNoneMatchHeader(rawDigest: string): string {
+export function formatIfNoneMatchHeader(rawDigest: string): string {
   const trimmed = rawDigest.trim();
   if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
     return trimmed;
