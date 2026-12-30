@@ -266,6 +266,9 @@ export class BotGraphService {
   ) => boolean;
   private readonly hostSnapshotService: HostSnapshotService;
   private readonly onTiming?: (timing: BotGraphTopologyTiming) => void;
+  private readonly topologyInFlight = new Map<string, Promise<BotGraphTopologyPayload>>();
+  private readonly paseoInstanceIds = new WeakMap<object, number>();
+  private nextPaseoInstanceId = 1;
 
   constructor(options: BotGraphServiceOptions) {
     this.botStore = options.botStore;
@@ -584,6 +587,53 @@ export class BotGraphService {
     return null;
   }
 
+  private getPaseoInstanceKey(paseo: PaseoApi | null | undefined): string {
+    if (!paseo || typeof paseo !== "object") return "none";
+    const existing = this.paseoInstanceIds.get(paseo);
+    if (existing !== undefined) return String(existing);
+    const id = this.nextPaseoInstanceId;
+    this.nextPaseoInstanceId += 1;
+    this.paseoInstanceIds.set(paseo, id);
+    return String(id);
+  }
+
+  private buildTopologyFlightKey(params: {
+    hostId: string;
+    hostName: string | null;
+    actorMemberId: string | null;
+    roster: readonly TeamMemberProfile[];
+    mode: BotGraphTopologyMode;
+    includeHidden: boolean;
+    includeHistory30d: boolean;
+    focusRootIds: readonly string[];
+    paseo: PaseoApi | null | undefined;
+    taskWriteGen: number;
+    explicitNowMs: number | undefined;
+  }): string {
+    const actorProfile = params.actorMemberId
+      ? (params.roster.find((m) => m.id === params.actorMemberId) ?? null)
+      : null;
+    const actorTeams = Array.isArray(actorProfile?.teams)
+      ? Array.from(new Set(actorProfile.teams.map((t) => t.trim()).filter(Boolean))).sort()
+      : [];
+    const actorFingerprint = actorProfile
+      ? `${actorProfile.enabled !== false ? "1" : "0"}:${actorTeams.join(",")}`
+      : "none";
+    return JSON.stringify([
+      params.hostId,
+      params.hostName ?? "",
+      params.actorMemberId ?? "",
+      actorFingerprint,
+      params.mode,
+      params.includeHidden ? 1 : 0,
+      params.includeHistory30d ? 1 : 0,
+      params.focusRootIds,
+      this.getPaseoInstanceKey(params.paseo),
+      params.taskWriteGen,
+      params.explicitNowMs !== undefined ? String(params.explicitNowMs) : "__live__",
+    ]);
+  }
+
   async getTopology(params: {
     actorMemberId?: string | null;
     includeHistory30d?: boolean;
@@ -594,15 +644,13 @@ export class BotGraphService {
     paseo?: PaseoApi | null;
     nowMs?: number;
   }): Promise<BotGraphTopologyPayload> {
-    const nowMs = params.nowMs ?? Date.now();
     const hostId = this.getHostId();
     const hostName = this.getHostName?.() ?? null;
     const mode: BotGraphTopologyMode = params.mode ?? "full";
     const includeHidden = params.includeHidden ?? false;
+    const includeHistory30d = params.includeHistory30d === true;
     const activePaseo = params.paseo ?? this.getPaseo?.() ?? null;
-    const since30dIso = new Date(
-      nowMs - BOT_GRAPH_HISTORY_WINDOW_DAYS * 24 * 60 * 60 * 1000,
-    ).toISOString();
+    const actorMemberId = params.actorMemberId?.trim() || null;
 
     const focusRootSet = new Set<string>();
     if (params.focusRootTaskId?.trim()) {
@@ -612,8 +660,71 @@ export class BotGraphService {
       const clean = rawId.trim();
       if (clean) focusRootSet.add(clean);
     }
+    const focusRootIds = Array.from(focusRootSet).sort();
+    const roster = this.getRosterMembers();
+    const taskWriteGen =
+      typeof this.memoryStore.getTaskWriteGeneration === "function"
+        ? this.memoryStore.getTaskWriteGeneration()
+        : 0;
+    const flightKey = this.buildTopologyFlightKey({
+      hostId,
+      hostName,
+      actorMemberId,
+      roster,
+      mode,
+      includeHidden,
+      includeHistory30d,
+      focusRootIds,
+      paseo: activePaseo,
+      taskWriteGen,
+      explicitNowMs: params.nowMs,
+    });
+    const existing = this.topologyInFlight.get(flightKey);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = this.computeTopology({
+      ...params,
+      hostId,
+      hostName,
+      mode,
+      includeHidden,
+      activePaseo,
+      focusRootSet,
+      roster,
+    }).finally(() => {
+      if (this.topologyInFlight.get(flightKey) === promise) {
+        this.topologyInFlight.delete(flightKey);
+      }
+    });
+    this.topologyInFlight.set(flightKey, promise);
+    return promise;
+  }
+
+  private async computeTopology(params: {
+    actorMemberId?: string | null;
+    includeHistory30d?: boolean;
+    mode: BotGraphTopologyMode;
+    includeHidden: boolean;
+    focusRootTaskId?: string | null;
+    focusRootTaskIds?: readonly string[] | null;
+    paseo?: PaseoApi | null;
+    nowMs?: number;
+    hostId: string;
+    hostName: string | null;
+    activePaseo: PaseoApi | null;
+    focusRootSet: Set<string>;
+    roster: readonly TeamMemberProfile[];
+  }): Promise<BotGraphTopologyPayload> {
+    const nowMs = params.nowMs ?? Date.now();
+    const { hostId, hostName, mode, includeHidden, activePaseo, focusRootSet, roster } = params;
+    const since30dIso = new Date(
+      nowMs - BOT_GRAPH_HISTORY_WINDOW_DAYS * 24 * 60 * 60 * 1000,
+    ).toISOString();
 
     const allBots = this.botStore.listBots();
+    const allBotMap = new Map(allBots.map((b) => [b.id, b]));
     const authVisibleBots = allBots.filter((bot) =>
       this.taskService.canMemberViewBotRecord(bot, params.actorMemberId),
     );
@@ -624,7 +735,6 @@ export class BotGraphService {
     const visibleBotIds = visibleBots.map((b) => b.id);
     const visibleBotMap = new Map(visibleBots.map((b) => [b.id, b]));
 
-    const roster = this.getRosterMembers();
     const rosterNameById = new Map<string, string>();
     for (const member of roster) {
       if (member.id) {
@@ -685,7 +795,7 @@ export class BotGraphService {
     const hostSnapshotMs = Math.max(0, Math.round(performance.now() - snapshotStartMs));
 
     const canViewTopologyTask = (row: BotTaskDbRow) => {
-      const ownerBot = this.botStore.getBot(row.ownerBotId);
+      const ownerBot = allBotMap.get(row.ownerBotId) ?? null;
       if (!includeHidden && ownerBot?.hidden) {
         return false;
       }
@@ -768,44 +878,90 @@ export class BotGraphService {
     const sqlMs = Math.max(0, Math.round(performance.now() - sqlStartMs));
 
     const hydrateStartMs = performance.now();
-    const visibleRecentTaskRows = rawRecentTasks.filter((row) => canViewTopologyTask(row));
-    const allHydratedTasks = this.taskService.hydrateTasksForGraph({
-      rows: visibleRecentTaskRows,
+    const treeProgressCache = this.taskService.createTreeProgressCacheForGraph();
+    const taskVisibilityCache = new Map<
+      string,
+      { state: "visible"; row: BotTaskDbRow } | { state: "hidden" } | { state: "missing" }
+    >();
+    const visibleRecentTaskRows: BotTaskDbRow[] = [];
+    for (const row of rawRecentTasks) {
+      if (canViewTopologyTask(row)) {
+        visibleRecentTaskRows.push(row);
+        taskVisibilityCache.set(row.taskId, { state: "visible", row });
+      } else {
+        taskVisibilityCache.set(row.taskId, { state: "hidden" });
+      }
+    }
+    // Every driftState alert ("needs_review" / "pending_confirm") is only assigned when status === "in_progress" (active).
+    let rowsToHydrate = visibleRecentTaskRows;
+    if (mode === "live") {
+      rowsToHydrate = visibleRecentTaskRows.filter((row) => isBotTaskActiveStatus(row.status));
+    } else if (mode === "archived") {
+      rowsToHydrate = visibleRecentTaskRows.filter((row) => !isBotTaskActiveStatus(row.status));
+    }
+    const hydratedTasks = this.taskService.hydrateTasksForGraph({
+      rows: rowsToHydrate,
       liveMap,
       nowMs,
       canViewTask: canViewTopologyTask,
       canViewThreadBot,
+      treeProgressCache,
     });
-    let hydratedTasks = allHydratedTasks;
-    if (mode === "live") {
-      hydratedTasks = allHydratedTasks.filter(
-        (task) =>
-          isBotTaskActiveStatus(task.status) ||
-          task.driftState === "needs_review" ||
-          task.driftState === "pending_confirm",
-      );
-    } else if (mode === "archived") {
-      hydratedTasks = allHydratedTasks.filter((task) => !isBotTaskActiveStatus(task.status));
-    }
     const renderedTaskNodeIdSet = new Set(hydratedTasks.map((t) => t.taskId));
     const hydratedTaskById = new Map(hydratedTasks.map((t) => [t.taskId, t]));
-    const visibleRawTaskCache = new Map<string, BotTaskDbRow | null>();
-    for (const row of visibleRecentTaskRows) {
-      visibleRawTaskCache.set(row.taskId, row);
-    }
-    const getVisibleTaskRow = (taskId: string | null | undefined): BotTaskDbRow | null => {
+
+    const prefetchTaskVisibility = (taskIds: Iterable<string | null | undefined>): void => {
+      const missingIds: string[] = [];
+      for (const rawId of taskIds) {
+        const clean = rawId?.trim();
+        if (!clean || taskVisibilityCache.has(clean)) continue;
+        missingIds.push(clean);
+      }
+      if (missingIds.length === 0) return;
+      const uniqueMissing = Array.from(new Set(missingIds));
+      const fetched = this.memoryStore.getTasksByIds(uniqueMissing);
+      const foundIds = new Set<string>();
+      for (const row of fetched) {
+        foundIds.add(row.taskId);
+        if (canViewTopologyTask(row)) {
+          taskVisibilityCache.set(row.taskId, { state: "visible", row });
+        } else {
+          taskVisibilityCache.set(row.taskId, { state: "hidden" });
+        }
+      }
+      for (const id of uniqueMissing) {
+        if (!foundIds.has(id)) {
+          taskVisibilityCache.set(id, { state: "missing" });
+        }
+      }
+    };
+
+    const getTaskVisibility = (
+      taskId: string | null | undefined,
+    ): { state: "visible"; row: BotTaskDbRow } | { state: "hidden" } | { state: "missing" } => {
       const clean = taskId?.trim();
-      if (!clean) return null;
-      if (visibleRawTaskCache.has(clean)) {
-        return visibleRawTaskCache.get(clean) ?? null;
-      }
+      if (!clean) return { state: "missing" };
+      const cached = taskVisibilityCache.get(clean);
+      if (cached) return cached;
       const loaded = this.memoryStore.getTask(clean);
-      if (!loaded || !canViewTopologyTask(loaded)) {
-        visibleRawTaskCache.set(clean, null);
-        return null;
+      if (!loaded) {
+        const entry = { state: "missing" as const };
+        taskVisibilityCache.set(clean, entry);
+        return entry;
       }
-      visibleRawTaskCache.set(clean, loaded);
-      return loaded;
+      if (!canViewTopologyTask(loaded)) {
+        const entry = { state: "hidden" as const };
+        taskVisibilityCache.set(clean, entry);
+        return entry;
+      }
+      const entry = { state: "visible" as const, row: loaded };
+      taskVisibilityCache.set(clean, entry);
+      return entry;
+    };
+
+    const getVisibleTaskRow = (taskId: string | null | undefined): BotTaskDbRow | null => {
+      const vis = getTaskVisibility(taskId);
+      return vis.state === "visible" ? vis.row : null;
     };
 
     // Ensure root tasks referenced by active/recent child tasks are loaded if visible
@@ -826,14 +982,33 @@ export class BotGraphService {
         nowMs,
         canViewTask: canViewTopologyTask,
         canViewThreadBot,
+        treeProgressCache,
       });
       for (const row of extraRows) {
-        visibleRawTaskCache.set(row.taskId, row);
+        taskVisibilityCache.set(row.taskId, { state: "visible", row });
       }
       for (const task of extraHydrated) {
         hydratedTaskById.set(task.taskId, task);
       }
     }
+
+    // Batch-prefetch all task IDs referenced by triggers, delegations, task events, parent links, and dependencies.
+    const referencedTaskIds = new Set<string>();
+    for (const run of recentTriggerRuns) {
+      if (run.taskId) referencedTaskIds.add(run.taskId);
+    }
+    for (const del of recentDelegations) {
+      if (del.taskId) referencedTaskIds.add(del.taskId);
+      if (del.callerTaskId) referencedTaskIds.add(del.callerTaskId);
+    }
+    for (const ev of recentTaskEvents) {
+      if (ev.taskId) referencedTaskIds.add(ev.taskId);
+    }
+    for (const task of hydratedTasks) {
+      if (task.parentTaskId) referencedTaskIds.add(task.parentTaskId);
+      for (const depId of task.dependsOn) referencedTaskIds.add(depId);
+    }
+    prefetchTaskVisibility(referencedTaskIds);
 
     // If a child subtree is visible while its true root task is invisible/private, alias the group to the visible top-level entry task so no private root ID is exposed
     const tasksByRawRoot = new Map<string, BotTaskRecord[]>();
@@ -1274,13 +1449,11 @@ export class BotGraphService {
     for (const run of recentTriggerRuns) {
       if (!visibleBotIdSet.has(run.botId)) continue;
       if (isDispatchCallbackTriggerRun(run)) continue;
-      const runTaskRow = run.taskId ? getVisibleTaskRow(run.taskId) : null;
-      if (run.taskId && !runTaskRow) {
-        const rawTask = this.memoryStore.getTask(run.taskId);
-        if (rawTask && !canViewTopologyTask(rawTask)) {
-          continue;
-        }
+      const runTaskVis = run.taskId ? getTaskVisibility(run.taskId) : null;
+      if (runTaskVis?.state === "hidden") {
+        continue;
       }
+      const runTaskRow = runTaskVis?.state === "visible" ? runTaskVis.row : null;
       const trigKind: "schedule" | "event" = isTriggerKindSchedule(run.source)
         ? "schedule"
         : "event";
@@ -1505,16 +1678,12 @@ export class BotGraphService {
       if (!visibleBotIdSet.has(del.callerBotId) || !visibleBotIdSet.has(del.botId)) {
         continue;
       }
-      const linkedTaskRow = del.taskId ? getVisibleTaskRow(del.taskId) : null;
-      if (del.taskId && !linkedTaskRow) {
-        const rawLinked = this.memoryStore.getTask(del.taskId);
-        if (rawLinked && !canViewTopologyTask(rawLinked)) continue;
-      }
-      const callerTaskRow = del.callerTaskId ? getVisibleTaskRow(del.callerTaskId) : null;
-      if (del.callerTaskId && !callerTaskRow) {
-        const rawCaller = this.memoryStore.getTask(del.callerTaskId);
-        if (rawCaller && !canViewTopologyTask(rawCaller)) continue;
-      }
+      const linkedTaskVis = del.taskId ? getTaskVisibility(del.taskId) : null;
+      if (linkedTaskVis?.state === "hidden") continue;
+      const linkedTaskRow = linkedTaskVis?.state === "visible" ? linkedTaskVis.row : null;
+      const callerTaskVis = del.callerTaskId ? getTaskVisibility(del.callerTaskId) : null;
+      if (callerTaskVis?.state === "hidden") continue;
+      const callerTaskRow = callerTaskVis?.state === "visible" ? callerTaskVis.row : null;
       const rootTaskId = toSafeRootId(
         linkedTaskRow?.rootTaskId ??
           callerTaskRow?.rootTaskId ??
@@ -1880,6 +2049,22 @@ export class BotGraphService {
       }
     }
     const dispatchById = new Map(visibleDispatches.map((d) => [d.dispatchId, d]));
+    const missingDispatchIds = new Set<string>();
+    for (const task of hydratedTasks) {
+      for (const link of task.links) {
+        if (link.kind === "dispatch" && !dispatchById.has(link.targetId)) {
+          missingDispatchIds.add(link.targetId);
+        }
+      }
+    }
+    if (missingDispatchIds.size > 0) {
+      const fetchedDispatches = this.memoryStore.getBotDispatchesByIds(
+        Array.from(missingDispatchIds),
+      );
+      for (const [id, d] of fetchedDispatches.entries()) {
+        dispatchById.set(id, d);
+      }
+    }
 
     const linkedBotByAgentId = new Map<string, string>();
     const relatedTaskIdsByAgentId = new Map<string, Set<string>>();
@@ -1925,8 +2110,7 @@ export class BotGraphService {
         } else if (link.kind === "agent" && !threadAgentToBotId.has(link.targetId)) {
           recordAgentTaskRelation(link.targetId, task.ownerBotId, task.taskId);
         } else if (link.kind === "dispatch") {
-          const d =
-            dispatchById.get(link.targetId) ?? this.memoryStore.getBotDispatch(link.targetId);
+          const d = dispatchById.get(link.targetId) ?? null;
           if (d && visibleBotIdSet.has(d.sourceBotId)) {
             if (mode === "live" && d.status !== "running") {
               continue;
@@ -2065,6 +2249,16 @@ export class BotGraphService {
       workspacesById,
       referencedWorkspaceIds: filteredRefWsIds,
     });
+    const agentRelatedTaskIds: string[] = [];
+    for (const wsGroup of workspaceGroups) {
+      for (const ag of wsGroup.activeAgents) {
+        for (const tid of ag.relatedTaskIds) agentRelatedTaskIds.push(tid);
+      }
+      for (const arch of wsGroup.archivedAgents) {
+        for (const tid of arch.relatedTaskIds) agentRelatedTaskIds.push(tid);
+      }
+    }
+    prefetchTaskVisibility(agentRelatedTaskIds);
 
     // Connect Tasks/Bots -> Active Agents (`agent_dispatch`) and Tasks/Bots -> Workspaces (`workspace_link`)
     const botConnectedToWsViaActiveAgent = new Set<string>();
@@ -2074,8 +2268,7 @@ export class BotGraphService {
         if (link.kind === "agent" && !agentTaskMap.has(link.targetId)) {
           agentTaskMap.set(link.targetId, task);
         } else if (link.kind === "dispatch") {
-          const d =
-            dispatchById.get(link.targetId) ?? this.memoryStore.getBotDispatch(link.targetId);
+          const d = dispatchById.get(link.targetId) ?? null;
           if (
             d &&
             (mode !== "live" || d.status === "running") &&
@@ -2314,7 +2507,6 @@ export class BotGraphService {
     const foldedTaskCount = taskNodes.filter((t) => !t.isExpanded).length;
 
     // Root Task Choices for the Task Flow dropdown & focus selector (unified computeTaskProgress rollup)
-    const treeProgressCache = this.taskService.createTreeProgressCacheForGraph();
     const tasksByRoot = new Map<string, BotTaskRecord[]>();
     for (const task of hydratedTaskById.values()) {
       const list = tasksByRoot.get(task.rootTaskId) ?? [];

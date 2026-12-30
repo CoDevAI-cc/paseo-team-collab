@@ -4004,18 +4004,24 @@ export class BotMemoryStore {
     if (this.closed || targetAgentIds.length === 0) return out;
     const unique = Array.from(new Set(targetAgentIds.map((id) => id.trim()).filter(Boolean)));
     if (unique.length === 0) return out;
-    const placeholders = unique.map(() => "?").join(", ");
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM bot_dispatches
-         WHERE target_agent_id IN (${placeholders})
-         ORDER BY created_at DESC, rowid DESC`,
-      )
-      .all(...unique) as Record<string, unknown>[];
-    for (const row of rows) {
-      const mapped = this.mapBotDispatchRow(row);
-      if (!out.has(mapped.targetAgentId)) {
-        out.set(mapped.targetAgentId, mapped);
+    const chunkSize = 400;
+    for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const chunk = unique.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM (
+             SELECT *, ROW_NUMBER() OVER (PARTITION BY target_agent_id ORDER BY created_at DESC, rowid DESC) AS __rn
+             FROM bot_dispatches
+             WHERE target_agent_id IN (${placeholders})
+           ) WHERE __rn = 1`,
+        )
+        .all(...chunk) as Record<string, unknown>[];
+      for (const row of rows) {
+        const mapped = this.mapBotDispatchRow(row);
+        if (!out.has(mapped.targetAgentId)) {
+          out.set(mapped.targetAgentId, mapped);
+        }
       }
     }
     return out;
@@ -5184,19 +5190,25 @@ export class BotMemoryStore {
     if (this.closed || botAgentIds.length === 0) return out;
     const unique = Array.from(new Set(botAgentIds.map((id) => id.trim()).filter(Boolean)));
     if (unique.length === 0) return out;
-    const placeholders = unique.map(() => "?").join(", ");
-    const rows = this.db
-      .prepare(
-        `SELECT ${DELEGATION_SELECT_COLS}
-         FROM bot_delegations
-         WHERE bot_agent_id IN (${placeholders})
-         ORDER BY created_at DESC, rowid DESC`,
-      )
-      .all(...unique) as BotDelegationRow[];
-    for (const row of rows) {
-      const mapped = this.mapDelegationRow(row);
-      if (!out.has(mapped.botAgentId)) {
-        out.set(mapped.botAgentId, mapped);
+    const chunkSize = 400;
+    for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const chunk = unique.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT ${DELEGATION_SELECT_COLS} FROM (
+             SELECT ${DELEGATION_SELECT_COLS},
+                    ROW_NUMBER() OVER (PARTITION BY bot_agent_id ORDER BY created_at DESC, rowid DESC) AS __rn
+             FROM bot_delegations
+             WHERE bot_agent_id IN (${placeholders})
+           ) WHERE __rn = 1`,
+        )
+        .all(...chunk) as BotDelegationRow[];
+      for (const row of rows) {
+        const mapped = this.mapDelegationRow(row);
+        if (!out.has(mapped.botAgentId)) {
+          out.set(mapped.botAgentId, mapped);
+        }
       }
     }
     return out;
@@ -6971,6 +6983,33 @@ export class BotMemoryStore {
     return rows.map((r) => this.mapBotTaskRow(r));
   }
 
+  listChildTasksForParents(parentTaskIds: readonly string[]): Map<string, BotTaskDbRow[]> {
+    const out = new Map<string, BotTaskDbRow[]>();
+    if (this.closed || parentTaskIds.length === 0) return out;
+    const unique = Array.from(new Set(parentTaskIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const chunkSize = 400;
+    for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const chunk = unique.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM bot_tasks
+           WHERE parent_task_id IN (${placeholders})
+           ORDER BY parent_task_id ASC, created_at ASC`,
+        )
+        .all(...chunk) as Record<string, unknown>[];
+      for (const raw of rows) {
+        const mapped = this.mapBotTaskRow(raw);
+        if (!mapped.parentTaskId) continue;
+        const list = out.get(mapped.parentTaskId) ?? [];
+        list.push(mapped);
+        out.set(mapped.parentTaskId, list);
+      }
+    }
+    return out;
+  }
+
   listWaitingTasksForPrReconcile(
     options:
       | number
@@ -7908,6 +7947,39 @@ export class BotMemoryStore {
     return rows.map((r) => this.mapTaskEventRow(r)).reverse();
   }
 
+  countReopensForTasks(taskIds: readonly string[], limitPerTask = 200): Map<string, number> {
+    const out = new Map<string, number>();
+    if (this.closed || taskIds.length === 0) return out;
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const bounded = Math.max(1, Math.min(200, Math.floor(limitPerTask)));
+    const chunkSize = 400;
+    for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const chunk = unique.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT task_id, COUNT(*) AS reopen_count
+           FROM (
+             SELECT task_id, event_kind, from_status, to_status,
+                    ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at DESC) AS __rn
+             FROM bot_task_events
+             WHERE task_id IN (${placeholders})
+           )
+           WHERE __rn <= ?
+             AND event_kind = 'status_changed'
+             AND from_status IN ('done', 'cancelled')
+             AND to_status IN ('pending', 'in_progress', 'waiting', 'blocked')
+           GROUP BY task_id`,
+        )
+        .all(...chunk, bounded) as Array<{ task_id: string; reopen_count: number }>;
+      for (const row of rows) {
+        out.set(row.task_id, Number(row.reopen_count) || 0);
+      }
+    }
+    return out;
+  }
+
   /** Counts task events whose JSON `detail_json.routingEvent` matches `routingEvent` without truncation. */
   countTaskRoutingEvents(taskId: string, routingEvent: string): number {
     const cleanTaskId = taskId.trim();
@@ -8172,6 +8244,40 @@ export class BotMemoryStore {
       )
       .all(rootTaskId.trim(), bounded) as Record<string, unknown>[];
     return rows.map((r) => this.mapBotTaskRow(r));
+  }
+
+  listTasksByRootTaskIds(
+    rootTaskIds: readonly string[],
+    limitPerRoot = 500,
+  ): Map<string, BotTaskDbRow[]> {
+    const out = new Map<string, BotTaskDbRow[]>();
+    if (this.closed || rootTaskIds.length === 0) return out;
+    const unique = Array.from(new Set(rootTaskIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const bounded = Math.max(1, Math.min(500, Math.floor(limitPerRoot)));
+    const chunkSize = 400;
+    for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const chunk = unique.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM (
+             SELECT *, ROW_NUMBER() OVER (PARTITION BY root_task_id ORDER BY created_at ASC, rowid ASC) AS __rn
+             FROM bot_tasks
+             WHERE root_task_id IN (${placeholders})
+           )
+           WHERE __rn <= ?
+           ORDER BY root_task_id ASC, __rn ASC`,
+        )
+        .all(...chunk, bounded) as Record<string, unknown>[];
+      for (const raw of rows) {
+        const mapped = this.mapBotTaskRow(raw);
+        const list = out.get(mapped.rootTaskId) ?? [];
+        list.push(mapped);
+        out.set(mapped.rootTaskId, list);
+      }
+    }
+    return out;
   }
 
   hasMoreRecentTriggerRunsForBots(

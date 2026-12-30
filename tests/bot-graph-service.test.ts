@@ -3434,4 +3434,299 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     expect(liveTopo.triggers.some((t) => t.triggerId === "sch_disabled")).toBe(false);
     expect(liveTopo.triggers.some((t) => t.triggerId === "sub_disabled")).toBe(false);
   });
+
+  it("batches child task, reopen count, root tree, and dispatch lookups with identical visibility semantics", async () => {
+    const teamBot = makeTeamBot("bot-batch-team", "Batch Team Bot", "alice");
+    const privBot = makeBotDefinition({
+      id: "bot-batch-priv-bob",
+      name: "Bob Private Bot",
+      shortName: "BobPriv",
+      scope: "personal",
+      ownerMemberId: "bob",
+      primaryAgentId: "ag_bot-batch-priv-bob",
+      guardrails: { ...DEFAULT_BOT_GUARDRAILS, writePolicy: "safe-auto" },
+    });
+    botStore.upsertBot(teamBot);
+    botStore.upsertBot(privBot);
+
+    const root = memoryStore.createTask({
+      taskId: "tsk_batch_root",
+      ownerBotId: teamBot.id,
+      title: "Batch Root",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T08:00:00.000Z",
+    });
+    const privChild = memoryStore.createTask({
+      taskId: "tsk_batch_priv_child",
+      ownerBotId: privBot.id,
+      parentTaskId: root.taskId,
+      title: "Bob Secret Child",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "bob",
+      nowIso: "2026-12-20T08:05:00.000Z",
+    });
+    const missingRefDispatch = memoryStore.createBotDispatch({
+      dispatchId: "dsp_batch_exec",
+      sourceBotId: teamBot.id,
+      targetAgentId: "ag_batch_exec",
+      action: "create",
+      workspaceId: "ws_batch",
+      promptPreview: "batch exec",
+      createdAt: "2026-12-20T08:10:00.000Z",
+    });
+    memoryStore.addTaskLink({
+      taskId: root.taskId,
+      kind: "dispatch",
+      targetId: missingRefDispatch.dispatchId,
+      relation: "executes",
+    });
+    // Record reopen transitions: done -> in_progress (counts), cancelled -> pending (counts), in_progress -> blocked (does not count)
+    memoryStore.appendTaskEvent({
+      taskId: root.taskId,
+      eventKind: "status_changed",
+      actorKind: "member",
+      actorId: "alice",
+      fromStatus: "done",
+      toStatus: "in_progress",
+      summary: "reopen 1",
+      createdAt: "2026-12-20T08:15:00.000Z",
+    });
+    memoryStore.appendTaskEvent({
+      taskId: root.taskId,
+      eventKind: "status_changed",
+      actorKind: "member",
+      actorId: "alice",
+      fromStatus: "cancelled",
+      toStatus: "pending",
+      summary: "reopen 2",
+      createdAt: "2026-12-20T08:16:00.000Z",
+    });
+    memoryStore.appendTaskEvent({
+      taskId: root.taskId,
+      eventKind: "status_changed",
+      actorKind: "member",
+      actorId: "alice",
+      fromStatus: "in_progress",
+      toStatus: "blocked",
+      summary: "not a reopen",
+      createdAt: "2026-12-20T08:17:00.000Z",
+    });
+    // Trigger run referencing a deleted/missing taskId is retained while a run referencing Bob's private task is filtered out for Alice
+    memoryStore.recordTriggerRun({
+      runId: "run_batch_missing_task",
+      botId: teamBot.id,
+      source: "schedule",
+      triggerId: "sch_missing_ref",
+      status: "completed",
+      summary: "missing ref",
+      taskId: "tsk_does_not_exist",
+      createdAt: "2026-12-20T09:00:00.000Z",
+    });
+    memoryStore.recordTriggerRun({
+      runId: "run_batch_priv_task",
+      botId: teamBot.id,
+      source: "schedule",
+      triggerId: "sch_priv_ref",
+      status: "completed",
+      summary: "priv ref",
+      taskId: privChild.taskId,
+      createdAt: "2026-12-20T09:01:00.000Z",
+    });
+
+    // Verify batch memory helpers directly
+    const childMap = memoryStore.listChildTasksForParents([root.taskId, "tsk_missing"]);
+    expect(childMap.get(root.taskId)?.map((t) => t.taskId)).toEqual([privChild.taskId]);
+    expect(childMap.has("tsk_missing")).toBe(false);
+    const reopenMap = memoryStore.countReopensForTasks([root.taskId, privChild.taskId], 200);
+    expect(reopenMap.get(root.taskId)).toBe(2);
+    expect(reopenMap.has(privChild.taskId)).toBe(false);
+    const rootTreeMap = memoryStore.listTasksByRootTaskIds([root.taskId, "tsk_missing"], 500);
+    expect(rootTreeMap.get(root.taskId)?.map((t) => t.taskId)).toEqual([
+      root.taskId,
+      privChild.taskId,
+    ]);
+
+    const getTaskSpy = vi.spyOn(memoryStore, "getTask");
+    const getDispatchSpy = vi.spyOn(memoryStore, "getBotDispatch");
+    const listChildSpy = vi.spyOn(memoryStore, "listChildTasks");
+    const listEventsSpy = vi.spyOn(memoryStore, "listTaskEvents");
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [{ id: "ws_batch", name: "batch-repo", branch: "main" }],
+    });
+
+    const aliceTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "full",
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(getTaskSpy).not.toHaveBeenCalled();
+    expect(getDispatchSpy).not.toHaveBeenCalled();
+    expect(listChildSpy).not.toHaveBeenCalled();
+    expect(listEventsSpy).not.toHaveBeenCalled();
+
+    // Missing task ref trigger is preserved; private task ref trigger and private child task are hidden from Alice
+    expect(aliceTopo.triggers.some((t) => t.triggerId === "sch_missing_ref")).toBe(true);
+    expect(aliceTopo.triggers.some((t) => t.triggerId === "sch_priv_ref")).toBe(false);
+    expect(aliceTopo.tasks?.some((t) => t.taskId === privChild.taskId)).toBe(false);
+    const aliceRoot = aliceTopo.tasks?.find((t) => t.taskId === root.taskId);
+    expect(aliceRoot).toBeDefined();
+    expect(aliceRoot?.reopenCount).toBe(2);
+    // Bob sees his private child task and the private-task trigger run
+    const bobTopo = await graphSvc.getTopology({
+      actorMemberId: "bob",
+      mode: "full",
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(bobTopo.tasks?.some((t) => t.taskId === privChild.taskId)).toBe(true);
+    expect(bobTopo.triggers.some((t) => t.triggerId === "sch_priv_ref")).toBe(true);
+
+    getTaskSpy.mockRestore();
+    getDispatchSpy.mockRestore();
+    listChildSpy.mockRestore();
+    listEventsSpy.mockRestore();
+  });
+
+  it("coalesces identical concurrent getTopology calls, isolates different viewers/modes/includeHidden/teams/hosts, and clears inflight after rejection", async () => {
+    const teamBot = makeTeamBot("bot-dedup-team", "Dedup Team Bot", "alice");
+    const alicePriv = makeBotDefinition({
+      id: "bot-dedup-alice-priv",
+      name: "Alice Secret",
+      shortName: "AliceSec",
+      scope: "personal",
+      ownerMemberId: "alice",
+      primaryAgentId: "ag_bot-dedup-alice-priv",
+      guardrails: { ...DEFAULT_BOT_GUARDRAILS, writePolicy: "safe-auto" },
+    });
+    const hiddenTeam = {
+      ...makeTeamBot("bot-dedup-hidden", "Hidden Team Bot", "alice"),
+      hidden: true,
+    };
+    botStore.upsertBot(teamBot);
+    botStore.upsertBot(alicePriv);
+    botStore.upsertBot(hiddenTeam);
+
+    let listWorkspacesCalls = 0;
+    let releaseGate!: () => void;
+    let gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    let shouldFail = false;
+    let currentHostId = "host-a";
+    let currentRoster = members.map((m) => ({ ...m, teams: [...(m.teams ?? [])] }));
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => currentHostId,
+      getRosterMembers: () => currentRoster,
+      listWorkspaces: async () => {
+        listWorkspacesCalls += 1;
+        await gate;
+        if (shouldFail) {
+          throw new Error("boom");
+        }
+        return [];
+      },
+    });
+    const listTasksCountSpy = vi.spyOn(memoryStore, "listRecentTasksForBots");
+
+    // 1) Identical concurrent calls coalesce into 1 execution
+    const p1 = graphSvc.getTopology({ actorMemberId: "alice", mode: "live", includeHidden: false });
+    const p2 = graphSvc.getTopology({ actorMemberId: "alice", mode: "live", includeHidden: false });
+    const p3 = graphSvc.getTopology({ actorMemberId: "alice", mode: "live", includeHidden: false });
+    releaseGate();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(r2).toBe(r1);
+    expect(r3).toBe(r1);
+    expect(listWorkspacesCalls).toBe(1);
+    expect(listTasksCountSpy).toHaveBeenCalledTimes(1);
+
+    // 2) Different viewer, includeHidden, and mode NEVER share inflight results
+    listWorkspacesCalls = 0;
+    listTasksCountSpy.mockClear();
+    gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const pAliceLive = graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      includeHidden: false,
+    });
+    const pBobLive = graphSvc.getTopology({
+      actorMemberId: "bob",
+      mode: "live",
+      includeHidden: false,
+    });
+    const pAliceHidden = graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      includeHidden: true,
+    });
+    const pAliceFull = graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "full",
+      includeHidden: false,
+    });
+    releaseGate();
+    const [resAliceLive, resBobLive, resAliceHidden, resAliceFull] = await Promise.all([
+      pAliceLive,
+      pBobLive,
+      pAliceHidden,
+      pAliceFull,
+    ]);
+    expect(listWorkspacesCalls).toBe(4);
+    expect(resAliceLive.bots.some((b) => b.botId === alicePriv.id)).toBe(true);
+    expect(resBobLive.bots.some((b) => b.botId === alicePriv.id)).toBe(false);
+    expect(resAliceLive.bots.some((b) => b.botId === hiddenTeam.id)).toBe(false);
+    expect(resAliceHidden.bots.some((b) => b.botId === hiddenTeam.id)).toBe(true);
+    expect(resAliceFull.mode).toBe("full");
+
+    // 3) Roster team change and hostId change produce distinct flight keys
+    listWorkspacesCalls = 0;
+    gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const pTeamBefore = graphSvc.getTopology({ actorMemberId: "bob", mode: "live" });
+    currentRoster = currentRoster.map((m) =>
+      m.id === "bob" ? { ...m, teams: ["platform", "ops"] } : m,
+    );
+    const pTeamAfter = graphSvc.getTopology({ actorMemberId: "bob", mode: "live" });
+    currentHostId = "host-b";
+    const pOtherHost = graphSvc.getTopology({ actorMemberId: "bob", mode: "live" });
+    releaseGate();
+    const [, , resOtherHost] = await Promise.all([pTeamBefore, pTeamAfter, pOtherHost]);
+    expect(listWorkspacesCalls).toBe(3);
+    expect(resOtherHost.hostId).toBe("host-b");
+
+    // 4) Rejection clears inflight entry and does not poison subsequent requests
+    const listTasksSpy = vi
+      .spyOn(memoryStore, "listRecentTasksForBots")
+      .mockImplementationOnce(() => {
+        throw new Error("sqlite transient failure");
+      });
+    gate = Promise.resolve();
+    shouldFail = false;
+    await expect(
+      graphSvc.getTopology({ actorMemberId: "alice", mode: "live", includeHidden: false }),
+    ).rejects.toThrow("sqlite transient failure");
+    listTasksSpy.mockRestore();
+    const recovered = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      includeHidden: false,
+    });
+    expect(recovered.bots.some((b) => b.botId === teamBot.id)).toBe(true);
+
+    listTasksCountSpy.mockRestore();
+  });
 });
