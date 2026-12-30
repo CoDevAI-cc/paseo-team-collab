@@ -1402,6 +1402,7 @@ export const teamCollabBotsTopologyRpc = definePermittedRpc({
   input: z
     .object({
       actorMemberId: ActorMemberIdInput,
+      viewerHostId: z.string().trim().min(1).max(128).nullable().optional(),
       includeHistory30d: z.boolean().optional().default(false),
       mode: BotGraphTopologyModeSchema.optional(),
       includeHidden: z.boolean().optional(),

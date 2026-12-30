@@ -575,20 +575,31 @@ export default function contribute(
   };
   let serverDisposed = false;
   let cachedOfficeSharePresenceSummary = true;
+  let hasLiveBotsSettingsState = false;
   const unsubscribeBotsSettings = botsSettingsHandle.subscribe((state) => {
     if (state.status === "ready") {
+      hasLiveBotsSettingsState = true;
       cachedOfficeSharePresenceSummary = state.values?.office?.sharePresenceSummary !== false;
     }
   });
-  void Promise.allSettled([botsSettingsHandle.read(), mcpRegistrySettingsHandle.read()]).then(
+  const initialBotsSettingsReady = botsSettingsHandle
+    .read()
+    .then((botsState) => {
+      if (serverDisposed) return botsState;
+      if (!hasLiveBotsSettingsState && botsState.status === "ready") {
+        cachedOfficeSharePresenceSummary = botsState.values?.office?.sharePresenceSummary !== false;
+      }
+      return botsState;
+    })
+    .catch((err) => {
+      console.warn("[TeamCollab] Failed to read initial team bots settings:", err);
+      return null;
+    });
+  void Promise.allSettled([initialBotsSettingsReady, mcpRegistrySettingsHandle.read()]).then(
     ([botsState, mcpState]) => {
       if (serverDisposed) return;
-      if (botsState.status === "fulfilled" && botsState.value.status === "ready") {
-        cachedOfficeSharePresenceSummary =
-          botsState.value.values?.office?.sharePresenceSummary !== false;
-      }
       const rawBots =
-        botsState.status === "fulfilled" && botsState.value.status === "ready"
+        botsState.status === "fulfilled" && botsState.value?.status === "ready"
           ? botsState.value.values?.bots
           : undefined;
       const rawTemplates =
@@ -3560,10 +3571,11 @@ export default function contribute(
   server.handle(teamCollabBotsTopologyRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
-    await initialSettingsReady;
+    await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
     await resolveHostIdentity(servicePaseo);
     return botGraphService.getTopology({
       actorMemberId: input.actorMemberId ?? null,
+      viewerHostId: input.viewerHostId ?? null,
       includeHistory30d: input.includeHistory30d,
       mode: input.mode,
       includeHidden: input.includeHidden,

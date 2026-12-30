@@ -291,17 +291,17 @@ function buildBotUpcomingSchedules(
   return entries.map((entry) => entry.item);
 }
 
-function toSafePrivateRoomKey(bot: {
-  teamSlug?: string | null;
-  ownerMemberId?: string | null;
-  scope?: string | null;
-}): string {
+function toSafePrivateRoomKey(bot: { ownerMemberId?: string | null }): string {
   const rawOwner = bot.ownerMemberId?.trim().toLowerCase() ?? "";
   if (rawOwner.includes("@")) {
     const digest = fnv1aHash(rawOwner).toString(16).padStart(8, "0");
     return `member:redacted-${digest}`;
   }
-  return deriveBotRoomKey(bot);
+  return deriveBotRoomKey({
+    ownerMemberId: bot.ownerMemberId,
+    scope: "personal",
+    teamSlug: null,
+  });
 }
 
 function resolveSafeMemberDisplayName(
@@ -696,7 +696,7 @@ export class BotGraphService {
     const normalizedHostId = params.hostId.trim();
     if (!normalizedHostId) return [];
     const normalizedViewerHostId = params.viewerHostId?.trim() ?? "";
-    if (normalizedViewerHostId && normalizedViewerHostId !== normalizedHostId) {
+    if (!normalizedViewerHostId || normalizedViewerHostId !== normalizedHostId) {
       return [];
     }
     const actorKey = params.actorMemberId?.trim().toLowerCase() || null;
@@ -1042,18 +1042,21 @@ export class BotGraphService {
         privateCandidates.length > 0
           ? Math.max(0, Math.round(performance.now() - snapshotStartMs))
           : 0;
+      const sqlStartMs = privateCandidates.length > 0 ? performance.now() : 0;
       const roomPresence = this.buildRoomPresenceSummaries({
         candidates: privateCandidates,
         rosterById,
         liveMap,
         since30dIso,
       });
+      const sqlMs =
+        privateCandidates.length > 0 ? Math.max(0, Math.round(performance.now() - sqlStartMs)) : 0;
       this.emitTiming({
         hostId,
         mode,
         includeHidden,
         hostSnapshotMs,
-        sqlMs: 0,
+        sqlMs,
         hydrateMs: 0,
         layoutMs: 0,
         botCount: 0,
@@ -3114,9 +3117,15 @@ export class BotGraphService {
       (b) => b.needsReplyThreadCount > 0 || b.status === "needs_input",
     ).length;
     const needsReplyThreadCount = botNodes.reduce((sum, b) => sum + b.needsReplyThreadCount, 0);
-    const visibleRoomKeySet = new Set<string>(
-      botNodes.map((b) => b.roomKey).filter((k): k is string => Boolean(k)),
-    );
+    const visibleRoomKeySet = new Set<string>();
+    for (const botNode of botNodes) {
+      if (botNode.roomKey) visibleRoomKeySet.add(botNode.roomKey);
+    }
+    for (const bot of visibleBots) {
+      if (bot.scope === "personal") {
+        visibleRoomKeySet.add(toSafePrivateRoomKey(bot));
+      }
+    }
     const privateRoomCandidates = this.collectPrivateRoomCandidates({
       allBots,
       visibleBotIdSet,

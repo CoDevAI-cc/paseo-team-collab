@@ -25,6 +25,7 @@ export type OfficeGroupBy = (typeof OFFICE_GROUP_BY_OPTIONS)[number];
 
 export const OFFICE_MAX_VISIBLE_SUBAGENTS_PER_ROOM = 6 as const;
 export const OFFICE_MAX_VISIBLE_BOTS_PER_ZONE = 6 as const;
+export const OFFICE_MAX_PRIVATE_ROOMS_PER_ROW = 4 as const;
 
 export const OFFICE_PROJECTION_DEFAULTS = Object.freeze({
   mode: "2.5d_iso" as const,
@@ -246,6 +247,11 @@ function normalizeNonEmpty(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function toSafeNonNegativeInt(value: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0;
+  return Math.max(0, Math.floor(value));
 }
 
 function isIdleOrPausedBot(bot: OfficeBotInput): boolean {
@@ -797,7 +803,7 @@ export function computeOfficeLayout(input: OfficeLayoutInput): OfficeLayoutResul
       maxCols: 3,
     };
 
-    if (archetype === "hub_spoke" && isHubRoom) {
+    if (isHubRoom) {
       hubRoomSpecs.push(spec);
     } else {
       activeRoomSpecs.push(spec);
@@ -884,7 +890,7 @@ export function computeOfficeLayout(input: OfficeLayoutInput): OfficeLayoutResul
       foldedBotsTotal += foldedIdle.length;
       rawSlots.push({
         kind: "duty_lounge_overflow",
-        label: `值班休息室（+${foldedIdle.length}）`,
+        label: `茶水间折叠（+${foldedIdle.length}）`,
         roleLabel: null,
         botId: null,
         agentId: null,
@@ -917,19 +923,50 @@ export function computeOfficeLayout(input: OfficeLayoutInput): OfficeLayoutResul
     });
   }
 
-  // Frosted closed-door private rooms (strict 5-field projection, non-interactive)
+  // Frosted closed-door private rooms (strict 5-field projection, merged & sanitized, non-interactive)
+  const visibleRoomKeys = new Set<string>();
+  for (const bot of visibleBots) {
+    const botRoomKey = normalizeNonEmpty(bot.roomKey);
+    if (botRoomKey) visibleRoomKeys.add(botRoomKey);
+  }
+  for (const spec of [...hubRoomSpecs, ...activeRoomSpecs]) {
+    if (spec.roomKey) visibleRoomKeys.add(spec.roomKey);
+  }
+
+  const mergedPresenceByKey = new Map<string, OfficePresenceInput>();
+  for (const item of input.roomPresence ?? []) {
+    const roomKey = normalizeNonEmpty(item.roomKey);
+    if (!roomKey || visibleRoomKeys.has(roomKey)) continue;
+    const memberDisplayName = normalizeNonEmpty(item.memberDisplayName) ?? "Member";
+    const activeCount = toSafeNonNegativeInt(item.activeCount);
+    const blockedCount = toSafeNonNegativeInt(item.blockedCount);
+    const hasPendingReply = Boolean(item.hasPendingReply);
+    const existing = mergedPresenceByKey.get(roomKey);
+    if (existing) {
+      mergedPresenceByKey.set(roomKey, {
+        roomKey,
+        memberDisplayName:
+          existing.memberDisplayName === "Member" ? memberDisplayName : existing.memberDisplayName,
+        activeCount: existing.activeCount + activeCount,
+        blockedCount: existing.blockedCount + blockedCount,
+        hasPendingReply: existing.hasPendingReply || hasPendingReply,
+      });
+    } else {
+      mergedPresenceByKey.set(roomKey, {
+        roomKey,
+        memberDisplayName,
+        activeCount,
+        blockedCount,
+        hasPendingReply,
+      });
+    }
+  }
+
   const privateRoomSpecs: PendingRoomSpec[] = [];
-  const sortedPresence = [...(input.roomPresence ?? [])].sort((a, b) =>
+  const sortedPresence = Array.from(mergedPresenceByKey.values()).sort((a, b) =>
     compareLex(a.roomKey, b.roomKey),
   );
-  for (const item of sortedPresence) {
-    const strictPresence: OfficePresenceInput = {
-      roomKey: item.roomKey,
-      memberDisplayName: item.memberDisplayName,
-      activeCount: Math.max(0, Math.floor(item.activeCount)),
-      blockedCount: Math.max(0, Math.floor(item.blockedCount)),
-      hasPendingReply: Boolean(item.hasPendingReply),
-    };
+  for (const strictPresence of sortedPresence) {
     privateRoomSpecs.push({
       roomId: `room:private:${strictPresence.roomKey}`,
       roomKey: strictPresence.roomKey,
@@ -1089,21 +1126,27 @@ export function computeOfficeLayout(input: OfficeLayoutInput): OfficeLayoutResul
     cursorY = placed.bottomY;
   }
 
-  // Frosted private rooms band (isolated, non-interactive)
+  // Frosted private rooms band (isolated, non-interactive, wrapped by row cap)
   if (privateRoomSpecs.length > 0) {
-    if (placedRooms.length > 0) {
-      corridors.push({
-        id: "corridor:private",
-        x: p.outerMargin,
-        y: cursorY,
-        width: Math.max(p.loungeMinWidth, maxContentRight - p.outerMargin),
-        height: p.corridorWidth,
-        orientation: "horizontal",
-      });
-      cursorY += p.corridorWidth;
+    const privateRows: PendingRoomSpec[][] = [];
+    for (let i = 0; i < privateRoomSpecs.length; i += OFFICE_MAX_PRIVATE_ROOMS_PER_ROW) {
+      privateRows.push(privateRoomSpecs.slice(i, i + OFFICE_MAX_PRIVATE_ROOMS_PER_ROW));
     }
-    const placed = placeRow(privateRoomSpecs, cursorY, "top");
-    cursorY = placed.bottomY;
+    privateRows.forEach((rowSpecs, rowIdx) => {
+      if (placedRooms.length > 0 || rowIdx > 0) {
+        corridors.push({
+          id: rowIdx === 0 ? "corridor:private" : `corridor:private-${rowIdx}`,
+          x: p.outerMargin,
+          y: cursorY,
+          width: Math.max(p.loungeMinWidth, maxContentRight - p.outerMargin),
+          height: p.corridorWidth,
+          orientation: "horizontal",
+        });
+        cursorY += p.corridorWidth;
+      }
+      const placed = placeRow(rowSpecs, cursorY, "top");
+      cursorY = placed.bottomY;
+    });
   }
 
   // Center-align corridor widths to the final content span

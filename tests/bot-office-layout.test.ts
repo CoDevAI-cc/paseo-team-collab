@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  OFFICE_MAX_PRIVATE_ROOMS_PER_ROW,
   OFFICE_MAX_VISIBLE_BOTS_PER_ZONE,
   OFFICE_MAX_VISIBLE_SUBAGENTS_PER_ROOM,
   computeOfficeLayout,
@@ -118,6 +119,37 @@ describe("shared/bot-office-layout", () => {
     });
     expect(hybrid.archetype).toBe("hybrid");
     expect(hybrid.rooms.length).toBeGreaterThanOrEqual(2);
+
+    const hybridWithHub = computeOfficeLayout({
+      bots: [
+        makeBot("hub-hyb", {
+          isPrimaryPersonalBot: true,
+          ownerMemberId: "member-alpha",
+          teamSlug: "alpha-unit",
+          officeRoom: "command-hub",
+        }),
+        makeBot("spoke-hyb", {
+          ownerMemberId: "member-beta",
+          teamSlug: "beta-unit",
+          officeRoom: "team-wing",
+        }),
+      ],
+      edges: [
+        {
+          kind: "delegation",
+          fromNodeKey: "bot:hub-hyb",
+          toNodeKey: "bot:spoke-hyb",
+        },
+      ],
+    });
+    expect(hybridWithHub.archetype).toBe("hybrid");
+    const hubZone = hybridWithHub.zones.find((z) => z.zoneKind === "hub")!;
+    const workspaceZone = hybridWithHub.zones.find((z) => z.zoneKind === "workspace")!;
+    expect(hubZone).toBeDefined();
+    expect(workspaceZone).toBeDefined();
+    expect(hybridWithHub.corridors.some((c) => c.id === "corridor:hub-main")).toBe(true);
+    const hubBottom = hubZone.bounds.y + hubZone.bounds.height;
+    expect(hubBottom).toBeLessThanOrEqual(workspaceZone.bounds.y);
   });
 
   it("supports groupBy switching across team/member/host and hides empty or single-host dimensions", () => {
@@ -282,6 +314,109 @@ describe("shared/bot-office-layout", () => {
     expect(room.desks[1]?.avatarColor).toBe("indigo");
     expect(room.desks[1]?.accentHex).toBe(IDENTITY_BASE_HEX.indigo);
     expect(JSON.stringify(layout)).not.toContain("themeColor");
+  });
+
+  it("sanitizes malformed roomPresence, merges duplicate keys, skips visible keys, and wraps private rows", () => {
+    const layout = computeOfficeLayout({
+      bots: [makeBot("vis-1", { roomKey: "member:visible-owner" })],
+      roomPresence: [
+        {
+          roomKey: "   ",
+          memberDisplayName: "BlankKey",
+          activeCount: 5,
+          blockedCount: 1,
+          hasPendingReply: true,
+        },
+        {
+          roomKey: "member:visible-owner",
+          memberDisplayName: "VisibleDuplicate",
+          activeCount: 9,
+          blockedCount: 9,
+          hasPendingReply: true,
+        },
+        {
+          roomKey: "member:dup",
+          memberDisplayName: "   ",
+          activeCount: Number.NaN,
+          blockedCount: Number.POSITIVE_INFINITY,
+          hasPendingReply: false,
+        },
+        {
+          roomKey: "member:dup",
+          memberDisplayName: "Merged Member",
+          activeCount: 2.9,
+          blockedCount: -3,
+          hasPendingReply: true,
+        },
+        {
+          roomKey: "member:extra-1",
+          memberDisplayName: "Extra 1",
+          activeCount: 1,
+          blockedCount: 0,
+          hasPendingReply: false,
+        },
+        {
+          roomKey: "member:extra-2",
+          memberDisplayName: "Extra 2",
+          activeCount: 0,
+          blockedCount: 0,
+          hasPendingReply: false,
+        },
+        {
+          roomKey: "member:extra-3",
+          memberDisplayName: "Extra 3",
+          activeCount: 0,
+          blockedCount: 0,
+          hasPendingReply: false,
+        },
+        {
+          roomKey: "member:extra-4",
+          memberDisplayName: "Extra 4",
+          activeCount: 0,
+          blockedCount: 0,
+          hasPendingReply: false,
+        },
+      ],
+    });
+
+    expect(OFFICE_MAX_PRIVATE_ROOMS_PER_ROW).toBe(4);
+    const privateRooms = layout.rooms.filter((r) => r.roomKind === "private_frosted");
+    expect(privateRooms).toHaveLength(5);
+    const dupRoom = privateRooms.find((r) => r.roomKey === "member:dup")!;
+    expect(dupRoom.presence).toEqual({
+      roomKey: "member:dup",
+      memberDisplayName: "Merged Member",
+      activeCount: 2,
+      blockedCount: 0,
+      hasPendingReply: true,
+    });
+    expect(privateRooms.some((r) => r.roomKey === "member:visible-owner")).toBe(false);
+
+    // 5 rooms wrapped at rowCap=4 must occupy 2 distinct Y rows and keep width bounded to 4 rooms
+    const distinctRowYs = Array.from(new Set(privateRooms.map((r) => r.bounds.y)));
+    expect(distinctRowYs).toHaveLength(2);
+    expect(layout.corridors.some((c) => c.id === "corridor:private-1")).toBe(true);
+    const rowWidth4 =
+      layout.projection.outerMargin * 2 +
+      4 * layout.projection.privateRoomWidth +
+      3 * layout.projection.roomGap;
+    expect(layout.viewBox.width).toBe(rowWidth4);
+  });
+
+  it("uses distinct overflow label for pantry break room vs standalone duty lounge", () => {
+    const activeBots = Array.from({ length: 7 }, (_, idx) =>
+      makeBot(`act-${idx + 1}`, { teamSlug: "team-a", status: "running" }),
+    );
+    const idleBots = Array.from({ length: 7 }, (_, idx) =>
+      makeBot(`idle-${idx + 1}`, { teamSlug: "team-a", status: "idle" }),
+    );
+    const layout = computeOfficeLayout({ bots: [...activeBots, ...idleBots] });
+    const dutyLounge = layout.rooms.find((r) => r.roomKind === "duty_lounge")!;
+    const pantry = layout.rooms.find((r) => r.roomKind === "pantry")!;
+    const pantryOverflow = pantry.desks.find((d) => d.kind === "duty_lounge_overflow")!;
+    expect(dutyLounge.label).toBe("值班休息室（+1）");
+    expect(pantryOverflow.label).toBe("茶水间折叠（+1）");
+    expect(pantryOverflow.label).not.toBe(dutyLounge.label);
   });
 
   it("passes strict zero-hardcoding and pure-module source scan on shared/bot-office-layout.ts", () => {
