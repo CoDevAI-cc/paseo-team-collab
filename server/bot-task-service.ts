@@ -6256,6 +6256,19 @@ export class BotTaskService {
         ? params.progressNote.trim().slice(0, 2000)
         : null;
     if (
+      cleanProgressNote &&
+      typeof this.memoryStore.applyScoreLineToTaskDispatches === "function"
+    ) {
+      try {
+        this.memoryStore.applyScoreLineToTaskDispatches(updated.task.taskId, cleanProgressNote);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[TeamCollab] Failed SCORE auto-ingest from progressNote for task ${updated.task.taskId}: ${msg}`,
+        );
+      }
+    }
+    if (
       (updated.statusChanged ||
         updated.reassigned ||
         (params.deliverablesAdd?.length ?? 0) > 0 ||

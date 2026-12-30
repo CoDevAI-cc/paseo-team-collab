@@ -138,6 +138,7 @@ export interface AgentTurnAfterDeps {
     | "appendLearnedPreferenceIfNovel"
   > & {
     findDispatchIdForAgentTurn?: BotMemoryStore["findDispatchIdForAgentTurn"];
+    bindUniqueUnboundCreateDispatchToTurn?: BotMemoryStore["bindUniqueUnboundCreateDispatchToTurn"];
     deliveryGate: Pick<BotMemoryStore["deliveryGate"], "claimEmittedPrEvent">;
   };
   botStore: Pick<BotStore, "getBot" | "upsertBot">;
@@ -1201,11 +1202,26 @@ export async function handleAgentTurnAfter(
         });
 
     let linkedDispatchId: string | null = null;
-    if (!ownership.isManagedBotAfter && turnId && deps.botMemoryStore.findDispatchIdForAgentTurn) {
-      try {
-        linkedDispatchId = deps.botMemoryStore.findDispatchIdForAgentTurn(agent.id, turnId);
-      } catch (err) {
-        console.warn("[TeamCollab] Failed to look up dispatchId for turn_events:", err);
+    if (!ownership.isManagedBotAfter && turnId) {
+      if (deps.botMemoryStore.findDispatchIdForAgentTurn) {
+        try {
+          linkedDispatchId = deps.botMemoryStore.findDispatchIdForAgentTurn(agent.id, turnId);
+        } catch (err) {
+          console.warn("[TeamCollab] Failed to look up dispatchId for turn_events:", err);
+        }
+      }
+      if (!linkedDispatchId && deps.botMemoryStore.bindUniqueUnboundCreateDispatchToTurn) {
+        try {
+          linkedDispatchId = deps.botMemoryStore.bindUniqueUnboundCreateDispatchToTurn(
+            agent.id,
+            turnId,
+          );
+        } catch (err) {
+          console.warn(
+            "[TeamCollab] Failed to bind unique unbound create dispatchId for turn_events:",
+            err,
+          );
+        }
       }
     }
 

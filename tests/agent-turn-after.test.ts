@@ -2176,4 +2176,57 @@ describe("server/agent-turn-after.ts", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("falls back to bindUniqueUnboundCreateDispatchToTurn when findDispatchIdForAgentTurn returns null", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "tc-ata-dsp-fb-"));
+    const ledger = new UsageLedger({ dataDir: tmpDir });
+    const recordTurnEndSpy = vi.spyOn(ledger, "recordTurnEnd");
+    const findSpy = vi.fn().mockReturnValue(null);
+    const bindFallbackSpy = vi.fn().mockReturnValue("dsp_bound_unique");
+    try {
+      const h = createDepsHarness({
+        usageLedger: ledger,
+        botMemoryStore: {
+          getThreadByAgentId: vi.fn().mockReturnValue(null),
+          listThreads: vi.fn().mockReturnValue([]),
+          recordThreadTurnCompletion: vi.fn(),
+          getThread: vi.fn().mockReturnValue(null),
+          appendLearnedPreferenceIfNovel: vi.fn(),
+          findDispatchIdForAgentTurn: findSpy,
+          bindUniqueUnboundCreateDispatchToTurn: bindFallbackSpy,
+          deliveryGate: { claimEmittedPrEvent: vi.fn().mockReturnValue(true) },
+        } as unknown as AgentTurnAfterDeps["botMemoryStore"],
+      });
+
+      await handleAgentTurnAfter(
+        makePayload({
+          agent: { ...makePayload().agent!, id: "ag-dsp-fb" },
+          turnId: "t-dsp-fb",
+        }),
+        { paseo: h.contextPaseo, signal: new AbortController().signal },
+        h.deps,
+      );
+
+      expect(findSpy).toHaveBeenCalledWith("ag-dsp-fb", "t-dsp-fb");
+      expect(bindFallbackSpy).toHaveBeenCalledWith("ag-dsp-fb", "t-dsp-fb");
+      expect(recordTurnEndSpy.mock.calls[0]![0].dispatchId).toBe("dsp_bound_unique");
+
+      // When findDispatchIdForAgentTurn hits directly, fallback must not be called
+      findSpy.mockReturnValueOnce("dsp_direct");
+      bindFallbackSpy.mockClear();
+      await handleAgentTurnAfter(
+        makePayload({
+          agent: { ...makePayload().agent!, id: "ag-dsp-fb" },
+          turnId: "t-dsp-fb-2",
+        }),
+        { paseo: h.contextPaseo, signal: new AbortController().signal },
+        h.deps,
+      );
+      expect(bindFallbackSpy).not.toHaveBeenCalled();
+      expect(recordTurnEndSpy.mock.calls[1]![0].dispatchId).toBe("dsp_direct");
+    } finally {
+      ledger.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

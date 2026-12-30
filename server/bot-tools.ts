@@ -1358,18 +1358,29 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           recipeVersion: string | null;
           recipeDigest: string | null;
         } | null = null;
+        const labelRecipeRaw = input.labels?.[RECIPE_REF_LABEL_KEY];
+        const trimmedLabelRecipe =
+          typeof labelRecipeRaw === "string" && labelRecipeRaw.trim()
+            ? labelRecipeRaw.trim()
+            : undefined;
+        let effectiveRecipeInput: string | undefined;
         if (input.recipe !== undefined) {
-          if (input.action === "send") {
-            return {
-              text: "Refused: 'recipe' is only supported when action='create'.",
-              isError: true,
-              structuredContent: {
-                ok: false,
-                errorCode: "recipe_unsupported_for_send",
-              },
-            };
-          }
-          const parsedRecipe = parseDispatchRecipeRef(input.recipe);
+          effectiveRecipeInput = input.recipe;
+        } else if (input.action === "create") {
+          effectiveRecipeInput = trimmedLabelRecipe;
+        }
+        if (input.recipe !== undefined && input.action === "send") {
+          return {
+            text: "Refused: 'recipe' is only supported when action='create'.",
+            isError: true,
+            structuredContent: {
+              ok: false,
+              errorCode: "recipe_unsupported_for_send",
+            },
+          };
+        }
+        if (effectiveRecipeInput !== undefined) {
+          const parsedRecipe = parseDispatchRecipeRef(effectiveRecipeInput);
           if (!parsedRecipe.ok) {
             return {
               text: `Refused: invalid 'recipe' parameter (${parsedRecipe.reason}). Expected '<recipeId>@v<N>' or 'adhoc:<shortName>'.`,
@@ -1383,6 +1394,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           }
           const existingLabelRecipe = input.labels?.[RECIPE_REF_LABEL_KEY];
           if (
+            input.recipe !== undefined &&
             existingLabelRecipe !== undefined &&
             existingLabelRecipe.trim() !== parsedRecipe.ref.normalized
           ) {

@@ -4486,6 +4486,23 @@ export class BotDelegationCoordinator {
       updatedAt: nowIso,
     };
     this.botTaskService?.notifyDelegationUpdated(updatedDel, nowIso);
+    const scoreSourceText = settledSummaryRes.fullRedacted || summary;
+    const scoreTaskId = updatedDel.taskId?.trim() || updatedDel.callerTaskId?.trim() || null;
+    if (
+      nextStatus === "completed" &&
+      scoreSourceText &&
+      scoreTaskId &&
+      typeof this.memoryStore.applyScoreLineToTaskDispatches === "function"
+    ) {
+      try {
+        this.memoryStore.applyScoreLineToTaskDispatches(scoreTaskId, scoreSourceText);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[TeamCollab] Failed SCORE auto-ingest on delegation ${del.delegationId} for task ${scoreTaskId}: ${msg}`,
+        );
+      }
+    }
     let prLinkReminder: string | null = null;
     if (nextStatus === "completed" && this.botTaskService) {
       try {

@@ -1014,4 +1014,86 @@ describe("DispatchExecutor (C6)", () => {
       failover.dispose();
     }
   });
+
+  it("binds initial activeTurn id on executeCreate main path and failover path", async () => {
+    vi.useFakeTimers();
+    const bot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot-turn-bind",
+        name: "Turn Bind Bot",
+        provider: "claude",
+        model: "sonnet",
+      }),
+    );
+    const settings = makeRoutingSettings();
+    const failover = new RoutingFailoverManager({
+      getProviderConcurrencyLimits: () => settings.providerConcurrencyLimits,
+    });
+    let seq = 0;
+    const paseo = {
+      ...makeProviderSnapshot([
+        { provider: "claude", models: [{ id: "sonnet" }] },
+        { provider: "codex", models: [{ id: "gpt-5" }] },
+      ]),
+      workspaces: {
+        ref: (wsId: string) => ({
+          refresh: async () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          current: () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          agents: {
+            create: async () => {
+              seq += 1;
+              const id = `ag_turn_${seq}`;
+              return {
+                id,
+                current: () =>
+                  seq === 1
+                    ? { id, activeTurn: { turnId: "turn_main_1" } }
+                    : { id, activeTurn: { id: "turn_failover_2" } },
+              };
+            },
+          },
+        }),
+      },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { id, status: "running" } }),
+          current: () => ({ id, status: "running" }),
+          timeline: { refetch: async () => ({ entries: [] }) },
+          archive: async () => ({}),
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    try {
+      const executor = new DispatchExecutor({
+        hostId: "host-1",
+        botStore,
+        memoryStore,
+        usageLedger,
+        routingFailover: failover,
+        getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+        getHostModelRoutingSettings: () => settings,
+      });
+
+      const res = await executor.executeCreate({
+        workspaceId: "ws_turn_bind",
+        prompt: "Bind active turn on create",
+        profile: "impl",
+        notifyOnComplete: true,
+        paseo,
+      });
+      const mainDispatchId = String((res.structuredContent as Record<string, unknown>).dispatchId);
+      expect(memoryStore.getBotDispatch(mainDispatchId)?.turnId).toBe("turn_main_1");
+
+      await vi.advanceTimersByTimeAsync(5_500);
+      await vi.waitFor(() => {
+        expect(seq).toBe(2);
+      });
+      const failoverRows = memoryStore.listDispatchesByTargetAgentId("ag_turn_2");
+      expect(failoverRows).toHaveLength(1);
+      expect(failoverRows[0]?.turnId).toBe("turn_failover_2");
+    } finally {
+      failover.dispose();
+    }
+  });
 });

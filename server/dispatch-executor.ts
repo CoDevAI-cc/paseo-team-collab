@@ -43,6 +43,29 @@ import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
 
+function extractHandleActiveTurnId(handle: unknown): string | null {
+  if (!handle || typeof handle !== "object") return null;
+  const currentFn = (handle as { current?: unknown }).current;
+  if (typeof currentFn !== "function") return null;
+  let snap: unknown = null;
+  try {
+    snap = (currentFn as () => unknown).call(handle);
+  } catch {
+    return null;
+  }
+  const rawActiveTurn =
+    snap && typeof snap === "object"
+      ? (snap as { activeTurn?: { turnId?: unknown; id?: unknown } | null }).activeTurn
+      : null;
+  if (typeof rawActiveTurn?.turnId === "string" && rawActiveTurn.turnId.trim()) {
+    return rawActiveTurn.turnId.trim();
+  }
+  if (typeof rawActiveTurn?.id === "string" && rawActiveTurn.id.trim()) {
+    return rawActiveTurn.id.trim();
+  }
+  return null;
+}
+
 export const MAX_DISPATCH_FAILOVER_HOPS = 2;
 
 export interface DispatchToolOutcome {
@@ -1091,6 +1114,7 @@ export class DispatchExecutor {
       guardEval = unroutedRes.guardEval;
     }
 
+    const initialActiveTurnId = extractHandleActiveTurnId(handle);
     const dispatch: BotDispatchRecord | undefined = memoryStore?.createBotDispatch({
       sourceBotId: liveBot.id,
       sourceThreadId: session.sourceThreadId,
@@ -1100,6 +1124,7 @@ export class DispatchExecutor {
       notifyOnComplete: session.notifyOnComplete,
       promptPreview: session.prompt,
       taskId: session.taskId,
+      ...(initialActiveTurnId ? { turnId: initialActiveTurnId } : {}),
       recipeId: session.recipeId ?? null,
       recipeVersion: session.recipeVersion ?? null,
       recipeDigest: session.recipeDigest ?? null,
@@ -1449,6 +1474,7 @@ export class DispatchExecutor {
           activeModelRouter.registerActiveRouting(execRes.handle.id, finalDecision);
           routingFailover.recordRelayDepth({ agentId: execRes.handle.id, depth: 0 });
 
+          const failoverActiveTurnId = extractHandleActiveTurnId(execRes.handle);
           const newDispatch = memoryStore?.createBotDispatch({
             sourceBotId: liveBot.id,
             sourceThreadId: session.sourceThreadId,
@@ -1458,6 +1484,7 @@ export class DispatchExecutor {
             notifyOnComplete: session.notifyOnComplete,
             promptPreview: session.prompt,
             taskId: session.taskId,
+            ...(failoverActiveTurnId ? { turnId: failoverActiveTurnId } : {}),
             recipeId: session.recipeId ?? null,
             recipeVersion: session.recipeVersion ?? null,
             recipeDigest: session.recipeDigest ?? null,

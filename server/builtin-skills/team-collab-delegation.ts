@@ -21,7 +21,7 @@ when_to_use: 当需要调用 team_bot_delegate 或 bot_dispatch_agent 把任务�
 | :--- | :--- | :--- |
 | 单轮问答、读文件、小改可直接完成 | 本会话直接完成 | 不拆单，不调委派工具 |
 | 需其他 Bot 专长（审方案 / 审改动 / 决策） | 调用 \`team_bot_delegate\` | 传清晰 \`task\`、\`title\`（6–24 字）和 \`intent\`（\`task\`/\`review_plan\`/\`review_changes\`/\`decision\`） |
-| 跨工作区或非交互子任务执行 | 调用 \`bot_dispatch_agent\` | 新建传 \`action="create"\`；指定已允许的 \`workspaceId\`；可选传 \`recipe\`（\`<recipeId>@v<N>\` 走 Hub 只读缓存解析并回退，或 \`adhoc:<短名>\` 仅留痕 \`labels.recipe\`） |
+| 跨工作区或非交互子任务执行 | 调用 \`bot_dispatch_agent\` | 新建传 \`action="create"\`；指定已允许的 \`workspaceId\`；可选传 \`recipe\`（\`<recipeId>@v<N>\` 走 Hub 只读缓存解析并回退，或 \`adhoc:<短名>\`；兼容 \`labels.recipe\`），任务 \`progressNote\` 或回调文本中的 \`SCORE:\` 行会自动解析落库并触发 Hub 上报 |
 | 对同一任务追单或补充上下文 | 复用原任务通道 | 追单必传 \`taskId\`，避免产生重复工单 |
 | 仅发送状态同步或提醒，不产生跟踪任务 | 显式关闭建单 | 传 \`trackTask: false\` |
 | 下游 Bot 执行时间长或待人工审批 | 依赖异步回调 | 直接返回并等待 \`[Bot Result]\`，不轮询刷屏 |

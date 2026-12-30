@@ -8046,12 +8046,36 @@ export class BotRuntime {
       nextStatus = "aborted";
     }
 
-    const updatedDispatch = this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
+    let finalDispatch = this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
       status: nextStatus,
       resultSummary: rawSummary,
       completedAt: nowIso,
       updatedAt: nowIso,
     }) ?? { ...dispatch, status: nextStatus, resultSummary: rawSummary };
+    if (
+      rawSummary &&
+      finalDispatch.reviewScore === null &&
+      typeof this.memoryStore.applyScoreLineToDispatch === "function"
+    ) {
+      try {
+        const scoreRes = this.memoryStore.applyScoreLineToDispatch(
+          finalDispatch.dispatchId,
+          rawSummary,
+        );
+        if (scoreRes.ok) {
+          finalDispatch = scoreRes.dispatch;
+        } else if (scoreRes.errorCode !== "no_valid_score_line") {
+          console.warn(
+            `[TeamCollab] Skipped SCORE auto-ingest for dispatch ${finalDispatch.dispatchId}: ${scoreRes.errorCode}`,
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[TeamCollab] Failed SCORE auto-ingest for dispatch ${finalDispatch.dispatchId}: ${msg}`,
+        );
+      }
+    }
     if (!dispatch.notifyOnComplete) {
       return;
     }
@@ -8076,7 +8100,7 @@ export class BotRuntime {
       `Summary:\n${settledCallbackSummary}`,
     ];
     await this.dispatchCallbackChannel.deliverTerminalCallback({
-      dispatch: updatedDispatch,
+      dispatch: finalDispatch,
       nowIso,
       paseo: params.paseo,
       textOverride: lines.join("\n"),
