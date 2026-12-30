@@ -4,6 +4,7 @@ import {
   BotGraphFutureViewModeSchema,
   BotGraphHiddenSummarySchema,
   BotGraphOfficePresenceSummarySchema,
+  OfficeRoomPresenceSchema,
   BotGraphOutgoingSummarySchema,
   BotGraphRootTaskChoiceSchema,
   BotGraphTopologyModeSchema,
@@ -1380,22 +1381,37 @@ describe("shared/bot-graph-model", () => {
       triggerRuns: false,
       taskEvents: false,
     });
-    const presence = BotGraphOfficePresenceSummarySchema.parse({
+    expect(OfficeRoomPresenceSchema).toBe(BotGraphOfficePresenceSummarySchema);
+    const validPresence = BotGraphOfficePresenceSummarySchema.parse({
       roomKey: "member:bob",
       memberDisplayName: "Bob",
       activeCount: 2,
       blockedCount: 1,
       hasPendingReply: true,
-      botName: "SHOULD_BE_STRIPPED",
-      taskTitle: "SECRET_TASK",
     });
-    expect(Object.keys(presence).sort()).toEqual([
+    expect(Object.keys(validPresence).sort()).toEqual([
       "activeCount",
       "blockedCount",
       "hasPendingReply",
       "memberDisplayName",
       "roomKey",
     ]);
+    const rejectedExtra = BotGraphOfficePresenceSummarySchema.safeParse({
+      roomKey: "member:bob",
+      memberDisplayName: "Bob",
+      activeCount: 2,
+      blockedCount: 1,
+      hasPendingReply: true,
+      botName: "SHOULD_BE_REJECTED",
+      taskTitle: "SECRET_TASK",
+    });
+    expect(rejectedExtra.success).toBe(false);
+    const parsedWithRoomPresence = BotGraphTopologyPayloadSchema.parse({
+      hostId: "h1",
+      generatedAt: "2026-12-30T00:00:00.000Z",
+      roomPresence: [validPresence],
+    });
+    expect(parsedWithRoomPresence.roomPresence).toEqual([validPresence]);
   });
 
   it("aggregates folded topology edges by (sourceVisibleId, targetVisibleId, primaryKind, layer) and preserves sourceEdges", () => {

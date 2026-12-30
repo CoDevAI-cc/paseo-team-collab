@@ -574,9 +574,19 @@ export default function contribute(
     }
   };
   let serverDisposed = false;
+  let cachedOfficeSharePresenceSummary = true;
+  const unsubscribeBotsSettings = botsSettingsHandle.subscribe((state) => {
+    if (state.status === "ready") {
+      cachedOfficeSharePresenceSummary = state.values?.office?.sharePresenceSummary !== false;
+    }
+  });
   void Promise.allSettled([botsSettingsHandle.read(), mcpRegistrySettingsHandle.read()]).then(
     ([botsState, mcpState]) => {
       if (serverDisposed) return;
+      if (botsState.status === "fulfilled" && botsState.value.status === "ready") {
+        cachedOfficeSharePresenceSummary =
+          botsState.value.values?.office?.sharePresenceSummary !== false;
+      }
       const rawBots =
         botsState.status === "fulfilled" && botsState.value.status === "ready"
           ? botsState.value.values?.bots
@@ -1190,6 +1200,7 @@ export default function contribute(
     usageLedger,
     getHostId: () => cachedHostId ?? "local",
     getHostName: () => cachedHostLabel ?? cachedHostId ?? null,
+    getSharePresenceSummary: () => cachedOfficeSharePresenceSummary,
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     getPaseo: () => latestPaseo,
     hostSnapshotService,
@@ -4950,6 +4961,7 @@ export default function contribute(
     rpcReadCache.dispose();
     hostSnapshotService.dispose();
     unsubscribeSettings();
+    unsubscribeBotsSettings();
     removeWorkspaceCreateBefore();
     removeWorkspaceCreateAfter();
     removeWorkspaceArchiveAfter();

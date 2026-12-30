@@ -66,14 +66,19 @@ export const BotGraphTopologyTruncatedSchema = z.object({
 });
 export type BotGraphTopologyTruncated = z.infer<typeof BotGraphTopologyTruncatedSchema>;
 
-export const BotGraphOfficePresenceSummarySchema = z.object({
-  roomKey: z.string().min(1),
-  memberDisplayName: z.string().min(1),
-  activeCount: z.number().int().nonnegative().default(0),
-  blockedCount: z.number().int().nonnegative().default(0),
-  hasPendingReply: z.boolean().default(false),
-});
+export const BotGraphOfficePresenceSummarySchema = z
+  .object({
+    roomKey: z.string().min(1),
+    memberDisplayName: z.string().min(1),
+    activeCount: z.number().int().nonnegative().default(0),
+    blockedCount: z.number().int().nonnegative().default(0),
+    hasPendingReply: z.boolean().default(false),
+  })
+  .strict();
 export type BotGraphOfficePresenceSummary = z.infer<typeof BotGraphOfficePresenceSummarySchema>;
+
+export const OfficeRoomPresenceSchema = BotGraphOfficePresenceSummarySchema;
+export type OfficeRoomPresence = BotGraphOfficePresenceSummary;
 
 export function deriveBotRoomKey(bot: {
   teamSlug?: string | null;
@@ -376,6 +381,8 @@ export const BotGraphTopologyBotNodeSchema = z.object({
   allowedDelegateBotIds: z.array(BotIdSchema).optional(),
   hostName: z.string().nullable().optional(),
   roomKey: z.string().min(1).optional(),
+  officeRoom: z.string().nullable().optional(),
+  roleLabel: z.string().nullable().optional(),
   upcomingSchedules: z.array(BotGraphUpcomingScheduleSchema).optional(),
   outgoingSummary: BotGraphOutgoingSummarySchema.optional(),
 });
@@ -605,6 +612,7 @@ export const BotGraphTopologyPayloadSchema = z.object({
   foldedThreadCount: z.number().int().nonnegative().catch(0).optional(),
   foldedTaskCount: z.number().int().nonnegative().catch(0).optional(),
   hiddenSummary: BotGraphHiddenSummarySchema.optional(),
+  roomPresence: z.array(OfficeRoomPresenceSchema).optional(),
 });
 export type BotGraphTopologyPayload = z.infer<typeof BotGraphTopologyPayloadSchema>;
 
@@ -2389,3 +2397,32 @@ export {
   type BotGraphChainTraceResult,
   type BotGraphOrgArchetype,
 } from "./bot-graph-archetype.js";
+export {
+  OFFICE_GROUP_BY_OPTIONS,
+  OFFICE_MAX_VISIBLE_BOTS_PER_ZONE,
+  OFFICE_MAX_VISIBLE_SUBAGENTS_PER_ROOM,
+  OFFICE_PROJECTION_DEFAULTS,
+  computeOfficeLayout,
+  type OfficeBotAvatarInput,
+  type OfficeBotInput,
+  type OfficeCorridorRect,
+  type OfficeDeskKind,
+  type OfficeDeskSlot,
+  type OfficeDoorwaySegment,
+  type OfficeGroupBy,
+  type OfficeGroupByMetadata,
+  type OfficeLayoutInput,
+  type OfficeLayoutResult,
+  type OfficeLayoutTotals,
+  type OfficePartitionSegment,
+  type OfficePresenceInput,
+  type OfficeRect,
+  type OfficeRoomKind,
+  type OfficeRoomLayout,
+  type OfficeSubagentInput,
+  type OfficeViewBox,
+  type OfficeWallSide,
+  type OfficeWorkspaceGroupInput,
+  type OfficeZoneKind,
+  type OfficeZoneSummary,
+} from "./bot-office-layout.js";
