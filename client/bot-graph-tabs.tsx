@@ -200,7 +200,10 @@ function resolveReadableNodeLabel(nodeKey: string, nodeMap: ReadonlyMap<string, 
   return idx >= 0 ? nodeKey.slice(idx + 1) : nodeKey;
 }
 
-function buildTopologyNodeLabelMap(topology: BotGraphTopologyPayload): Map<string, string> {
+function buildTopologyNodeLabelMap(
+  topology: BotGraphTopologyPayload,
+  t: TeamCollabTranslateFn,
+): Map<string, string> {
   const map = new Map<string, string>();
   for (const m of topology.members) {
     map.set(m.nodeKey, m.name);
@@ -209,7 +212,7 @@ function buildTopologyNodeLabelMap(topology: BotGraphTopologyPayload): Map<strin
     map.set(b.nodeKey, b.shortName?.trim() || b.name);
   }
   for (const tr of topology.triggers) {
-    map.set(tr.nodeKey, tr.name?.trim() || tr.label);
+    map.set(tr.nodeKey, formatTriggerDisplayTitle(tr, t));
   }
   for (const thr of topology.threads ?? []) {
     map.set(thr.nodeKey, thr.title);
@@ -233,27 +236,29 @@ export function buildHistoryEventsFromTopology(
   t: TeamCollabTranslateFn,
 ): BotGraphHistoryEventRow[] {
   if (!topology) return [];
-  const nodeMap = buildTopologyNodeLabelMap(topology);
+  const nodeMap = buildTopologyNodeLabelMap(topology, t);
   const rows: BotGraphHistoryEventRow[] = [];
   const seen = new Set<string>();
+  const seenTriggerNodes = new Set<string>();
 
   for (const edge of topology.edges) {
     const fromLabel = resolveReadableNodeLabel(edge.fromNodeKey, nodeMap);
     const toLabel = resolveReadableNodeLabel(edge.toNodeKey, nodeMap);
     const pairLabel = fromLabel === toLabel ? fromLabel : `${fromLabel} → ${toLabel}`;
+    const isTriggerEdge = edge.kind === "trigger_thread" || edge.kind === "trigger_bot";
+    const isDispatchEdge = edge.kind === "agent_dispatch" || edge.kind === "bot_agent";
     for (const item of edge.items) {
       const dedupeKey = `${item.kind}:${item.id}:${item.createdAt}`;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
       let category: Exclude<BotGraphHistoryEventCategory, "all">;
-      if (item.kind === "delegation") {
-        category = "delegation";
-      } else if (
-        item.kind === "event" ||
-        edge.kind === "agent_dispatch" ||
-        edge.kind === "task_event"
-      ) {
+      if (isTriggerEdge) {
+        category = "trigger";
+        seenTriggerNodes.add(edge.fromNodeKey);
+      } else if (isDispatchEdge) {
         category = "dispatch";
+      } else if (item.kind === "delegation" || edge.kind === "delegation") {
+        category = "delegation";
       } else {
         category = "status";
       }
@@ -272,6 +277,7 @@ export function buildHistoryEventsFromTopology(
   }
 
   for (const tr of topology.triggers) {
+    if (seenTriggerNodes.has(tr.nodeKey)) continue;
     const runs = tr.runs ?? tr.recentRunCount;
     if (runs <= 0 || !tr.lastRunAt) continue;
     const dedupeKey = `trigger:${tr.nodeKey}:${tr.lastRunAt}`;
@@ -681,11 +687,11 @@ export function BotTriggersTabView({
                   : null;
                 const lastTimeText = tr.lastRunAt ? formatShortTimestamp(tr.lastRunAt) : null;
                 const botDisplay = tr.botName?.trim() || tr.botId || "—";
-                const rowKey = tr.triggerId ? `${tr.nodeKey}:${tr.triggerId}` : tr.nodeKey;
+                const rowKey = tr.nodeKey;
                 return (
                   <Pressable
                     key={rowKey}
-                    testID={`bot-trigger-row-${tr.triggerId ?? tr.nodeKey}`}
+                    testID={`bot-trigger-row-${tr.nodeKey}`}
                     accessibilityRole="button"
                     onPress={() => onSelectTrigger(tr)}
                     style={({ pressed }) => [
@@ -825,14 +831,13 @@ export function BotTriggersTabView({
             const runs = tr.runs ?? tr.recentRunCount;
             const scheduleSub = renderScheduleSubtitle(tr);
             const nextRunLabel = resolveTriggerNextRunLabel(tr, nowMs);
-            const lastLabel = tr.lastRunAt
-              ? `${tr.lastRunStatus ? `${renderStatusLabel(tr.lastRunStatus, t)} · ` : ""}${formatShortTimestamp(tr.lastRunAt)}`
-              : "—";
-            const rowKey = tr.triggerId ? `${tr.nodeKey}:${tr.triggerId}` : tr.nodeKey;
+            const lastStatusText = tr.lastRunStatus ? renderStatusLabel(tr.lastRunStatus, t) : null;
+            const lastTimeText = tr.lastRunAt ? formatShortTimestamp(tr.lastRunAt) : null;
+            const rowKey = tr.nodeKey;
             return (
               <Pressable
                 key={rowKey}
-                testID={`bot-trigger-row-${tr.triggerId ?? tr.nodeKey}`}
+                testID={`bot-trigger-row-${tr.nodeKey}`}
                 accessibilityRole="button"
                 onPress={() => onSelectTrigger(tr)}
                 style={[
@@ -900,20 +905,39 @@ export function BotTriggersTabView({
                     <Text style={[styles.metaLabel, { color: theme.colors.foregroundMuted }]}>
                       {t("botGraph.triggersColLastResult")}
                     </Text>
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.metaValue,
-                        styles.tabular,
-                        {
-                          color: tr.lastRunAt
-                            ? resolveStatusTone(tr.lastRunStatus ?? "", theme)
-                            : theme.colors.foregroundMuted,
-                        },
-                      ]}
-                    >
-                      {lastLabel}
-                    </Text>
+                    {lastStatusText || lastTimeText ? (
+                      <>
+                        {lastStatusText ? (
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.metaValue,
+                              {
+                                color: resolveStatusTone(tr.lastRunStatus ?? "", theme),
+                              },
+                            ]}
+                          >
+                            {lastStatusText}
+                          </Text>
+                        ) : null}
+                        {lastTimeText ? (
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.subCellText,
+                              styles.tabular,
+                              { color: theme.colors.foregroundMuted },
+                            ]}
+                          >
+                            {lastTimeText}
+                          </Text>
+                        ) : null}
+                      </>
+                    ) : (
+                      <Text style={[styles.metaValue, { color: theme.colors.foregroundMuted }]}>
+                        —
+                      </Text>
+                    )}
                   </View>
                 </View>
               </Pressable>
@@ -1686,11 +1710,13 @@ const styles = StyleSheet.create({
   },
   colTrigRuns: {
     flex: 0.9,
-    minWidth: 96,
+    minWidth: 100,
+    paddingRight: 8,
   },
   colTrigNext: {
     flex: 1,
-    minWidth: 100,
+    minWidth: 108,
+    paddingLeft: 8,
   },
   colTrigLast: {
     flex: 1.2,

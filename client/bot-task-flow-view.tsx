@@ -1675,11 +1675,13 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 9,
     padding: 8,
-    justifyContent: "space-between",
+    justifyContent: "flex-start",
+    gap: 8,
     overflow: "hidden",
   },
   cardBodyPressable: {
-    flex: 1,
+    flexGrow: 0,
+    flexShrink: 1,
     gap: 6,
   },
   cardHeader: {

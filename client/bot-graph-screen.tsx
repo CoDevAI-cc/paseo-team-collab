@@ -267,6 +267,7 @@ export function BotGraphScreen({
   const topoSeqRef = useRef(0);
   const tabSeqRef = useRef(0);
   const flowSeqRef = useRef(0);
+  const cacheEpochRef = useRef(0);
   const tabCacheRef = useRef<Map<string, BotGraphTopologyPayload>>(new Map());
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rootFocusTickRef = useRef(100);
@@ -351,37 +352,22 @@ export function BotGraphScreen({
   );
 
   const prevHostIdRef = useRef<string>(resolvedHostId);
+  const prevActorMemberIdRef = useRef<string | null>(effectiveActorMemberId);
+  const identityKey = `${resolvedHostId}\0${effectiveActorMemberId ?? ""}`;
+  const prevIdentityKeyRef = useRef<string>(identityKey);
   useEffect(() => {
-    if (prevHostIdRef.current === resolvedHostId) {
+    if (prevIdentityKeyRef.current === identityKey) {
       return;
     }
+    const hostChanged = prevHostIdRef.current !== resolvedHostId;
+    prevIdentityKeyRef.current = identityKey;
     prevHostIdRef.current = resolvedHostId;
+    prevActorMemberIdRef.current = effectiveActorMemberId;
     topoSeqRef.current += 1;
     tabSeqRef.current += 1;
     flowSeqRef.current += 1;
+    cacheEpochRef.current += 1;
     tabCacheRef.current.clear();
-    userTouchedRootsRef.current = false;
-    rootFocusTickByIdRef.current.clear();
-
-    const matchesParamHost = Boolean(paramHostId && paramHostId === resolvedHostId);
-    const savedForNext = resolvedHostId
-      ? normalizeRootIdList(getSidebarPreferences().botGraphLastRootTaskIdsByHost[resolvedHostId])
-      : [];
-    let nextSelected = savedForNext;
-    if (matchesParamHost && paramRootTaskIds.length > 0) {
-      userTouchedRootsRef.current = true;
-      savedForNext.forEach((id, idx) => {
-        rootFocusTickByIdRef.current.set(id, idx);
-      });
-      nextSelected = mergeRootsWithLru(
-        savedForNext,
-        paramRootTaskIds,
-        rootFocusTickByIdRef.current,
-        nextFocusTick,
-      );
-    } else {
-      touchRootFocusTicks(savedForNext);
-    }
 
     setSelection(null);
     setFlow(null);
@@ -395,15 +381,41 @@ export function BotGraphScreen({
     setLoadingTab(false);
     setShowTruncatedPopover(false);
     setMaxRootsHintVisible(false);
-    setSelectedRootTaskIds(nextSelected);
-    selectedRootTaskIdsRef.current = nextSelected;
-    const nextFocus = matchesParamHost ? [...paramRootTaskIds] : [];
-    setFocusRootTaskIds(nextFocus);
-    focusRootTaskIdsRef.current = nextFocus;
-    setFocusNodeKey(matchesParamHost && paramFocusBotId ? `bot:${paramFocusBotId}` : null);
-    setPendingHighlightTaskId(matchesParamHost ? paramTaskId : null);
+
+    if (hostChanged) {
+      userTouchedRootsRef.current = false;
+      rootFocusTickByIdRef.current.clear();
+      const matchesParamHost = Boolean(paramHostId && paramHostId === resolvedHostId);
+      const savedForNext = resolvedHostId
+        ? normalizeRootIdList(getSidebarPreferences().botGraphLastRootTaskIdsByHost[resolvedHostId])
+        : [];
+      let nextSelected = savedForNext;
+      if (matchesParamHost && paramRootTaskIds.length > 0) {
+        userTouchedRootsRef.current = true;
+        savedForNext.forEach((id, idx) => {
+          rootFocusTickByIdRef.current.set(id, idx);
+        });
+        nextSelected = mergeRootsWithLru(
+          savedForNext,
+          paramRootTaskIds,
+          rootFocusTickByIdRef.current,
+          nextFocusTick,
+        );
+      } else {
+        touchRootFocusTicks(savedForNext);
+      }
+      setSelectedRootTaskIds(nextSelected);
+      selectedRootTaskIdsRef.current = nextSelected;
+      const nextFocus = matchesParamHost ? [...paramRootTaskIds] : [];
+      setFocusRootTaskIds(nextFocus);
+      focusRootTaskIdsRef.current = nextFocus;
+      setFocusNodeKey(matchesParamHost && paramFocusBotId ? `bot:${paramFocusBotId}` : null);
+      setPendingHighlightTaskId(matchesParamHost ? paramTaskId : null);
+    }
   }, [
+    identityKey,
     resolvedHostId,
+    effectiveActorMemberId,
     paramHostId,
     paramRootTaskIds,
     paramFocusBotId,
@@ -516,6 +528,8 @@ export function BotGraphScreen({
         tabCacheRef.current.delete(cacheKey);
       }
       const hostAtStart = resolvedHostId;
+      const actorAtStart = effectiveActorMemberId;
+      const epochAtStart = cacheEpochRef.current;
       setLoadingTopo(true);
       setErrorMsg(null);
       try {
@@ -528,11 +542,15 @@ export function BotGraphScreen({
             ? { focusRootTaskId: curFocusRoots[0], focusRootTaskIds: [...curFocusRoots] }
             : {}),
         });
-        if (!mountedRef.current) return;
-        if (curFocusRoots.length === 0 && hostAtStart === prevHostIdRef.current) {
+        if (!mountedRef.current || seq !== topoSeqRef.current) return;
+        if (
+          curFocusRoots.length === 0 &&
+          epochAtStart === cacheEpochRef.current &&
+          hostAtStart === prevHostIdRef.current &&
+          actorAtStart === prevActorMemberIdRef.current
+        ) {
           tabCacheRef.current.set(cacheKey, payload);
         }
-        if (seq !== topoSeqRef.current) return;
         setTopology(payload);
         if (
           !userTouchedRootsRef.current &&
@@ -600,6 +618,8 @@ export function BotGraphScreen({
         }
       }
       const hostAtStart = resolvedHostId;
+      const actorAtStart = effectiveActorMemberId;
+      const epochAtStart = cacheEpochRef.current;
       setLoadingTab(true);
       setTabErrorMsg(null);
       try {
@@ -609,11 +629,14 @@ export function BotGraphScreen({
           includeHidden,
           includeHistory30d: mode === "history_30d" || mode === "archived",
         });
-        if (!mountedRef.current) return;
-        if (hostAtStart === prevHostIdRef.current) {
+        if (!mountedRef.current || seq !== tabSeqRef.current) return;
+        if (
+          epochAtStart === cacheEpochRef.current &&
+          hostAtStart === prevHostIdRef.current &&
+          actorAtStart === prevActorMemberIdRef.current
+        ) {
           tabCacheRef.current.set(cacheKey, payload);
         }
-        if (seq !== tabSeqRef.current) return;
         setTarget(payload);
       } catch (err) {
         if (!mountedRef.current || seq !== tabSeqRef.current) return;
@@ -679,6 +702,8 @@ export function BotGraphScreen({
   }, [viewMode, selectedRootTaskIdsKey, loadTaskFlow]);
 
   const refreshActiveTab = useCallback(() => {
+    tabCacheRef.current.clear();
+    cacheEpochRef.current += 1;
     if (viewMode === "triggers") {
       void loadTabTopology("triggers", { force: true });
       return;
@@ -1073,7 +1098,7 @@ export function BotGraphScreen({
   }, [selection, activeDrawerTopology, flow, viewMode]);
 
   const wideDesktop = containerWidth >= 1100;
-  const isNarrowTopBar = layout.compact || containerWidth < 760;
+  const isNarrowTopBar = layout.compact || containerWidth < 920;
   const selectedKey = getSelectionKey(resolvedSelection);
   const selectableHostEntries = useMemo(
     () =>
@@ -1212,7 +1237,16 @@ export function BotGraphScreen({
                 },
               ]}
             >
-              <Text style={{ fontSize: 12, fontWeight: "500", color: theme.colors.statusWarning }}>
+              <Text
+                numberOfLines={2}
+                style={{
+                  fontSize: 12,
+                  fontWeight: "500",
+                  color: theme.colors.statusWarning,
+                  flex: 1,
+                  flexShrink: 1,
+                }}
+              >
                 {t(TRUNCATION_LABEL_KEYS[key])}
               </Text>
               <Pressable
@@ -1831,6 +1865,7 @@ const styles = StyleSheet.create({
   truncatedPopoverCompact: {
     right: 0,
     minWidth: 236,
+    maxWidth: 320,
   },
   truncatedPopoverHeader: {
     flexDirection: "row",

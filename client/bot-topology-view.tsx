@@ -134,6 +134,9 @@ export function formatTriggerDisplayTitle(
   const rawName = tr.name?.trim();
   const candidate = rawName || tr.label.replace(/\s*\([^)]*\)\s*$/, "").trim() || tr.label;
   const normalized = candidate.toLowerCase();
+  if (tr.sourceKind === "task_reconcile" || normalized === "task_reconcile") {
+    return t("botGraph.triggerTaskReconcileKind");
+  }
   const knownKey = KNOWN_TRIGGER_EVENT_LABEL_KEYS[normalized];
   if (knownKey) {
     return t(knownKey);

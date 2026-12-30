@@ -3349,7 +3349,6 @@
     "triggersIdle30d": "Idle 30d",
     "triggersRunsCount": "{{count}} runs",
     "triggersRunsCountOne": "{{count}} run",
-    "triggersEnabledLabel": "Enabled",
     "triggersDisabledLabel": "Disabled",
     "triggersEmptyTitle": "No triggers configured",
     "triggersEmptyHint": "Schedules and event subscriptions appear here once configured on a bot.",

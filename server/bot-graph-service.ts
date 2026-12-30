@@ -1221,7 +1221,7 @@ export class BotGraphService {
           schedule: schSpec,
           enabled: sch.enabled,
         });
-        if (sch.enabled) {
+        if (sch.enabled || mode === "triggers") {
           const nodeKey = `trig:schedule:${bot.id}:${sch.id}`;
           triggerAccum.set(nodeKey, {
             nodeKey,
@@ -1233,7 +1233,7 @@ export class BotGraphService {
             botId: bot.id,
             botName: botTag,
             schedule: schSpec,
-            enabled: true,
+            enabled: sch.enabled,
             activeTaskIds: new Set(),
             recentRunCount: 0,
             lastRunAt: null,
@@ -1248,7 +1248,7 @@ export class BotGraphService {
           name: subName,
           enabled: sub.enabled,
         });
-        if (sub.enabled) {
+        if (sub.enabled || mode === "triggers") {
           const nodeKey = `trig:event:${bot.id}:${sub.id}`;
           triggerAccum.set(nodeKey, {
             nodeKey,
@@ -1260,7 +1260,7 @@ export class BotGraphService {
             botId: bot.id,
             botName: botTag,
             schedule: null,
-            enabled: true,
+            enabled: sub.enabled,
             activeTaskIds: new Set(),
             recentRunCount: 0,
             lastRunAt: null,

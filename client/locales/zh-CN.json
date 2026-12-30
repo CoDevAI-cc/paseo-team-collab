@@ -3349,7 +3349,6 @@
     "triggersIdle30d": "近 30 天未触发",
     "triggersRunsCount": "{{count}} 次",
     "triggersRunsCountOne": "{{count}} 次",
-    "triggersEnabledLabel": "已启用",
     "triggersDisabledLabel": "已停用",
     "triggersEmptyTitle": "暂无触发器",
     "triggersEmptyHint": "为 Bot 配置定时任务或事件订阅后会在此处显示。",
