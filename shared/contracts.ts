@@ -3279,6 +3279,57 @@ export const ModelRoutingPricingStatusSchema = z.object({
   lastError: z.string().nullable().default(null),
 });
 
+export const RoutingQualityStatusSchema = z.enum(["healthy", "degraded", "insufficient_data"]);
+export type RoutingQualityStatus = z.infer<typeof RoutingQualityStatusSchema>;
+
+export const RoutingQualityWindowSchema = z.enum(["24h", "7d"]);
+export type RoutingQualityWindow = z.infer<typeof RoutingQualityWindowSchema>;
+
+export const RoutingQualityDimensionSchema = z.enum(["model", "recipe"]);
+export type RoutingQualityDimension = z.infer<typeof RoutingQualityDimensionSchema>;
+
+export const RoutingQualityMetricEntrySchema = z.object({
+  dimension: RoutingQualityDimensionSchema,
+  key: z.string(),
+  provider: z.string().nullable().optional(),
+  model: z.string().nullable().optional(),
+  recipeId: z.string().nullable().optional(),
+  recipeVersion: z.string().nullable().optional(),
+  status: RoutingQualityStatusSchema,
+  sampleCount: z.number().int().nonnegative(),
+  minSamples: z.number().int().positive(),
+  silentAbnormalCount: z.number().int().nonnegative(),
+  silentAbnormalRate: z.number().min(0).max(1),
+  reworkFailureCount: z.number().int().nonnegative(),
+  reworkFailureRate: z.number().min(0).max(1),
+  combinedAbnormalCount: z.number().int().nonnegative(),
+  combinedAbnormalRate: z.number().min(0).max(1),
+  avgToolDurationMs: z.number().nullable(),
+  avgTurnDurationMs: z.number().nullable(),
+  avgToolCallCount: z.number().nullable(),
+  reasons: z.array(z.string()),
+});
+export type RoutingQualityMetricEntry = z.infer<typeof RoutingQualityMetricEntrySchema>;
+
+export const RoutingQualitySignalSnapshotSchema = z.object({
+  generatedAt: z.string(),
+  window: RoutingQualityWindowSchema,
+  sinceIso: z.string(),
+  minSamples: z.number().int().positive(),
+  totalDispatches: z.number().int().nonnegative(),
+  joinedDispatches: z.number().int().nonnegative(),
+  models: z.array(RoutingQualityMetricEntrySchema),
+  recipes: z.array(RoutingQualityMetricEntrySchema),
+  degradedCount: z.number().int().nonnegative(),
+});
+export type RoutingQualitySignalSnapshot = z.infer<typeof RoutingQualitySignalSnapshotSchema>;
+
+export const RoutingQualityHealthSummarySchema = z.object({
+  window24h: RoutingQualitySignalSnapshotSchema,
+  window7d: RoutingQualitySignalSnapshotSchema,
+});
+export type RoutingQualityHealthSummary = z.infer<typeof RoutingQualityHealthSummarySchema>;
+
 export const teamCollabModelRoutingPoolInspectRpc = definePermittedRpc({
   name: "team_collab.model_routing.pool.inspect.request",
   permissions: ["daemon.read"],
@@ -3298,6 +3349,7 @@ export const teamCollabModelRoutingPoolInspectRpc = definePermittedRpc({
     concurrencyByProvider: z.record(z.string(), z.number().int().nonnegative()),
     concurrencyByModel: z.record(z.string(), z.number().int().nonnegative()),
     circuitStates: z.array(ModelRoutingCircuitStateSchema),
+    qualityHealth: RoutingQualityHealthSummarySchema.optional(),
   }),
 });
 export type TeamCollabModelRoutingPoolInspectInput = z.infer<

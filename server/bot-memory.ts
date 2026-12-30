@@ -5026,6 +5026,71 @@ export class BotMemoryStore {
   }
 
   /**
+   * Lists terminal `bot_dispatches` rows created at or after `sinceIso` using a narrow
+   * column projection for local routing quality monitoring. Keeps `v18` schema untouched.
+   */
+  listTerminalDispatchesSince(
+    sinceIso: string,
+    limit = 1000,
+  ): Array<{
+    dispatchId: string;
+    targetAgentId: string;
+    turnId: string | null;
+    status: BotDispatchStatus;
+    resultSummary: string | null;
+    recipeId: string | null;
+    recipeVersion: string | null;
+    modelTier: string | null;
+    reviewOutcome: RecipeReviewOutcome | null;
+    createdAt: string;
+  }> {
+    if (this.closed) return [];
+    const cleanSince = sinceIso.trim();
+    if (!cleanSince) return [];
+    const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(2000, Math.floor(limit))) : 1000;
+    const rows = this.db
+      .prepare(
+        `SELECT dispatch_id, target_agent_id, turn_id, status, result_summary,
+                recipe_id, recipe_version, model_tier, review_outcome, created_at
+         FROM bot_dispatches
+         WHERE created_at >= ?
+           AND status != 'running'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(cleanSince, bounded) as Record<string, unknown>[];
+    return rows.map((row) => {
+      const statusRaw = String(row.status ?? "completed");
+      const status: BotDispatchStatus =
+        statusRaw === "completed" ||
+        statusRaw === "failed" ||
+        statusRaw === "aborted" ||
+        statusRaw === "closed"
+          ? statusRaw
+          : "completed";
+      return {
+        dispatchId: String(row.dispatch_id ?? ""),
+        targetAgentId: String(row.target_agent_id ?? ""),
+        turnId: typeof row.turn_id === "string" && row.turn_id.trim() ? row.turn_id.trim() : null,
+        status,
+        resultSummary: typeof row.result_summary === "string" ? row.result_summary : null,
+        recipeId:
+          typeof row.recipe_id === "string" && row.recipe_id.trim() ? row.recipe_id.trim() : null,
+        recipeVersion:
+          typeof row.recipe_version === "string" && row.recipe_version.trim()
+            ? row.recipe_version.trim()
+            : null,
+        modelTier:
+          typeof row.model_tier === "string" && row.model_tier.trim()
+            ? row.model_tier.trim()
+            : null,
+        reviewOutcome: isRecipeReviewOutcome(row.review_outcome) ? row.review_outcome : null,
+        createdAt: String(row.created_at ?? ""),
+      };
+    });
+  }
+
+  /**
    * Marks recipe dispatches as acknowledged by Hub ingest (`inserted` / `updated` / `duplicate`).
    * Uses optimistic lock on `updated_at` when provided so in-flight late scores are never swallowed.
    * Keeps v18 schema untouched.
