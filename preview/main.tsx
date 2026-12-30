@@ -99,6 +99,9 @@ const tasksDirectionParam: BotTaskListDirection | undefined =
     : undefined;
 const graphTabParam: BotGraphViewMode =
   search.get("tab")?.trim() === "task_flow" ? "task_flow" : "topology";
+const graphViewModeRaw = search.get("viewMode")?.trim() || null;
+const graphViewModeParam =
+  graphViewModeRaw === "indicator" || graphViewModeRaw === "office" ? graphViewModeRaw : null;
 const graphRootTaskParam = search.get("rootTaskId")?.trim() || null;
 const graphRootTaskIdsRaw = search.get("rootTaskIds")?.trim() || "";
 const graphRootTaskIdsParam = graphRootTaskIdsRaw
@@ -406,6 +409,7 @@ function SingleView({
     const resolvedGraph = graphParams ?? {
       hostId: "mac-studio-01",
       tab: graphTabParam,
+      ...(graphViewModeParam ? { viewMode: graphViewModeParam } : {}),
       ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),
       ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
       ...(graphTaskIdParam ? { taskId: graphTaskIdParam } : {}),
