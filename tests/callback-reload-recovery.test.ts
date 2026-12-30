@@ -1022,10 +1022,10 @@ describe("callback reload recovery (G3-PR1)", () => {
       store2.close();
 
       const verifyDb = new DatabaseSync(dbPath);
-      expect(BOT_MEMORY_SCHEMA_VERSION).toBe(17);
+      expect(BOT_MEMORY_SCHEMA_VERSION).toBe(18);
       expect(
         (verifyDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       const cols = (
         verifyDb.prepare("PRAGMA table_info(bot_dispatches)").all() as Array<{ name: string }>
       ).map((c) => c.name);

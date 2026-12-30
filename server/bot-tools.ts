@@ -1353,6 +1353,11 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         let effectiveLabels = input.labels;
         let recipeResolutionMeta: Record<string, unknown> | null = null;
         let recipeSummaryLine: string | null = null;
+        let dispatchRecipeMeta: {
+          recipeId: string | null;
+          recipeVersion: string | null;
+          recipeDigest: string | null;
+        } | null = null;
         if (input.recipe !== undefined) {
           if (input.action === "send") {
             return {
@@ -1396,6 +1401,11 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           };
 
           if (parsedRecipe.ref.kind === "adhoc") {
+            dispatchRecipeMeta = {
+              recipeId: parsedRecipe.ref.normalized,
+              recipeVersion: null,
+              recipeDigest: null,
+            };
             recipeResolutionMeta = {
               recipe: parsedRecipe.ref.normalized,
               source: "adhoc",
@@ -1430,6 +1440,11 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                 },
               };
             }
+            dispatchRecipeMeta = {
+              recipeId: parsedRecipe.ref.slug,
+              recipeVersion: parsedRecipe.ref.versionLabel,
+              recipeDigest: resolvedRecipe.contentSha256 ?? null,
+            };
             recipeResolutionMeta = {
               recipe: resolvedRecipe.recipeRef,
               source: resolvedRecipe.source,
@@ -1496,6 +1511,13 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                 notifyOnComplete: input.notifyOnComplete,
                 sourceThreadId: sourceThreadId ?? null,
                 callerAgentId: context.agent?.id ?? null,
+                ...(dispatchRecipeMeta
+                  ? {
+                      recipeId: dispatchRecipeMeta.recipeId,
+                      recipeVersion: dispatchRecipeMeta.recipeVersion,
+                      recipeDigest: dispatchRecipeMeta.recipeDigest,
+                    }
+                  : {}),
                 paseo: context.paseo,
               });
         if (outcome.isError || !recipeResolutionMeta || !recipeSummaryLine) {

@@ -137,6 +137,7 @@ export interface AgentTurnAfterDeps {
     | "getThread"
     | "appendLearnedPreferenceIfNovel"
   > & {
+    findDispatchIdForAgentTurn?: BotMemoryStore["findDispatchIdForAgentTurn"];
     deliveryGate: Pick<BotMemoryStore["deliveryGate"], "claimEmittedPrEvent">;
   };
   botStore: Pick<BotStore, "getBot" | "upsertBot">;
@@ -1199,10 +1200,16 @@ export async function handleAgentTurnAfter(
           deps,
         });
 
+    const linkedDispatchId =
+      !ownership.isManagedBotAfter && turnId && deps.botMemoryStore.findDispatchIdForAgentTurn
+        ? deps.botMemoryStore.findDispatchIdForAgentTurn(agent.id, turnId)
+        : null;
+
     try {
       deps.usageLedger.recordTurnEnd({
         agentId: agent.id,
         turnId,
+        ...(linkedDispatchId ? { dispatchId: linkedDispatchId } : {}),
         ...(timing.explicitTurnStartMs !== undefined
           ? { startedAtMs: timing.explicitTurnStartMs }
           : {}),

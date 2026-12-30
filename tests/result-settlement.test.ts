@@ -298,7 +298,7 @@ describe("result-settlement pipeline", () => {
       const db = new DatabaseSync(memoryStore.dbPath, { readOnly: true });
       const userVersion = (db.prepare("PRAGMA user_version").get() as { user_version: number })
         .user_version;
-      expect(userVersion).toBe(17);
+      expect(userVersion).toBe(18);
       const delegationCols = (
         db.prepare("PRAGMA table_info(bot_delegations)").all() as Array<{ name: string }>
       ).map((c) => c.name);

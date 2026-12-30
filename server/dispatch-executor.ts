@@ -96,6 +96,10 @@ export interface DispatchSessionRequest {
   readonly notifyOnComplete: boolean;
   readonly taskId: string | null;
   readonly taskTitle?: string | null;
+  readonly recipeId?: string | null;
+  readonly recipeVersion?: string | null;
+  readonly recipeDigest?: string | null;
+  readonly modelTier?: string | null;
   readonly routing: DispatchSessionRoutingOptions;
 }
 
@@ -146,6 +150,10 @@ export interface ExecuteDispatchCreateInput {
   readonly notifyOnComplete: boolean;
   readonly sourceThreadId?: string | null;
   readonly callerAgentId?: string | null;
+  readonly recipeId?: string | null;
+  readonly recipeVersion?: string | null;
+  readonly recipeDigest?: string | null;
+  readonly modelTier?: string | null;
   readonly paseo: PaseoApi;
 }
 
@@ -879,6 +887,10 @@ export class DispatchExecutor {
       notifyOnComplete: input.notifyOnComplete,
       taskId: input.taskId ?? null,
       taskTitle: input.taskTitle ?? null,
+      recipeId: input.recipeId ?? null,
+      recipeVersion: input.recipeVersion ?? null,
+      recipeDigest: input.recipeDigest ?? null,
+      modelTier: input.modelTier ?? null,
       routing: {
         explicitProvider: input.provider,
         modeId: input.modeId,
@@ -1088,6 +1100,10 @@ export class DispatchExecutor {
       notifyOnComplete: session.notifyOnComplete,
       promptPreview: session.prompt,
       taskId: session.taskId,
+      recipeId: session.recipeId ?? null,
+      recipeVersion: session.recipeVersion ?? null,
+      recipeDigest: session.recipeDigest ?? null,
+      modelTier: finalRoutingDecision?.tier ?? session.modelTier ?? null,
     });
 
     if (finalRoutingDecision && activeModelRouter) {
@@ -1442,6 +1458,10 @@ export class DispatchExecutor {
             notifyOnComplete: session.notifyOnComplete,
             promptPreview: session.prompt,
             taskId: session.taskId,
+            recipeId: session.recipeId ?? null,
+            recipeVersion: session.recipeVersion ?? null,
+            recipeDigest: session.recipeDigest ?? null,
+            modelTier: finalDecision.tier ?? session.modelTier ?? null,
           });
           if (session.taskId && memoryStore) {
             try {

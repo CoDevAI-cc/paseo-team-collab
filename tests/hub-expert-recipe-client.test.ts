@@ -1239,15 +1239,15 @@ describe("hub-expert-recipe-client (P2-3)", () => {
     expect(futurePermRes.permissionTemplate).toEqual({ readonly: true, maxToolCalls: 25 });
   });
 
-  it("keeps SQLite schema user_version unchanged at 17", () => {
-    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(17);
+  it("uses SQLite schema user_version 18 (P3-1 scoring columns)", () => {
+    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(18);
     const memStore = new BotMemoryStore(botStore);
     memStore.close();
     const dbPath = path.join(botStore.botsRootDir, "bots.sqlite");
     const db = new DatabaseSync(dbPath, { open: true });
     try {
       const row = db.prepare("PRAGMA user_version").get() as { user_version: number };
-      expect(row.user_version).toBe(17);
+      expect(row.user_version).toBe(18);
     } finally {
       db.close();
     }

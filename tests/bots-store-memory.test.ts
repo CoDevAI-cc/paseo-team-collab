@@ -447,7 +447,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkVerDb = new DatabaseSync(path.join(m2Store.botsRootDir, "bots.sqlite"));
       expect(
         (checkVerDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       const triggerRunCols = (
         checkVerDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -563,7 +563,7 @@ describe("BotStore and BotMemoryStore", () => {
       const afterDb = new DatabaseSync(path.join(crashStore.botsRootDir, "bots.sqlite"));
       expect(
         (afterDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       afterDb.close();
     } finally {
       fs.rmSync(crashDir, { recursive: true, force: true });
@@ -649,7 +649,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       expect(() =>
         verifyDb
           .prepare(
@@ -947,7 +947,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(path.join(migStore.botsRootDir, "bots.sqlite"));
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       const taskCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1085,7 +1085,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(dbPath);
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       const taskCols = (
         verifyDb.prepare(`PRAGMA table_info(bot_tasks)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1159,7 +1159,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verDb = new DatabaseSync(path.join(dbPath));
       expect(
         (verDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       verDb.close();
 
       mem.recordTriggerRun({
@@ -1296,7 +1296,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       const indexes = (
         checkDb
           .prepare(
@@ -1465,7 +1465,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       const indexes = (
         checkDb
           .prepare(
@@ -1834,7 +1834,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       const delCols = (
         checkDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1925,7 +1925,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       const trigCols = (
         checkDb.prepare(`PRAGMA table_info(bot_trigger_runs)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -2047,7 +2047,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       const prIndexes = (
         checkDb
           .prepare(
@@ -2162,7 +2162,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb = new DatabaseSync(dbPath);
       expect(
         (checkDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       const delCols = (
         checkDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -2776,7 +2776,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb1 = new DatabaseSync(dbPath);
       expect(
         (checkDb1.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       const delCols = (
         checkDb1.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -2809,7 +2809,7 @@ describe("BotStore and BotMemoryStore", () => {
       const checkDb2 = new DatabaseSync(dbPath);
       expect(
         (checkDb2.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       const prRowCount = (
         checkDb2.prepare(`SELECT COUNT(*) AS cnt FROM bot_emitted_pr_events`).get() as {
           cnt: number;
@@ -3229,7 +3229,7 @@ describe("BotStore and BotMemoryStore", () => {
       });
       expect(
         (freshDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       const colRows = freshDb.prepare(`PRAGMA table_info(bot_delegations)`).all() as Array<{
         name: string;
         type: string;
@@ -3461,7 +3461,7 @@ describe("BotStore and BotMemoryStore", () => {
       const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
       expect(
         (verifyDb.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version,
-      ).toBe(17);
+      ).toBe(18);
       expect(
         (verifyDb.prepare(`PRAGMA integrity_check`).get() as { integrity_check: string })
           .integrity_check,
@@ -3919,7 +3919,7 @@ describe("BotStore and BotMemoryStore", () => {
     }
   });
 
-  it("creates bot_memory_fts with trigram tokenizer while keeping user_version at 17", () => {
+  it("creates bot_memory_fts with trigram tokenizer at user_version 18", () => {
     const dbPath = path.join(store.botsRootDir, "bots.sqlite");
     const inspectDb = new DatabaseSync(dbPath);
     try {
@@ -3929,7 +3929,7 @@ describe("BotStore and BotMemoryStore", () => {
       expect(ftsMeta?.sql).toMatch(/tokenize\s*=\s*['"]?trigram['"]?/i);
 
       const versionRow = inspectDb.prepare(`PRAGMA user_version`).get() as { user_version: number };
-      expect(versionRow.user_version).toBe(17);
+      expect(versionRow.user_version).toBe(18);
     } finally {
       inspectDb.close();
     }
