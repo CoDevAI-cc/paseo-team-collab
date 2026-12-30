@@ -45,6 +45,48 @@ export type BotGraphSeverity = z.infer<typeof BotGraphSeveritySchema>;
 export const BotGraphViewModeSchema = z.enum(["topology", "task_flow"]);
 export type BotGraphViewMode = z.infer<typeof BotGraphViewModeSchema>;
 
+export const BotGraphTopologyModeSchema = z.enum([
+  "live",
+  "full",
+  "triggers",
+  "archived",
+  "history_30d",
+]);
+export type BotGraphTopologyMode = z.infer<typeof BotGraphTopologyModeSchema>;
+
+export const BotGraphFutureViewModeSchema = z.enum(["indicator", "office"]);
+export type BotGraphFutureViewMode = z.infer<typeof BotGraphFutureViewModeSchema>;
+
+export const BotGraphTopologyTruncatedSchema = z.object({
+  tasks: z.boolean().default(false),
+  dispatches: z.boolean().default(false),
+  delegations: z.boolean().default(false),
+  triggerRuns: z.boolean().default(false),
+  taskEvents: z.boolean().default(false),
+});
+export type BotGraphTopologyTruncated = z.infer<typeof BotGraphTopologyTruncatedSchema>;
+
+export const BotGraphOfficePresenceSummarySchema = z.object({
+  roomKey: z.string().min(1),
+  memberDisplayName: z.string().min(1),
+  activeCount: z.number().int().nonnegative().default(0),
+  blockedCount: z.number().int().nonnegative().default(0),
+  hasPendingReply: z.boolean().default(false),
+});
+export type BotGraphOfficePresenceSummary = z.infer<typeof BotGraphOfficePresenceSummarySchema>;
+
+export function deriveBotRoomKey(bot: {
+  teamSlug?: string | null;
+  ownerMemberId?: string | null;
+  scope?: string | null;
+}): string {
+  const team = bot.teamSlug?.trim().toLowerCase();
+  if (team) return `team:${team}`;
+  const owner = bot.ownerMemberId?.trim().toLowerCase();
+  if (owner) return `member:${owner}`;
+  return bot.scope === "team" ? "team:default" : "member:unknown";
+}
+
 export const BotGraphTaskFlowLayoutModeSchema = z.enum(["swimlane", "tree"]);
 export type BotGraphTaskFlowLayoutMode = z.infer<typeof BotGraphTaskFlowLayoutModeSchema>;
 
@@ -52,6 +94,8 @@ export const BotGraphMemberLifecycleSummarySchema = z.object({
   totalBots: z.number().int().nonnegative().default(0),
   runningBots: z.number().int().nonnegative().default(0),
   needsReplyBots: z.number().int().nonnegative().default(0),
+  needsReplyBotCount: z.number().int().nonnegative().optional(),
+  needsReplyThreadCount: z.number().int().nonnegative().optional(),
   waitingPermissionBots: z.number().int().nonnegative().default(0),
   errorBots: z.number().int().nonnegative().default(0),
   pausedBots: z.number().int().nonnegative().default(0),
@@ -64,6 +108,8 @@ export function createEmptyMemberLifecycleSummary(): BotGraphMemberLifecycleSumm
     totalBots: 0,
     runningBots: 0,
     needsReplyBots: 0,
+    needsReplyBotCount: 0,
+    needsReplyThreadCount: 0,
     waitingPermissionBots: 0,
     errorBots: 0,
     pausedBots: 0,
@@ -72,10 +118,14 @@ export function createEmptyMemberLifecycleSummary(): BotGraphMemberLifecycleSumm
 }
 
 export function summarizeMemberBotLifecycle(
-  bots: ReadonlyArray<Pick<BotGraphTopologyBotNode, "status">>,
+  bots: ReadonlyArray<
+    Pick<BotGraphTopologyBotNode, "status"> &
+      Partial<Pick<BotGraphTopologyBotNode, "needsReplyThreadCount">>
+  >,
 ): BotGraphMemberLifecycleSummary {
   let runningBots = 0;
   let needsReplyBots = 0;
+  let needsReplyThreadCount = 0;
   let waitingPermissionBots = 0;
   let errorBots = 0;
   let pausedBots = 0;
@@ -87,11 +137,19 @@ export function summarizeMemberBotLifecycle(
     else if (bot.status === "error") errorBots += 1;
     else if (bot.status === "paused") pausedBots += 1;
     else idleBots += 1;
+    if (
+      typeof bot.needsReplyThreadCount === "number" &&
+      Number.isFinite(bot.needsReplyThreadCount)
+    ) {
+      needsReplyThreadCount += Math.max(0, Math.floor(bot.needsReplyThreadCount));
+    }
   }
   return {
     totalBots: bots.length,
     runningBots,
     needsReplyBots,
+    needsReplyBotCount: needsReplyBots,
+    needsReplyThreadCount,
     waitingPermissionBots,
     errorBots,
     pausedBots,
@@ -110,12 +168,35 @@ export const BotGraphTopologyMemberNodeSchema = z.object({
 });
 export type BotGraphTopologyMemberNode = z.infer<typeof BotGraphTopologyMemberNodeSchema>;
 
+export const BotGraphTopologyTriggerSourceKindSchema = z.enum([
+  "schedule",
+  "event",
+  "task_reconcile",
+]);
+export type BotGraphTopologyTriggerSourceKind = z.infer<
+  typeof BotGraphTopologyTriggerSourceKindSchema
+>;
+
+export const BotGraphTopologyTriggerStatusSchema = z.enum(["active", "idle", "warning", "paused"]);
+export type BotGraphTopologyTriggerStatus = z.infer<typeof BotGraphTopologyTriggerStatusSchema>;
+
 export const BotGraphTopologyTriggerNodeSchema = z.object({
   nodeKey: z.string().min(1),
   kind: z.enum(["schedule", "event"]),
   label: z.string().min(1),
   activeTaskCount: z.number().int().nonnegative().default(0),
   recentRunCount: z.number().int().nonnegative().default(0),
+  triggerId: z.string().min(1).optional(),
+  botId: z.string().min(1).optional(),
+  botName: z.string().min(1).optional(),
+  sourceKind: BotGraphTopologyTriggerSourceKindSchema.optional(),
+  name: z.string().min(1).optional(),
+  schedule: z.string().nullable().optional(),
+  enabled: z.boolean().optional(),
+  status: BotGraphTopologyTriggerStatusSchema.optional(),
+  lastRunAt: z.string().nullable().optional(),
+  lastRunStatus: z.string().nullable().optional(),
+  runs: z.number().int().nonnegative().optional(),
 });
 export type BotGraphTopologyTriggerNode = z.infer<typeof BotGraphTopologyTriggerNodeSchema>;
 
@@ -246,6 +327,11 @@ export const BotGraphTopologyBotNodeSchema = z.object({
   pendingPermissions: z.array(TriagePermissionSummarySchema).default([]),
   pendingPermissionEntries: z.array(BotGraphPendingPermissionEntrySchema).default([]),
   relatedTaskIds: z.array(z.string()).default([]),
+  ownerMemberId: z.string().min(1).optional(),
+  isPrimaryPersonalBot: z.boolean().optional(),
+  allowedDelegateBotIds: z.array(BotIdSchema).optional(),
+  hostName: z.string().nullable().optional(),
+  roomKey: z.string().min(1).optional(),
 });
 export type BotGraphTopologyBotNode = z.infer<typeof BotGraphTopologyBotNodeSchema>;
 
@@ -253,6 +339,8 @@ export const BotGraphTopologyWorkspaceGroupSchema = z.object({
   nodeKey: z.string().min(1),
   workspaceId: z.string().nullable().default(null),
   name: z.string().min(1),
+  projectName: z.string().nullable().optional(),
+  displayLabel: z.string().optional(),
   branch: z.string().nullable().default(null),
   ownerId: z.string().nullable().default(null),
   ownerName: z.string().nullable().default(null),
@@ -448,7 +536,14 @@ export type BotGraphRootTaskChoice = z.infer<typeof BotGraphRootTaskChoiceSchema
 
 export const BotGraphTopologyPayloadSchema = z.object({
   hostId: z.string(),
+  hostName: z.string().nullable().optional(),
   generatedAt: z.string(),
+  mode: BotGraphTopologyModeSchema.optional(),
+  includeHidden: z.boolean().optional(),
+  viewMode: BotGraphFutureViewModeSchema.optional(),
+  needsReplyBotCount: z.number().int().nonnegative().optional(),
+  needsReplyThreadCount: z.number().int().nonnegative().optional(),
+  truncated: BotGraphTopologyTruncatedSchema.optional(),
   members: z.array(BotGraphTopologyMemberNodeSchema).default([]),
   triggers: z.array(BotGraphTopologyTriggerNodeSchema).default([]),
   bots: z.array(BotGraphTopologyBotNodeSchema).default([]),
@@ -563,9 +658,32 @@ export type BotGraphTaskFlowPayload = z.infer<typeof BotGraphTaskFlowPayloadSche
 export interface WorkspaceMetadataLike {
   readonly workspaceId: string;
   readonly name: string;
+  readonly projectName?: string | null;
   readonly branch?: string | null;
   readonly ownerId?: string | null;
   readonly ownerName?: string | null;
+}
+
+function shortWorkspaceId(workspaceId: string): string {
+  const clean = workspaceId.trim();
+  if (clean.length <= 6) return clean;
+  return clean.slice(-6);
+}
+
+export function formatWorkspaceDisplayLabel(params: {
+  projectName?: string | null;
+  name: string;
+  branch?: string | null;
+  workspaceId?: string | null;
+  includeShortId?: boolean;
+}): string {
+  const repo = params.projectName?.trim() || params.name.trim() || params.workspaceId?.trim() || "";
+  const branch = params.branch?.trim() || "";
+  const base = repo && branch ? `${repo} / ${branch}` : repo || branch || "workspace";
+  if (params.includeShortId && params.workspaceId?.trim()) {
+    return `${base} · ${shortWorkspaceId(params.workspaceId)}`;
+  }
+  return base;
 }
 
 function isArchivedAgentStatus(agent: BotGraphTopologyAgentSummary): boolean {
@@ -583,6 +701,7 @@ export function foldArchivedAgentsByWorkspace(params: {
     {
       workspaceId: string | null;
       name: string;
+      projectName: string | null;
       branch: string | null;
       ownerId: string | null;
       ownerName: string | null;
@@ -603,6 +722,7 @@ export function foldArchivedAgentsByWorkspace(params: {
     const created = {
       workspaceId: wsId,
       name: fallbackName,
+      projectName: meta?.projectName?.trim() || null,
       branch: meta?.branch ?? null,
       ownerId: meta?.ownerId ?? null,
       ownerName: meta?.ownerName ?? null,
@@ -636,6 +756,17 @@ export function foldArchivedAgentsByWorkspace(params: {
     }
   }
 
+  const baseLabelCounts = new Map<string, number>();
+  for (const bucket of buckets.values()) {
+    const baseLabel = formatWorkspaceDisplayLabel({
+      projectName: bucket.projectName,
+      name: bucket.name,
+      branch: bucket.branch,
+      workspaceId: bucket.workspaceId,
+    });
+    baseLabelCounts.set(baseLabel, (baseLabelCounts.get(baseLabel) ?? 0) + 1);
+  }
+
   const groups: BotGraphTopologyWorkspaceGroup[] = [];
   for (const [nodeKey, bucket] of buckets.entries()) {
     bucket.activeAgents.sort((a, b) => {
@@ -652,10 +783,29 @@ export function foldArchivedAgentsByWorkspace(params: {
       if (cmp !== 0) return cmp;
       return a.agentId.localeCompare(b.agentId);
     });
+    const baseLabel = formatWorkspaceDisplayLabel({
+      projectName: bucket.projectName,
+      name: bucket.name,
+      branch: bucket.branch,
+      workspaceId: bucket.workspaceId,
+    });
+    const isDuplicate = (baseLabelCounts.get(baseLabel) ?? 0) > 1;
+    const displayLabel =
+      isDuplicate && bucket.workspaceId
+        ? formatWorkspaceDisplayLabel({
+            projectName: bucket.projectName,
+            name: bucket.name,
+            branch: bucket.branch,
+            workspaceId: bucket.workspaceId,
+            includeShortId: true,
+          })
+        : baseLabel;
     groups.push({
       nodeKey,
       workspaceId: bucket.workspaceId,
       name: bucket.name,
+      projectName: bucket.projectName,
+      displayLabel,
       branch: bucket.branch,
       ownerId: bucket.ownerId,
       ownerName: bucket.ownerName,
