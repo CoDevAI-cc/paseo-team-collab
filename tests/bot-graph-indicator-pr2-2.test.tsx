@@ -52,7 +52,7 @@ import { BotTaskFlowView } from "../client/bot-task-flow-view.js";
 import { registerTeamCollabHost } from "../client/host-registry.js";
 import enLocale from "../client/locales/en.json" with { type: "json" };
 import zhLocale from "../client/locales/zh-CN.json" with { type: "json" };
-import { resetSidebarPreferencesForTests } from "../client/web.js";
+import { GraphEdgeSvgOverlay, resetSidebarPreferencesForTests } from "../client/web.js";
 import { buildShowcaseBotTaskFlow, buildShowcaseBotTopology } from "../preview/showcase.js";
 import { collectTextContent, findByTestIdUnique, setPlatformOs } from "./helpers/rnw-test-utils.js";
 
@@ -421,7 +421,26 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
     expect(onOpenBlocked).toHaveBeenCalledTimes(1);
     expect(onOpenBlocked.mock.calls[0]![0].botId).toBe("acme-api");
 
-    // Clear selection button appears when pinned via selectedKey
+    // Clear selection button appears when pinned via selectedKey, and SVG overlay gets zIndex={2}
+    const svgEl = tree.root.find((n) => n.type === "svg");
+    expect((svgEl.props.style as { zIndex?: number }).zIndex).toBe(2);
+
+    const defaultOverlay = GraphEdgeSvgOverlay({
+      width: 200,
+      height: 100,
+      paths: [
+        {
+          edgeKey: "e1",
+          d: "M 0 0 L 10 10",
+          stroke: "#000",
+          strokeWidth: 1,
+        },
+      ],
+    });
+    expect(
+      (defaultOverlay?.props as { style?: { zIndex?: number } })?.style?.zIndex,
+    ).toBeUndefined();
+
     const onClear = vi.fn();
     await act(async () => {
       tree.update(
@@ -594,6 +613,22 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
     expect(deriveTaskFlowBusinessStage({ status: "failed" })).toBe("blocked");
     expect(deriveTaskFlowBusinessStage({ status: "done" })).toBe("done");
     expect(deriveTaskFlowBusinessStage({ status: "cancelled" })).toBe("done");
+    expect(
+      deriveRootTaskBusinessStage({
+        rootTaskId: "tsk_w",
+        title: "Waiting root",
+        status: "waiting",
+        priority: "normal",
+        ownerBotId: "b1",
+        ownerBotName: "B1",
+        totalTasks: 1,
+        activeTasks: 1,
+        blockedTasks: 0,
+        driftAlertTasks: 0,
+        updatedAt: "2026-12-30T00:00:00.000Z",
+      }),
+    ).toBe("pending_review");
+    expect(enLocale.botGraph.p0Empty).toBe("Needs you: 0 items — nothing waiting on you");
     expect(
       deriveRootTaskBusinessStage({
         rootTaskId: "tsk_p",

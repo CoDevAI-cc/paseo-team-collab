@@ -358,7 +358,11 @@ export function deriveRootTaskBusinessStage(choice: BotGraphRootTaskChoice): Liv
   ) {
     return "pending_confirm";
   }
-  if (choice.driftAlertTasks > 0 || progress.isRunsStoppedWithOpenTasks) {
+  if (
+    choice.status === "waiting" ||
+    choice.driftAlertTasks > 0 ||
+    progress.isRunsStoppedWithOpenTasks
+  ) {
     return "pending_review";
   }
   return "in_progress";

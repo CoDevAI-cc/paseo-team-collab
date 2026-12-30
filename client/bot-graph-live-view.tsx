@@ -533,7 +533,7 @@ export function BotGraphLiveView({
     progress: ReturnType<typeof sortRootTasksByUrgency>[number]["progress"],
   ) => {
     const meta = getStageMeta(stage, t, theme);
-    const title = sanitizeLiveText(choice.title) || t("botGraph.liveP1Title");
+    const title = sanitizeLiveText(choice.title) || t("botGraph.liveP1TitleClean");
     let runsLabel = t("botGraph.liveRunsEmpty");
     if (progress.hasRunCounts) {
       runsLabel =
@@ -1060,6 +1060,7 @@ export function BotGraphLiveView({
               width={canvasLayout.width}
               height={canvasLayout.height}
               paths={svgPaths}
+              zIndex={2}
             />
 
             {/* Edge Count Capsules (siblings, never nested) */}

@@ -5260,10 +5260,12 @@ export function GraphEdgeSvgOverlay({
   width,
   height,
   paths,
+  zIndex,
 }: {
   width: number;
   height: number;
   paths: readonly GraphSvgPathSpec[];
+  zIndex?: number;
 }): React.ReactElement | null {
   if (Platform.OS !== "web" || paths.length === 0) {
     return null;
@@ -5282,7 +5284,7 @@ export function GraphEdgeSvgOverlay({
         height,
         pointerEvents: "none",
         overflow: "visible",
-        zIndex: 2,
+        ...(zIndex !== undefined ? { zIndex } : {}),
       },
     },
     ...paths.flatMap((p) => {
