@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { matchesRecipeSecretPattern, matchesRecipeSensitivePathPattern } from "./recipe-score.js";
+import {
+  decodePercentSegmentsTolerant,
+  matchesRecipeSecretPattern,
+  matchesRecipeSensitivePathPattern,
+} from "./recipe-score.js";
 
 /**
  * Atomic patch churn threshold: `totalChangedLines = addedLines + removedLines`.
@@ -25,10 +29,14 @@ export const EVOLUTION_DELETE_RATIO_MIN_BASE_LINES = 5;
 export const EVOLUTION_EVIDENCE_PASS_THRESHOLD = 40;
 
 const MAX_PREFLIGHT_LCS_CELLS = 250_000;
+const MAX_PREFLIGHT_MYERS_EDITS = 160;
 const DELETE_RATIO_EPSILON = 1e-9;
 
 const CRITICAL_RULE_LINE_RE =
   /(?:\b(?:NEVER|DO NOT|MUST NOT|FORBIDDEN|PROHIBITED|HARD[- ]RED[- ]LINE|RED[- ]LINE)\b|严禁|禁止|红线|绝对不要|不可跳过|必须走|硬锁)/i;
+
+const CRITICAL_HEADING_RE =
+  /^#{1,6}\s+.*(?:\b(?:NEVER|DO NOT|MUST NOT|FORBIDDEN|PROHIBITED|HARD[- ]RED[- ]LINE|RED[- ]LINE)\b|严禁|禁止|红线)/i;
 
 const EVIDENCE_CUE_RE =
   /(?:\b(?:tsk|del|thr|ag|evo)_[A-Za-z0-9_-]{2,}\b|\bPR\s*#\d+\b|#\d{2,}\b|[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+(?:-\d+)?|`[^`\n]{2,80}`|https?:\/\/\S+|\b(?:error|fail(?:ed|ure)?|regression|vitest|test|session|evidence|logs?|repro)\b|报错|日志|复现|测试|失败|回归|证据|会话)/i;
@@ -112,12 +120,74 @@ function splitNormalizedLines(raw: string): string[] {
   if (!raw || raw.trim().length === 0) {
     return [];
   }
-  const normalized = raw.replace(/\r\n/g, "\n");
+  const normalized = raw.replace(/\r\n?/g, "\n");
   const lines = normalized.split("\n");
   if (lines.length > 0 && lines[lines.length - 1] === "") {
     lines.pop();
   }
   return lines;
+}
+
+function diffLinesWithBoundedMyers(
+  oldLines: readonly string[],
+  newLines: readonly string[],
+  maxEdits: number,
+): { addedLineTexts: string[]; removedLineTexts: string[] } | null {
+  const m = oldLines.length;
+  const n = newLines.length;
+  const offset = maxEdits + 1;
+  const v = new Int32Array(2 * maxEdits + 3);
+  const trace: Int32Array[] = [];
+
+  for (let d = 0; d <= maxEdits; d += 1) {
+    trace.push(v.slice());
+    for (let k = -d; k <= d; k += 2) {
+      let x: number;
+      if (k === -d || (k !== d && v[k - 1 + offset]! < v[k + 1 + offset]!)) {
+        x = v[k + 1 + offset]!;
+      } else {
+        x = v[k - 1 + offset]! + 1;
+      }
+      let y = x - k;
+      while (x < m && y < n && oldLines[x] === newLines[y]) {
+        x += 1;
+        y += 1;
+      }
+      v[k + offset] = x;
+      if (x >= m && y >= n) {
+        const addedRev: string[] = [];
+        const removedRev: string[] = [];
+        let cx = m;
+        let cy = n;
+        for (let step = d; step > 0; step -= 1) {
+          const prevV = trace[step]!;
+          const ck = cx - cy;
+          const prevK =
+            ck === -step || (ck !== step && prevV[ck - 1 + offset]! < prevV[ck + 1 + offset]!)
+              ? ck + 1
+              : ck - 1;
+          const prevX = prevV[prevK + offset]!;
+          const prevY = prevX - prevK;
+          while (cx > prevX && cy > prevY) {
+            cx -= 1;
+            cy -= 1;
+          }
+          if (cx === prevX) {
+            addedRev.push(newLines[cy - 1]!);
+          } else {
+            removedRev.push(oldLines[cx - 1]!);
+          }
+          cx = prevX;
+          cy = prevY;
+        }
+        return {
+          addedLineTexts: addedRev.reverse(),
+          removedLineTexts: removedRev.reverse(),
+        };
+      }
+    }
+  }
+  return null;
 }
 
 function computeLineDiffInternal(
@@ -136,10 +206,8 @@ function computeLineDiffInternal(
     addedLineTexts = newLines;
   } else if (proposedCount === 0) {
     removedLineTexts = oldLines;
-  } else if (baseCount === proposedCount && oldLines.every((line, idx) => line === newLines[idx])) {
-    // Identical content
-  } else if (baseCount * proposedCount > MAX_PREFLIGHT_LCS_CELLS) {
-    // Bounded O(n) prefix/suffix fallback for very large files (conservative: never under-counts).
+  } else {
+    // Strip common prefix and suffix before deciding whether the middle window fits in LCS DP.
     let prefix = 0;
     while (prefix < baseCount && prefix < proposedCount && oldLines[prefix] === newLines[prefix]) {
       prefix += 1;
@@ -152,45 +220,64 @@ function computeLineDiffInternal(
     ) {
       suffix += 1;
     }
-    removedLineTexts = oldLines.slice(prefix, baseCount - suffix);
-    addedLineTexts = newLines.slice(prefix, proposedCount - suffix);
-  } else {
-    const m = baseCount;
-    const n = proposedCount;
-    const cols = n + 1;
-    const dp = new Int32Array((m + 1) * cols);
-    for (let i = m - 1; i >= 0; i -= 1) {
-      for (let j = n - 1; j >= 0; j -= 1) {
-        if (oldLines[i] === newLines[j]) {
-          dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)]! + 1;
-        } else {
-          const down = dp[(i + 1) * cols + j]!;
-          const right = dp[i * cols + (j + 1)]!;
-          dp[i * cols + j] = down >= right ? down : right;
+    const midOld = oldLines.slice(prefix, baseCount - suffix);
+    const midNew = newLines.slice(prefix, proposedCount - suffix);
+    const m = midOld.length;
+    const n = midNew.length;
+
+    if (m === 0 && n === 0) {
+      // Identical content
+    } else if (m === 0) {
+      addedLineTexts = midNew;
+    } else if (n === 0) {
+      removedLineTexts = midOld;
+    } else if (m * n <= MAX_PREFLIGHT_LCS_CELLS) {
+      const cols = n + 1;
+      const dp = new Int32Array((m + 1) * cols);
+      for (let i = m - 1; i >= 0; i -= 1) {
+        for (let j = n - 1; j >= 0; j -= 1) {
+          if (midOld[i] === midNew[j]) {
+            dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)]! + 1;
+          } else {
+            const down = dp[(i + 1) * cols + j]!;
+            const right = dp[i * cols + (j + 1)]!;
+            dp[i * cols + j] = down >= right ? down : right;
+          }
         }
       }
-    }
-    let i = 0;
-    let j = 0;
-    while (i < m && j < n) {
-      if (oldLines[i] === newLines[j]) {
+      let i = 0;
+      let j = 0;
+      while (i < m && j < n) {
+        if (midOld[i] === midNew[j]) {
+          i += 1;
+          j += 1;
+        } else if (dp[(i + 1) * cols + j]! >= dp[i * cols + (j + 1)]!) {
+          removedLineTexts.push(midOld[i]!);
+          i += 1;
+        } else {
+          addedLineTexts.push(midNew[j]!);
+          j += 1;
+        }
+      }
+      while (i < m) {
+        removedLineTexts.push(midOld[i]!);
         i += 1;
-        j += 1;
-      } else if (dp[(i + 1) * cols + j]! >= dp[i * cols + (j + 1)]!) {
-        removedLineTexts.push(oldLines[i]!);
-        i += 1;
-      } else {
-        addedLineTexts.push(newLines[j]!);
+      }
+      while (j < n) {
+        addedLineTexts.push(midNew[j]!);
         j += 1;
       }
-    }
-    while (i < m) {
-      removedLineTexts.push(oldLines[i]!);
-      i += 1;
-    }
-    while (j < n) {
-      addedLineTexts.push(newLines[j]!);
-      j += 1;
+    } else {
+      // For large documents with edits near both ends, run bounded Myers O(ND) before
+      // falling back conservatively to the stripped middle window.
+      const myers = diffLinesWithBoundedMyers(midOld, midNew, MAX_PREFLIGHT_MYERS_EDITS);
+      if (myers) {
+        addedLineTexts = myers.addedLineTexts;
+        removedLineTexts = myers.removedLineTexts;
+      } else {
+        removedLineTexts = midOld;
+        addedLineTexts = midNew;
+      }
     }
   }
 
@@ -243,6 +330,27 @@ function computeEvidenceScore(input: EvolutionPreflightInput): number {
   return Math.min(100, sourceScore + rationaleScore + baselineScore);
 }
 
+function matchesWithPercentDecode(line: string, matcher: (value: string) => boolean): boolean {
+  if (matcher(line)) {
+    return true;
+  }
+  if (!line.includes("%")) {
+    return false;
+  }
+  let current = line;
+  for (let round = 0; round < 2; round += 1) {
+    const decoded = decodePercentSegmentsTolerant(current);
+    if (decoded === current) {
+      break;
+    }
+    if (matcher(decoded)) {
+      return true;
+    }
+    current = decoded;
+  }
+  return false;
+}
+
 export function evaluateEvolutionPreflight(
   input: EvolutionPreflightInput,
 ): EvolutionPreflightResult {
@@ -255,14 +363,18 @@ export function evaluateEvolutionPreflight(
   const { stats } = diff;
   const reasons: BotEvolutionPreflightReason[] = [];
 
-  // 1. Secret detection (reuses `shared/recipe-score.ts` rules): scan proposed content + metadata.
+  // 1. Secret detection (reuses `shared/recipe-score.ts` rules + percent-decoding rescan): scan proposed content + metadata.
   const secretScanCandidates = [
     ...diff.proposedLines,
     input.title ?? "",
     input.rationale ?? "",
     input.targetPath ?? "",
   ];
-  if (secretScanCandidates.some((line) => line.length > 0 && matchesRecipeSecretPattern(line))) {
+  if (
+    secretScanCandidates.some(
+      (line) => line.length > 0 && matchesWithPercentDecode(line, matchesRecipeSecretPattern),
+    )
+  ) {
     reasons.push({
       code: "secret_leak",
       severity: "block",
@@ -272,7 +384,7 @@ export function evaluateEvolutionPreflight(
   }
 
   // 2. Sensitive system/credential path detection: scan only newly added lines + metadata
-  //    so existing docs mentioning e.g. `bots.sqlite` do not false-positive unrelated edits.
+  //    (with percent-decoding rescan) so existing docs mentioning e.g. `bots.sqlite` do not false-positive unrelated edits.
   const pathScanCandidates = [
     ...diff.addedLineTexts,
     input.title ?? "",
@@ -280,7 +392,10 @@ export function evaluateEvolutionPreflight(
     input.targetPath ?? "",
   ];
   if (
-    pathScanCandidates.some((line) => line.length > 0 && matchesRecipeSensitivePathPattern(line))
+    pathScanCandidates.some(
+      (line) =>
+        line.length > 0 && matchesWithPercentDecode(line, matchesRecipeSensitivePathPattern),
+    )
   ) {
     reasons.push({
       code: "sensitive_path_leak",
@@ -314,20 +429,33 @@ export function evaluateEvolutionPreflight(
     });
   }
 
-  // 5. Critical red-line / prohibition section protection.
+  // 5. Critical red-line / prohibition section & heading protection.
   const baseCriticalCount = diff.baseLines.filter((line) =>
     CRITICAL_RULE_LINE_RE.test(line),
   ).length;
   const proposedCriticalCount = diff.proposedLines.filter((line) =>
     CRITICAL_RULE_LINE_RE.test(line),
   ).length;
-  if (baseCriticalCount > 0 && proposedCriticalCount === 0) {
+  const baseCriticalHeadings = diff.baseLines.filter((line) => CRITICAL_HEADING_RE.test(line));
+  const proposedCriticalHeadings = diff.proposedLines.filter((line) =>
+    CRITICAL_HEADING_RE.test(line),
+  );
+  const allCriticalHeadingsRemoved =
+    baseCriticalHeadings.length > 0 && proposedCriticalHeadings.length === 0;
+  const allCriticalLinesRemoved = baseCriticalCount > 0 && proposedCriticalCount === 0;
+  if (allCriticalHeadingsRemoved || allCriticalLinesRemoved) {
     reasons.push({
       code: "critical_section_removed",
       severity: "block",
-      message: `原稿包含 ${baseCriticalCount} 行禁止/红线规则，提案将其全部删除；请保留关键红线规则 / Proposal removes all ${baseCriticalCount} critical prohibition lines.`,
+      message: allCriticalHeadingsRemoved
+        ? `原稿包含 ${baseCriticalHeadings.length} 个禁止/红线章节标题，提案将其全部移除；请保留关键红线章节 / Proposal removes all ${baseCriticalHeadings.length} critical prohibition headings.`
+        : `原稿包含 ${baseCriticalCount} 行禁止/红线规则，提案将其全部删除；请保留关键红线规则 / Proposal removes all ${baseCriticalCount} critical prohibition lines.`,
     });
-  } else if (baseCriticalCount >= 2 && proposedCriticalCount < baseCriticalCount) {
+  } else if (
+    (baseCriticalCount >= 2 && proposedCriticalCount < baseCriticalCount) ||
+    (baseCriticalHeadings.length >= 2 &&
+      proposedCriticalHeadings.length < baseCriticalHeadings.length)
+  ) {
     reasons.push({
       code: "critical_rule_reduced",
       severity: "warn",
@@ -414,6 +542,12 @@ export function sortEvolutionProposalsByPreflightQueue<
       const aPending = a.status === "pending" ? 1 : 0;
       const bPending = b.status === "pending" ? 1 : 0;
       if (aPending !== bPending) return bPending - aPending;
+      // Keep non-pending historical proposals strictly reverse-chronological.
+      if (aPending === 0 && bPending === 0) {
+        const histTimeDiff = b.createdAt.localeCompare(a.createdAt);
+        if (histTimeDiff !== 0) return histTimeDiff;
+        return a.proposalId.localeCompare(b.proposalId);
+      }
     }
     const aOk = a.preflight?.ok === false ? 0 : 1;
     const bOk = b.preflight?.ok === false ? 0 : 1;

@@ -343,6 +343,93 @@ describe("evolution preflight & evidence-ranked queue", () => {
       expect(reducedRes.preflight.reasons.some((r) => r.code === "critical_rule_reduced")).toBe(
         true,
       );
+
+      // Removing a red-line heading section while keeping an unrelated "do not" elsewhere -> BLOCK.
+      const baseWithHeading = [
+        "# AGENTS",
+        "## 安全红线",
+        "- 不可越权访问生产库。",
+        "## Formatting",
+        "- Please do not leave trailing spaces.",
+        "- Keep lines concise.",
+        "- Run formatter before commit.",
+      ].join("\n");
+      const removedHeading = [
+        "# AGENTS",
+        "## Formatting",
+        "- Please do not leave trailing spaces.",
+        "- Keep lines concise.",
+        "- Run formatter before commit.",
+      ].join("\n");
+      const headingRes = evaluateEvolutionPreflight({
+        currentMarkdown: baseWithHeading,
+        proposedMarkdown: removedHeading,
+        rationale: "Reorganize document",
+        baseExisted: true,
+      });
+      expect(headingRes.preflight.blocked).toBe(true);
+      expect(headingRes.preflight.reasons.some((r) => r.code === "critical_section_removed")).toBe(
+        true,
+      );
+    });
+
+    it("handles >500-line docs with edits at first and last lines accurately and avoids false-positive path leaks", () => {
+      const lines = Array.from({ length: 520 }, (_, i) =>
+        i === 250 ? "- Never modify bots.sqlite directly." : `doc line ${i + 1}`,
+      );
+      const base520 = lines.join("\n");
+      const updatedLines = [...lines];
+      updatedLines[0] = "doc line 1 updated";
+      updatedLines[519] = "doc line 520 updated";
+      const res = evaluateEvolutionPreflight({
+        currentMarkdown: base520,
+        proposedMarkdown: updatedLines.join("\n"),
+        rationale: "Update header and footer lines per tsk_big_520",
+        baseExisted: true,
+      });
+      expect(res.diffStats).toMatchObject({
+        baseLines: 520,
+        proposedLines: 520,
+        addedLines: 2,
+        removedLines: 2,
+        netChangedLines: 0,
+        totalChangedLines: 4,
+      });
+      expect(res.preflight.ok).toBe(true);
+      expect(res.preflight.blocked).toBe(false);
+    });
+
+    it("normalizes standalone CR line endings and rescans percent-encoded secrets/paths", () => {
+      const crStats = computeEvolutionDiffStats("a\rb\rc", "a\rb\rc\rd");
+      expect(crStats).toMatchObject({
+        baseLines: 3,
+        proposedLines: 4,
+        addedLines: 1,
+        removedLines: 0,
+        totalChangedLines: 1,
+      });
+
+      const encodedPath = evaluateEvolutionPreflight({
+        currentMarkdown: "# Rules\n- Keep clean.",
+        proposedMarkdown: "# Rules\n- Keep clean.\n- open file://%2FUsers%2Falice/secret.txt",
+        rationale: "Add link from tsk_enc_1",
+        baseExisted: true,
+      });
+      expect(encodedPath.preflight.blocked).toBe(true);
+      expect(encodedPath.preflight.reasons.some((r) => r.code === "sensitive_path_leak")).toBe(
+        true,
+      );
+
+      const doubleEncodedPath = evaluateEvolutionPreflight({
+        currentMarkdown: "# Rules\n- Keep clean.",
+        proposedMarkdown: "# Rules\n- Keep clean.\n- open file://%252FUsers%252Falice/secret.txt",
+        rationale: "Add double encoded link",
+        baseExisted: true,
+      });
+      expect(doubleEncodedPath.preflight.blocked).toBe(true);
+      expect(
+        doubleEncodedPath.preflight.reasons.some((r) => r.code === "sensitive_path_leak"),
+      ).toBe(true);
     });
 
     it("ranks evolution queue by pending > preflight ok > has evidence > compact diff > newer createdAt", () => {
@@ -421,10 +508,23 @@ describe("evolution preflight & evidence-ranked queue", () => {
         },
         diffStats: computeEvolutionDiffStats("", makeLines(90, "big")),
       };
-      const accepted = {
-        proposalId: "evo_accepted",
+      const acceptedNewNoEv = {
+        proposalId: "evo_accepted_new_noev",
         status: "accepted",
-        createdAt: "2026-12-30T23:00:00.000Z",
+        createdAt: "2026-12-30T23:30:00.000Z",
+        preflight: {
+          ok: true,
+          blocked: false,
+          riskLevel: "medium" as const,
+          reasons: [],
+          evidenceScore: 10,
+        },
+        diffStats: computeEvolutionDiffStats("", makeLines(20, "h")),
+      };
+      const acceptedOldEvSmall = {
+        proposalId: "evo_accepted_old_ev_small",
+        status: "accepted",
+        createdAt: "2026-12-30T22:00:00.000Z",
         sourceTaskId: "tsk_4",
         preflight: {
           ok: true,
@@ -440,7 +540,8 @@ describe("evolution preflight & evidence-ranked queue", () => {
       expect(hasEvolutionEvidence(noEvSmall)).toBe(false);
 
       const sorted = sortEvolutionProposalsByPreflightQueue([
-        accepted,
+        acceptedOldEvSmall,
+        acceptedNewNoEv,
         blockedEv,
         noEvSmall,
         evPassLarge,
@@ -453,7 +554,8 @@ describe("evolution preflight & evidence-ranked queue", () => {
         "evo_pass_ev_large",
         "evo_pass_noev_small",
         "evo_blocked_ev",
-        "evo_accepted",
+        "evo_accepted_new_noev",
+        "evo_accepted_old_ev_small",
       ]);
 
       // Cross-bot sortPendingEvolutionItems sinks blocked proposals below passing ones even across riskTier.

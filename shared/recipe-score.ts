@@ -253,7 +253,7 @@ function matchesUnsafeCandidate(candidate: string): boolean {
   return false;
 }
 
-function decodePercentSegmentsTolerant(raw: string): string {
+export function decodePercentSegmentsTolerant(raw: string): string {
   return raw.replace(/(?:%[0-9A-Fa-f]{2})+/g, (segment) => {
     try {
       return decodeURIComponent(segment);
