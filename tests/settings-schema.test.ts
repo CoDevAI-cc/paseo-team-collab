@@ -1006,6 +1006,63 @@ describe("persisted settings schemas & evolution guards", () => {
     expect(parsedLegacyNode.hidden).toBe(false);
   });
 
+  it("defaults office.sharePresenceSummary to true and optional officeRoom/roleLabel to undefined at v1", () => {
+    expect(teamBotsSettings.version).toBe(1);
+    const parsedLegacy = teamBotsSettings.schema.parse({
+      bots: [
+        {
+          id: "legacy-office-bot",
+          name: "Legacy Office Bot",
+          ownerMemberId: "member-a",
+          scope: "personal",
+          createdAt: "2026-12-15T00:00:00.000Z",
+          updatedAt: "2026-12-15T00:00:00.000Z",
+        },
+      ],
+    });
+    expect(parsedLegacy.office).toEqual({ sharePresenceSummary: true });
+    expect(parsedLegacy.bots[0]?.officeRoom).toBeUndefined();
+    expect(parsedLegacy.bots[0]?.roleLabel).toBeUndefined();
+
+    const parsedDisabled = teamBotsSettings.schema.parse({
+      bots: [
+        {
+          id: "configured-office-bot",
+          name: "Configured Office Bot",
+          ownerMemberId: "member-a",
+          scope: "team",
+          officeRoom: "  studio-east  ",
+          roleLabel: "  Lead  ",
+          createdAt: "2026-12-15T00:00:00.000Z",
+          updatedAt: "2026-12-15T00:00:00.000Z",
+        },
+      ],
+      office: { sharePresenceSummary: false },
+    });
+    expect(parsedDisabled.office).toEqual({ sharePresenceSummary: false });
+    expect(parsedDisabled.bots[0]?.officeRoom).toBe("studio-east");
+    expect(parsedDisabled.bots[0]?.roleLabel).toBe("Lead");
+
+    const parsedInvalid = teamBotsSettings.schema.parse({
+      bots: [
+        {
+          id: "bad-office-bot",
+          name: "Bad Office Bot",
+          ownerMemberId: "member-a",
+          scope: "personal",
+          officeRoom: "   ",
+          roleLabel: 123,
+          createdAt: "2026-12-15T00:00:00.000Z",
+          updatedAt: "2026-12-15T00:00:00.000Z",
+        },
+      ],
+      office: { sharePresenceSummary: "nope" },
+    });
+    expect(parsedInvalid.office).toEqual({ sharePresenceSummary: true });
+    expect(parsedInvalid.bots[0]?.officeRoom).toBeUndefined();
+    expect(parsedInvalid.bots[0]?.roleLabel).toBeUndefined();
+  });
+
   it("keeps built-in routing skeletons vendor-neutral (8 stages, Decision 1B) while preserving legacy v1 configs verbatim", () => {
     expect(teamCollabSettings.version).toBe(1);
     expect(DEFAULT_HOST_MODEL_ROUTING_SETTINGS.providerConcurrencyLimits).toEqual(

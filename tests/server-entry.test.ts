@@ -32,6 +32,7 @@ import {
   teamCollabBotsTaskGetRpc,
   teamCollabBotsTasksEventsSubscription,
   teamCollabBotsTasksListRpc,
+  teamCollabBotsTopologyRpc,
   teamCollabModelRoutingPoolInspectRpc,
   teamCollabModelRoutingPreviewRpc,
   teamCollabSettings,
@@ -2229,4 +2230,195 @@ describe("index.server.ts entry point", () => {
     expect(elapsedMs).toBeLessThan(8_500);
     expect(inspectRefresh.providers.map((p) => p.provider)).toEqual(["prov-a", "prov-b"]);
   }, 15_000);
+
+  it("enforces fail-closed viewerHostId and cold-start/subscription ordering on teamCollabBotsTopologyRpc", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot-alice-rpc-priv",
+        name: "Alice RPC Private",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+      }),
+    );
+    memoryStore.close();
+
+    // Case 1: Slow initial team-bots read returning sharePresenceSummary: false must block the first topology RPC
+    let resolveSlowBotsRead!: (val: {
+      status: "ready";
+      revision: string;
+      values: Record<string, unknown>;
+    }) => void;
+    const slowBotsReadPromise = new Promise<{
+      status: "ready";
+      revision: string;
+      values: Record<string, unknown>;
+    }>((resolve) => {
+      resolveSlowBotsRead = resolve;
+    });
+
+    const mock = createMockServer();
+    const baseRegisterSettings = mock.server.registerSettings;
+    const botsSubscribers: Array<
+      (state: { status: "ready"; revision: string; values: Record<string, unknown> }) => void
+    > = [];
+    const customServer: PluginServerContext = {
+      ...mock.server,
+      registerSettings(definition) {
+        if (definition.id === "team-bots") {
+          return {
+            read: () => slowBotsReadPromise as never,
+            subscribe: (cb) => {
+              botsSubscribers.push(cb as never);
+              return () => {};
+            },
+          };
+        }
+        return baseRegisterSettings(definition);
+      },
+    };
+    const cleanup = contribute(customServer, { dataDir: tmpDir }) as PluginCleanup;
+    const topologyHandler = mock.registeredRpcHandlers.get(teamCollabBotsTopologyRpc.name)!;
+    const fakePaseo = {
+      host: { getInfo: async () => ({ id: "host-local", label: "Local" }) },
+      agents: { list: async () => ({ entries: [] }) },
+      workspaces: { list: async () => ({ entries: [] }) },
+    };
+
+    try {
+      const firstCall = topologyHandler(
+        teamCollabBotsTopologyRpc.input.parse({
+          actorMemberId: "bob",
+          viewerHostId: "local",
+          mode: "live",
+        }),
+        { paseo: fakePaseo },
+      );
+      resolveSlowBotsRead({
+        status: "ready",
+        revision: "rev_bots_1",
+        values: { bots: [], office: { sharePresenceSummary: false } },
+      });
+      const disabledResult = teamCollabBotsTopologyRpc.output.parse(await firstCall);
+      expect(disabledResult.roomPresence).toEqual([]);
+
+      // Subscription enables sharing -> same host gets 5-key summary, cross-host & omitted fail closed
+      botsSubscribers.forEach((cb) =>
+        cb({
+          status: "ready",
+          revision: "rev_bots_2",
+          values: { bots: [], office: { sharePresenceSummary: true } },
+        }),
+      );
+      const sameHost = teamCollabBotsTopologyRpc.output.parse(
+        await topologyHandler(
+          teamCollabBotsTopologyRpc.input.parse({
+            actorMemberId: "bob",
+            viewerHostId: disabledResult.hostId,
+            mode: "live",
+          }),
+          { paseo: fakePaseo },
+        ),
+      );
+      expect(sameHost.roomPresence).toHaveLength(1);
+      expect(Object.keys(sameHost.roomPresence![0]!).sort()).toEqual([
+        "activeCount",
+        "blockedCount",
+        "hasPendingReply",
+        "memberDisplayName",
+        "roomKey",
+      ]);
+
+      const crossHost = teamCollabBotsTopologyRpc.output.parse(
+        await topologyHandler(
+          teamCollabBotsTopologyRpc.input.parse({
+            actorMemberId: "bob",
+            viewerHostId: "other-host",
+            mode: "live",
+          }),
+          { paseo: fakePaseo },
+        ),
+      );
+      expect(crossHost.roomPresence).toEqual([]);
+
+      const omittedHost = teamCollabBotsTopologyRpc.output.parse(
+        await topologyHandler(
+          teamCollabBotsTopologyRpc.input.parse({
+            actorMemberId: "bob",
+            mode: "live",
+          }),
+          { paseo: fakePaseo },
+        ),
+      );
+      expect(omittedHost.roomPresence).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+
+    // Case 2: Slow initial read returning true MUST NOT overwrite an earlier live subscription setting false
+    let resolveStaleRead!: (val: {
+      status: "ready";
+      revision: string;
+      values: Record<string, unknown>;
+    }) => void;
+    const staleReadPromise = new Promise<{
+      status: "ready";
+      revision: string;
+      values: Record<string, unknown>;
+    }>((resolve) => {
+      resolveStaleRead = resolve;
+    });
+
+    const mock2 = createMockServer();
+    const baseRegisterSettings2 = mock2.server.registerSettings;
+    const botsSubscribers2: Array<
+      (state: { status: "ready"; revision: string; values: Record<string, unknown> }) => void
+    > = [];
+    const customServer2: PluginServerContext = {
+      ...mock2.server,
+      registerSettings(definition) {
+        if (definition.id === "team-bots") {
+          return {
+            read: () => staleReadPromise as never,
+            subscribe: (cb) => {
+              botsSubscribers2.push(cb as never);
+              return () => {};
+            },
+          };
+        }
+        return baseRegisterSettings2(definition);
+      },
+    };
+    const cleanup2 = contribute(customServer2, { dataDir: tmpDir }) as PluginCleanup;
+    const topologyHandler2 = mock2.registeredRpcHandlers.get(teamCollabBotsTopologyRpc.name)!;
+    try {
+      botsSubscribers2.forEach((cb) =>
+        cb({
+          status: "ready",
+          revision: "rev_live_false",
+          values: { bots: [], office: { sharePresenceSummary: false } },
+        }),
+      );
+      resolveStaleRead({
+        status: "ready",
+        revision: "rev_stale_true",
+        values: { bots: [], office: { sharePresenceSummary: true } },
+      });
+      const resultAfterRace = teamCollabBotsTopologyRpc.output.parse(
+        await topologyHandler2(
+          teamCollabBotsTopologyRpc.input.parse({
+            actorMemberId: "bob",
+            viewerHostId: "local",
+            mode: "live",
+          }),
+          { paseo: fakePaseo },
+        ),
+      );
+      expect(resultAfterRace.roomPresence).toEqual([]);
+    } finally {
+      await cleanup2();
+    }
+  });
 });

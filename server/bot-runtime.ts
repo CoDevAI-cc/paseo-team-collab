@@ -2597,6 +2597,8 @@ export class BotRuntime {
       id: botId,
       name: input.name,
       ...(input.shortName ? { shortName: input.shortName } : {}),
+      ...(input.officeRoom ? { officeRoom: input.officeRoom } : {}),
+      ...(input.roleLabel ? { roleLabel: input.roleLabel } : {}),
       ...(resolvedDescription ? { description: resolvedDescription } : {}),
       templateId: input.templateId,
       avatar,
@@ -2855,6 +2857,8 @@ export class BotRuntime {
       ...existing,
       name: input.name ?? existing.name,
       ...(input.shortName === null ? {} : { shortName: input.shortName ?? existing.shortName }),
+      ...(input.officeRoom === null ? {} : { officeRoom: input.officeRoom ?? existing.officeRoom }),
+      ...(input.roleLabel === null ? {} : { roleLabel: input.roleLabel ?? existing.roleLabel }),
       ...(input.description === null
         ? {}
         : { description: input.description ?? existing.description }),
@@ -2892,6 +2896,8 @@ export class BotRuntime {
     };
 
     if (input.shortName === null) delete nextBot.shortName;
+    if (input.officeRoom === null) delete nextBot.officeRoom;
+    if (input.roleLabel === null) delete nextBot.roleLabel;
     if (input.description === null) delete nextBot.description;
     if (input.routingPolicy === null) delete nextBot.routingPolicy;
     if (!nextProvider) delete nextBot.provider;

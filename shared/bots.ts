@@ -698,6 +698,8 @@ export const BotDefinitionSchema = z.object({
   id: BotIdSchema,
   name: z.string().trim().min(1).max(80),
   shortName: z.string().trim().min(1).max(24).optional(),
+  officeRoom: z.string().trim().min(1).max(64).optional().catch(undefined),
+  roleLabel: z.string().trim().min(1).max(40).optional().catch(undefined),
   description: z.string().trim().max(400).optional(),
   templateId: BotTemplateIdSchema.catch("custom").default("custom"),
   avatar: BotAvatarSchema.catch(() => ({ ...DEFAULT_BOT_AVATAR })).default(() => ({
@@ -1524,16 +1526,31 @@ export function resolveEvolutionInspectorTab(
   }
 }
 
+export const TeamBotsOfficeSettingsSchema = z.object({
+  sharePresenceSummary: z.boolean().catch(true).default(true),
+});
+export type TeamBotsOfficeSettings = z.infer<typeof TeamBotsOfficeSettingsSchema>;
+
+export const DEFAULT_TEAM_BOTS_OFFICE_SETTINGS: TeamBotsOfficeSettings = {
+  sharePresenceSummary: true,
+};
+
 export const TeamBotsSettingsSchema = z.object({
   bots: z
     .array(BotDefinitionSchema)
     .catch(() => [])
     .default(() => []),
+  office: TeamBotsOfficeSettingsSchema.catch(() => ({
+    ...DEFAULT_TEAM_BOTS_OFFICE_SETTINGS,
+  })).default(() => ({
+    ...DEFAULT_TEAM_BOTS_OFFICE_SETTINGS,
+  })),
 });
 export type TeamBotsSettings = z.infer<typeof TeamBotsSettingsSchema>;
 
 export const DEFAULT_TEAM_BOTS_SETTINGS: TeamBotsSettings = {
   bots: [],
+  office: { ...DEFAULT_TEAM_BOTS_OFFICE_SETTINGS },
 };
 
 export const teamBotsSettings = defineSettings({

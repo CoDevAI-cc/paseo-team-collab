@@ -574,11 +574,32 @@ export default function contribute(
     }
   };
   let serverDisposed = false;
-  void Promise.allSettled([botsSettingsHandle.read(), mcpRegistrySettingsHandle.read()]).then(
+  let cachedOfficeSharePresenceSummary = true;
+  let hasLiveBotsSettingsState = false;
+  const unsubscribeBotsSettings = botsSettingsHandle.subscribe((state) => {
+    if (state.status === "ready") {
+      hasLiveBotsSettingsState = true;
+      cachedOfficeSharePresenceSummary = state.values?.office?.sharePresenceSummary !== false;
+    }
+  });
+  const initialBotsSettingsReady = botsSettingsHandle
+    .read()
+    .then((botsState) => {
+      if (serverDisposed) return botsState;
+      if (!hasLiveBotsSettingsState && botsState.status === "ready") {
+        cachedOfficeSharePresenceSummary = botsState.values?.office?.sharePresenceSummary !== false;
+      }
+      return botsState;
+    })
+    .catch((err) => {
+      console.warn("[TeamCollab] Failed to read initial team bots settings:", err);
+      return null;
+    });
+  void Promise.allSettled([initialBotsSettingsReady, mcpRegistrySettingsHandle.read()]).then(
     ([botsState, mcpState]) => {
       if (serverDisposed) return;
       const rawBots =
-        botsState.status === "fulfilled" && botsState.value.status === "ready"
+        botsState.status === "fulfilled" && botsState.value?.status === "ready"
           ? botsState.value.values?.bots
           : undefined;
       const rawTemplates =
@@ -1190,6 +1211,7 @@ export default function contribute(
     usageLedger,
     getHostId: () => cachedHostId ?? "local",
     getHostName: () => cachedHostLabel ?? cachedHostId ?? null,
+    getSharePresenceSummary: () => cachedOfficeSharePresenceSummary,
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     getPaseo: () => latestPaseo,
     hostSnapshotService,
@@ -3549,10 +3571,11 @@ export default function contribute(
   server.handle(teamCollabBotsTopologyRpc, async (input, { paseo }) => {
     capturePaseo(paseo);
     const servicePaseo = resolveServicePaseo(paseo);
-    await initialSettingsReady;
+    await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
     await resolveHostIdentity(servicePaseo);
     return botGraphService.getTopology({
       actorMemberId: input.actorMemberId ?? null,
+      viewerHostId: input.viewerHostId ?? null,
       includeHistory30d: input.includeHistory30d,
       mode: input.mode,
       includeHidden: input.includeHidden,
@@ -4950,6 +4973,7 @@ export default function contribute(
     rpcReadCache.dispose();
     hostSnapshotService.dispose();
     unsubscribeSettings();
+    unsubscribeBotsSettings();
     removeWorkspaceCreateBefore();
     removeWorkspaceCreateAfter();
     removeWorkspaceArchiveAfter();

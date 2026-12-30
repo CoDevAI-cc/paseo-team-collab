@@ -3941,4 +3941,464 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     await Promise.all([pBase, pDiffFocus, pDiffHistory, pDiffNow, pDiffPaseo]);
     expect(listWorkspacesCalls).toBe(5);
   });
+
+  describe("digital office roomPresence privacy & compatibility", () => {
+    it("emits exact 5-key frosted summary when enabled and leaks zero private fields", async () => {
+      const sharedBot = makeTeamBot("bot-shared-room", "Shared Room Bot", "alice");
+      const alicePriv = makeBotDefinition({
+        id: "bot-alice-secret-id",
+        name: "UltraSecretBotName",
+        officeRoom: "secret-project-vault",
+        roleLabel: "ConfidentialRole",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_alice_secret",
+      });
+      const mysteryEmailOwner = makeBotDefinition({
+        id: "bot-mystery-email",
+        name: "HiddenEmailOwnerBot",
+        scope: "personal",
+        ownerMemberId: "private-user@corp.example",
+        teamSlug: null,
+        primaryAgentId: "ag_mystery_email",
+      });
+      const hiddenAlicePriv = makeBotDefinition({
+        id: "bot-alice-hidden",
+        name: "HiddenBotShouldIgnore",
+        scope: "personal",
+        hidden: true,
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_alice_hidden",
+      });
+      botStore.upsertBot(sharedBot);
+      botStore.upsertBot(alicePriv);
+      botStore.upsertBot(mysteryEmailOwner);
+      botStore.upsertBot(hiddenAlicePriv);
+
+      memoryStore.upsertThread({
+        threadId: "thr_secret_chat_999",
+        botId: alicePriv.id,
+        agentId: "ag_alice_secret",
+        title: "Secret Conversation Message Body",
+        isPrimary: true,
+        createdByMemberId: "alice",
+        lastTurnAsksUser: true,
+        lastTurnStopKind: "asks_user",
+        createdAt: "2026-12-28T10:00:00.000Z",
+        lastActivityAt: "2026-12-28T10:00:00.000Z",
+      });
+      memoryStore.createTask({
+        taskId: "tsk_secret_blocked_1",
+        title: "Confidential Acquisition Plan",
+        ownerBotId: alicePriv.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        status: "blocked",
+        nowIso: "2026-12-28T10:05:00.000Z",
+      });
+
+      const fakePaseo = {
+        agents: {
+          list: async () => ({
+            entries: [
+              {
+                id: "ag_alice_secret",
+                title: "Secret Agent",
+                status: "running",
+                workspaceId: "ws-secret-repo-77",
+              },
+            ],
+          }),
+        },
+        workspaces: {
+          list: async () => ({
+            entries: [
+              {
+                id: "ws-secret-repo-77",
+                name: "top-secret-repo",
+                metadata: {
+                  owner: { id: "bot:bot-alice-secret-id", kind: "bot", name: "UltraSecretBotName" },
+                },
+              },
+            ],
+          }),
+        },
+      };
+
+      const graphSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+      });
+
+      const bobTopo = await graphSvc.getTopology({
+        actorMemberId: "bob",
+        viewerHostId: "mac-studio-01",
+        mode: "live",
+        paseo: fakePaseo,
+        nowMs: Date.parse("2026-12-28T12:00:00.000Z"),
+      });
+
+      expect(bobTopo.roomPresence).toHaveLength(2);
+      const aliceRoom = bobTopo.roomPresence!.find((r) => r.roomKey === "member:alice")!;
+      expect(aliceRoom).toBeDefined();
+      expect(Object.keys(aliceRoom).sort()).toEqual([
+        "activeCount",
+        "blockedCount",
+        "hasPendingReply",
+        "memberDisplayName",
+        "roomKey",
+      ]);
+      expect(aliceRoom.memberDisplayName).toBe("Alice Chen");
+      expect(aliceRoom.activeCount).toBe(1);
+      expect(aliceRoom.blockedCount).toBe(1);
+      expect(aliceRoom.hasPendingReply).toBe(true);
+
+      const redactedRoom = bobTopo.roomPresence!.find((r) =>
+        r.roomKey.startsWith("member:redacted-"),
+      )!;
+      expect(redactedRoom).toBeDefined();
+      expect(Object.keys(redactedRoom).sort()).toEqual([
+        "activeCount",
+        "blockedCount",
+        "hasPendingReply",
+        "memberDisplayName",
+        "roomKey",
+      ]);
+      expect(redactedRoom.memberDisplayName).toBe("Member");
+
+      const serialized = JSON.stringify(bobTopo.roomPresence);
+      for (const forbidden of [
+        "bot-alice-secret-id",
+        "UltraSecretBotName",
+        "secret-project-vault",
+        "ConfidentialRole",
+        "Confidential Acquisition Plan",
+        "top-secret-repo",
+        "ws-secret-repo-77",
+        "Secret Conversation Message Body",
+        "thr_secret_chat_999",
+        "alice@acme.example",
+        "private-user@corp.example",
+        "HiddenBotShouldIgnore",
+        "bot-alice-hidden",
+        "bot-mystery-email",
+        "HiddenEmailOwnerBot",
+      ]) {
+        expect(serialized).not.toContain(forbidden);
+      }
+    });
+
+    it("returns empty roomPresence when office.sharePresenceSummary is false and never shares inflight cache", async () => {
+      const alicePriv = makeBotDefinition({
+        id: "bot-alice-priv-toggle",
+        name: "Alice Private Toggle",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+      });
+      const sharedBot = makeTeamBot("bot-shared-toggle", "Shared Toggle", "alice");
+      botStore.upsertBot(alicePriv);
+      botStore.upsertBot(sharedBot);
+
+      let shareEnabled = false;
+      const graphSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getSharePresenceSummary: () => shareEnabled,
+        getRosterMembers: () => members,
+        listWorkspaces: async () => [],
+      });
+
+      const disabledTopo = await graphSvc.getTopology({
+        actorMemberId: "bob",
+        viewerHostId: "mac-studio-01",
+        mode: "live",
+      });
+      expect(disabledTopo.roomPresence).toEqual([]);
+
+      // Concurrent toggle check: inflight key isolates true vs false
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      let wsCalls = 0;
+      const racingSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getSharePresenceSummary: () => shareEnabled,
+        getRosterMembers: () => members,
+        listWorkspaces: async () => {
+          wsCalls += 1;
+          await gate;
+          return [];
+        },
+      });
+      shareEnabled = false;
+      const pOff = racingSvc.getTopology({
+        actorMemberId: "bob",
+        viewerHostId: "mac-studio-01",
+        mode: "live",
+      });
+      shareEnabled = true;
+      const pOn = racingSvc.getTopology({
+        actorMemberId: "bob",
+        viewerHostId: "mac-studio-01",
+        mode: "live",
+      });
+      releaseGate();
+      const [resOff, resOn] = await Promise.all([pOff, pOn]);
+      expect(wsCalls).toBe(2);
+      expect(resOff.roomPresence).toEqual([]);
+      expect(resOn.roomPresence).toHaveLength(1);
+    });
+
+    it("returns empty roomPresence across hosts/environments and isolates inflight cache by viewerHostId", async () => {
+      const alicePriv = makeBotDefinition({
+        id: "bot-alice-xhost",
+        name: "Alice CrossHost",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+      });
+      const sharedBot = makeTeamBot("bot-shared-xhost", "Shared CrossHost", "alice");
+      botStore.upsertBot(alicePriv);
+      botStore.upsertBot(sharedBot);
+
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      let wsCalls = 0;
+      const graphSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+        listWorkspaces: async () => {
+          wsCalls += 1;
+          await gate;
+          return [];
+        },
+      });
+
+      const pSame = graphSvc.getTopology({
+        actorMemberId: "bob",
+        viewerHostId: "mac-studio-01",
+        mode: "live",
+      });
+      const pOther = graphSvc.getTopology({
+        actorMemberId: "bob",
+        viewerHostId: "remote-env-99",
+        mode: "live",
+      });
+      const pOmitted = graphSvc.getTopology({
+        actorMemberId: "bob",
+        mode: "live",
+      });
+      releaseGate();
+      const [sameHost, otherHost, omittedHost] = await Promise.all([pSame, pOther, pOmitted]);
+      expect(wsCalls).toBe(3);
+      expect(sameHost.roomPresence).toHaveLength(1);
+      expect(otherHost.roomPresence).toEqual([]);
+      expect(omittedHost.roomPresence).toEqual([]);
+    });
+
+    it("never duplicates a viewer's own visible rooms in roomPresence and still summarizes others when viewer owns zero bots", async () => {
+      const alicePriv = makeBotDefinition({
+        id: "bot-alice-self-room",
+        name: "Alice Self Room",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+      });
+      botStore.upsertBot(alicePriv);
+
+      const graphSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+        listWorkspaces: async () => [],
+      });
+
+      const aliceTopo = await graphSvc.getTopology({ actorMemberId: "alice", mode: "live" });
+      expect(aliceTopo.bots.map((b) => b.botId)).toEqual(["bot-alice-self-room"]);
+      expect(aliceTopo.roomPresence).toEqual([]);
+
+      // Bob sees zero bots on this host, yet still gets Alice's non-sensitive 5-key roomPresence
+      const bobZeroBotTopo = await graphSvc.getTopology({
+        actorMemberId: "bob",
+        viewerHostId: "mac-studio-01",
+        mode: "live",
+      });
+      expect(bobZeroBotTopo.bots).toEqual([]);
+      expect(bobZeroBotTopo.roomPresence).toEqual([
+        {
+          roomKey: "member:alice",
+          memberDisplayName: "Alice Chen",
+          activeCount: 0,
+          blockedCount: 0,
+          hasPendingReply: false,
+        },
+      ]);
+    });
+
+    it("handles legacy bot definitions without officeRoom or roleLabel while surfacing configured ones on visible bots", async () => {
+      const legacyBot = makeBotDefinition({
+        id: "bot-legacy-plain",
+        name: "Legacy Plain",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "release",
+      });
+      const configuredBot = makeBotDefinition({
+        id: "bot-office-cfg",
+        name: "Office Configured",
+        officeRoom: "room-north",
+        roleLabel: "Coordinator",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "release",
+      });
+      botStore.upsertBot(legacyBot);
+      botStore.upsertBot(configuredBot);
+
+      const graphSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+        listWorkspaces: async () => [],
+      });
+
+      const topo = await graphSvc.getTopology({ actorMemberId: "alice", mode: "live" });
+      const legacyNode = topo.bots.find((b) => b.botId === "bot-legacy-plain")!;
+      const cfgNode = topo.bots.find((b) => b.botId === "bot-office-cfg")!;
+      expect(legacyNode.officeRoom).toBeUndefined();
+      expect(legacyNode.roleLabel).toBeUndefined();
+      expect(cfgNode.officeRoom).toBe("room-north");
+      expect(cfgNode.roleLabel).toBe("Coordinator");
+    });
+
+    it("ignores legacy teamSlug on personal bots and deduplicates email-shaped ownerMemberId via toSafePrivateRoomKey", async () => {
+      // Shared team bot visible to Bob gives visibleRoomKeySet = { "team:release" }
+      const sharedTeamBot = makeTeamBot("bot-team-release", "Team Release", "alice");
+      // Alice's personal bot with a legacy teamSlug="release" must still map to member:alice (not falsely deduped by team:release)
+      const aliceLegacyPersonal = makeBotDefinition({
+        id: "bot-alice-legacy-team-slug",
+        name: "Alice Legacy Personal",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: "release",
+      });
+      // Email-shaped owner has one visible personal bot (so viewer already occupies their redacted roomKey) and one private personal bot
+      const emailOwnerVisible = makeBotDefinition({
+        id: "bot-email-visible",
+        name: "Email Owner Visible",
+        scope: "personal",
+        ownerMemberId: "dual-user@corp.example",
+        teamSlug: null,
+        maintainerMemberIds: ["bob"],
+      });
+      const emailOwnerPrivate = makeBotDefinition({
+        id: "bot-email-private",
+        name: "Email Owner Private",
+        scope: "personal",
+        ownerMemberId: "dual-user@corp.example",
+        teamSlug: null,
+      });
+
+      botStore.upsertBot(sharedTeamBot);
+      botStore.upsertBot(aliceLegacyPersonal);
+      botStore.upsertBot(emailOwnerVisible);
+      botStore.upsertBot(emailOwnerPrivate);
+
+      const graphSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => [
+          ...members,
+          {
+            id: "dual-user@corp.example",
+            name: "Dual User",
+            email: "dual-user@corp.example",
+            teams: ["release"],
+            enabled: true,
+          },
+        ],
+        listWorkspaces: async () => [],
+      });
+
+      // Simulate a future ACL or shared-personal rule where Bob can view one personal bot of dual-user@corp.example
+      // while the second personal bot remains invisible: both share the same redacted roomKey so it must deduplicate.
+      const origCanView = taskService.canMemberViewBotRecord.bind(taskService);
+      const canViewSpy = vi
+        .spyOn(taskService, "canMemberViewBotRecord")
+        .mockImplementation((bot, actor, requesterId) => {
+          if (bot?.id === "bot-email-visible" && actor === "bob") return true;
+          return origCanView(bot, actor, requesterId);
+        });
+
+      const bobTopo = await graphSvc
+        .getTopology({
+          actorMemberId: "bob",
+          viewerHostId: "mac-studio-01",
+          mode: "live",
+        })
+        .finally(() => {
+          canViewSpy.mockRestore();
+        });
+
+      expect(bobTopo.bots.map((b) => b.botId)).toContain("bot-email-visible");
+      expect(bobTopo.roomPresence?.map((r) => r.roomKey)).toEqual(["member:alice"]);
+      expect(JSON.stringify(bobTopo.roomPresence)).not.toContain("dual-user@corp.example");
+      expect(JSON.stringify(bobTopo.roomPresence)).not.toContain("redacted-");
+    });
+
+    it("measures non-negative real sqlMs when viewer has zero visible bots and private candidates exist", async () => {
+      const alicePriv = makeBotDefinition({
+        id: "bot-alice-sql-timing",
+        name: "Alice Timing",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+      });
+      botStore.upsertBot(alicePriv);
+      const timings: BotGraphTopologyTiming[] = [];
+      const graphSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+        listWorkspaces: async () => [],
+        onTiming: (t) => timings.push(t),
+      });
+
+      const bobTopo = await graphSvc.getTopology({
+        actorMemberId: "bob",
+        viewerHostId: "mac-studio-01",
+        mode: "live",
+      });
+      expect(bobTopo.bots).toEqual([]);
+      expect(bobTopo.roomPresence).toHaveLength(1);
+      expect(timings).toHaveLength(1);
+      expect(Number.isFinite(timings[0]!.sqlMs)).toBe(true);
+      expect(timings[0]!.sqlMs).toBeGreaterThanOrEqual(0);
+    });
+  });
 });

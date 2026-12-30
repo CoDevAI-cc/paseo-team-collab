@@ -25,6 +25,7 @@ import {
   isBotTaskLinkActiveRuntimeStatus,
   isBotTaskLinkFailureRuntimeStatus,
   isBotTaskLinkTerminalRuntimeStatus,
+  OfficeRoomPresenceSchema,
   pickLaterIsoTimestamp,
   resolveBotThreadKind,
   sortBotGraphThreadSummaries,
@@ -62,9 +63,11 @@ import {
   type BotTaskLink,
   type BotTaskRecord,
   type BotThreadSummary,
+  type OfficeRoomPresence,
   type TriagePermissionSummary,
   type WorkspaceMetadataLike,
 } from "../shared/contracts.js";
+import { fnv1aHash } from "../shared/identity-palette.js";
 import {
   parseWorkspaceOwnerMetadata,
   type TeamMemberProfile,
@@ -134,6 +137,7 @@ export interface BotGraphServiceOptions {
   usageLedger?: UsageLedger | null;
   getHostId: () => string;
   getHostName?: () => string | null;
+  getSharePresenceSummary?: () => boolean;
   getRosterMembers: () => readonly TeamMemberProfile[];
   getPaseo?: () => PaseoApi | null;
   listWorkspaces?: (paseo: PaseoApi | null | undefined) => Promise<GraphWorkspaceSnapshot[]>;
@@ -287,6 +291,35 @@ function buildBotUpcomingSchedules(
   return entries.map((entry) => entry.item);
 }
 
+function toSafePrivateRoomKey(bot: { ownerMemberId?: string | null }): string {
+  const rawOwner = bot.ownerMemberId?.trim().toLowerCase() ?? "";
+  if (rawOwner.includes("@")) {
+    const digest = fnv1aHash(rawOwner).toString(16).padStart(8, "0");
+    return `member:redacted-${digest}`;
+  }
+  return deriveBotRoomKey({
+    ownerMemberId: bot.ownerMemberId,
+    scope: "personal",
+    teamSlug: null,
+  });
+}
+
+function resolveSafeMemberDisplayName(
+  ownerMemberId: string,
+  rosterById: ReadonlyMap<string, TeamMemberProfile>,
+): string {
+  const key = ownerMemberId.trim();
+  const member = rosterById.get(key) ?? rosterById.get(key.toLowerCase());
+  const rawName = member?.name?.trim() ?? "";
+  if (!rawName) return "Member";
+  if (rawName.includes("@")) return "Member";
+  if (rawName.toLowerCase() === key.toLowerCase()) return "Member";
+  if (member?.email && rawName.toLowerCase() === member.email.trim().toLowerCase()) {
+    return "Member";
+  }
+  return rawName;
+}
+
 function pickWorkspaceDisplayName(ws: GraphWorkspaceSnapshot): string {
   if (typeof ws.name === "string" && ws.name.trim()) return ws.name.trim();
   if (typeof ws.title === "string" && ws.title.trim()) return ws.title.trim();
@@ -306,6 +339,7 @@ export class BotGraphService {
   private readonly usageLedger: UsageLedger | null;
   private readonly getHostId: () => string;
   private readonly getHostName?: () => string | null;
+  private readonly getSharePresenceSummary?: () => boolean;
   private readonly getRosterMembers: () => readonly TeamMemberProfile[];
   private readonly getPaseo?: () => PaseoApi | null;
   private readonly listWorkspacesFn?: (
@@ -328,6 +362,7 @@ export class BotGraphService {
     this.usageLedger = options.usageLedger ?? null;
     this.getHostId = options.getHostId;
     this.getHostName = options.getHostName;
+    this.getSharePresenceSummary = options.getSharePresenceSummary;
     this.getRosterMembers = options.getRosterMembers;
     this.getPaseo = options.getPaseo;
     this.listWorkspacesFn = options.listWorkspaces;
@@ -648,9 +683,132 @@ export class BotGraphService {
     return String(id);
   }
 
+  private collectPrivateRoomCandidates(params: {
+    allBots: readonly BotDefinition[];
+    visibleBotIdSet: ReadonlySet<string>;
+    visibleRoomKeySet: ReadonlySet<string>;
+    actorMemberId: string | null;
+    hostId: string;
+    viewerHostId: string | null;
+    sharePresenceSummary: boolean;
+  }): BotDefinition[] {
+    if (!params.sharePresenceSummary) return [];
+    const normalizedHostId = params.hostId.trim();
+    if (!normalizedHostId) return [];
+    const normalizedViewerHostId = params.viewerHostId?.trim() ?? "";
+    if (!normalizedViewerHostId || normalizedViewerHostId !== normalizedHostId) {
+      return [];
+    }
+    const actorKey = params.actorMemberId?.trim().toLowerCase() || null;
+    return params.allBots.filter((bot) => {
+      if (params.visibleBotIdSet.has(bot.id)) return false;
+      if (bot.hidden) return false;
+      if (bot.scope !== "personal") return false;
+      if (actorKey && bot.ownerMemberId.trim().toLowerCase() === actorKey) return false;
+      const roomKey = toSafePrivateRoomKey(bot);
+      if (params.visibleRoomKeySet.has(roomKey)) return false;
+      return true;
+    });
+  }
+
+  private buildRoomPresenceSummaries(params: {
+    candidates: readonly BotDefinition[];
+    rosterById: ReadonlyMap<string, TeamMemberProfile>;
+    liveMap: Map<string, LiveAgentMeta> | null;
+    since30dIso: string;
+  }): OfficeRoomPresence[] {
+    if (params.candidates.length === 0) return [];
+    const candidateBotIds = params.candidates.map((bot) => bot.id);
+    const activeTaskCountByBot = new Map<string, number>();
+    const blockedTaskCountByBot = new Map<string, number>();
+    const recentTasks = this.memoryStore.listRecentTasksForBots(
+      candidateBotIds,
+      params.since30dIso,
+      TOPOLOGY_TASKS_LIMIT,
+    );
+    for (const row of recentTasks) {
+      if (!isBotTaskActiveStatus(row.status)) continue;
+      activeTaskCountByBot.set(row.ownerBotId, (activeTaskCountByBot.get(row.ownerBotId) ?? 0) + 1);
+      if (row.status === "blocked") {
+        blockedTaskCountByBot.set(
+          row.ownerBotId,
+          (blockedTaskCountByBot.get(row.ownerBotId) ?? 0) + 1,
+        );
+      }
+    }
+
+    const byRoomKey = new Map<
+      string,
+      {
+        roomKey: string;
+        memberDisplayName: string;
+        activeCount: number;
+        blockedCount: number;
+        hasPendingReply: boolean;
+      }
+    >();
+
+    for (const bot of params.candidates) {
+      const roomKey = toSafePrivateRoomKey(bot);
+      const memberDisplayName = resolveSafeMemberDisplayName(bot.ownerMemberId, params.rosterById);
+      const threads = this.memoryStore.listThreads(bot.id);
+      const evalState = this.evaluateBotNodeStatus({
+        bot,
+        threads,
+        liveMap: params.liveMap,
+      });
+      const activeThreads = threads.filter((t) => !t.archivedAt);
+      const isBotActive =
+        evalState.status === "running" ||
+        evalState.status === "waiting_permission" ||
+        evalState.status === "needs_input";
+      const isBotBlocked =
+        evalState.status === "waiting_permission" || evalState.status === "error";
+      const botPendingReply =
+        evalState.status === "needs_input" ||
+        activeThreads.some((t) => t.lastTurnAsksUser || t.lastTurnStopKind === "asks_user");
+      const botActiveTasks = activeTaskCountByBot.get(bot.id) ?? 0;
+      const botBlockedTasks = blockedTaskCountByBot.get(bot.id) ?? 0;
+
+      const existing = byRoomKey.get(roomKey);
+      const deltaActive = Math.max(isBotActive ? 1 : 0, botActiveTasks);
+      const deltaBlocked = Math.max(isBotBlocked ? 1 : 0, botBlockedTasks);
+      if (existing) {
+        existing.activeCount += deltaActive;
+        existing.blockedCount += deltaBlocked;
+        existing.hasPendingReply = existing.hasPendingReply || botPendingReply;
+        if (existing.memberDisplayName === "Member" && memberDisplayName !== "Member") {
+          existing.memberDisplayName = memberDisplayName;
+        }
+      } else {
+        byRoomKey.set(roomKey, {
+          roomKey,
+          memberDisplayName,
+          activeCount: deltaActive,
+          blockedCount: deltaBlocked,
+          hasPendingReply: botPendingReply,
+        });
+      }
+    }
+
+    return Array.from(byRoomKey.values())
+      .sort((a, b) => a.roomKey.localeCompare(b.roomKey))
+      .map((entry) =>
+        OfficeRoomPresenceSchema.parse({
+          roomKey: entry.roomKey,
+          memberDisplayName: entry.memberDisplayName,
+          activeCount: entry.activeCount,
+          blockedCount: entry.blockedCount,
+          hasPendingReply: entry.hasPendingReply,
+        }),
+      );
+  }
+
   private buildTopologyFlightKey(params: {
     hostId: string;
     hostName: string | null;
+    viewerHostId: string | null;
+    sharePresenceSummary: boolean;
     actorMemberId: string | null;
     roster: readonly TeamMemberProfile[];
     allBots: readonly BotDefinition[];
@@ -671,6 +829,10 @@ export class BotGraphService {
     const actorFingerprint = actorProfile
       ? `${actorProfile.enabled !== false ? "1" : "0"}:${actorTeams.join(",")}`
       : "none";
+    const rosterFingerprint = params.roster
+      .map((m) => JSON.stringify([m.id, m.name ?? "", m.enabled !== false ? 1 : 0]))
+      .sort()
+      .join("|");
     const botsFingerprint = params.allBots
       .map((bot) =>
         JSON.stringify([
@@ -683,6 +845,8 @@ export class BotGraphService {
           bot.updatedAt ?? "",
           bot.name,
           bot.shortName ?? "",
+          bot.officeRoom ?? "",
+          bot.roleLabel ?? "",
           bot.allowedDelegateBotIds ?? [],
           (bot.schedules ?? []).map((s) => [
             s.id,
@@ -700,8 +864,11 @@ export class BotGraphService {
     return JSON.stringify([
       params.hostId,
       params.hostName ?? "",
+      params.viewerHostId ?? "",
+      params.sharePresenceSummary ? 1 : 0,
       params.actorMemberId ?? "",
       actorFingerprint,
+      rosterFingerprint,
       botsFingerprint,
       params.mode,
       params.includeHidden ? 1 : 0,
@@ -715,6 +882,7 @@ export class BotGraphService {
 
   async getTopology(params: {
     actorMemberId?: string | null;
+    viewerHostId?: string | null;
     includeHistory30d?: boolean;
     mode?: BotGraphTopologyMode;
     includeHidden?: boolean;
@@ -725,6 +893,10 @@ export class BotGraphService {
   }): Promise<BotGraphTopologyPayload> {
     const hostId = this.getHostId();
     const hostName = this.getHostName?.() ?? null;
+    const viewerHostId = params.viewerHostId?.trim() || null;
+    const sharePresenceSummary = this.getSharePresenceSummary
+      ? this.getSharePresenceSummary() !== false
+      : true;
     const mode: BotGraphTopologyMode = params.mode ?? "full";
     const includeHidden = params.includeHidden ?? false;
     const includeHistory30d = params.includeHistory30d === true;
@@ -749,6 +921,8 @@ export class BotGraphService {
     const flightKey = this.buildTopologyFlightKey({
       hostId,
       hostName,
+      viewerHostId,
+      sharePresenceSummary,
       actorMemberId,
       roster,
       allBots,
@@ -768,6 +942,8 @@ export class BotGraphService {
     const promise = this.computeTopology({
       ...params,
       actorMemberId,
+      viewerHostId,
+      sharePresenceSummary,
       hostId,
       hostName,
       mode,
@@ -787,6 +963,8 @@ export class BotGraphService {
 
   private async computeTopology(params: {
     actorMemberId: string | null;
+    viewerHostId: string | null;
+    sharePresenceSummary: boolean;
     includeHistory30d?: boolean;
     mode: BotGraphTopologyMode;
     includeHidden: boolean;
@@ -802,8 +980,18 @@ export class BotGraphService {
     allBots: readonly BotDefinition[];
   }): Promise<BotGraphTopologyPayload> {
     const nowMs = params.nowMs ?? Date.now();
-    const { hostId, hostName, mode, includeHidden, activePaseo, focusRootSet, roster, allBots } =
-      params;
+    const {
+      hostId,
+      hostName,
+      viewerHostId,
+      sharePresenceSummary,
+      mode,
+      includeHidden,
+      activePaseo,
+      focusRootSet,
+      roster,
+      allBots,
+    } = params;
     const since30dIso = new Date(
       nowMs - BOT_GRAPH_HISTORY_WINDOW_DAYS * 24 * 60 * 60 * 1000,
     ).toISOString();
@@ -820,9 +1008,12 @@ export class BotGraphService {
     const visibleBotMap = new Map(visibleBots.map((b) => [b.id, b]));
 
     const rosterNameById = new Map<string, string>();
+    const rosterById = new Map<string, TeamMemberProfile>();
     for (const member of roster) {
       if (member.id) {
         rosterNameById.set(member.id, member.name || member.id);
+        rosterById.set(member.id, member);
+        rosterById.set(member.id.trim().toLowerCase(), member);
       }
     }
 
@@ -835,12 +1026,37 @@ export class BotGraphService {
     };
 
     if (visibleBotIds.length === 0) {
+      const privateCandidates = this.collectPrivateRoomCandidates({
+        allBots,
+        visibleBotIdSet,
+        visibleRoomKeySet: new Set(),
+        actorMemberId: params.actorMemberId,
+        hostId,
+        viewerHostId,
+        sharePresenceSummary,
+      });
+      const snapshotStartMs = privateCandidates.length > 0 ? performance.now() : 0;
+      const liveMap =
+        privateCandidates.length > 0 ? await this.fetchLiveAgentsMap(activePaseo, nowMs) : null;
+      const hostSnapshotMs =
+        privateCandidates.length > 0
+          ? Math.max(0, Math.round(performance.now() - snapshotStartMs))
+          : 0;
+      const sqlStartMs = privateCandidates.length > 0 ? performance.now() : 0;
+      const roomPresence = this.buildRoomPresenceSummaries({
+        candidates: privateCandidates,
+        rosterById,
+        liveMap,
+        since30dIso,
+      });
+      const sqlMs =
+        privateCandidates.length > 0 ? Math.max(0, Math.round(performance.now() - sqlStartMs)) : 0;
       this.emitTiming({
         hostId,
         mode,
         includeHidden,
-        hostSnapshotMs: 0,
-        sqlMs: 0,
+        hostSnapshotMs,
+        sqlMs,
         hydrateMs: 0,
         layoutMs: 0,
         botCount: 0,
@@ -873,6 +1089,7 @@ export class BotGraphService {
           omittedEmptyWorkspaces: 0,
           omittedIdleBots: 0,
         },
+        roomPresence,
       };
     }
 
@@ -1366,6 +1583,8 @@ export class BotGraphService {
         ),
         hostName,
         roomKey: deriveBotRoomKey(bot),
+        ...(bot.officeRoom ? { officeRoom: bot.officeRoom } : {}),
+        ...(bot.roleLabel ? { roleLabel: bot.roleLabel } : {}),
         upcomingSchedules: buildBotUpcomingSchedules(bot, this.memoryStore, nowMs),
       });
     }
@@ -2898,6 +3117,30 @@ export class BotGraphService {
       (b) => b.needsReplyThreadCount > 0 || b.status === "needs_input",
     ).length;
     const needsReplyThreadCount = botNodes.reduce((sum, b) => sum + b.needsReplyThreadCount, 0);
+    const visibleRoomKeySet = new Set<string>();
+    for (const botNode of botNodes) {
+      if (botNode.roomKey) visibleRoomKeySet.add(botNode.roomKey);
+    }
+    for (const bot of visibleBots) {
+      if (bot.scope === "personal") {
+        visibleRoomKeySet.add(toSafePrivateRoomKey(bot));
+      }
+    }
+    const privateRoomCandidates = this.collectPrivateRoomCandidates({
+      allBots,
+      visibleBotIdSet,
+      visibleRoomKeySet,
+      actorMemberId: params.actorMemberId,
+      hostId,
+      viewerHostId,
+      sharePresenceSummary,
+    });
+    const roomPresence = this.buildRoomPresenceSummaries({
+      candidates: privateRoomCandidates,
+      rosterById,
+      liveMap,
+      since30dIso,
+    });
     const layoutMs = Math.max(0, Math.round(performance.now() - layoutStartMs));
     this.emitTiming({
       hostId,
@@ -2934,6 +3177,7 @@ export class BotGraphService {
       foldedThreadCount,
       foldedTaskCount,
       hiddenSummary,
+      roomPresence,
     };
   }
 
