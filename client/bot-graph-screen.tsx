@@ -1582,13 +1582,13 @@ export function BotGraphScreen({
               {t("botGraph.liveP0LabelClean")}
             </Text>
           </View>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.p0ChipsScroll}
-          >
-            {chips}
-          </ScrollView>
+          <View testID="bot-graph-p0-compact-stack" style={styles.p0ChipsCompactStack}>
+            {chips.map((chip) => (
+              <View key={chip.key} style={styles.p0CompactChipSlot}>
+                {chip}
+              </View>
+            ))}
+          </View>
         </View>
       );
     }
@@ -1889,6 +1889,30 @@ export function BotGraphScreen({
                   compactLayout
                 />
               </ScrollView>
+              <View
+                testID="bot-graph-tabs-scroll-fade"
+                pointerEvents="none"
+                style={styles.tabsScrollFadeRight}
+              >
+                <View
+                  style={[
+                    styles.tabsScrollFadeStep,
+                    { backgroundColor: withColorAlpha(theme.colors.surface1, 0.3) },
+                  ]}
+                />
+                <View
+                  style={[
+                    styles.tabsScrollFadeStep,
+                    { backgroundColor: withColorAlpha(theme.colors.surface1, 0.65) },
+                  ]}
+                />
+                <View
+                  style={[
+                    styles.tabsScrollFadeStep,
+                    { backgroundColor: withColorAlpha(theme.colors.surface1, 0.94) },
+                  ]}
+                />
+              </View>
             </View>
           </>
         ) : (
@@ -2388,7 +2412,7 @@ const styles = StyleSheet.create({
   officePlaceholderBody: {
     fontSize: 12,
     lineHeight: 18,
-    maxWidth: 420,
+    maxWidth: 340,
     textAlign: "center",
   },
   officeBackBtn: {
@@ -2448,6 +2472,20 @@ const styles = StyleSheet.create({
   controlsTabsScrollContent: {
     flexDirection: "row",
     alignItems: "center",
+    paddingRight: 20,
+  },
+  tabsScrollFadeRight: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    width: 24,
+    flexDirection: "row",
+    zIndex: 5,
+  },
+  tabsScrollFadeStep: {
+    width: 8,
+    height: "100%",
   },
   narrowFilterStrip: {
     flexGrow: 0,
@@ -2554,6 +2592,15 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 6,
   },
+  p0ChipsCompactStack: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: 6,
+    width: "100%",
+  },
+  p0CompactChipSlot: {
+    width: "100%",
+  },
   p0Chip: {
     flexDirection: "row",
     alignItems: "center",
@@ -2562,8 +2609,8 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     paddingLeft: 10,
     paddingRight: 5,
-    paddingVertical: 3,
-    maxWidth: 320,
+    paddingVertical: 4,
+    maxWidth: "100%",
   },
   p0GoBtn: {
     borderRadius: 999,

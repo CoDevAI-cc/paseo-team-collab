@@ -1245,6 +1245,22 @@ export function computeLiveGraphLayout(params: {
 
   // Compute SVG edge paths, arcing cleanly around intermediate column cards
   const edgePaths: LiveGraphEdgePath[] = [];
+  const adjacentBezierMeta = new Map<
+    string,
+    {
+      index: number;
+      startX: number;
+      startY: number;
+      c1x: number;
+      c2x: number;
+      endX: number;
+      endY: number;
+      minX: number;
+      maxX: number;
+      colKey: string;
+      slopeSign: number;
+    }
+  >();
   let maxTopShift = 0;
   let maxBottomY = stageHeight;
   let maxRightX = totalWidth;
@@ -1360,6 +1376,20 @@ export function computeLiveGraphLayout(params: {
     const minX = Math.min(startX, endX) + minEdgeCapClearance;
     const maxX = Math.max(startX, endX) - minEdgeCapClearance;
     const safeMidX = minX <= maxX ? Math.min(maxX, Math.max(minX, pt.x)) : (startX + endX) / 2;
+    const edgeIndex = edgePaths.length;
+    adjacentBezierMeta.set(pairKey, {
+      index: edgeIndex,
+      startX,
+      startY,
+      c1x,
+      c2x,
+      endX,
+      endY,
+      minX,
+      maxX,
+      colKey: `${fromRect.col}->${toRect.col}`,
+      slopeSign: endY - startY,
+    });
     edgePaths.push({
       edgeKey: pairKey,
       fromNodeKey: bucket.fromNodeKey,
@@ -1376,6 +1406,98 @@ export function computeLiveGraphLayout(params: {
       midY: pt.y,
     });
   });
+
+  // Resolve crossing edges & nearby capsule collisions deterministically (e.g. flat diagonal crossings)
+  const resolvedCaps = edgePaths.map((ep) => ({ x: ep.midX, y: ep.midY }));
+  const metaList = Array.from(adjacentBezierMeta.values());
+  const staggeredCrossing = new Set<number>();
+  for (let i = 0; i < metaList.length; i += 1) {
+    const a = metaList[i]!;
+    for (let j = i + 1; j < metaList.length; j += 1) {
+      const b = metaList[j]!;
+      if (a.colKey !== b.colKey) continue;
+      const startDiff = a.startY - b.startY;
+      const endDiff = a.endY - b.endY;
+      const crosses = startDiff !== 0 && endDiff !== 0 && startDiff * endDiff < 0;
+      const closeMid =
+        Math.abs(resolvedCaps[a.index]!.x - resolvedCaps[b.index]!.x) < 30 &&
+        Math.abs(resolvedCaps[a.index]!.y - resolvedCaps[b.index]!.y) < 24;
+      if (!crosses && !closeMid) continue;
+      const upper = a.startY <= b.startY ? a : b;
+      const lower = upper === a ? b : a;
+      if (!staggeredCrossing.has(upper.index)) {
+        const ptUpper = computeCubicBezierPoint(
+          upper.startX,
+          upper.startY,
+          upper.c1x,
+          upper.startY,
+          upper.c2x,
+          upper.endY,
+          upper.endX,
+          upper.endY,
+          0.32,
+        );
+        resolvedCaps[upper.index] = {
+          x:
+            upper.minX <= upper.maxX
+              ? Math.min(upper.maxX, Math.max(upper.minX, ptUpper.x))
+              : ptUpper.x,
+          y: ptUpper.y,
+        };
+        staggeredCrossing.add(upper.index);
+      }
+      if (!staggeredCrossing.has(lower.index)) {
+        const ptLower = computeCubicBezierPoint(
+          lower.startX,
+          lower.startY,
+          lower.c1x,
+          lower.startY,
+          lower.c2x,
+          lower.endY,
+          lower.endX,
+          lower.endY,
+          0.68,
+        );
+        resolvedCaps[lower.index] = {
+          x:
+            lower.minX <= lower.maxX
+              ? Math.min(lower.maxX, Math.max(lower.minX, ptLower.x))
+              : ptLower.x,
+          y: ptLower.y,
+        };
+        staggeredCrossing.add(lower.index);
+      }
+    }
+  }
+  // Final light nudge pass so no two edge count capsules overlap
+  const capMinDx = 28;
+  const capMinDy = 22;
+  for (let i = 0; i < resolvedCaps.length; i += 1) {
+    for (let j = i + 1; j < resolvedCaps.length; j += 1) {
+      const ca = resolvedCaps[i]!;
+      const cb = resolvedCaps[j]!;
+      const dx = cb.x - ca.x;
+      const dy = cb.y - ca.y;
+      if (Math.abs(dx) < capMinDx && Math.abs(dy) < capMinDy) {
+        const pushY = Math.ceil((capMinDy - Math.abs(dy)) / 2) + 2;
+        if (dy >= 0) {
+          ca.y = Math.max(12, ca.y - pushY);
+          cb.y += pushY;
+        } else {
+          ca.y += pushY;
+          cb.y = Math.max(12, cb.y - pushY);
+        }
+        maxBottomY = Math.max(maxBottomY, ca.y + 24, cb.y + 24);
+      }
+    }
+  }
+  for (let i = 0; i < edgePaths.length; i += 1) {
+    edgePaths[i] = {
+      ...edgePaths[i]!,
+      midX: resolvedCaps[i]!.x,
+      midY: resolvedCaps[i]!.y,
+    };
+  }
 
   // Shift every rect and SVG path down uniformly when a top bypass arc needs extra headroom
   const shiftRect = (r: LiveGraphNodeRect): LiveGraphNodeRect =>

@@ -46,6 +46,7 @@ import {
   isSilentIdleBot,
   resolveLiveEdgeSemantic,
 } from "../client/bot-graph-live-model.js";
+import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphLiveView } from "../client/bot-graph-live-view.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
 import { BotTaskFlowView } from "../client/bot-task-flow-view.js";
@@ -127,12 +128,21 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
     ]);
     expect(byArch.get("single")!.layout.columns[2]!.labelVariant).toBe("subagents");
 
-    // flat: parallel bots, no coordinator column
+    // flat: parallel bots, no coordinator column, crossing edge capsules do not overlap
+    const flatLayout = byArch.get("flat")!.layout;
     expect(byArch.get("flat")!.inferred.archetype).toBe("flat");
-    expect(byArch.get("flat")!.layout.archetype).toBe("flat");
-    expect(byArch.get("flat")!.layout.columnCount).toBe(3);
-    expect(byArch.get("flat")!.layout.columns.map((c) => c.role)).toEqual(["owner", "exec", "ws"]);
-    expect(byArch.get("flat")!.layout.columns[1]!.labelVariant).toBe("parallel_exec");
+    expect(flatLayout.archetype).toBe("flat");
+    expect(flatLayout.columnCount).toBe(3);
+    expect(flatLayout.columns.map((c) => c.role)).toEqual(["owner", "exec", "ws"]);
+    expect(flatLayout.columns[1]!.labelVariant).toBe("parallel_exec");
+    for (let i = 0; i < flatLayout.edgePaths.length; i += 1) {
+      for (let j = i + 1; j < flatLayout.edgePaths.length; j += 1) {
+        const ea = flatLayout.edgePaths[i]!;
+        const eb = flatLayout.edgePaths[j]!;
+        const overlaps = Math.abs(ea.midX - eb.midX) < 28 && Math.abs(ea.midY - eb.midY) < 22;
+        expect(overlaps, `Edge capsules overlap: ${ea.edgeKey} vs ${eb.edgeKey}`).toBe(false);
+      }
+    }
 
     // hub_spoke: 4 columns preserved
     expect(byArch.get("hub_spoke")!.inferred.archetype).toBe("hub_spoke");
@@ -474,6 +484,38 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
     });
     expect(onClear).toHaveBeenCalledTimes(1);
 
+    // Clock badge exposes schedule tooltip as accessibilityLabel
+    const clockBadge = findByTestIdUnique(tree.root, "bot-badge-in-acme-personal");
+    expect(String(clockBadge.props.accessibilityLabel ?? "")).toContain(
+      "botGraph.liveScheduleBadgeTooltip",
+    );
+
+    // Narrow viewport renders horizontal canvas scroll fade indicator (pointerEvents="none")
+    await act(async () => {
+      tree.update(
+        <BotGraphLiveView
+          topology={hybrid}
+          show30dOverlay={false}
+          showIdleBots={false}
+          selectedKey="bot:acme-api"
+          containerWidth={390}
+          theme={TEST_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onClearSelection={onClear}
+          onSelect={onSelect}
+          onOpenBotSchedules={() => {}}
+          onOpenBotBlockedTasks={onOpenBlocked}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const canvasFade = findByTestIdUnique(tree.root, "bot-live-canvas-scroll-fade");
+    expect(canvasFade.props.pointerEvents).toBe("none");
+
     await act(async () => tree.unmount());
   });
 
@@ -801,6 +843,29 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
         `ZH key botGraph.${key} mixes jargon/English: ${val}`,
       ).toBe(false);
     });
+    Object.entries(enBotGraph).forEach(([key, val]) => {
+      expect(/\b(P0|P1)\b/.test(val), `EN key botGraph.${key} contains P0/P1 prefix: ${val}`).toBe(
+        false,
+      );
+    });
+    expect(enBotGraph.liveWsAgentsAllIdleOne).toContain("all idle");
+    expect(enBotGraph.liveWsAgentsAllIdle).toContain("all idle");
+    expect(enBotGraph.liveWsOwnerPrefix).toBe("Managed by: {{owner}}");
+    expect(zhLocale.bots.tasksDispatchNowAction).toBe("派给助手");
+    expect(zhLocale.bots.tasksCreateAndDispatchSubmit).toBe("保存并派给助手");
+    expect(zhLocale.bots.tasksToastCreatedAndDispatched).toBe("已创建任务并派给助手");
+    expect(zhLocale.bots.tasksExecutorSelf).toBe("本助手自办");
+    expect(zhLocale.bots.tasksExecutorBot).toBe("派给助手");
+    expect(zhLocale.bots.tasksExecutorAgent).toBe("派给子代理");
+    expect(zhLocale.bots.tasksOpenFlowAction).toBe("查看任务链路");
+    expect(zhBotGraph.locateAction).toBe("定位指示图");
+    expect(zhBotGraph.viewTaskFlowAction).toBe("查看任务链路");
+    expect(zhBotGraph.liveOutgoingSection).toBe("派活与关联摘要");
+    expect(zhBotGraph.liveOverlay30d).toBe("叠加 30 天累计");
+    expect(zhBotGraph.liveColWorkspaces).toBe("待验收/活跃工作区 ({{count}})");
+    expect(zhBotGraph.liveRunsStopped).toContain("已停稳");
+    expect(zhBotGraph.liveP1NoteStoppedMismatch).toContain("已停稳");
+    expect(zhBotGraph.liveP1NoteStoppedMismatchOne).toContain("已停稳");
 
     (["single", "flat", "hub_spoke", "hybrid"] as const).forEach((arch) => {
       const payload = buildShowcaseBotTopology("mac-studio-01", {
@@ -820,5 +885,83 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
         expect(BARE_ENTITY_ID_RE.test(text.trim()), `Bare entity id: ${text}`).toBe(false);
       });
     });
+  });
+
+  it("keeps drawer active thread count consistent with rendered thread list and stacks P0 actions on 390px screens", async () => {
+    const hybrid = buildShowcaseBotTopology("mac-studio-01", {
+      mode: "live",
+      archetype: "hybrid",
+    });
+    const botWithUnloadedThreads = {
+      ...hybrid.bots.find((b) => b.botId === "acme-api")!,
+      activeThreadCount: 1,
+      threadSummaries: [],
+      extraThreads: [],
+    };
+    let drawerTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      drawerTree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: botWithUnloadedThreads }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={hybrid}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const threadsSection = findByTestIdUnique(drawerTree.root, "bot-graph-drawer-bot-threads");
+    const threadsText = collectTextContent(threadsSection).join(" ");
+    expect(threadsText).toContain('"count":0');
+    expect(threadsText).toContain("botGraph.botThreadsEmptyHint");
+    expect(
+      drawerTree.root.findAll((n) => n.props?.testID === "bot-graph-drawer-bot-threads-truncated"),
+    ).toHaveLength(0);
+    await act(async () => drawerTree.unmount());
+
+    // Narrow 390px screen stacks P0 chips cleanly with tabs scroll fade
+    const flat = buildShowcaseBotTopology("mac-studio-01", {
+      mode: "live",
+      archetype: "hub_spoke",
+      density: "prod",
+    });
+    const reg = registerTeamCollabHost({
+      hostId: "narrow-pr22-host",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => flat,
+      getBotTaskFlow: async (input) =>
+        buildShowcaseBotTaskFlow("mac-studio-01", input.rootTaskIds ?? [input.rootTaskId!]),
+    });
+    try {
+      let narrowTree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        narrowTree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "narrow-pr22-host", label: "Acme Studio" } as never}
+            layout={{ compact: true, platform: "web", width: 390, height: 844 } as never}
+            params={{ hostId: "narrow-pr22-host", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+      expect(findByTestIdUnique(narrowTree.root, "bot-graph-p0-compact-stack")).toBeDefined();
+      const tabsFade = findByTestIdUnique(narrowTree.root, "bot-graph-tabs-scroll-fade");
+      expect(tabsFade.props.pointerEvents).toBe("none");
+      await act(async () => narrowTree.unmount());
+    } finally {
+      reg.dispose();
+    }
   });
 });
