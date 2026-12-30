@@ -1040,6 +1040,21 @@ describe("BotWorkbenchQuickActions", () => {
     await flushMicrotasks(4);
     expect(hasTestId(editable.root, "bot-general-settings-panel")).toBe(true);
     expect(hasTestId(editable.root, "bot-general-quick-actions-section")).toBe(true);
+
+    // Flipping from desktop nav (initial null width) to compact nav (390px) must keep
+    // BotGeneralSettingsPanel mounted so unsaved drafts and pending focus survive.
+    expect(hasTestId(editable.root, "bot-workbench-settings-nav")).toBe(true);
+    await act(async () => {
+      findByTestId(editable.root, "bot-quick-actions-add-btn").props.onPress();
+    });
+    expect(hasTestId(editable.root, "bot-quick-action-item-1")).toBe(true);
+    await act(async () => {
+      findByTestId(editable.root, "bot-workbench-settings-view").props.onLayout({
+        nativeEvent: { layout: { width: 390 } },
+      });
+    });
+    expect(hasTestId(editable.root, "bot-workbench-settings-mobile-nav")).toBe(true);
+    expect(hasTestId(editable.root, "bot-quick-action-item-1")).toBe(true);
     editable.unmount();
 
     const readOnly = await renderWithEdit(false);

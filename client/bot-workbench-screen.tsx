@@ -3591,9 +3591,12 @@ export function BotWorkbenchScreen({
           </Pressable>
         </View>
 
-        {useCompactSettingsNav ? (
-          <>
+        <View
+          style={useCompactSettingsNav ? styles.settingsCompactBody : styles.settingsDesktopBody}
+        >
+          {useCompactSettingsNav ? (
             <View
+              key="settings-mobile-nav"
               testID="bot-workbench-settings-mobile-nav"
               accessibilityLabel={t("bots.settingsNavA11y")}
               style={[
@@ -3640,13 +3643,9 @@ export function BotWorkbenchScreen({
                 );
               })}
             </View>
-            <View testID="bot-workbench-settings-content" style={styles.settingsContentArea}>
-              {renderSettingsContent()}
-            </View>
-          </>
-        ) : (
-          <View style={styles.settingsDesktopBody}>
+          ) : (
             <View
+              key="settings-desktop-nav"
               testID="bot-workbench-settings-nav"
               accessibilityLabel={t("bots.settingsNavA11y")}
               style={[
@@ -3702,11 +3701,15 @@ export function BotWorkbenchScreen({
                 );
               })}
             </View>
-            <View testID="bot-workbench-settings-content" style={styles.settingsContentArea}>
-              {renderSettingsContent()}
-            </View>
+          )}
+          <View
+            key="settings-content"
+            testID="bot-workbench-settings-content"
+            style={styles.settingsContentArea}
+          >
+            {renderSettingsContent()}
           </View>
-        )}
+        </View>
       </View>
     );
   };
@@ -5083,10 +5086,17 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: "600",
   },
+  settingsCompactBody: {
+    flex: 1,
+    flexDirection: "column",
+    minHeight: 0,
+    minWidth: 0,
+  },
   settingsDesktopBody: {
     flex: 1,
     flexDirection: "row",
     minHeight: 0,
+    minWidth: 0,
   },
   settingsNavRail: {
     width: 180,
