@@ -2755,7 +2755,10 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             : snap.counts;
 
         let routingQuality: ReturnType<typeof evaluateRoutingQualitySignals> | undefined;
+        // Host-wide aggregates must not leak across personal or project-scoped bots.
         if (
+          !isPersonal &&
+          !hasProjectScope &&
           memoryStore &&
           usageLedger &&
           typeof memoryStore.listTerminalDispatchesSince === "function" &&

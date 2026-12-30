@@ -553,6 +553,7 @@ describe("routing-quality-signal", () => {
       const bot = makeBotDefinition({
         id: "bot-ops-quality",
         ownerMemberId: "jerry",
+        scope: "team",
         enabledBuiltinToolGroups: ["ops"],
       });
       botStore.upsertBot(bot);
@@ -634,6 +635,208 @@ describe("routing-quality-signal", () => {
         },
       });
       expect(validatedInspect.qualityHealth?.window24h.degradedCount).toBe(1);
+
+      // Personal and project-scoped bots must NOT receive host-wide quality aggregates.
+      const personalBot = makeBotDefinition({
+        id: "bot-ops-personal",
+        ownerMemberId: "jerry",
+        scope: "personal",
+        enabledBuiltinToolGroups: ["ops"],
+      });
+      botStore.upsertBot(personalBot);
+      const personalTools = createBotBuiltinTools({
+        bot: personalBot,
+        hostId: "local",
+        botStore,
+        memoryStore,
+        usageLedger,
+        triageMonitor: mockTriage,
+      });
+      const personalRes = await personalTools
+        .find((t) => t.name === "bot_triage_summary")!
+        .execute({ maxItems: 10 }, {
+          agentId: "ag_bot_personal",
+          paseo: {
+            workspaces: {
+              list: async () => ({
+                entries: [],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              }),
+            },
+          },
+        } as unknown as Parameters<typeof triageTool.execute>[1]);
+      expect(JSON.parse(personalRes.text ?? "{}")).not.toHaveProperty("routingQuality");
+
+      const projectBotBase = makeBotDefinition({
+        id: "bot-ops-project",
+        ownerMemberId: "jerry",
+        scope: "team",
+        enabledBuiltinToolGroups: ["ops"],
+      });
+      const projectBot = {
+        ...projectBotBase,
+        guardrails: {
+          ...projectBotBase.guardrails,
+          allowedProjectKeys: ["storefront"],
+        },
+      };
+      botStore.upsertBot(projectBot);
+      const projectTools = createBotBuiltinTools({
+        bot: projectBot,
+        hostId: "local",
+        botStore,
+        memoryStore,
+        usageLedger,
+        triageMonitor: mockTriage,
+      });
+      const projectRes = await projectTools
+        .find((t) => t.name === "bot_triage_summary")!
+        .execute({ maxItems: 10 }, {
+          agentId: "ag_bot_project",
+          paseo: {
+            workspaces: {
+              list: async () => ({
+                entries: [],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              }),
+            },
+          },
+        } as unknown as Parameters<typeof triageTool.execute>[1]);
+      expect(JSON.parse(projectRes.text ?? "{}")).not.toHaveProperty("routingQuality");
+    } finally {
+      memoryStore.close();
+      usageLedger.close();
+    }
+  });
+
+  it("prevents agent_turn fallback from stealing turns bound to another dispatch", () => {
+    const { memoryStore, usageLedger } = createFixture();
+    try {
+      const ts = "2026-12-30T11:55:00.000Z";
+      const nowMs = Date.parse("2026-12-30T12:00:00.000Z");
+
+      // Dispatch A owns turn_shared via turn_events.dispatch_id.
+      recordTerminalDispatchWithTurn(memoryStore, usageLedger, {
+        dispatchId: "dsp_owner_a",
+        agentId: "ag_shared",
+        turnId: "turn_shared",
+        provider: "antigravity",
+        model: "gemini-helium",
+        createdAt: ts,
+        stopKind: "silent",
+      });
+      // Dispatch B references the same (agent_id, turn_id) with no direct turn_events row.
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_other_b",
+        sourceBotId: "bot-cto",
+        targetAgentId: "ag_shared",
+        action: "send",
+        turnId: "turn_shared",
+        createdAt: ts,
+      });
+      memoryStore.updateBotDispatchStatus("dsp_other_b", {
+        status: "completed",
+        updatedAt: ts,
+        completedAt: ts,
+      });
+
+      const snap = evaluateRoutingQualitySignals({
+        memoryStore,
+        usageLedger,
+        nowMs,
+        window: "24h",
+      });
+      expect(snap.totalDispatches).toBe(2);
+      expect(snap.joinedDispatches).toBe(1);
+      const model = snap.models.find((m) => m.key === "antigravity/gemini-helium")!;
+      expect(model.sampleCount).toBe(1);
+    } finally {
+      memoryStore.close();
+      usageLedger.close();
+    }
+  });
+
+  it("does not treat aborted dispatches without silent markers as silent abnormal", () => {
+    const { memoryStore, usageLedger } = createFixture();
+    try {
+      const nowMs = Date.parse("2026-12-30T12:00:00.000Z");
+      for (let i = 0; i < 6; i += 1) {
+        const ts = new Date(nowMs - (i + 1) * 60_000).toISOString();
+        recordTerminalDispatchWithTurn(memoryStore, usageLedger, {
+          dispatchId: `dsp_abort_${i}`,
+          agentId: `ag_abort_${i}`,
+          turnId: `t_abort_${i}`,
+          provider: "codex",
+          model: "gpt-5",
+          status: i < 5 ? "aborted" : "completed",
+          resultSummary: i < 5 ? "superseded by relay" : "done",
+          stopKind: "completed",
+          outcome: "completed",
+          createdAt: ts,
+        });
+      }
+
+      const snap = evaluateRoutingQualitySignals({
+        memoryStore,
+        usageLedger,
+        nowMs,
+        window: "24h",
+      });
+      const model = snap.models.find((m) => m.key === "codex/gpt-5")!;
+      expect(model.status).toBe("healthy");
+      expect(model.silentAbnormalCount).toBe(0);
+    } finally {
+      memoryStore.close();
+      usageLedger.close();
+    }
+  });
+
+  it("falls back to safe defaults when minSamples, maxDispatches, or cooldownMs are NaN", () => {
+    const { memoryStore, usageLedger } = createFixture();
+    try {
+      let nowMs = Date.parse("2026-12-30T12:00:00.000Z");
+      for (let i = 0; i < 4; i += 1) {
+        recordTerminalDispatchWithTurn(memoryStore, usageLedger, {
+          dispatchId: `dsp_nan_${i}`,
+          agentId: `ag_nan_${i}`,
+          turnId: `t_nan_${i}`,
+          provider: "antigravity",
+          model: "gemini-helium",
+          createdAt: new Date(nowMs - (i + 1) * 60_000).toISOString(),
+          stopKind: "silent",
+        });
+      }
+
+      const monitor = new RoutingQualityMonitor({
+        memoryStore,
+        usageLedger,
+        now: () => nowMs,
+        thresholds: { minSamples: Number.NaN },
+        maxDispatches: Number.NaN,
+        cooldownMs: Number.NaN,
+      });
+
+      // With N=4, NaN minSamples must still enforce N>=5 floor.
+      const before = monitor.evaluateAndAlert("24h");
+      expect(before.snapshot.minSamples).toBe(5);
+      expect(before.snapshot.degradedCount).toBe(0);
+      expect(before.emittedAlerts).toHaveLength(0);
+
+      // Push to N=5 to trigger degraded alert, then verify NaN cooldownMs falls back to 1h debounce.
+      recordTerminalDispatchWithTurn(memoryStore, usageLedger, {
+        dispatchId: "dsp_nan_4",
+        agentId: "ag_nan_4",
+        turnId: "t_nan_4",
+        provider: "antigravity",
+        model: "gemini-helium",
+        createdAt: new Date(nowMs - 5 * 60_000).toISOString(),
+        stopKind: "silent",
+      });
+      expect(monitor.evaluateAndAlert("24h").emittedAlerts).toHaveLength(1);
+      nowMs += 30 * 60_000;
+      expect(monitor.evaluateAndAlert("24h").emittedAlerts).toHaveLength(0);
+      nowMs += 31 * 60_000;
+      expect(monitor.evaluateAndAlert("24h").emittedAlerts).toHaveLength(1);
     } finally {
       memoryStore.close();
       usageLedger.close();

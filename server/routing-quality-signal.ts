@@ -94,6 +94,12 @@ function formatPct(rate: number): string {
   return `${Math.round(rate * 1000) / 10}%`;
 }
 
+function normalizeMaxDispatches(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(1, Math.min(2000, Math.floor(value)))
+    : DEFAULT_QUALITY_MAX_DISPATCHES;
+}
+
 function resolveThresholds(raw?: RoutingQualityThresholds): {
   minSamples: number;
   silentAbnormalRateThreshold: number;
@@ -101,10 +107,11 @@ function resolveThresholds(raw?: RoutingQualityThresholds): {
   combinedAbnormalRateThreshold: number;
 } {
   // Floor minSamples at DEFAULT_QUALITY_MIN_SAMPLES (5) to prevent small-sample false alarms.
-  const minSamples = Math.max(
-    DEFAULT_QUALITY_MIN_SAMPLES,
-    Math.floor(raw?.minSamples ?? DEFAULT_QUALITY_MIN_SAMPLES),
-  );
+  const rawMinSamples =
+    typeof raw?.minSamples === "number" && Number.isFinite(raw.minSamples)
+      ? raw.minSamples
+      : DEFAULT_QUALITY_MIN_SAMPLES;
+  const minSamples = Math.max(DEFAULT_QUALITY_MIN_SAMPLES, Math.floor(rawMinSamples));
   const clampRate = (value: number | undefined, fallback: number) =>
     typeof value === "number" && Number.isFinite(value)
       ? Math.max(0.01, Math.min(1, value))
@@ -246,10 +253,7 @@ export function evaluateRoutingQualitySignals(
   const sinceIso = new Date(nowMs - QUALITY_WINDOW_MS[window]).toISOString();
   const generatedAt = new Date(nowMs).toISOString();
   const thresholds = resolveThresholds(options.thresholds);
-  const maxDispatches = Math.max(
-    1,
-    Math.min(2000, Math.floor(options.maxDispatches ?? DEFAULT_QUALITY_MAX_DISPATCHES)),
-  );
+  const maxDispatches = normalizeMaxDispatches(options.maxDispatches);
 
   const dispatches = options.memoryStore.listTerminalDispatchesSince(sinceIso, maxDispatches);
   if (dispatches.length === 0) {
@@ -330,7 +334,9 @@ export function evaluateRoutingQualitySignals(
     const directTurns = primaryLookup.byDispatchId.get(dispatch.dispatchId);
     const pairTurns =
       !directTurns?.length && fallbackLookup && dispatch.targetAgentId && dispatch.turnId
-        ? fallbackLookup.byAgentTurn.get(`${dispatch.targetAgentId}\0${dispatch.turnId}`)
+        ? fallbackLookup.byAgentTurn
+            .get(`${dispatch.targetAgentId}\0${dispatch.turnId}`)
+            ?.filter((row) => row.dispatchId === null || row.dispatchId === dispatch.dispatchId)
         : undefined;
     const turns = directTurns && directTurns.length > 0 ? directTurns : (pairTurns ?? []);
     if (turns.length > 0) {
@@ -338,7 +344,6 @@ export function evaluateRoutingQualitySignals(
     }
 
     const silentAbnormal =
-      dispatch.status === "aborted" ||
       (dispatch.resultSummary !== null &&
         SILENT_STOP_MARKER_PATTERN.test(dispatch.resultSummary)) ||
       turns.some(isSilentAbnormalTurn);
@@ -426,8 +431,11 @@ export class RoutingQualityMonitor {
     this.memoryStore = options.memoryStore;
     this.usageLedger = options.usageLedger;
     this.now = options.now ?? (() => Date.now());
-    this.cooldownMs = Math.max(0, options.cooldownMs ?? DEFAULT_QUALITY_ALERT_COOLDOWN_MS);
-    this.maxDispatches = options.maxDispatches ?? DEFAULT_QUALITY_MAX_DISPATCHES;
+    this.cooldownMs =
+      typeof options.cooldownMs === "number" && Number.isFinite(options.cooldownMs)
+        ? Math.max(0, options.cooldownMs)
+        : DEFAULT_QUALITY_ALERT_COOLDOWN_MS;
+    this.maxDispatches = normalizeMaxDispatches(options.maxDispatches);
     this.thresholds = options.thresholds;
     this.onDegradedAlert = options.onDegradedAlert;
   }

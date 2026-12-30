@@ -1202,6 +1202,18 @@ export default function contribute(
     memoryStore: botMemoryStore,
     usageLedger,
   });
+  const routingQualityTimer = setInterval(
+    () => {
+      if (serverDisposed) return;
+      try {
+        routingQualityMonitor.evaluateAndAlert("24h");
+      } catch (err) {
+        console.warn("[TeamCollab] Routing quality background check failed:", err);
+      }
+    },
+    10 * 60 * 1000,
+  );
+  (routingQualityTimer as unknown as { unref?: () => void }).unref?.();
   const routingFailover = new RoutingFailoverManager({
     circuitBreaker,
     getCircuitBreakerSettings: () => cachedSettings.modelRouting?.circuitBreaker,
@@ -2851,10 +2863,19 @@ export default function contribute(
       concurrencyByProvider: liveSnap.concurrencyByProvider,
       concurrencyByModel: liveSnap.concurrencyByModel,
       circuitStates: liveSnap.circuitStates,
-      qualityHealth: {
-        window24h: routingQualityMonitor.inspect("24h"),
-        window7d: routingQualityMonitor.inspect("7d"),
-      },
+      ...(() => {
+        try {
+          return {
+            qualityHealth: {
+              window24h: routingQualityMonitor.inspect("24h"),
+              window7d: routingQualityMonitor.inspect("7d"),
+            },
+          };
+        } catch (err) {
+          console.warn("[TeamCollab] Failed to inspect routing quality health:", err);
+          return {};
+        }
+      })(),
     };
   });
 
@@ -4954,6 +4975,7 @@ export default function contribute(
 
   return () => {
     serverDisposed = true;
+    clearInterval(routingQualityTimer);
     botTaskCacheAbort.abort();
     botRuntime.dispose();
     rpcReadCache.dispose();
