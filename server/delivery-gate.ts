@@ -1,6 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { BotDelegationCallbackRetryability } from "../shared/bots.js";
 
+export const PR_WATCH_FINGERPRINT_PREFIX = "pr_watch:" as const;
+
 export interface ClaimEmittedPrEventInput {
   prKey: string;
   canonicalUrl: string;
@@ -297,6 +299,35 @@ export class OneShotDeliveryGate {
            AND (last_reconcile_fingerprint IS NULL OR last_reconcile_fingerprint != ?)`,
       )
       .run(fingerprint.trim(), nowIso.trim(), taskId.trim(), fingerprint.trim());
+    return Number(res.changes ?? 0) === 1;
+  }
+
+  /**
+   * Atomically claims a waiting PR activity watch wakeup using a `pr_watch:<digest>`
+   * fingerprint in `bot_tasks.last_reconcile_fingerprint` and stamps
+   * `last_reconcile_nudged_at`.
+   *
+   * Disjoint from `claimTaskReconcileNudge` by both row status (`waiting` vs
+   * `in_progress`) and fingerprint prefix (`pr_watch:` vs raw hex digest).
+   */
+  claimWaitingPrWatchWakeup(taskId: string, digest: string, nowIso: string): boolean {
+    const id = taskId.trim();
+    const rawDigest = digest.trim();
+    if (this.isClosed() || !id || !rawDigest) return false;
+    const fingerprint = rawDigest.startsWith(PR_WATCH_FINGERPRINT_PREFIX)
+      ? rawDigest
+      : `${PR_WATCH_FINGERPRINT_PREFIX}${rawDigest}`;
+    if (fingerprint === PR_WATCH_FINGERPRINT_PREFIX) return false;
+    const res = this.db
+      .prepare(
+        `UPDATE bot_tasks
+         SET last_reconcile_fingerprint = ?,
+             last_reconcile_nudged_at = ?
+         WHERE task_id = ?
+           AND status = 'waiting'
+           AND (last_reconcile_fingerprint IS NULL OR last_reconcile_fingerprint != ?)`,
+      )
+      .run(fingerprint, nowIso.trim(), id, fingerprint);
     return Number(res.changes ?? 0) === 1;
   }
 }

@@ -120,10 +120,15 @@ import {
 } from "./bot-task-auth.js";
 import { HostSnapshotService, toLiveAgentMeta } from "./host-snapshot-service.js";
 import {
+  createPrActivityProber,
   createPrStateProber,
+  type PrActivityEventKind,
+  type PrActivityProbeFn,
+  type PrActivityProbeResult,
   type PrMergeProbeResult,
   type PrStateProbeFn,
 } from "./pr-state-prober.js";
+import { PR_WATCH_FINGERPRINT_PREFIX } from "./delivery-gate.js";
 import { buildCanonicalRpcCacheKey } from "./rpc-read-cache.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
@@ -731,6 +736,97 @@ export interface EnsureTaskForHandoffParams {
   paseo?: PaseoApi | null;
 }
 
+export interface PrActivityWatchPrSummary {
+  canonicalKey: string;
+  canonicalWebUrl: string;
+  activityKind: PrActivityEventKind;
+  activityEvents: PrActivityEventKind[];
+  digest: string;
+  failedChecks: string[];
+  reviewDecision: string | null;
+  commentCount: number;
+  reviewCount: number;
+  latestActivityAt: string | null;
+  summary: string;
+}
+
+export interface PrActivityWatchWakeupParams {
+  bot: BotDefinition;
+  task: BotTaskDbRow;
+  targetThreadId: string;
+  digest: string;
+  fingerprint: string;
+  activityEvents: PrActivityEventKind[];
+  prSummaries: PrActivityWatchPrSummary[];
+  prompt: string;
+  paseo: PaseoApi;
+  nowMs: number;
+  nowIso: string;
+}
+
+export type PrActivityWatchWakeupOutcome =
+  | { status: "woken"; runId?: string }
+  | {
+      status:
+        | "skipped_quiet_hours"
+        | "blocked_paused"
+        | "blocked_budget"
+        | "blocked_rate_limit"
+        | "skipped_duplicate"
+        | "failed";
+      reason?: string;
+    };
+
+export type PrActivityWatchHandler = (
+  params: PrActivityWatchWakeupParams,
+) => Promise<PrActivityWatchWakeupOutcome>;
+
+function buildPrActivityWatchPrompt(params: {
+  taskId: string;
+  taskTitle: string;
+  prSummaries: PrActivityWatchPrSummary[];
+}): string {
+  const lines = [
+    "[PR Activity Watch]",
+    `Task ${params.taskId}: ${params.taskTitle} (status=waiting)`,
+    "Detected new actionable activity on linked open pull request(s):",
+    ...params.prSummaries.map((pr) => {
+      const tags = pr.activityEvents.join(",");
+      const extras: string[] = [];
+      if (pr.failedChecks.length > 0) {
+        extras.push(`failedChecks=[${pr.failedChecks.join(", ")}]`);
+      }
+      if (pr.reviewDecision) {
+        extras.push(`reviewDecision=${pr.reviewDecision}`);
+      }
+      if (pr.commentCount > 0 || pr.reviewCount > 0) {
+        extras.push(`comments=${pr.commentCount} reviews=${pr.reviewCount}`);
+      }
+      if (pr.latestActivityAt) {
+        extras.push(`latestAt=${pr.latestActivityAt}`);
+      }
+      const extraText = extras.length > 0 ? ` | ${extras.join(" | ")}` : "";
+      return `- [${tags}] ${pr.canonicalWebUrl}${extraText}`;
+    }),
+    "",
+    "Hard constraints:",
+    "- For routine review comments or code fixes, cite exact `file:line` references in your reply.",
+    "- Escalate open design disagreements and any merge approval request to a human reviewer/owner.",
+    "- Never auto-approve or auto-merge any PR.",
+    "- After handling or escalating, update the task with bot_task_update if its status or blocker changed.",
+  ];
+  return lines.join("\n");
+}
+
+function computeCombinedPrWatchDigest(prSummaries: readonly PrActivityWatchPrSummary[]): string {
+  const sorted = [...prSummaries].sort((a, b) => a.canonicalKey.localeCompare(b.canonicalKey));
+  if (sorted.length === 1) {
+    return sorted[0]!.digest;
+  }
+  const payload = sorted.map((item) => `${item.canonicalKey}:${item.digest}`).join("|");
+  return crypto.createHash("sha256").update(payload).digest("hex").slice(0, 16);
+}
+
 export class BotTaskService {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
@@ -741,11 +837,14 @@ export class BotTaskService {
   private readonly getPaseo?: () => PaseoApi | null | undefined;
   private readonly getHostTaskAutoArchiveHours?: () => number;
   private readonly getRemoteUrlsForCwd?: (cwd: string) => Promise<string[]>;
+  private readonly getPrActivityWatchEnabled?: () => boolean;
   private readonly excludeDataDir?: string;
   private readonly defaultPrStateProber: PrStateProbeFn;
+  private readonly defaultPrActivityProber: PrActivityProbeFn;
   private usageLedger: UsageLedger | null = null;
   private dispatchSender: TaskDispatchSender | null = null;
   private threadReopener: TaskThreadReopener | null = null;
+  private prActivityWatchHandler: PrActivityWatchHandler | null = null;
 
   private readonly hostSnapshotService: HostSnapshotService;
   private readonly taskCountsCache = new Map<
@@ -787,7 +886,9 @@ export class BotTaskService {
     getPaseo?: () => PaseoApi | null | undefined;
     getHostTaskAutoArchiveHours?: () => number;
     getRemoteUrlsForCwd?: (cwd: string) => Promise<string[]>;
+    getPrActivityWatchEnabled?: () => boolean;
     prStateProber?: PrStateProbeFn | null;
+    prActivityProber?: PrActivityProbeFn | null;
     excludeDataDir?: string;
     hostSnapshotService?: HostSnapshotService;
   }) {
@@ -798,10 +899,13 @@ export class BotTaskService {
     this.getPaseo = deps.getPaseo;
     this.getHostTaskAutoArchiveHours = deps.getHostTaskAutoArchiveHours;
     this.getRemoteUrlsForCwd = deps.getRemoteUrlsForCwd;
+    this.getPrActivityWatchEnabled = deps.getPrActivityWatchEnabled;
     this.excludeDataDir = deps.excludeDataDir;
     this.hostSnapshotService = deps.hostSnapshotService ?? new HostSnapshotService();
     this.defaultPrStateProber =
       deps.prStateProber ?? createPrStateProber({ excludeDataDir: this.excludeDataDir });
+    this.defaultPrActivityProber =
+      deps.prActivityProber ?? createPrActivityProber({ excludeDataDir: this.excludeDataDir });
   }
 
   setUsageLedger(usageLedger: UsageLedger | null): void {
@@ -814,6 +918,10 @@ export class BotTaskService {
 
   setThreadReopener(reopener: TaskThreadReopener | null): void {
     this.threadReopener = reopener;
+  }
+
+  setPrActivityWatchHandler(handler: PrActivityWatchHandler | null): void {
+    this.prActivityWatchHandler = handler;
   }
 
   setDelegationTaskTransitionHook(
@@ -9273,22 +9381,78 @@ export class BotTaskService {
     return false;
   }
 
+  private resolveWaitingPrWatchTarget(
+    task: BotTaskDbRow,
+    bot: BotDefinition,
+    liveMap: Map<string, LiveAgentMeta>,
+  ): { threadId: string } | null {
+    // Never wake archived sourceThreadId or fall back to Primary.
+    let targetThread = task.sourceThreadId
+      ? (this.memoryStore.getThread(task.sourceThreadId) ?? null)
+      : null;
+    if (!task.sourceThreadId) {
+      const links = this.memoryStore.listTaskLinks(task.taskId);
+      for (const link of links) {
+        if (link.kind !== "thread" || link.relation !== "origin") {
+          continue;
+        }
+        const candidate = this.memoryStore.getThread(link.targetId) ?? null;
+        if (candidate && !candidate.archivedAt && candidate.botId === bot.id) {
+          targetThread = candidate;
+          break;
+        }
+      }
+    }
+    if (!targetThread || targetThread.archivedAt || targetThread.botId !== bot.id) {
+      return null;
+    }
+    if (targetThread.lastTurnAsksUser || targetThread.lastTurnStopKind === "asks_user") {
+      return null;
+    }
+    const targetLive = liveMap.get(targetThread.agentId);
+    if (
+      !targetLive ||
+      targetLive.archivedAt ||
+      targetLive.status !== "idle" ||
+      targetLive.error ||
+      targetLive.pendingPermissions > 0 ||
+      targetLive.waitingOn > 0 ||
+      targetLive.localWaitingOn > 0 ||
+      (targetLive.backgroundWorkCount ?? 0) > 0 ||
+      (targetLive.requiresAttention &&
+        (targetLive.attentionReason === "permission" ||
+          targetLive.attentionReason === "question" ||
+          targetLive.attentionReason === "asks_user" ||
+          targetLive.attentionReason === "input"))
+    ) {
+      return null;
+    }
+    return { threadId: targetThread.threadId };
+  }
+
   async reconcileWaitingPrTasks(params: {
     paseo: PaseoApi | null | undefined;
     nowMs?: number;
     prStateProber?: PrStateProbeFn;
+    prActivityProber?: PrActivityProbeFn;
+    activityWatchEnabled?: boolean;
   }): Promise<{
     scannedTaskCount: number;
     probedPrCount: number;
     completedTaskIds: string[];
     skippedTaskIds: string[];
     notifiedAncestorTaskIds: string[];
+    activityWokenTaskIds: string[];
+    activitySkippedByGuardrailTaskIds: string[];
   }> {
     const MAX_WAITING_TASKS_PER_TICK = 50;
     const MAX_UNIQUE_PRS_PER_TICK = 20;
     const nowMs = params.nowMs ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
+    const watchEnabled = params.activityWatchEnabled ?? this.getPrActivityWatchEnabled?.() ?? false;
+    const useSingleActivityProbe = watchEnabled && !params.prStateProber;
     const activeProber = params.prStateProber ?? this.defaultPrStateProber;
+    const activeActivityProber = params.prActivityProber ?? this.defaultPrActivityProber;
 
     const startCursor = this.prReconcileCursor;
     const tailRows = this.memoryStore.listWaitingTasksForPrReconcile({
@@ -9326,14 +9490,19 @@ export class BotTaskService {
         completedTaskIds: [],
         skippedTaskIds: [],
         notifiedAncestorTaskIds: [],
+        activityWokenTaskIds: [],
+        activitySkippedByGuardrailTaskIds: [],
       };
     }
 
     const probeCache = new Map<string, PrMergeProbeResult>();
+    const activityProbeCache = new Map<string, PrActivityProbeResult>();
     const completedTaskIds: string[] = [];
     const skippedTaskIds: string[] = [];
     const notifiedAncestorTaskIdSet = new Set<string>();
     const notifiedAncestorTaskIds: string[] = [];
+    const activityWokenTaskIds: string[] = [];
+    const activitySkippedByGuardrailTaskIds: string[] = [];
     let probedPrCount = 0;
     let liveMap: Map<string, LiveAgentMeta> | null | undefined = undefined;
     let abortedDueToLiveMap = false;
@@ -9393,7 +9562,30 @@ export class BotTaskService {
             break;
           }
           probedPrCount += 1;
-          probeResult = await activeProber(pr);
+          if (useSingleActivityProbe) {
+            const activityRes = await activeActivityProber(pr);
+            activityProbeCache.set(pr.canonicalKey, activityRes);
+            if (activityRes.state === "merged") {
+              probeResult = {
+                state: "merged",
+                mergedAt: activityRes.mergedAt ?? null,
+                canonicalWebUrl: activityRes.canonicalWebUrl,
+              };
+            } else if (activityRes.state === "open") {
+              probeResult = {
+                state: "open",
+                canonicalWebUrl: activityRes.canonicalWebUrl,
+              };
+            } else {
+              probeResult = {
+                state: activityRes.state,
+                canonicalWebUrl: activityRes.canonicalWebUrl,
+                ...(activityRes.error ? { error: activityRes.error } : {}),
+              };
+            }
+          } else {
+            probeResult = await activeProber(pr);
+          }
           probeCache.set(pr.canonicalKey, probeResult);
           if (probeResult.state === "unknown") {
             console.warn(
@@ -9401,9 +9593,19 @@ export class BotTaskService {
             );
           }
         }
+        if (
+          watchEnabled &&
+          probeResult.state === "open" &&
+          !activityProbeCache.has(pr.canonicalKey)
+        ) {
+          const activityRes = await activeActivityProber(pr);
+          activityProbeCache.set(pr.canonicalKey, activityRes);
+        }
         if (probeResult.state !== "merged") {
           allMerged = false;
-          break;
+          if (!watchEnabled) {
+            break;
+          }
         }
       }
       if (hitPrBudget) {
@@ -9415,6 +9617,82 @@ export class BotTaskService {
       }
       lastEvaluatedCursor = taskCursor;
       if (!allMerged) {
+        if (watchEnabled && this.prActivityWatchHandler && params.paseo) {
+          const activePrSummaries: PrActivityWatchPrSummary[] = [];
+          const eventSet = new Set<PrActivityEventKind>();
+          for (const pr of classified.canonicalPrs) {
+            const act = activityProbeCache.get(pr.canonicalKey);
+            if (!act || act.state !== "open" || act.activityKind === "none") {
+              continue;
+            }
+            activePrSummaries.push({
+              canonicalKey: pr.canonicalKey,
+              canonicalWebUrl: act.canonicalWebUrl,
+              activityKind: act.activityKind,
+              activityEvents: act.activityEvents,
+              digest: act.digest,
+              failedChecks: act.failedChecks,
+              reviewDecision: act.reviewDecision,
+              commentCount: act.commentCount,
+              reviewCount: act.reviewCount,
+              latestActivityAt: act.latestActivityAt,
+              summary: act.summary,
+            });
+            for (const ev of act.activityEvents) {
+              if (ev !== "none") {
+                eventSet.add(ev);
+              }
+            }
+          }
+          if (activePrSummaries.length > 0) {
+            const combinedDigest = computeCombinedPrWatchDigest(activePrSummaries);
+            const fullFingerprint = `${PR_WATCH_FINGERPRINT_PREFIX}${combinedDigest}`;
+            const latestForWatch = this.memoryStore.getTask(task.taskId);
+            if (
+              latestForWatch &&
+              latestForWatch.status === "waiting" &&
+              latestForWatch.lastReconcileFingerprint !== fullFingerprint
+            ) {
+              const ownerBot = this.botStore.getBot(latestForWatch.ownerBotId);
+              const watchTarget = ownerBot
+                ? this.resolveWaitingPrWatchTarget(latestForWatch, ownerBot, liveMap)
+                : null;
+              if (ownerBot && watchTarget) {
+                const orderedEvents: PrActivityEventKind[] = (
+                  ["ci_failed", "changes_requested", "new_comment"] as const
+                ).filter((k) => eventSet.has(k));
+                const prompt = buildPrActivityWatchPrompt({
+                  taskId: latestForWatch.taskId,
+                  taskTitle: latestForWatch.title,
+                  prSummaries: activePrSummaries,
+                });
+                const outcome = await this.prActivityWatchHandler({
+                  bot: ownerBot,
+                  task: latestForWatch,
+                  targetThreadId: watchTarget.threadId,
+                  digest: combinedDigest,
+                  fingerprint: fullFingerprint,
+                  activityEvents: orderedEvents,
+                  prSummaries: activePrSummaries,
+                  prompt,
+                  paseo: params.paseo,
+                  nowMs,
+                  nowIso,
+                });
+                if (outcome.status === "woken") {
+                  activityWokenTaskIds.push(latestForWatch.taskId);
+                } else if (
+                  outcome.status === "skipped_quiet_hours" ||
+                  outcome.status === "blocked_paused" ||
+                  outcome.status === "blocked_budget" ||
+                  outcome.status === "blocked_rate_limit"
+                ) {
+                  activitySkippedByGuardrailTaskIds.push(latestForWatch.taskId);
+                }
+              }
+            }
+          }
+        }
         skippedTaskIds.push(task.taskId);
         continue;
       }
@@ -9642,6 +9920,8 @@ export class BotTaskService {
       completedTaskIds,
       skippedTaskIds,
       notifiedAncestorTaskIds,
+      activityWokenTaskIds,
+      activitySkippedByGuardrailTaskIds,
     };
   }
 }
