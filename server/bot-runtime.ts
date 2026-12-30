@@ -2580,6 +2580,12 @@ export class BotRuntime {
       teamSlugs: validatedTeamSlugs,
     };
 
+    const createGuardrails = input.guardrails
+      ? { ...input.guardrails }
+      : { ...DEFAULT_BOT_GUARDRAILS, writePolicy: "safe-auto" as const };
+    // Never allow RPC creation to self-grant cross-bot scope="all" access.
+    delete createGuardrails.allowTaskListAll;
+
     const bot: BotDefinition = {
       id: botId,
       name: input.name,
@@ -2608,7 +2614,7 @@ export class BotRuntime {
       webhooks: input.webhooks ?? [],
       schedules: resolvedSchedules,
       eventSubscriptions: input.eventSubscriptions ?? [],
-      guardrails: input.guardrails ?? { ...DEFAULT_BOT_GUARDRAILS, writePolicy: "safe-auto" },
+      guardrails: createGuardrails,
       ...(input.autoAttachToAgents ? { autoAttachToAgents: input.autoAttachToAgents } : {}),
       ...(input.defaultAttachmentRole
         ? { defaultAttachmentRole: input.defaultAttachmentRole }
@@ -2822,6 +2828,14 @@ export class BotRuntime {
       }
     }
 
+    const nextGuardrails = input.guardrails ? { ...input.guardrails } : { ...existing.guardrails };
+    // Host-only capability: updateBot RPC must neither grant nor silently wipe allowTaskListAll.
+    if (existing.guardrails.allowTaskListAll !== undefined) {
+      nextGuardrails.allowTaskListAll = existing.guardrails.allowTaskListAll;
+    } else {
+      delete nextGuardrails.allowTaskListAll;
+    }
+
     const nextBot: BotDefinition = {
       ...existing,
       name: input.name ?? existing.name,
@@ -2846,7 +2860,7 @@ export class BotRuntime {
       webhooks: input.webhooks ?? existing.webhooks,
       schedules: input.schedules ?? existing.schedules,
       eventSubscriptions: input.eventSubscriptions ?? existing.eventSubscriptions,
-      guardrails: input.guardrails ?? existing.guardrails,
+      guardrails: nextGuardrails,
       ...(input.autoAttachToAgents !== undefined || existing.autoAttachToAgents !== undefined
         ? { autoAttachToAgents: input.autoAttachToAgents ?? existing.autoAttachToAgents }
         : {}),

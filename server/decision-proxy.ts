@@ -6,7 +6,6 @@ import { archiveWorkspaceWithOptions } from "../shared/batch-archive.js";
 import { extractProviderSnapshotEntries } from "../shared/bot-model-picker.js";
 import { isWithinQuietHours } from "../shared/bots.js";
 import {
-  canMemberEditBot,
   canMemberViewBot,
   codePointLength,
   DECISION_PROXY_LIMITS,
@@ -36,6 +35,11 @@ import {
 import type { BotMemoryStore, BotTaskDbRow } from "./bot-memory.js";
 import type { BotNotifier } from "./bot-notifier.js";
 import type { BotStore } from "./bot-store.js";
+import {
+  canMemberViewBotRecord as canMemberViewBotRecordShared,
+  canMemberWriteBot as canMemberWriteBotShared,
+  resolveMemberTeams as resolveMemberTeamsShared,
+} from "./bot-task-auth.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
 type PaseoApi = PluginHookContext["paseo"];
@@ -721,11 +725,7 @@ export class DecisionProxyService {
   }
 
   private resolveMemberTeams(memberId: string | null | undefined): string[] {
-    const clean = typeof memberId === "string" ? memberId.trim().toLowerCase() : "";
-    if (!clean) return [];
-    const roster = this.getRosterMembers?.() ?? [];
-    const matched = roster.find((m) => m.id.trim().toLowerCase() === clean);
-    return matched?.teams ? [...matched.teams] : [];
+    return resolveMemberTeamsShared(memberId, this.getRosterMembers?.() ?? []);
   }
 
   private canMemberViewBotRecord(
@@ -733,14 +733,12 @@ export class DecisionProxyService {
     actorMemberId: string | null | undefined,
     taskRequesterId?: string | null,
   ): boolean {
-    if (!bot) {
-      const actor = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
-      if (!actor) return false;
-      if (taskRequesterId && taskRequesterId.toLowerCase() === actor) return true;
-      const roster = this.getRosterMembers?.() ?? [];
-      return roster.length === 0 || roster.some((m) => m.id.trim().toLowerCase() === actor);
-    }
-    return canMemberViewBot(bot, actorMemberId, this.resolveMemberTeams(actorMemberId));
+    return canMemberViewBotRecordShared(
+      bot,
+      actorMemberId,
+      this.getRosterMembers?.() ?? [],
+      taskRequesterId,
+    );
   }
 
   private isTaskVisibleToMember(
@@ -755,23 +753,7 @@ export class DecisionProxyService {
   }
 
   private canMemberWriteBot(bot: BotDefinition, actorMemberId: string | null | undefined): boolean {
-    const actor = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
-    if (!actor) return false;
-    if (canMemberEditBot(bot, actorMemberId)) {
-      return true;
-    }
-    if (bot.scope !== "team") {
-      return false;
-    }
-    const teams = this.resolveMemberTeams(actorMemberId);
-    if (!canMemberViewBot(bot, actorMemberId, teams)) {
-      return false;
-    }
-    if (bot.teamSlug) {
-      return true;
-    }
-    const roster = this.getRosterMembers?.() ?? [];
-    return roster.length === 0 || roster.some((m) => m.id.trim().toLowerCase() === actor);
+    return canMemberWriteBotShared(bot, actorMemberId, this.getRosterMembers?.() ?? []);
   }
 
   private assertCanMutateDecision(decision: BotTaskDecision, actorMemberId: string): void {
@@ -788,8 +770,16 @@ export class DecisionProxyService {
     } else if (decision.ownerMemberId.trim().toLowerCase() !== actor.toLowerCase()) {
       throw new Error(`Permission denied: cannot modify decision '${decision.decisionId}'.`);
     }
-    if (task && !this.isTaskVisibleToMember(task, actor)) {
-      throw new Error(`Permission denied: cannot access task '${task.taskId}'.`);
+    if (task) {
+      const taskOwnerBot = this.botStore.getBot(task.ownerBotId);
+      if (!taskOwnerBot) {
+        throw new Error(
+          `Permission denied: task '${task.taskId}' owner bot is missing or deleted; decision '${decision.decisionId}' is read-only.`,
+        );
+      }
+      if (!this.isTaskVisibleToMember(task, actor)) {
+        throw new Error(`Permission denied: cannot access task '${task.taskId}'.`);
+      }
     }
   }
 
@@ -1413,10 +1403,13 @@ export class DecisionProxyService {
       return { found: false, canEdit: false, summary: null, decisions: [] };
     }
     const actor = typeof params.actorMemberId === "string" ? params.actorMemberId.trim() : "";
+    if (!actor) {
+      return { found: false, canEdit: false, summary: null, decisions: [] };
+    }
     const normalizedActor = actor.toLowerCase();
     const actorTeams = this.resolveMemberTeams(actor);
     const ownerBot = this.botStore.getBot(task.ownerBotId);
-    if (ownerBot && !canMemberViewBot(ownerBot, actor, actorTeams)) {
+    if (ownerBot && !this.canMemberViewBotRecord(ownerBot, actor)) {
       return { found: false, canEdit: false, summary: null, decisions: [] };
     }
 

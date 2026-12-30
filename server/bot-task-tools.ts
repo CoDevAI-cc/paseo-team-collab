@@ -40,11 +40,11 @@ export function createBotTaskTools(options: BotTaskToolsOptions): AgentToolDefin
     name: "bot_task_list",
     title: "List Bot Tasks",
     description:
-      'List structured tasks including factual runtime status and drift alerts. Defaults to the current thread\'s task tree ("thread") when running in a thread context (falls back to "mine" when no thread context exists). Pass scope="mine" for all tasks owned by this bot across threads, or scope="related" for related cross-bot task trees. Optional threadId is only supported when scope is "thread" or omitted.',
+      'List structured tasks including factual runtime status and drift alerts. Defaults to the current thread\'s task tree ("thread") when running in a thread context (falls back to "mine" when no thread context exists). Pass scope="mine" for all tasks owned by this bot across threads, scope="related" for related cross-bot task trees, or scope="all" (read-only; denied by default unless guardrails.allowTaskListAll=true is explicitly set on the live bot) for cross-bot task listing. Optional threadId is only supported when scope is "thread" or omitted.',
     input: z.object({
       statuses: z.union([BotTaskStatusSchema, z.array(BotTaskStatusSchema).max(6)]).optional(),
       includeClosed: z.boolean().optional().default(false),
-      scope: z.enum(["thread", "mine", "related"]).optional(),
+      scope: z.enum(["thread", "mine", "related", "all"]).optional(),
       threadId: z.string().trim().min(1).max(128).optional(),
       limit: z.number().int().min(1).max(50).optional().default(20),
     }),

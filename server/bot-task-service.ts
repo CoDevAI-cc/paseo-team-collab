@@ -20,7 +20,6 @@ import {
   TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
   canBotDelegateToTarget,
-  canMemberEditBot,
   canMemberViewBot,
   compactBotTaskFailureReason,
   compareBotTasksBySortMode,
@@ -110,6 +109,13 @@ import type { TriagePermissionSummary } from "../shared/permission-view.js";
 import { parseWorkspaceOwnerMetadata, type TeamMemberProfile } from "../shared/settings.js";
 import { BotMemoryStore, type BotDispatchRecord, type BotTaskDbRow } from "./bot-memory.js";
 import { BotStore } from "./bot-store.js";
+import {
+  authorizeBotTaskListAllScope,
+  canMemberViewBotRecord as canMemberViewBotRecordShared,
+  canMemberWriteBot as canMemberWriteBotShared,
+  resolveAuthorizedTaskListAllOwnerBotIds,
+  resolveMemberTeams as resolveMemberTeamsShared,
+} from "./bot-task-auth.js";
 import { HostSnapshotService, toLiveAgentMeta } from "./host-snapshot-service.js";
 import {
   createPrStateProber,
@@ -159,7 +165,7 @@ export class DelegationTaskRefError extends Error {
   }
 }
 
-export type BotTaskToolListScope = "thread" | "mine" | "related";
+export type BotTaskToolListScope = "thread" | "mine" | "related" | "all";
 
 export interface ListTasksForBotToolParams {
   bot: BotDefinition;
@@ -1938,11 +1944,7 @@ export class BotTaskService {
   }
 
   private resolveMemberTeams(memberId: string | null | undefined): string[] {
-    const clean = typeof memberId === "string" ? memberId.trim().toLowerCase() : "";
-    if (!clean) return [];
-    const roster = this.getRosterMembers();
-    const matched = roster.find((m) => m.id.trim().toLowerCase() === clean);
-    return matched?.teams ? [...matched.teams] : [];
+    return resolveMemberTeamsShared(memberId, this.getRosterMembers());
   }
 
   private assertMemberCanViewBot(
@@ -1950,35 +1952,16 @@ export class BotTaskService {
     actorMemberId: string | null | undefined,
     taskRequesterId?: string | null,
   ): boolean {
-    if (!bot) {
-      // Owner bot was deleted; allow authenticated roster members or original requester to view soft-cancelled history.
-      const actor = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
-      if (!actor) return false;
-      if (taskRequesterId && taskRequesterId.toLowerCase() === actor) return true;
-      const roster = this.getRosterMembers();
-      return roster.length === 0 || roster.some((m) => m.id.trim().toLowerCase() === actor);
-    }
-    return canMemberViewBot(bot, actorMemberId, this.resolveMemberTeams(actorMemberId));
+    return canMemberViewBotRecordShared(
+      bot,
+      actorMemberId,
+      this.getRosterMembers(),
+      taskRequesterId,
+    );
   }
 
   private canMemberWriteBot(bot: BotDefinition, actorMemberId: string | null | undefined): boolean {
-    const actor = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
-    if (!actor) return false;
-    if (canMemberEditBot(bot, actorMemberId)) {
-      return true;
-    }
-    if (bot.scope !== "team") {
-      return false;
-    }
-    const teams = this.resolveMemberTeams(actorMemberId);
-    if (!canMemberViewBot(bot, actorMemberId, teams)) {
-      return false;
-    }
-    if (bot.teamSlug) {
-      return true;
-    }
-    const roster = this.getRosterMembers();
-    return roster.length === 0 || roster.some((m) => m.id.trim().toLowerCase() === actor);
+    return canMemberWriteBotShared(bot, actorMemberId, this.getRosterMembers());
   }
 
   private canBotAccessTargetBot(callerBot: BotDefinition, targetBot: BotDefinition): boolean {
@@ -5557,7 +5540,46 @@ export class BotTaskService {
 
     let effectiveScope: BotTaskToolListScope;
     let effectiveThreadId: string | null;
-    if (params.scope === "mine" || params.scope === "related") {
+    if (params.scope === "all") {
+      const callerBotId = typeof params.bot?.id === "string" ? params.bot.id.trim() : "";
+      const liveCallerBot = callerBotId ? this.botStore.getBot(callerBotId) : null;
+      const auth = authorizeBotTaskListAllScope(liveCallerBot, callerBotId);
+      if (!auth.ok) {
+        throw new Error(auth.error);
+      }
+      if (explicitThreadId) {
+        throw new Error(
+          `threadId is only supported when scope is "thread" (got scope="${params.scope}").`,
+        );
+      }
+      const limit = Number.isFinite(params.limit)
+        ? Math.max(1, Math.min(50, Math.floor(params.limit!)))
+        : 20;
+      const ownerBotIds = resolveAuthorizedTaskListAllOwnerBotIds(
+        auth.bot,
+        this.botStore.listBots(),
+        this.getRosterMembers(),
+      );
+      if (ownerBotIds.length === 0) {
+        return { tasks: [], scope: "all", threadId: null };
+      }
+      const authorizedOwnerBotIdSet = new Set(ownerBotIds);
+      const liveMap = await this.fetchLiveAgentMetaMap(params.paseo);
+      const queried = this.memoryStore.listTasks({
+        ownerBotIds,
+        statuses: params.statuses,
+        includeClosed: params.includeClosed ?? false,
+        limit,
+      });
+      const tasks = this.hydrateTaskRecords({
+        rows: queried.rows,
+        liveMap,
+        nowMs: Date.now(),
+        canViewTask: (row) => authorizedOwnerBotIdSet.has(row.ownerBotId),
+        canViewThreadBot: (botId) => authorizedOwnerBotIdSet.has(botId),
+      });
+      return { tasks, scope: "all", threadId: null };
+    } else if (params.scope === "mine" || params.scope === "related") {
       if (explicitThreadId) {
         throw new Error(
           `threadId is only supported when scope is "thread" (got scope="${params.scope}").`,
@@ -5578,7 +5600,9 @@ export class BotTaskService {
       effectiveScope = effectiveThreadId ? "thread" : "mine";
     }
 
-    const limit = Math.max(1, Math.min(50, Math.floor(params.limit ?? 20)));
+    const limit = Number.isFinite(params.limit)
+      ? Math.max(1, Math.min(50, Math.floor(params.limit!)))
+      : 20;
 
     if (effectiveScope === "thread") {
       const targetThreadId = effectiveThreadId!;
