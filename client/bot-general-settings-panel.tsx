@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useSettings } from "@getpaseo/plugin/client";
-import { ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
   makeBotDockKey,
@@ -59,6 +59,9 @@ import { publishPrimaryBotPreference } from "./member-prefs-sync.js";
 import { useTeamCollabTranslation } from "./messages.js";
 import { pickImageFileAsDataUri } from "./web.js";
 
+const BOT_OFFICE_ROOM_MAX_LEN = 64;
+const BOT_ROLE_LABEL_MAX_LEN = 40;
+
 export interface BotGeneralSettingsPanelProps {
   theme: PluginTheme;
   actorMemberId: string | null;
@@ -106,6 +109,8 @@ export function BotGeneralSettingsPanel({
   const [avatarDataUri, setAvatarDataUri] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [shortName, setShortName] = useState("");
+  const [officeRoom, setOfficeRoom] = useState("");
+  const [roleLabel, setRoleLabel] = useState("");
   const [scope, setScope] = useState<BotScope>("personal");
   const [teamSlug, setTeamSlug] = useState<string | null>(null);
   const [autoAttachToAgents, setAutoAttachToAgents] = useState<BotAutoAttachMode>("off");
@@ -212,6 +217,8 @@ export function BotGeneralSettingsPanel({
     setAvatarDataUri(summary.avatarDataUri);
     setName(bot.name);
     setShortName(bot.shortName ?? "");
+    setOfficeRoom(bot.officeRoom ?? "");
+    setRoleLabel(bot.roleLabel ?? "");
     setScope(bot.scope);
     setTeamSlug(bot.teamSlug);
     setAutoAttachToAgents(bot.autoAttachToAgents ?? "off");
@@ -738,6 +745,14 @@ export function BotGeneralSettingsPanel({
     if (!quickActionsValidation.valid) {
       return;
     }
+    const trimmedOfficeRoom = officeRoom.trim();
+    const trimmedRoleLabel = roleLabel.trim();
+    if (
+      trimmedOfficeRoom.length > BOT_OFFICE_ROOM_MAX_LEN ||
+      trimmedRoleLabel.length > BOT_ROLE_LABEL_MAX_LEN
+    ) {
+      return;
+    }
     const normalizedQuickActions = normalizeBotQuickActionsDraft(quickActions);
     const capturedSessionKey = sessionKey;
     setSubmitting(true);
@@ -790,6 +805,8 @@ export function BotGeneralSettingsPanel({
         actorMemberId,
         name: trimmedName,
         shortName: shortName.trim() || null,
+        officeRoom: trimmedOfficeRoom || null,
+        roleLabel: trimmedRoleLabel || null,
         avatar: previewAvatar,
         scope,
         teamSlug: scope === "team" ? teamSlug : null,
@@ -891,12 +908,18 @@ export function BotGeneralSettingsPanel({
     () => validateBotQuickActionsDraft(quickActions),
     [quickActions],
   );
+  const officeRoomLen = officeRoom.trim().length;
+  const roleLabelLen = roleLabel.trim().length;
+  const officeRoomTooLong = officeRoomLen > BOT_OFFICE_ROOM_MAX_LEN;
+  const roleLabelTooLong = roleLabelLen > BOT_ROLE_LABEL_MAX_LEN;
   const saveDisabled =
     submitting ||
     !actorMemberId ||
     !name.trim() ||
     !targetHostEntry?.updateBot ||
-    !quickActionsValidation.valid;
+    !quickActionsValidation.valid ||
+    officeRoomTooLong ||
+    roleLabelTooLong;
 
   return (
     <View testID="bot-general-settings-panel" style={styles.root}>
@@ -1060,6 +1083,163 @@ export function BotGeneralSettingsPanel({
             }
           }}
         />
+
+        <View testID="bot-general-office-section" style={botFormStyles.section}>
+          <Text style={[botFormStyles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
+            {t("bots.officeSection")}
+          </Text>
+          <Text style={[styles.officeHintText, { color: theme.colors.foregroundMuted }]}>
+            {t("bots.officeSectionHint")}
+          </Text>
+
+          <View style={botFormStyles.fieldBlock}>
+            <View style={styles.officeFieldHeader}>
+              <Text style={[botFormStyles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.officeRoomLabel")}
+              </Text>
+              <View style={styles.officeFieldMeta}>
+                <Text
+                  style={[
+                    styles.officeCountText,
+                    {
+                      color: officeRoomTooLong
+                        ? theme.colors.statusDanger
+                        : theme.colors.foregroundMuted,
+                    },
+                  ]}
+                >
+                  {t("bots.officeCharCount", {
+                    count: officeRoomLen,
+                    max: BOT_OFFICE_ROOM_MAX_LEN,
+                  })}
+                </Text>
+                {canEdit && officeRoom.length > 0 ? (
+                  <Pressable
+                    testID="bot-office-room-clear-btn"
+                    accessibilityRole="button"
+                    accessibilityLabel={`${t("bots.officeClearAction")} ${t("bots.officeRoomLabel")}`}
+                    disabled={submitting}
+                    onPress={() => setOfficeRoom("")}
+                    style={[
+                      botFormStyles.smallActionBtn,
+                      Platform.OS === "web" ? ({ outlineStyle: "none" } as object) : undefined,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: theme.colors.border,
+                        opacity: submitting ? 0.5 : 1,
+                      },
+                    ]}
+                  >
+                    <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+                    <Text style={[styles.officeClearText, { color: theme.colors.foreground }]}>
+                      {t("bots.officeClearAction")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+            <TextInput
+              testID="bot-office-room-input"
+              accessibilityLabel={t("bots.officeRoomLabel")}
+              value={officeRoom}
+              onChangeText={setOfficeRoom}
+              editable={canEdit && !submitting}
+              placeholder={t("bots.officeRoomPlaceholder")}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={[
+                botFormStyles.input,
+                {
+                  color: theme.colors.foreground,
+                  borderColor: officeRoomTooLong ? theme.colors.statusDanger : theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  opacity: canEdit ? 1 : 0.6,
+                },
+              ]}
+            />
+            {officeRoomTooLong ? (
+              <Text
+                testID="bot-office-room-error"
+                style={[styles.officeErrorText, { color: theme.colors.statusDanger }]}
+              >
+                {t("bots.officeRoomErrorTooLong", { max: BOT_OFFICE_ROOM_MAX_LEN })}
+              </Text>
+            ) : null}
+          </View>
+
+          <View style={botFormStyles.fieldBlock}>
+            <View style={styles.officeFieldHeader}>
+              <Text style={[botFormStyles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
+                {t("bots.officeRoleLabel")}
+              </Text>
+              <View style={styles.officeFieldMeta}>
+                <Text
+                  style={[
+                    styles.officeCountText,
+                    {
+                      color: roleLabelTooLong
+                        ? theme.colors.statusDanger
+                        : theme.colors.foregroundMuted,
+                    },
+                  ]}
+                >
+                  {t("bots.officeCharCount", {
+                    count: roleLabelLen,
+                    max: BOT_ROLE_LABEL_MAX_LEN,
+                  })}
+                </Text>
+                {canEdit && roleLabel.length > 0 ? (
+                  <Pressable
+                    testID="bot-role-label-clear-btn"
+                    accessibilityRole="button"
+                    accessibilityLabel={`${t("bots.officeClearAction")} ${t("bots.officeRoleLabel")}`}
+                    disabled={submitting}
+                    onPress={() => setRoleLabel("")}
+                    style={[
+                      botFormStyles.smallActionBtn,
+                      Platform.OS === "web" ? ({ outlineStyle: "none" } as object) : undefined,
+                      {
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: theme.colors.border,
+                        opacity: submitting ? 0.5 : 1,
+                      },
+                    ]}
+                  >
+                    <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+                    <Text style={[styles.officeClearText, { color: theme.colors.foreground }]}>
+                      {t("bots.officeClearAction")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+            <TextInput
+              testID="bot-role-label-input"
+              accessibilityLabel={t("bots.officeRoleLabel")}
+              value={roleLabel}
+              onChangeText={setRoleLabel}
+              editable={canEdit && !submitting}
+              placeholder={t("bots.officeRolePlaceholder")}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={[
+                botFormStyles.input,
+                {
+                  color: theme.colors.foreground,
+                  borderColor: roleLabelTooLong ? theme.colors.statusDanger : theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  opacity: canEdit ? 1 : 0.6,
+                },
+              ]}
+            />
+            {roleLabelTooLong ? (
+              <Text
+                testID="bot-role-label-error"
+                style={[styles.officeErrorText, { color: theme.colors.statusDanger }]}
+              >
+                {t("bots.officeRoleErrorTooLong", { max: BOT_ROLE_LABEL_MAX_LEN })}
+              </Text>
+            ) : null}
+          </View>
+        </View>
       </ScrollView>
 
       {canEdit ? (
@@ -1109,5 +1289,32 @@ const styles = StyleSheet.create({
   scrollContent: {
     padding: 16,
     gap: 16,
+  },
+  officeHintText: {
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  officeFieldHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  officeFieldMeta: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  officeCountText: {
+    fontSize: 10,
+    fontVariant: ["tabular-nums"],
+  },
+  officeClearText: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  officeErrorText: {
+    fontSize: 11,
+    lineHeight: 15,
   },
 });

@@ -38,6 +38,7 @@ import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import {
   getTeamCollabHostEntry,
   subscribeBotTasksChanged,
+  subscribeTeamBotsChanged,
   useTeamCollabHosts,
 } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
@@ -780,7 +781,7 @@ export function BotGraphScreen({
   }, [viewMode, pendingHighlightTaskId, flow]);
 
   useEffect(() => {
-    const unsubscribe = subscribeBotTasksChanged(() => {
+    const scheduleRefresh = () => {
       if (refreshTimerRef.current !== null) {
         clearTimeout(refreshTimerRef.current);
       }
@@ -789,9 +790,12 @@ export function BotGraphScreen({
         if (!mountedRef.current) return;
         refreshActiveTab();
       }, BOT_GRAPH_REFRESH_DEBOUNCE_MS);
-    });
+    };
+    const unsubscribeTasks = subscribeBotTasksChanged(scheduleRefresh);
+    const unsubscribeBots = subscribeTeamBotsChanged(scheduleRefresh);
     return () => {
-      unsubscribe();
+      unsubscribeTasks();
+      unsubscribeBots();
       if (refreshTimerRef.current !== null) {
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
