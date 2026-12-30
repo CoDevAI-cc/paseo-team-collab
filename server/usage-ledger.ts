@@ -429,6 +429,8 @@ export interface DispatchTurnUsageRow {
   costUsd: number;
   toolCallCount: number;
   outcome: string;
+  stopKind?: TurnStopKind;
+  asksUser?: boolean;
   timestamp: string;
 }
 
@@ -1798,24 +1800,29 @@ export class UsageLedger {
   } {
     const byDispatchId = new Map<string, DispatchTurnUsageRow[]>();
     const byAgentTurn = new Map<string, DispatchTurnUsageRow[]>();
-    const mapRow = (row: Record<string, unknown>): DispatchTurnUsageRow => ({
-      dispatchId:
-        typeof row.dispatch_id === "string" && row.dispatch_id.trim()
-          ? row.dispatch_id.trim()
-          : null,
-      agentId: String(row.agent_id ?? ""),
-      turnId: typeof row.turn_id === "string" && row.turn_id.trim() ? row.turn_id.trim() : null,
-      provider: String(row.provider ?? "unknown"),
-      model: typeof row.model === "string" && row.model.trim() ? row.model.trim() : null,
-      durationMs: toNonNegInt(Number(row.duration_ms) || 0),
-      inputTokens: toNonNegInt(Number(row.input_tokens) || 0),
-      cachedInputTokens: toNonNegInt(Number(row.cached_input_tokens) || 0),
-      outputTokens: toNonNegInt(Number(row.output_tokens) || 0),
-      costUsd: toNonNegFloat(Number(row.cost_usd) || 0),
-      toolCallCount: toNonNegInt(Number(row.tool_call_count) || 0),
-      outcome: String(row.outcome ?? "completed"),
-      timestamp: String(row.timestamp ?? ""),
-    });
+    const mapRow = (row: Record<string, unknown>): DispatchTurnUsageRow => {
+      const outcome = String(row.outcome ?? "completed");
+      return {
+        dispatchId:
+          typeof row.dispatch_id === "string" && row.dispatch_id.trim()
+            ? row.dispatch_id.trim()
+            : null,
+        agentId: String(row.agent_id ?? ""),
+        turnId: typeof row.turn_id === "string" && row.turn_id.trim() ? row.turn_id.trim() : null,
+        provider: String(row.provider ?? "unknown"),
+        model: typeof row.model === "string" && row.model.trim() ? row.model.trim() : null,
+        durationMs: toNonNegInt(Number(row.duration_ms) || 0),
+        inputTokens: toNonNegInt(Number(row.input_tokens) || 0),
+        cachedInputTokens: toNonNegInt(Number(row.cached_input_tokens) || 0),
+        outputTokens: toNonNegInt(Number(row.output_tokens) || 0),
+        costUsd: toNonNegFloat(Number(row.cost_usd) || 0),
+        toolCallCount: toNonNegInt(Number(row.tool_call_count) || 0),
+        outcome,
+        stopKind: normalizeStopKind(row.stop_kind as string | null | undefined, outcome),
+        asksUser: Number(row.asks_user ?? 0) === 1,
+        timestamp: String(row.timestamp ?? ""),
+      };
+    };
 
     const cleanDispatchIds = Array.from(
       new Set((input.dispatchIds ?? []).map((id) => id.trim()).filter(Boolean)),
@@ -1828,7 +1835,7 @@ export class UsageLedger {
         .prepare(
           `SELECT dispatch_id, agent_id, turn_id, provider, model, duration_ms,
                   input_tokens, cached_input_tokens, output_tokens, cost_usd,
-                  tool_call_count, outcome, timestamp
+                  tool_call_count, outcome, stop_kind, asks_user, timestamp
            FROM turn_events
            WHERE dispatch_id IN (${placeholders})
            ORDER BY timestamp ASC, id ASC`,
@@ -1866,7 +1873,7 @@ export class UsageLedger {
         .prepare(
           `SELECT dispatch_id, agent_id, turn_id, provider, model, duration_ms,
                   input_tokens, cached_input_tokens, output_tokens, cost_usd,
-                  tool_call_count, outcome, timestamp
+                  tool_call_count, outcome, stop_kind, asks_user, timestamp
            FROM turn_events
            WHERE ${predicates}
            ORDER BY timestamp ASC, id ASC`,

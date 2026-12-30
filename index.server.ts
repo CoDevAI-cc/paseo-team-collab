@@ -62,6 +62,7 @@ import {
   ProviderCircuitBreaker,
   RoutingFailoverManager,
 } from "./server/routing-failover.js";
+import { RoutingQualityMonitor } from "./server/routing-quality-signal.js";
 import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
 import { NamingManager } from "./server/naming-manager.js";
 import { readBotProgressReport } from "./server/progress-report.js";
@@ -1196,6 +1197,10 @@ export default function contribute(
   });
   const circuitBreaker = new ProviderCircuitBreaker({
     getSettings: () => cachedSettings.modelRouting?.circuitBreaker,
+  });
+  const routingQualityMonitor = new RoutingQualityMonitor({
+    memoryStore: botMemoryStore,
+    usageLedger,
   });
   const routingFailover = new RoutingFailoverManager({
     circuitBreaker,
@@ -2846,6 +2851,10 @@ export default function contribute(
       concurrencyByProvider: liveSnap.concurrencyByProvider,
       concurrencyByModel: liveSnap.concurrencyByModel,
       circuitStates: liveSnap.circuitStates,
+      qualityHealth: {
+        window24h: routingQualityMonitor.inspect("24h"),
+        window7d: routingQualityMonitor.inspect("7d"),
+      },
     };
   });
 

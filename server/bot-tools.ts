@@ -80,6 +80,7 @@ import { isCallerMarkedDispatchLeaf } from "./dispatch-guards.js";
 import type { ModelRouter } from "./model-router.js";
 import type { RoutingExecutionKernel } from "./routing-execution-kernel.js";
 import type { RoutingFailoverManager } from "./routing-failover.js";
+import { evaluateRoutingQualitySignals } from "./routing-quality-signal.js";
 import {
   addWorkspaceHandoffAnnotation as runSharedWorkspaceHandoffAnnotation,
   executeWorkspaceHandoff as runSharedWorkspaceHandoff,
@@ -2753,27 +2754,36 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               }
             : snap.counts;
 
+        let routingQuality: ReturnType<typeof evaluateRoutingQualitySignals> | undefined;
+        if (
+          memoryStore &&
+          usageLedger &&
+          typeof memoryStore.listTerminalDispatchesSince === "function" &&
+          typeof usageLedger.lookupTurnEventsForDispatches === "function"
+        ) {
+          try {
+            routingQuality = evaluateRoutingQualitySignals({
+              memoryStore,
+              usageLedger,
+              window: "24h",
+            });
+          } catch {
+            // Best-effort read-only telemetry; never fail triage summary.
+          }
+        }
+
+        const payload = {
+          counts: scopedCounts,
+          totalItems,
+          totalHandoffs,
+          truncated,
+          items: filteredItems,
+          handoffs: filteredHandoffs,
+          ...(routingQuality ? { routingQuality } : {}),
+        };
         return {
-          text: JSON.stringify(
-            {
-              counts: scopedCounts,
-              totalItems,
-              totalHandoffs,
-              truncated,
-              items: filteredItems,
-              handoffs: filteredHandoffs,
-            },
-            null,
-            2,
-          ),
-          structuredContent: {
-            counts: scopedCounts,
-            totalItems,
-            totalHandoffs,
-            truncated,
-            items: filteredItems,
-            handoffs: filteredHandoffs,
-          },
+          text: JSON.stringify(payload, null, 2),
+          structuredContent: payload,
         };
       },
     });
