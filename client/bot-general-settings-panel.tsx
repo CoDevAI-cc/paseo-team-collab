@@ -257,6 +257,7 @@ export function BotGeneralSettingsPanel({
       clearTimeout(highlightTimerRef.current);
     }
     highlightTimerRef.current = setTimeout(() => {
+      pendingFocusQuickActionsRef.current = false;
       if (mountedRef.current) {
         setQuickActionsHighlighted(false);
       }
@@ -278,8 +279,6 @@ export function BotGeneralSettingsPanel({
 
   useEffect(() => {
     if (initialFocusSection !== "quickActions") {
-      pendingFocusQuickActionsRef.current = false;
-      hasConsumedFocusRef.current = false;
       return;
     }
     hasConsumedFocusRef.current = false;
@@ -288,6 +287,7 @@ export function BotGeneralSettingsPanel({
       scrollToQuickActionsIfReady();
     } else {
       // Schedule auto-fade and consume focus even when layout measurement hasn't fired.
+      // Keep pendingFocusQuickActionsRef true so a late onLayout after parent clears initialFocusSection still scrolls.
       triggerQuickActionsHighlight();
     }
   }, [initialFocusSection, sessionKey]);

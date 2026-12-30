@@ -13,6 +13,8 @@ const toastMocks = vi.hoisted(() => ({
   info: vi.fn(),
 }));
 
+const scrollToSpy = vi.hoisted(() => vi.fn());
+
 type PreviewHostModule = typeof import("../preview/host.js");
 const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
 hostModuleBox.current = previewHost;
@@ -26,7 +28,17 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
   const ReactMod = await import("react");
   const RnMod = await import("react-native");
   const utils = await import("./helpers/rnw-test-utils.js");
-  return utils.createBotUiComponentsMock(ReactMod, RnMod, toastMocks);
+  const base = utils.createBotUiComponentsMock(ReactMod, RnMod, toastMocks);
+  const ForwardedScrollView = ReactMod.forwardRef(
+    (
+      { children, ...rest }: { children?: React.ReactNode },
+      ref: React.ForwardedRef<{ scrollTo: typeof scrollToSpy }>,
+    ) => {
+      ReactMod.useImperativeHandle(ref, () => ({ scrollTo: scrollToSpy }));
+      return ReactMod.createElement(RnMod.View, rest, children);
+    },
+  );
+  return { ...base, ScrollView: ForwardedScrollView };
 });
 
 import { BotGeneralSettingsPanel } from "../client/bot-general-settings-panel.js";
@@ -445,6 +457,71 @@ describe("BotGeneralSettingsPanel quickActions management", () => {
       expect(findByTestId(renderer.root, "bot-quick-action-item-0").props.testID).toBe(
         "bot-quick-action-item-0",
       );
+
+      renderer.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still scrolls on late onLayout after parent clears initialFocusSection immediately on consume", async () => {
+    vi.useFakeTimers();
+    try {
+      const botA = makeSummary([
+        { id: "a-1", label: "Alpha", prompt: "Alpha prompt", kind: "prompt" },
+      ]);
+
+      const isHighlighted = (root: ReactTestInstance): boolean => {
+        const section = findByTestId(root, "bot-general-quick-actions-section");
+        const flat = Object.assign(
+          {},
+          ...(Array.isArray(section.props.style)
+            ? section.props.style.flat().filter(Boolean)
+            : [section.props.style]),
+        );
+        return flat.borderColor === TEST_BOT_THEME.colors.accent;
+      };
+
+      const ControlledHarness = () => {
+        const [focusSection, setFocusSection] = React.useState<"quickActions" | null>(
+          "quickActions",
+        );
+        return (
+          <BotGeneralSettingsPanel
+            theme={TEST_BOT_THEME}
+            actorMemberId="jerry"
+            summary={botA}
+            canEdit
+            initialFocusSection={focusSection}
+            onFocusSectionConsumed={() => setFocusSection(null)}
+          />
+        );
+      };
+
+      let renderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        renderer = TestRenderer.create(<ControlledHarness />);
+      });
+
+      // Parent already reset initialFocusSection to null inside onFocusSectionConsumed.
+      expect(scrollToSpy).not.toHaveBeenCalled();
+      expect(isHighlighted(renderer.root)).toBe(true);
+
+      // Late onLayout arrives after initialFocusSection became null -> must still scroll.
+      await act(async () => {
+        findByTestId(renderer.root, "bot-general-quick-actions-section").props.onLayout({
+          nativeEvent: { layout: { y: 420 } },
+        });
+      });
+      expect(scrollToSpy).toHaveBeenCalledTimes(1);
+      expect(scrollToSpy).toHaveBeenCalledWith({ y: 412, animated: true });
+      expect(isHighlighted(renderer.root)).toBe(true);
+
+      // Highlight fades out cleanly after 1800ms.
+      await act(async () => {
+        vi.advanceTimersByTime(1800);
+      });
+      expect(isHighlighted(renderer.root)).toBe(false);
 
       renderer.unmount();
     } finally {
