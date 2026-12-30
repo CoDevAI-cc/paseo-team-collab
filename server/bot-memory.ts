@@ -8993,8 +8993,10 @@ export class BotMemoryStore {
 
   /**
    * Lightweight distinct trigger-key aggregate for live-mode `hiddenSummary.omittedTriggers`.
-   * Avoids scanning full 30-day `bot_trigger_runs` detail rows (`summary`, `delivery`, etc.)
-   * and excludes runs linked to tasks owned by bots outside `botIds`.
+   * Avoids scanning full 30-day `bot_trigger_runs` detail rows (`summary`, `delivery`, etc.),
+   * chunks bot-ID bindings to stay under SQLite parameter limits, caps `taskIdsNeedingCheck`
+   * at the 20 latest distinct tasks per trigger key (fail-closed if all probes are denied by
+   * a custom task filter), and excludes runs linked to tasks owned by bots outside `botIds`.
    */
   listDistinctTriggerKeysForBots(
     botIds: readonly string[],
@@ -9009,7 +9011,13 @@ export class BotMemoryStore {
     if (this.closed || botIds.length === 0) return [];
     const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
     if (unique.length === 0) return [];
-    const placeholders = unique.map(() => "?").join(", ");
+    const CHUNK_SIZE = 400;
+    const TASK_ID_PROBES_PER_TRIGGER = 20;
+    const chunks: string[][] = [];
+    for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
+      chunks.push(unique.slice(i, i + CHUNK_SIZE));
+    }
+
     const byKey = new Map<
       string,
       {
@@ -9031,56 +9039,88 @@ export class BotMemoryStore {
       return entry;
     };
 
-    const tasklessRows = this.db
-      .prepare(
-        `SELECT bot_id,
-                CASE WHEN source = 'schedule' THEN 'schedule' ELSE 'event' END AS kind,
-                CASE WHEN trigger_id LIKE 'task_reconcile:%' THEN 'task_reconcile' ELSE COALESCE(trigger_id, source) END AS trig_id
-         FROM bot_trigger_runs
-         WHERE bot_id IN (${placeholders})
-           AND source != 'delegation'
-           AND (trigger_id IS NULL OR trigger_id NOT LIKE 'dispatch:%')
-           AND source NOT LIKE 'dispatch:%'
-           AND created_at >= ?
-           AND (task_id IS NULL OR NOT EXISTS (SELECT 1 FROM bot_tasks t WHERE t.task_id = bot_trigger_runs.task_id))
-         GROUP BY bot_id, kind, trig_id`,
-      )
-      .all(...unique, sinceIso) as Array<{
-      bot_id: string;
-      kind: string;
-      trig_id: string;
-    }>;
-    for (const row of tasklessRows) {
-      const entry = ensure(row.bot_id, row.kind === "schedule" ? "schedule" : "event", row.trig_id);
-      entry.hasTasklessRun = true;
+    for (const botChunk of chunks) {
+      const placeholders = botChunk.map(() => "?").join(", ");
+      const tasklessRows = this.db
+        .prepare(
+          `SELECT bot_id,
+                  CASE WHEN source = 'schedule' THEN 'schedule' ELSE 'event' END AS kind,
+                  CASE WHEN trigger_id LIKE 'task_reconcile:%' THEN 'task_reconcile' ELSE COALESCE(NULLIF(trigger_id, ''), source) END AS trig_id
+           FROM bot_trigger_runs
+           WHERE bot_id IN (${placeholders})
+             AND source != 'delegation'
+             AND (trigger_id IS NULL OR trigger_id NOT LIKE 'dispatch:%')
+             AND source NOT LIKE 'dispatch:%'
+             AND created_at >= ?
+             AND (task_id IS NULL OR NOT EXISTS (SELECT 1 FROM bot_tasks t WHERE t.task_id = bot_trigger_runs.task_id))
+           GROUP BY bot_id, kind, trig_id`,
+        )
+        .all(...botChunk, sinceIso) as Array<{
+        bot_id: string;
+        kind: string;
+        trig_id: string;
+      }>;
+      for (const row of tasklessRows) {
+        const entry = ensure(
+          row.bot_id,
+          row.kind === "schedule" ? "schedule" : "event",
+          row.trig_id,
+        );
+        entry.hasTasklessRun = true;
+        entry.taskIds.clear();
+      }
     }
 
-    const linkedRows = this.db
-      .prepare(
-        `SELECT DISTINCT
-                r.bot_id AS bot_id,
-                CASE WHEN r.source = 'schedule' THEN 'schedule' ELSE 'event' END AS kind,
-                CASE WHEN r.trigger_id LIKE 'task_reconcile:%' THEN 'task_reconcile' ELSE COALESCE(r.trigger_id, r.source) END AS trig_id,
-                r.task_id AS task_id
-         FROM bot_trigger_runs r
-         JOIN bot_tasks t ON t.task_id = r.task_id
-         WHERE r.bot_id IN (${placeholders})
-           AND t.owner_bot_id IN (${placeholders})
-           AND r.source != 'delegation'
-           AND (r.trigger_id IS NULL OR r.trigger_id NOT LIKE 'dispatch:%')
-           AND r.source NOT LIKE 'dispatch:%'
-           AND r.created_at >= ?`,
-      )
-      .all(...unique, ...unique, sinceIso) as Array<{
-      bot_id: string;
-      kind: string;
-      trig_id: string;
-      task_id: string;
-    }>;
-    for (const row of linkedRows) {
-      const entry = ensure(row.bot_id, row.kind === "schedule" ? "schedule" : "event", row.trig_id);
-      if (!entry.hasTasklessRun && row.task_id) {
-        entry.taskIds.add(row.task_id);
+    for (const botChunk of chunks) {
+      const botPlaceholders = botChunk.map(() => "?").join(", ");
+      for (const ownerChunk of chunks) {
+        const ownerPlaceholders = ownerChunk.map(() => "?").join(", ");
+        const linkedRows = this.db
+          .prepare(
+            `WITH ranked AS (
+               SELECT r.bot_id AS bot_id,
+                      CASE WHEN r.source = 'schedule' THEN 'schedule' ELSE 'event' END AS kind,
+                      CASE WHEN r.trigger_id LIKE 'task_reconcile:%' THEN 'task_reconcile' ELSE COALESCE(NULLIF(r.trigger_id, ''), r.source) END AS trig_id,
+                      r.task_id AS task_id,
+                      MAX(r.created_at) AS latest_at
+               FROM bot_trigger_runs r
+               JOIN bot_tasks t ON t.task_id = r.task_id
+               WHERE r.bot_id IN (${botPlaceholders})
+                 AND t.owner_bot_id IN (${ownerPlaceholders})
+                 AND r.source != 'delegation'
+                 AND (r.trigger_id IS NULL OR r.trigger_id NOT LIKE 'dispatch:%')
+                 AND r.source NOT LIKE 'dispatch:%'
+                 AND r.created_at >= ?
+               GROUP BY r.bot_id, kind, trig_id, r.task_id
+             ),
+             numbered AS (
+               SELECT bot_id, kind, trig_id, task_id,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY bot_id, kind, trig_id
+                        ORDER BY latest_at DESC, task_id DESC
+                      ) AS rn
+               FROM ranked
+             )
+             SELECT bot_id, kind, trig_id, task_id
+             FROM numbered
+             WHERE rn <= ?`,
+          )
+          .all(...botChunk, ...ownerChunk, sinceIso, TASK_ID_PROBES_PER_TRIGGER) as Array<{
+          bot_id: string;
+          kind: string;
+          trig_id: string;
+          task_id: string;
+        }>;
+        for (const row of linkedRows) {
+          const kind = row.kind === "schedule" ? "schedule" : "event";
+          const key = `${kind}:${row.bot_id}:${row.trig_id}`;
+          const existing = byKey.get(key);
+          if (existing?.hasTasklessRun) continue;
+          const entry = existing ?? ensure(row.bot_id, kind, row.trig_id);
+          if (row.task_id && entry.taskIds.size < TASK_ID_PROBES_PER_TRIGGER) {
+            entry.taskIds.add(row.task_id);
+          }
+        }
       }
     }
 

@@ -211,12 +211,18 @@ async function main() {
     const emptyWorkspaces = payload.workspaceGroups.filter(
       (w) => w.activeAgents.length === 0 && w.archivedAgents.length === 0,
     ).length;
-    const bareWksWorkspaces = payload.workspaceGroups.filter(
-      (w) =>
-        w.workspaceId !== null &&
-        (BARE_WORKSPACE_REGEX.test(w.name.trim()) ||
-          BARE_WORKSPACE_REGEX.test((w.displayLabel ?? "").trim())),
-    ).length;
+    const bareWksWorkspaces = payload.workspaceGroups.filter((w) => {
+      if (w.workspaceId === null) return false;
+      const hasMeta = Boolean(w.projectName?.trim() || w.branch?.trim());
+      const label = (w.displayLabel ?? w.name).trim();
+      if (
+        !hasMeta &&
+        (BARE_WORKSPACE_REGEX.test(w.name.trim()) || BARE_WORKSPACE_REGEX.test(label))
+      ) {
+        return true;
+      }
+      return BARE_WORKSPACE_REGEX.test(label);
+    }).length;
     const danglingWorkspaceEdges = payload.edges.filter(
       (e) =>
         (e.kind === "workspace_link" || e.kind === "bot_workspace") &&

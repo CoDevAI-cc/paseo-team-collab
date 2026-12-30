@@ -556,4 +556,176 @@ describe("BotGraph PR-A live redlines and badge metadata", () => {
       }
     }
   });
+
+  it("drops metadata-less focus workspace links, bounds trigger task probes with empty-id fallback, and excludes Direct group from workspaceCount", async () => {
+    const nowMs = Date.parse("2026-12-30T10:00:00.000Z");
+    const bot = makeTeamBot("r1-bot", "R1 Bot", "alice");
+    botStore.upsertBot(bot);
+    memoryStore.upsertThread({
+      threadId: "thr_r1_main",
+      botId: bot.id,
+      agentId: "ag_r1_main",
+      title: "R1 Main",
+      kind: "human",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-30T09:00:00.000Z",
+      lastActivityAt: "2026-12-30T09:00:00.000Z",
+    });
+
+    // M1: focus task linked to both a deleted non-wks_* workspace (no metadata) and a valid workspace
+    const focusTask = memoryStore.createTask({
+      taskId: "tsk_r1_focus",
+      ownerBotId: bot.id,
+      title: "R1 Focus",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-30T09:00:00.000Z",
+    });
+    memoryStore.addTaskLink({
+      taskId: focusTask.taskId,
+      kind: "workspace",
+      targetId: "ws-deleted-123",
+      relation: "executes",
+    });
+    memoryStore.addTaskLink({
+      taskId: focusTask.taskId,
+      kind: "workspace",
+      targetId: "ws-focus-valid",
+      relation: "executes",
+    });
+
+    // M2: empty trigger_id falls back to source
+    memoryStore.recordTriggerRun({
+      runId: "run_empty_tid",
+      botId: bot.id,
+      source: "event",
+      triggerId: "",
+      status: "completed",
+      summary: "empty trigger id",
+      createdAt: "2026-12-30T09:10:00.000Z",
+    });
+
+    // M2: 30 linked tasks on a single trigger must cap taskIdsNeedingCheck at 20
+    const linkedTaskIds: string[] = [];
+    for (let i = 0; i < 30; i += 1) {
+      const tid = `tsk_r1_probe_${String(i).padStart(2, "0")}`;
+      const ts = new Date(nowMs - (30 - i) * 60_000).toISOString();
+      memoryStore.createTask({
+        taskId: tid,
+        ownerBotId: bot.id,
+        title: `Probe Task ${i}`,
+        status: "done",
+        requesterKind: "member",
+        requesterId: "alice",
+        nowIso: ts,
+      });
+      memoryStore.recordTriggerRun({
+        runId: `run_probe_${i}`,
+        botId: bot.id,
+        source: "schedule",
+        triggerId: "sch_many_tasks",
+        taskId: tid,
+        status: "completed",
+        summary: `probe ${i}`,
+        createdAt: ts,
+      });
+      linkedTaskIds.push(tid);
+    }
+
+    const sinceIso = new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const distinctKeys = memoryStore.listDistinctTriggerKeysForBots([bot.id], sinceIso);
+    const emptyEntry = distinctKeys.find((k) => k.triggerId === "event" && k.kind === "event");
+    expect(emptyEntry?.hasTasklessRun).toBe(true);
+    const manyEntry = distinctKeys.find((k) => k.triggerId === "sch_many_tasks");
+    expect(manyEntry).toBeDefined();
+    expect(manyEntry!.taskIdsNeedingCheck.length).toBeLessThanOrEqual(20);
+    expect(manyEntry!.taskIdsNeedingCheck.length).toBe(20);
+    // Latest task (index 29) is inside the bounded 20-probe window
+    expect(manyEntry!.taskIdsNeedingCheck).toContain(linkedTaskIds[29]);
+
+    // L1: direct subagent (workspaceId: null) must not count virtual Direct group as a workspace
+    const fakePaseo = {
+      agents: {
+        list: async () => ({
+          entries: [
+            { id: "ag_r1_main", title: "R1 Main", status: "idle", workspaceId: null },
+            {
+              id: "ag_r1_direct",
+              title: "Direct Child",
+              status: "idle",
+              workspaceId: null,
+              parentAgentId: "ag_r1_main",
+            },
+          ],
+        }),
+      },
+    };
+
+    const denyAllGraphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "test-host",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [
+        {
+          id: "ws-focus-valid",
+          name: "acme-valid",
+          projectDisplayName: "acme-valid",
+          branch: "main",
+        },
+      ],
+      canViewTask: (row) => !row.taskId.startsWith("tsk_r1_probe_"),
+    });
+
+    const liveDenied = await denyAllGraphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      focusRootTaskId: focusTask.taskId,
+      paseo: fakePaseo,
+      nowMs,
+    });
+    // M1 assertions
+    expect(liveDenied.workspaceGroups.map((w) => w.workspaceId)).not.toContain("ws-deleted-123");
+    expect(liveDenied.workspaceGroups.map((w) => w.workspaceId)).toContain("ws-focus-valid");
+    expect(liveDenied.hiddenSummary?.omittedEmptyWorkspaces).toBe(1);
+    // M2 fail-closed assertion: only taskless empty-trigger-id entry counted when all 20 probes are denied
+    expect(liveDenied.hiddenSummary?.omittedTriggers).toBe(1);
+    // L1 assertions
+    const botNode = liveDenied.bots.find((b) => b.botId === bot.id)!;
+    expect(botNode.outgoingSummary).toMatchObject({
+      workspaceCount: 0,
+      agentCount: 1,
+      blockedCount: 0,
+      label: "1 代理",
+    });
+
+    // M2 allow-one assertion: allowing 1 probe inside the latest 20 window counts sch_many_tasks
+    const allowOneGraphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "test-host",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [
+        {
+          id: "ws-focus-valid",
+          name: "acme-valid",
+          projectDisplayName: "acme-valid",
+          branch: "main",
+        },
+      ],
+      canViewTask: (row) => row.taskId === linkedTaskIds[29] || row.taskId === focusTask.taskId,
+    });
+    const liveAllowedOne = await allowOneGraphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      focusRootTaskId: focusTask.taskId,
+      paseo: fakePaseo,
+      nowMs,
+    });
+    expect(liveAllowedOne.hiddenSummary?.omittedTriggers).toBe(2);
+  });
 });

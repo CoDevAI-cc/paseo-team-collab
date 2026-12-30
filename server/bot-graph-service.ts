@@ -2433,7 +2433,15 @@ export class BotGraphService {
         const hasRetainedAgents = wsGroup.activeAgents.length > 0;
         const matchesFocus =
           wsGroup.workspaceId !== null && focusWorkspaceIdSet.has(wsGroup.workspaceId);
-        if (isBare || (!hasRetainedAgents && !matchesFocus)) {
+        const hasValidMeta =
+          wsGroup.workspaceId !== null &&
+          workspacesById.has(wsGroup.workspaceId) &&
+          Boolean(
+            wsGroup.projectName?.trim() ||
+            wsGroup.branch?.trim() ||
+            (wsGroup.name.trim() && wsGroup.name.trim() !== wsGroup.workspaceId),
+          );
+        if (isBare || (!hasRetainedAgents && !(matchesFocus && hasValidMeta))) {
           omittedEmptyWorkspaces += 1;
           continue;
         }
@@ -2473,12 +2481,14 @@ export class BotGraphService {
       for (const ag of wsGroup.activeAgents) {
         keptAgentNodeKeySet.add(ag.nodeKey);
         if (ag.ownerBotId && visibleBotIdSet.has(ag.ownerBotId)) {
-          let wsSet = activeWorkspaceNodeKeysByBot.get(ag.ownerBotId);
-          if (!wsSet) {
-            wsSet = new Set<string>();
-            activeWorkspaceNodeKeysByBot.set(ag.ownerBotId, wsSet);
+          if (wsGroup.workspaceId !== null) {
+            let wsSet = activeWorkspaceNodeKeysByBot.get(ag.ownerBotId);
+            if (!wsSet) {
+              wsSet = new Set<string>();
+              activeWorkspaceNodeKeysByBot.set(ag.ownerBotId, wsSet);
+            }
+            wsSet.add(wsGroup.nodeKey);
           }
-          wsSet.add(wsGroup.nodeKey);
           activeAgentCountByBot.set(
             ag.ownerBotId,
             (activeAgentCountByBot.get(ag.ownerBotId) ?? 0) + 1,
@@ -2504,8 +2514,10 @@ export class BotGraphService {
       const agentCount = activeAgentCountByBot.get(botNode.botId) ?? 0;
       const blockedCount = blockedTaskCountByBot.get(botNode.botId) ?? 0;
       let label: string | undefined;
-      if (workspaceCount > 0 || agentCount > 0) {
+      if (workspaceCount > 0) {
         label = `${workspaceCount} 工作区 · ${agentCount} 代理${blockedCount > 0 ? ` · ${blockedCount} 阻塞` : ""}`;
+      } else if (agentCount > 0) {
+        label = `${agentCount} 代理${blockedCount > 0 ? ` · ${blockedCount} 阻塞` : ""}`;
       } else if (blockedCount > 0) {
         label = `${blockedCount} 阻塞任务`;
       } else if (botNode.activeTaskCount > 0) {
