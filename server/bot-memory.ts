@@ -431,6 +431,40 @@ function buildLikeTokenClauses(tokens: readonly string[]): {
   };
 }
 
+export function memoryPathWeight(relPath: string): number {
+  const normalized = relPath.replace(/\\/g, "/").trim().replace(/^\/+/, "");
+  if (normalized === "MEMORY.md") {
+    return 3.0;
+  }
+  if (/^memory\/topics\/.+\.md$/.test(normalized)) {
+    return 2.0;
+  }
+  if (/^memory\/daily\/.+\.md$/.test(normalized)) {
+    return 1.2;
+  }
+  if (/^memory\/learned-[^/]+\.md$/.test(normalized)) {
+    return 0.7;
+  }
+  return 0.9;
+}
+
+export function computeMemorySearchScore(params: {
+  relPath: string;
+  updatedAt?: string | null;
+  relevance: number;
+  nowMs?: number;
+}): number {
+  const pathWeight = memoryPathWeight(params.relPath);
+  const nowMs = params.nowMs ?? Date.now();
+  const updatedMs = params.updatedAt ? Date.parse(params.updatedAt) : Number.NaN;
+  let recency = 0.6;
+  if (Number.isFinite(updatedMs)) {
+    const ageDays = Math.max(0, (nowMs - updatedMs) / 86_400_000);
+    recency = 0.6 + 0.4 * Math.exp(-ageDays / 30);
+  }
+  return params.relevance * pathWeight * recency;
+}
+
 function buildSnippet(content: string, rawQuery: string): string {
   const compact = content.replace(/\r?\n/g, " ").trim();
   if (!compact) {
@@ -440,7 +474,17 @@ function buildSnippet(content: string, rawQuery: string): string {
   if (!needle) {
     return compact.slice(0, 160);
   }
-  const idx = compact.toLowerCase().indexOf(needle);
+  const lower = compact.toLowerCase();
+  let idx = lower.indexOf(needle);
+  if (idx === -1) {
+    for (const token of needle.split(/\s+/)) {
+      if (!token) continue;
+      const tokenIdx = lower.indexOf(token);
+      if (tokenIdx !== -1 && (idx === -1 || tokenIdx < idx)) {
+        idx = tokenIdx;
+      }
+    }
+  }
   if (idx === -1) {
     return compact.slice(0, 160);
   }
@@ -6110,6 +6154,7 @@ export class BotMemoryStore {
       updated_at: string;
       scope: string;
       owner_member_id: string | null;
+      rank?: number | null;
     };
 
     const mapHit = (row: SearchRow, needle: string): BotMemorySearchHit => ({
@@ -6140,7 +6185,37 @@ export class BotMemoryStore {
       return rows.map((row) => mapHit(row, ""));
     }
 
+    const candidateLimit = Math.max(boundedLimit * 5, 100);
+    const rankAndMap = (
+      rows: SearchRow[],
+      getRelevance: (row: SearchRow) => number,
+    ): BotMemorySearchHit[] => {
+      const nowMs = Date.now();
+      return rows
+        .map((row) => ({
+          row,
+          score: computeMemorySearchScore({
+            relPath: row.rel_path,
+            updatedAt: row.updated_at,
+            relevance: getRelevance(row),
+            nowMs,
+          }),
+        }))
+        .sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          if (b.row.updated_at !== a.row.updated_at) {
+            return b.row.updated_at > a.row.updated_at ? 1 : -1;
+          }
+          if (a.row.rel_path < b.row.rel_path) return -1;
+          if (a.row.rel_path > b.row.rel_path) return 1;
+          return 0;
+        })
+        .slice(0, boundedLimit)
+        .map(({ row }) => mapHit(row, trimmedQuery));
+    };
+
     const { ftsTokens, likeTokens, allTokens } = partitionMemorySearchTokens(trimmedQuery);
+    const lowerAllTokens = allTokens.map((t) => t.toLowerCase());
 
     if (this.ftsEnabled && ftsTokens.length > 0) {
       const ftsQuery = buildSafeFtsMatchQuery(ftsTokens);
@@ -6149,17 +6224,22 @@ export class BotMemoryStore {
         try {
           const rows = this.db
             .prepare(
-              `SELECT d.rel_path, d.content, d.bytes, d.updated_at, d.scope, d.owner_member_id
+              `SELECT d.rel_path, d.content, d.bytes, d.updated_at, d.scope, d.owner_member_id,
+                      bm25(bot_memory_fts, 0.0, 5.0, 1.0) AS rank
                FROM bot_memory_fts f
                JOIN bot_memory_docs d
                  ON d.bot_id = f.bot_id AND d.rel_path = f.rel_path
                WHERE f.bot_id = ? AND ${scopeClause} AND bot_memory_fts MATCH ?
                ${extraLike.sql}
-               ORDER BY bm25(bot_memory_fts)
+               ORDER BY rank
                LIMIT ?`,
             )
-            .all(botId, ...scopeArgs, ftsQuery, ...extraLike.args, boundedLimit) as SearchRow[];
-          return rows.map((row) => mapHit(row, trimmedQuery));
+            .all(botId, ...scopeArgs, ftsQuery, ...extraLike.args, candidateLimit) as SearchRow[];
+          return rankAndMap(rows, (row) =>
+            typeof row.rank === "number" && Number.isFinite(row.rank)
+              ? Math.max(0.01, -row.rank)
+              : 1.0,
+          );
         } catch {
           // Fall back to LIKE query below if FTS match expression fails
         }
@@ -6176,9 +6256,12 @@ export class BotMemoryStore {
          ORDER BY d.updated_at DESC
          LIMIT ?`,
       )
-      .all(botId, ...scopeArgs, ...fallbackLike.args, boundedLimit) as SearchRow[];
+      .all(botId, ...scopeArgs, ...fallbackLike.args, candidateLimit) as SearchRow[];
 
-    return rows.map((row) => mapHit(row, trimmedQuery));
+    return rankAndMap(rows, (row) => {
+      const lowerPath = row.rel_path.toLowerCase();
+      return lowerAllTokens.some((token) => lowerPath.includes(token)) ? 1.5 : 1.0;
+    });
   }
 
   createBotMemoryTools(
