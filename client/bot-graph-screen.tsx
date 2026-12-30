@@ -1749,6 +1749,8 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   compactTitleRow: {
+    position: "relative",
+    zIndex: 80,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -1763,11 +1765,12 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   compactHeaderActions: {
+    position: "relative",
+    zIndex: 85,
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
     flexShrink: 0,
-    zIndex: 85,
   },
   compactScreenTitleText: {
     fontSize: 14,
@@ -1775,11 +1778,12 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   controlsRowCompactScrollWrap: {
+    position: "relative",
+    zIndex: 10,
     width: "100%",
     maxWidth: "100%",
     flexShrink: 1,
     flexWrap: "wrap",
-    zIndex: 30,
   },
   controlsTabsScrollContent: {
     flexDirection: "row",
@@ -1853,7 +1857,7 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: "100%",
     right: 0,
-    marginTop: 6,
+    marginTop: 4,
     minWidth: 232,
     borderWidth: 1,
     borderRadius: 8,

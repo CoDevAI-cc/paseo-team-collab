@@ -1675,7 +1675,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 9,
     padding: 8,
-    justifyContent: "flex-start",
+    justifyContent: "space-between",
     gap: 8,
     overflow: "hidden",
   },
