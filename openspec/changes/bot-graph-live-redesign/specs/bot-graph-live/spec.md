@@ -115,3 +115,39 @@ The live view SHALL classify information by priority P0–P4 and unify tasks int
 
 - **WHEN** `getTopology` executes for any mode
 - **THEN** `hostSnapshotMs`, `sqlMs`, `hydrateMs`, and `layoutMs` are all finite non-negative numbers
+
+### Requirement: Data-Driven Organization Archetype Inference
+
+`shared/bot-graph-archetype.ts` (re-exported from `shared/bot-graph-model.ts`) SHALL expose pure `inferOrgArchetype` returning `"single" | "flat" | "hub_spoke" | "hybrid"` with diagnostics using only non-hidden bots, scope/owner/team metadata, and active collaboration edges (`delegation`, `cross_bot_task`, `bot_bot_active`), with zero hardcoded names or role regexes.
+
+#### Scenario: Archetype inference classifies single, flat, hub_spoke, and hybrid purely from data
+
+- **WHEN** `inferOrgArchetype` runs on visible bots and edges
+- **THEN** hidden bots, self-loops, and `history_30d` overlay edges are ignored; `<= 1` non-hidden bot returns `"single"`; `>= 2` bots in one scope/owner/team with no bot-to-bot collab edges return `"flat"`; a unique hub (from `isPrimaryPersonalBot` or, when absent, real `delegation` out-degree `>= 1`) with all collab edges incident to it and no cycle returns `"hub_spoke"`; and mixed scopes, multiple owners/teams, multiple hubs, peer-only collab, lateral edges, or directed cycles return `"hybrid"`
+
+### Requirement: Bounded Bidirectional Connected-Chain Tracing
+
+`shared/bot-graph-archetype.ts` SHALL provide pure `traceConnectedChain` supporting either a starting `nodeKey` or a starting `edgeKey` / `edgeId` with cycle-safe bidirectional BFS (`maxDepth` default `16`, `maxNodes` default `200`, returning `truncated: boolean`), safely handling self-loops, cycles, duplicate edges, dangling edges, and missing start IDs, and returning deterministically sorted node and edge arrays.
+
+#### Scenario: Multi-hop chain trace handles cycles and truncation deterministically
+
+- **WHEN** `traceConnectedChain` is invoked on a multi-hop chain, cyclic graph, dangling edge, missing start ID, or with tight `maxDepth` / `maxNodes` bounds
+- **THEN** it terminates deterministically with sorted upstream/downstream/all node and edge keys, reports `truncated: true` when bounds cut off unvisited neighbors, and returns `found: false` for missing start IDs
+
+### Requirement: Structured Coordinator Candidate Detection
+
+`client/bot-graph-live-model.ts` SHALL delegate coordinator candidate classification to `isStructuredCoordinatorCandidate` from `shared/bot-graph-archetype.ts`, qualifying a bot strictly when `isPrimaryPersonalBot === true` or when it has an active outgoing bot-to-bot collaboration edge to another visible bot, without any name-based role regex.
+
+#### Scenario: Bot name alone never triggers coordinator classification
+
+- **WHEN** a bot has a role-like ID or `shortName` but `isPrimaryPersonalBot` is not `true` and it has no outgoing active bot-to-bot collaboration edge
+- **THEN** `computeLiveGraphLayout` does not place it in the coordinator column
+
+### Requirement: Phase 2/3 Terminology and Settings Placement
+
+Phase 2 and Phase 3 SHALL lock the bilingual terminology (`指示图 / Flow Graph`, `数字办公室 / Virtual Office`, `独立助手 / Solo`, `扁平直管 / Flat`, `星型总管 / Hub`, `混合团队 / Hybrid`, `闭门办公 / Private Room`, `共享忙碌状态 / Share busy status`) mapped to underlying enums `"single" | "flat" | "hub_spoke" | "hybrid"`. When Phase 3 persists `office.sharePresenceSummary` (default `true`), it SHALL mount the field on `TeamBotsSettingsSchema` in `shared/bots.ts` rather than `shared/settings.ts`.
+
+#### Scenario: Privacy toggle defaults to enabled under TeamBotsSettingsSchema
+
+- **WHEN** Phase 3 implements the Virtual Office privacy configuration
+- **THEN** `office.sharePresenceSummary` defaults to `true`, renders the label `共享忙碌状态 / Share busy status`, renders frosted placeholders as `闭门办公 / Private Room`, and resides in `TeamBotsSettingsSchema` (`shared/bots.ts`) without modifying `shared/settings.ts`
