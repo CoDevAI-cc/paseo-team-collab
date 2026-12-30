@@ -33,6 +33,63 @@ export const BOT_SOUL_MAX_BYTES = BOT_CORE_MEMORY_DEFAULT_MAX_BYTES;
 export const BOT_AVATAR_MAX_BYTES = 256 * 1024;
 export const MAX_BOT_DELEGATION_DEPTH = 2 as const;
 export const MAX_ALLOWED_DELEGATE_BOT_IDS = 32 as const;
+export const MAX_BOT_QUICK_ACTIONS = 12 as const;
+export const BOT_QUICK_ACTION_ID_MAX_LEN = 64 as const;
+export const BOT_QUICK_ACTION_LABEL_MAX_LEN = 40 as const;
+export const BOT_QUICK_ACTION_PROMPT_MAX_LEN = 2000 as const;
+
+export const BotQuickActionKindSchema = z.enum(["prompt"]);
+export type BotQuickActionKind = z.infer<typeof BotQuickActionKindSchema>;
+
+export const BotQuickActionSchema = z.object({
+  id: z.string().trim().min(1).max(BOT_QUICK_ACTION_ID_MAX_LEN),
+  label: z.string().trim().min(1).max(BOT_QUICK_ACTION_LABEL_MAX_LEN),
+  prompt: z.string().trim().min(1).max(BOT_QUICK_ACTION_PROMPT_MAX_LEN),
+  kind: BotQuickActionKindSchema.optional(),
+});
+export type BotQuickAction = z.infer<typeof BotQuickActionSchema>;
+
+/**
+ * Strict input schema for create/update RPC mutations: rejects invalid items,
+ * length/count overflows, and duplicate IDs instead of silently dropping them.
+ */
+export const BotQuickActionsInputSchema = z
+  .array(BotQuickActionSchema)
+  .max(MAX_BOT_QUICK_ACTIONS)
+  .superRefine((items, ctx) => {
+    const seen = new Set<string>();
+    items.forEach((item, index) => {
+      if (seen.has(item.id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [index, "id"],
+          message: `Duplicate quick action id "${item.id}"`,
+        });
+      } else {
+        seen.add(item.id);
+      }
+    });
+  });
+
+/**
+ * Fault-tolerant parser for persisted bots-registry.json entries so a single
+ * corrupted quick action item never causes BotDefinitionSchema.safeParse to drop the bot.
+ */
+export function parseResilientBotQuickActions(raw: unknown): BotQuickAction[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: BotQuickAction[] = [];
+  const seen = new Set<string>();
+  raw.forEach((item) => {
+    if (out.length >= MAX_BOT_QUICK_ACTIONS) return;
+    const parsed = BotQuickActionSchema.safeParse(item);
+    if (!parsed.success || seen.has(parsed.data.id)) return;
+    seen.add(parsed.data.id);
+    out.push(parsed.data);
+  });
+  return out;
+}
 
 export const BotIdSchema = z
   .string()
@@ -707,6 +764,13 @@ export const BotDefinitionSchema = z.object({
     .optional(),
   hubBinding: BotHubBindingSchema.optional().catch(undefined),
   routingPolicy: BotRoutingPolicySchema.optional().catch(undefined),
+  quickActions: z.preprocess(
+    (val) => (val === undefined ? [] : parseResilientBotQuickActions(val)),
+    z
+      .array(BotQuickActionSchema)
+      .max(MAX_BOT_QUICK_ACTIONS)
+      .default(() => []),
+  ),
   createdAt: z.string().trim().min(1),
   updatedAt: z.string().trim().min(1),
 });

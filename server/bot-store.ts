@@ -20,6 +20,7 @@ import {
   type BotKnowledgeScopeInput,
   type BotMcpServerEntry,
   type BotMemoryDocSummary,
+  type BotQuickAction,
   type BotRoutingPolicy,
 } from "../shared/contracts.js";
 import {
@@ -678,11 +679,17 @@ export class BotStore {
   }
 
   upsertBot(
-    bot: Omit<BotDefinition, "routingPolicy"> & { routingPolicy?: BotRoutingPolicy | null },
+    bot: Omit<BotDefinition, "routingPolicy" | "quickActions"> & {
+      routingPolicy?: BotRoutingPolicy | null;
+      quickActions?: BotQuickAction[] | null;
+    },
   ): BotDefinition {
     const rawCandidate = { ...bot };
     if (rawCandidate.routingPolicy === null) {
       delete rawCandidate.routingPolicy;
+    }
+    if (rawCandidate.quickActions === null) {
+      rawCandidate.quickActions = [];
     }
     const parsed = BotDefinitionSchema.parse(rawCandidate);
     const normalized =
@@ -707,9 +714,10 @@ export class BotStore {
 
   patchBot(
     botId: string,
-    updater: (
-      current: BotDefinition,
-    ) => Omit<BotDefinition, "routingPolicy"> & { routingPolicy?: BotRoutingPolicy | null },
+    updater: (current: BotDefinition) => Omit<BotDefinition, "routingPolicy" | "quickActions"> & {
+      routingPolicy?: BotRoutingPolicy | null;
+      quickActions?: BotQuickAction[] | null;
+    },
   ): BotDefinition | null {
     const validId = BotIdSchema.safeParse(botId);
     if (!validId.success) {
@@ -724,6 +732,9 @@ export class BotStore {
     const candidate = { ...updater(existing), id: existing.id };
     if (candidate.routingPolicy === null) {
       delete candidate.routingPolicy;
+    }
+    if (candidate.quickActions === null) {
+      candidate.quickActions = [];
     }
     const parsed = BotDefinitionSchema.parse(candidate);
     const normalized =

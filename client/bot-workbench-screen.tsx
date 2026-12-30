@@ -284,6 +284,7 @@ export function BotWorkbenchScreen({
   const [settingsSection, setSettingsSection] = useState<BotSettingsSection>(() =>
     requestedRoute?.kind === "settings" ? requestedRoute.section : "general",
   );
+  const [settingsFocusSection, setSettingsFocusSection] = useState<"quickActions" | null>(null);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(
     () => requestedFocusTaskId || null,
   );
@@ -384,6 +385,7 @@ export function BotWorkbenchScreen({
     if (!requestedRoute || requestedRoute.kind === "tasks") {
       setSettingsOpen(false);
     }
+    setSettingsFocusSection(null);
   }, [targetKey, requestedThreadId, requestedRoute?.kind]);
 
   const handleActiveTaskCountChange = useCallback(
@@ -477,6 +479,7 @@ export function BotWorkbenchScreen({
     (section: BotSettingsSection) => {
       setSettingsSection(section);
       if (section !== "general") {
+        setSettingsFocusSection(null);
         updateBotWorkbenchInspectorTab(workbenchBotKey, section);
       }
     },
@@ -488,11 +491,21 @@ export function BotWorkbenchScreen({
       setSettingsSection(section);
       setSettingsOpen(true);
       if (section !== "general") {
+        setSettingsFocusSection(null);
         updateBotWorkbenchInspectorTab(workbenchBotKey, section);
       }
     },
     [workbenchBotKey],
   );
+
+  const handleOpenQuickActionsSettings = useCallback(() => {
+    setSettingsFocusSection("quickActions");
+    openSettingsSection("general");
+  }, [openSettingsSection]);
+
+  const handleSettingsFocusSectionConsumed = useCallback(() => {
+    setSettingsFocusSection(null);
+  }, []);
 
   const openTasksPane = useCallback(() => {
     setSettingsOpen(false);
@@ -2869,6 +2882,7 @@ export function BotWorkbenchScreen({
           onPrefillDraft={handleQuickPrefillDraft}
           onConfirmSend={(text) => sendMessageText(text, { clearDraft: false })}
           onSwitchBot={handleQuickSwitchBot}
+          onManageQuickActions={brain.canEdit ? handleOpenQuickActionsSettings : undefined}
         />
       ) : null}
 
@@ -3424,6 +3438,8 @@ export function BotWorkbenchScreen({
           actorMemberId={effectiveActorMemberId}
           summary={summary}
           canEdit={brain.canEdit}
+          initialFocusSection={settingsFocusSection}
+          onFocusSectionConsumed={handleSettingsFocusSectionConsumed}
           onSaved={() => {
             void loadData();
           }}
@@ -3493,7 +3509,10 @@ export function BotWorkbenchScreen({
           accessibilityRole="button"
           accessibilityLabel={t("bots.settingsBackToChat")}
           hitSlop={4}
-          onPress={() => setSettingsOpen(false)}
+          onPress={() => {
+            setSettingsOpen(false);
+            setSettingsFocusSection(null);
+          }}
           style={[
             styles.settingsBackBtn,
             webNoOutlineStyle,

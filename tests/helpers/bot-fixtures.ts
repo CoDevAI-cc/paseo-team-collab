@@ -57,6 +57,7 @@ export function makeBotDefinition(overrides: Partial<BotDefinition> = {}): BotDe
     createdAt: DEFAULT_TIMESTAMP,
     updatedAt: DEFAULT_TIMESTAMP,
     ...overrides,
+    quickActions: overrides.quickActions ?? [],
     memoryPolicy: overrides.memoryPolicy ?? baseMemoryPolicy,
     guardrails: overrides.guardrails ?? baseGuardrails,
   };

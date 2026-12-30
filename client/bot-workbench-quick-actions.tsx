@@ -3,6 +3,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type {
+  BotQuickAction,
   BotRuntimeSummary,
   BotSkillSummary,
   TeamCollabBotsSkillFileReadOutput,
@@ -47,6 +48,63 @@ export const QUICK_PROMPT_TEMPLATES: readonly QuickPromptTemplateSpec[] = [
   },
 ];
 
+export type MergedQuickActionItem =
+  | {
+      source: "custom";
+      id: string;
+      label: string;
+      prompt: string;
+      icon: "MessageSquare";
+    }
+  | {
+      source: "builtin";
+      id: QuickPromptTemplateId;
+      labelKey: QuickPromptTemplateSpec["labelKey"];
+      promptKey: QuickPromptTemplateSpec["promptKey"];
+      icon: QuickPromptTemplateSpec["icon"];
+    };
+
+export function mergeQuickActionsForBar(
+  customActions: readonly BotQuickAction[] | undefined,
+  templates: readonly QuickPromptTemplateSpec[] = QUICK_PROMPT_TEMPLATES,
+): MergedQuickActionItem[] {
+  const seenIds = new Set<string>();
+  const out: MergedQuickActionItem[] = [];
+
+  (customActions ?? []).forEach((item) => {
+    const id = typeof item?.id === "string" ? item.id.trim() : "";
+    const label = typeof item?.label === "string" ? item.label.trim() : "";
+    const prompt = typeof item?.prompt === "string" ? item.prompt.trim() : "";
+    if (!id || !label || !prompt || seenIds.has(id)) {
+      return;
+    }
+    seenIds.add(id);
+    out.push({
+      source: "custom",
+      id,
+      label,
+      prompt,
+      icon: "MessageSquare",
+    });
+  });
+
+  templates.forEach((tpl) => {
+    if (seenIds.has(tpl.id)) {
+      return;
+    }
+    seenIds.add(tpl.id);
+    out.push({
+      source: "builtin",
+      id: tpl.id,
+      labelKey: tpl.labelKey,
+      promptKey: tpl.promptKey,
+      icon: tpl.icon,
+    });
+  });
+
+  return out;
+}
+
 export interface BotWorkbenchQuickActionsProps {
   theme: PluginScreenProps["theme"];
   bot: BotRuntimeSummary["bot"];
@@ -59,6 +117,7 @@ export interface BotWorkbenchQuickActionsProps {
   onPrefillDraft: (text: string) => void;
   onConfirmSend: (text: string) => Promise<boolean>;
   onSwitchBot: (target: { hostId: string; botId: string; botName?: string }) => boolean;
+  onManageQuickActions?: () => void;
 }
 
 export function BotWorkbenchQuickActions({
@@ -73,6 +132,7 @@ export function BotWorkbenchQuickActions({
   onPrefillDraft,
   onConfirmSend,
   onSwitchBot,
+  onManageQuickActions,
 }: BotWorkbenchQuickActionsProps) {
   const { t } = useTeamCollabTranslation();
   const toast = useToast();
@@ -412,6 +472,11 @@ export function BotWorkbenchQuickActions({
       return a.bot.name.localeCompare(b.bot.name);
     });
   }, [bot.id, botList, hostId]);
+
+  const mergedQuickActions = useMemo(
+    () => mergeQuickActionsForBar(bot.quickActions, QUICK_PROMPT_TEMPLATES),
+    [bot.quickActions],
+  );
 
   const getSkillSourceLabel = (source: BotSkillSummary["source"]): string => {
     if (source === "builtin") return t("bots.quickActionsSkillSourceBuiltin");
@@ -847,13 +912,17 @@ export function BotWorkbenchQuickActions({
 
         <View style={[styles.divider, { backgroundColor: theme.colors.border }]} />
 
-        {QUICK_PROMPT_TEMPLATES.map((tpl) => {
-          const label = t(tpl.labelKey);
-          const prompt = t(tpl.promptKey);
+        {mergedQuickActions.map((item) => {
+          const label = item.source === "custom" ? item.label : t(item.labelKey);
+          const prompt = item.source === "custom" ? item.prompt : t(item.promptKey);
+          const testId =
+            item.source === "custom"
+              ? `bot-quick-action-custom-${item.id}`
+              : `bot-quick-action-template-${item.id}`;
           return (
             <Pressable
-              key={tpl.id}
-              testID={`bot-quick-action-template-${tpl.id}`}
+              key={`${item.source}:${item.id}`}
+              testID={testId}
               accessibilityRole="button"
               onPress={() => dispatchPrompt(prompt, label)}
               style={[
@@ -864,7 +933,7 @@ export function BotWorkbenchQuickActions({
                 },
               ]}
             >
-              <Icon name={tpl.icon} size={12} color={theme.colors.foregroundMuted} />
+              <Icon name={item.icon} size={12} color={theme.colors.foregroundMuted} />
               <Text
                 numberOfLines={1}
                 style={[styles.actionText, { color: theme.colors.foreground }]}
@@ -874,6 +943,24 @@ export function BotWorkbenchQuickActions({
             </Pressable>
           );
         })}
+
+        {onManageQuickActions ? (
+          <Pressable
+            testID="bot-quick-action-manage"
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.quickActionsManageA11y")}
+            onPress={onManageQuickActions}
+            style={[
+              styles.manageBtn,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            <Icon name="Plus" size={12} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        ) : null}
       </ScrollView>
 
       <Modal
@@ -1024,6 +1111,14 @@ const styles = StyleSheet.create({
   actionText: {
     fontSize: 11,
     fontWeight: "500",
+  },
+  manageBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: 6,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
   },
   divider: {
     width: 1,

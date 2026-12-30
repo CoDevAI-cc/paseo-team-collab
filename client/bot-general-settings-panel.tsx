@@ -13,6 +13,7 @@ import {
   type BotAvatar as BotAvatarModel,
   type BotAvatarPresetId,
   type BotAutoAttachMode,
+  type BotQuickAction,
   type BotRoutingPolicy,
   type BotRoutingPresetOverride,
   type BotRuntimeSummary,
@@ -49,6 +50,11 @@ import {
   useTeamCollabHosts,
   type HostProviderOption,
 } from "./host-registry.js";
+import {
+  BotQuickActionsSettingsSection,
+  normalizeBotQuickActionsDraft,
+  validateBotQuickActionsDraft,
+} from "./bot-quick-actions-settings-section.js";
 import { publishPrimaryBotPreference } from "./member-prefs-sync.js";
 import { useTeamCollabTranslation } from "./messages.js";
 import { pickImageFileAsDataUri } from "./web.js";
@@ -59,6 +65,8 @@ export interface BotGeneralSettingsPanelProps {
   summary: BotRuntimeSummary;
   canEdit: boolean;
   hostModelRoutingSettings?: HostModelRoutingSettings;
+  initialFocusSection?: "quickActions" | null;
+  onFocusSectionConsumed?(): void;
   onSaved?(summary: BotRuntimeSummary): void;
 }
 
@@ -68,6 +76,8 @@ export function BotGeneralSettingsPanel({
   summary,
   canEdit,
   hostModelRoutingSettings,
+  initialFocusSection = null,
+  onFocusSectionConsumed,
   onSaved,
 }: BotGeneralSettingsPanelProps) {
   const { t } = useTeamCollabTranslation();
@@ -121,6 +131,8 @@ export function BotGeneralSettingsPanel({
     string,
     BotRoutingPresetOverride
   > | null>(null);
+  const [quickActions, setQuickActions] = useState<BotQuickAction[]>([]);
+  const [quickActionsHighlighted, setQuickActionsHighlighted] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
   const [showLegacyModels, setShowLegacyModels] = useState(false);
   const [showUnavailableProviders, setShowUnavailableProviders] = useState(false);
@@ -153,11 +165,21 @@ export function BotGeneralSettingsPanel({
   const modelReqSeqRef = useRef(0);
   const attemptedOnDemandProvidersRef = useRef<Set<string>>(new Set());
   const autoSelectModelForProviderRef = useRef<string | null>(null);
+  const scrollRef = useRef<{ scrollTo?: (opts: { y: number; animated?: boolean }) => void } | null>(
+    null,
+  );
+  const quickActionsYRef = useRef<number | null>(null);
+  const pendingFocusQuickActionsRef = useRef(false);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (highlightTimerRef.current !== null) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -213,7 +235,44 @@ export function BotGeneralSettingsPanel({
     setRoutingCrossProviderRelayMode(boolToRoutingTriState(initRouting?.allowCrossProviderRelay));
     setRoutingAutoRolloverMode(boolToRoutingTriState(initRouting?.autoRolloverPrimaryThreads));
     setPreservedPresetOverrides(sanitizePresetOverridesMap(initRouting?.presetOverrides));
+    setQuickActions((bot.quickActions ?? []).map((item) => ({ ...item })));
+    setQuickActionsHighlighted(false);
   }, [sessionKey, summary]);
+
+  const scrollToQuickActionsIfReady = () => {
+    if (!pendingFocusQuickActionsRef.current) return;
+    if (quickActionsYRef.current === null) return;
+    pendingFocusQuickActionsRef.current = false;
+    scrollRef.current?.scrollTo?.({
+      y: Math.max(0, quickActionsYRef.current - 8),
+      animated: true,
+    });
+    setQuickActionsHighlighted(true);
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) {
+        setQuickActionsHighlighted(false);
+      }
+      highlightTimerRef.current = null;
+    }, 1800);
+    onFocusSectionConsumed?.();
+  };
+
+  useEffect(() => {
+    if (initialFocusSection !== "quickActions") {
+      pendingFocusQuickActionsRef.current = false;
+      return;
+    }
+    pendingFocusQuickActionsRef.current = true;
+    if (quickActionsYRef.current !== null) {
+      scrollToQuickActionsIfReady();
+    } else {
+      // Clear section request once mounted if layout callback hasn't fired (e.g. non-measured test render).
+      setQuickActionsHighlighted(true);
+    }
+  }, [initialFocusSection, sessionKey]);
 
   const targetHostEntry = useMemo(
     () => (targetHostId ? getTeamCollabHostEntry(targetHostId) : null),
@@ -657,6 +716,11 @@ export function BotGeneralSettingsPanel({
     if (!trimmedName || !targetHostEntry?.updateBot) {
       return;
     }
+    const quickActionsValidation = validateBotQuickActionsDraft(quickActions);
+    if (!quickActionsValidation.valid) {
+      return;
+    }
+    const normalizedQuickActions = normalizeBotQuickActionsDraft(quickActions);
     const capturedSessionKey = sessionKey;
     setSubmitting(true);
     try {
@@ -728,6 +792,7 @@ export function BotGeneralSettingsPanel({
           summary.bot.id,
         ),
         routingPolicy: hasRoutingPolicy ? nextRoutingPolicy : null,
+        quickActions: normalizedQuickActions.length > 0 ? normalizedQuickActions : null,
       });
 
       let finalSummary = res.summary;
@@ -804,11 +869,21 @@ export function BotGeneralSettingsPanel({
   const canRefreshCatalog = Boolean(
     targetHostId && (targetHostEntry?.refreshProviders || targetHostEntry?.listProviders),
   );
-  const saveDisabled = submitting || !actorMemberId || !name.trim() || !targetHostEntry?.updateBot;
+  const quickActionsValidation = useMemo(
+    () => validateBotQuickActionsDraft(quickActions),
+    [quickActions],
+  );
+  const saveDisabled =
+    submitting ||
+    !actorMemberId ||
+    !name.trim() ||
+    !targetHostEntry?.updateBot ||
+    !quickActionsValidation.valid;
 
   return (
     <View testID="bot-general-settings-panel" style={styles.root}>
       <ScrollView
+        ref={scrollRef as never}
         testID="bot-general-settings-scroll"
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
@@ -952,6 +1027,20 @@ export function BotGeneralSettingsPanel({
           onChangeRelayMode={setRoutingCrossProviderRelayMode}
           onChangeRolloverMode={setRoutingAutoRolloverMode}
           onReset={handleResetRoutingPolicy}
+        />
+
+        <BotQuickActionsSettingsSection
+          theme={theme}
+          items={quickActions}
+          disabled={!canEdit}
+          highlighted={quickActionsHighlighted}
+          onChangeItems={setQuickActions}
+          onLayout={(y) => {
+            quickActionsYRef.current = y;
+            if (pendingFocusQuickActionsRef.current) {
+              scrollToQuickActionsIfReady();
+            }
+          }}
         />
       </ScrollView>
 

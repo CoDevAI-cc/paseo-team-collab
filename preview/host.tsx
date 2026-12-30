@@ -1426,6 +1426,7 @@ export function initShowcaseHostRegistry(): void {
               botId,
             ),
             ...(input.routingPolicy ? { routingPolicy: input.routingPolicy } : {}),
+            ...(input.quickActions !== undefined ? { quickActions: input.quickActions } : {}),
             createdAt: now,
             updatedAt: now,
           },
@@ -1465,6 +1466,12 @@ export function initShowcaseHostRegistry(): void {
         } else if (input.routingPolicy !== undefined) {
           nextRoutingPolicy = input.routingPolicy;
         }
+        let nextQuickActions = base.bot.quickActions ?? [];
+        if (input.quickActions === null) {
+          nextQuickActions = [];
+        } else if (input.quickActions !== undefined) {
+          nextQuickActions = input.quickActions;
+        }
         const nextBot = {
           ...base.bot,
           name: input.name ?? base.bot.name,
@@ -1475,6 +1482,7 @@ export function initShowcaseHostRegistry(): void {
           isPrimaryPersonalBot: nextPrimary,
           allowedDelegateBotIds: nextAllowed,
           ...(nextRoutingPolicy !== undefined ? { routingPolicy: nextRoutingPolicy } : {}),
+          quickActions: nextQuickActions,
           updatedAt: new Date().toISOString(),
         };
         if (input.routingPolicy === null) {

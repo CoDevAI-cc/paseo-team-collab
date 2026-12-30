@@ -238,6 +238,7 @@ export const SAMPLE_BOT_SUMMARY: BotRuntimeSummary = {
     },
     planGateEnabled: true,
     hidden: false,
+    quickActions: [],
     createdAt: "2026-12-15T00:00:00.000Z",
     updatedAt: "2026-12-15T00:00:00.000Z",
   },
