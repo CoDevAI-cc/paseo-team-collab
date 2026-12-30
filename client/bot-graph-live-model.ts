@@ -640,7 +640,7 @@ export function computeLiveGraphLayout(params: {
 
   const ownerW = Math.min(126, Math.max(102, Math.round(totalWidth * 0.14)));
   const wsW = Math.min(238, Math.max(188, Math.round(totalWidth * 0.28)));
-  const botW = Math.min(156, Math.max(126, Math.round(totalWidth * 0.18)));
+  const botW = Math.min(176, Math.max(144, Math.round(totalWidth * 0.19)));
 
   const columns: LiveGraphColumnHeader[] = [];
   let ownerX = padX;
@@ -875,7 +875,7 @@ export function computeLiveGraphLayout(params: {
   let maxBottomY = stageHeight;
   let maxRightX = totalWidth;
   const maxColIndex: 2 | 3 = hasCoordinator ? 3 : 2;
-  const minArcTopY = 20;
+  const minArcTopY = 36;
 
   bucketMap.forEach((bucket, pairKey) => {
     const fromRect = rectByKey.get(bucket.fromNodeKey)!;
@@ -999,17 +999,21 @@ export function computeLiveGraphLayout(params: {
     maxTopShift > 0 ? { ...r, y: r.y + maxTopShift } : r;
   const shiftPathD = (d: string): string => {
     if (maxTopShift <= 0) return d;
-    return d.replace(/([MQC]\s+[^MQC]+)/g, (seg) => {
-      const cmd = seg[0]!;
-      const rest = seg.slice(1).trim();
-      const shiftedPairs = rest.split(/\s*,\s*/).map((pair) => {
-        const parts = pair.trim().split(/\s+/);
-        if (parts.length !== 2) return pair;
-        const y = Number(parts[1]);
-        return `${parts[0]} ${Number.isFinite(y) ? y + maxTopShift : parts[1]}`;
-      });
-      return `${cmd} ${shiftedPairs.join(", ")}`;
-    });
+    const segments = d.match(/[MQC]\s+[^MQC]+/g);
+    if (!segments) return d;
+    return segments
+      .map((seg) => {
+        const cmd = seg[0]!;
+        const rest = seg.slice(1).trim();
+        const shiftedPairs = rest.split(/\s*,\s*/).map((pair) => {
+          const parts = pair.trim().split(/\s+/);
+          if (parts.length !== 2) return pair.trim();
+          const y = Number(parts[1]);
+          return `${parts[0]} ${Number.isFinite(y) ? y + maxTopShift : parts[1]}`;
+        });
+        return `${cmd} ${shiftedPairs.join(", ")}`;
+      })
+      .join(" ");
   };
   const shiftArrow = (pts: string): string => {
     if (maxTopShift <= 0) return pts;

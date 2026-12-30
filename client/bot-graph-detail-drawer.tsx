@@ -177,14 +177,23 @@ function resolveAgentWorkspaceOwnerMeta(params: {
       };
     }
   }
-  if (workspace?.ownerId && workspace.ownerId.startsWith("bot:")) {
-    const botId = workspace.ownerId.slice(4);
-    const bot = topology?.bots.find((b) => b.botId === botId) ?? null;
+  if (workspace?.ownerId) {
+    if (workspace.ownerId.startsWith("bot:")) {
+      const botId = workspace.ownerId.slice(4);
+      const bot = topology?.bots.find((b) => b.botId === botId) ?? null;
+      return {
+        id: workspace.ownerId,
+        kind: "bot",
+        name: bot?.name ?? workspace.ownerName ?? botId,
+        email: SYSTEM_BOT_DEFAULT_EMAIL,
+        assignedAt: topology?.generatedAt ?? "",
+      };
+    }
     return {
       id: workspace.ownerId,
-      kind: "bot",
-      name: bot?.name ?? workspace.ownerName ?? botId,
-      email: SYSTEM_BOT_DEFAULT_EMAIL,
+      kind: "member",
+      name: workspace.ownerName ?? workspace.ownerId,
+      email: "",
       assignedAt: topology?.generatedAt ?? "",
     };
   }
@@ -1224,7 +1233,13 @@ export function BotGraphDetailDrawer({
           {(() => {
             const cleanOutgoing = formatOutgoingSummaryLabel(b.outgoingSummary, {
               wsAgents: (ws, agents) => t("botGraph.liveOutSummaryWsAgents", { ws, agents }),
-              agents: (agents) => t("botGraph.liveOutSummaryAgents", { agents }),
+              agents: (agents) =>
+                translateCount(
+                  t,
+                  agents,
+                  "botGraph.liveOutSummaryAgentsOne",
+                  "botGraph.liveOutSummaryAgents",
+                ),
               blocked: (count) => t("botGraph.liveOutSummaryBlocked", { count }),
             });
             if (!cleanOutgoing) return null;

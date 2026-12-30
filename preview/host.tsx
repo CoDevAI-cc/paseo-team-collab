@@ -339,6 +339,48 @@ function resolvePreviewBotGraphDensity(): "default" | "prod" {
   return "default";
 }
 
+const PROD_OUTGOING_LABEL_EN_MAP: Readonly<Record<string, string>> = {
+  合入与巡检队列: "Merge & patrol queue",
+  "3 组待收口": "3 groups to settle",
+  "3 工作区 · 7 代理": "3 ws · 7 agents",
+  "3 代理 · 待收口": "3 agents · settle",
+  "1 代理 · 待收口": "1 agent · settle",
+};
+
+function localizePreviewTopologyLabels<
+  T extends {
+    bots: Array<{ outgoingSummary?: { label?: string } }>;
+    workspaceGroups: Array<{ outgoingSummary?: { label?: string } }>;
+  },
+>(payload: T): T {
+  const search = getBrowserWindow()?.location?.search;
+  const lang = search ? new URLSearchParams(search).get("lang") : null;
+  if (lang === "zh-CN") {
+    return payload;
+  }
+  const mapLabel = (label: string | undefined) =>
+    label ? (PROD_OUTGOING_LABEL_EN_MAP[label] ?? label) : label;
+  return {
+    ...payload,
+    bots: payload.bots.map((b) =>
+      b.outgoingSummary?.label
+        ? {
+            ...b,
+            outgoingSummary: { ...b.outgoingSummary, label: mapLabel(b.outgoingSummary.label) },
+          }
+        : b,
+    ),
+    workspaceGroups: payload.workspaceGroups.map((w) =>
+      w.outgoingSummary?.label
+        ? {
+            ...w,
+            outgoingSummary: { ...w.outgoingSummary, label: mapLabel(w.outgoingSummary.label) },
+          }
+        : w,
+    ),
+  };
+}
+
 function getBrowserWindow(): BrowserWindowLike | undefined {
   return Reflect.get(globalThis, "window") as BrowserWindowLike | undefined;
 }
@@ -2513,15 +2555,18 @@ export function initShowcaseHostRegistry(): void {
           agentId: thread?.agentId ?? "ag-bot-conductor",
         };
       },
-      getBotTopology: async (input) =>
-        buildShowcaseBotTopology(hostId, {
+      getBotTopology: async (input) => {
+        const density = resolvePreviewBotGraphDensity();
+        const payload = buildShowcaseBotTopology(hostId, {
           mode: input?.mode,
           includeHidden: input?.includeHidden,
           includeHistory30d: input?.includeHistory30d,
           focusRootTaskId: input?.focusRootTaskId,
           focusRootTaskIds: input?.focusRootTaskIds,
-          density: resolvePreviewBotGraphDensity(),
-        }),
+          density,
+        });
+        return density === "prod" ? localizePreviewTopologyLabels(payload) : payload;
+      },
       getBotTaskFlow: async (input) => {
         let rootIds: string[];
         if (input.rootTaskIds && input.rootTaskIds.length > 0) {

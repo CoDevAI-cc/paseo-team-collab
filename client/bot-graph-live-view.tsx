@@ -39,6 +39,7 @@ export interface BotGraphLiveViewProps {
   historyOverlayEdges?: readonly BotGraphTopologyEdge[];
   show30dOverlay: boolean;
   showIdleBots: boolean;
+  hideRightRail?: boolean;
   selectedKey: string | null;
   containerWidth: number;
   theme: PluginHostProps["theme"];
@@ -197,6 +198,7 @@ export function BotGraphLiveView({
   historyOverlayEdges,
   show30dOverlay,
   showIdleBots,
+  hideRightRail = false,
   selectedKey,
   containerWidth,
   theme,
@@ -215,14 +217,20 @@ export function BotGraphLiveView({
     () => ({
       wsAgents: (ws: number, agents: number) =>
         t("botGraph.liveOutSummaryWsAgents", { ws, agents }),
-      agents: (agents: number) => t("botGraph.liveOutSummaryAgents", { agents }),
+      agents: (agents: number) =>
+        translateCount(
+          t,
+          agents,
+          "botGraph.liveOutSummaryAgentsOne",
+          "botGraph.liveOutSummaryAgents",
+        ),
       blocked: (count: number) => t("botGraph.liveOutSummaryBlocked", { count }),
     }),
     [t],
   );
   const [hoveredEdgeKey, setHoveredEdgeKey] = useState<string | null>(null);
 
-  const isWideSplit = containerWidth >= 1020;
+  const isWideSplit = containerWidth >= 1020 && !hideRightRail;
   const isCompactHeader = containerWidth < 760;
   const rightRailWidth = isWideSplit
     ? Math.min(400, Math.max(320, Math.round(containerWidth * 0.35)))
@@ -466,12 +474,22 @@ export function BotGraphLiveView({
     let statusText = t("botGraph.liveStatusSettled");
     let statusColor = theme.colors.foregroundMuted;
     let statusBg = theme.colors.surface2;
-    let agentSummary = t("botGraph.liveWsAgentsAllIdle", { count: wsStatus.totalAgents });
+    let agentSummary = translateCount(
+      t,
+      wsStatus.totalAgents,
+      "botGraph.liveWsAgentsAllIdleOne",
+      "botGraph.liveWsAgentsAllIdle",
+    );
     if (wsStatus.state === "attention") {
       statusText = t("botGraph.liveStatusAttention");
       statusColor = theme.colors.statusDanger;
       statusBg = withColorAlpha(theme.colors.statusDanger, 0.12);
-      agentSummary = t("botGraph.liveWsAgentsAttention", { count: wsStatus.totalAgents });
+      agentSummary = translateCount(
+        t,
+        wsStatus.totalAgents,
+        "botGraph.liveWsAgentsAttentionOne",
+        "botGraph.liveWsAgentsAttention",
+      );
     } else if (wsStatus.state === "running") {
       statusText = t("botGraph.liveStatusRunning");
       statusColor = theme.colors.statusSuccess;
@@ -1353,6 +1371,13 @@ export function BotGraphLiveView({
   );
 
   if (!isWideSplit) {
+    if (hideRightRail) {
+      return (
+        <View testID="bot-live-view" style={styles.splitRoot}>
+          {graphPanelContent}
+        </View>
+      );
+    }
     return (
       <ScrollView
         testID="bot-live-view"
@@ -1379,19 +1404,27 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     gap: 12,
     minHeight: 0,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   rootScroll: {
     flex: 1,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   stackedContent: {
     gap: 12,
     paddingBottom: 20,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   panel: {
     borderWidth: 1,
     borderRadius: 12,
     overflow: "hidden",
     minHeight: 0,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   graphPanelWide: {
     flex: 1,

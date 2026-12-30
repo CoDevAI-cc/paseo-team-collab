@@ -9154,6 +9154,44 @@ function buildShowcaseBotTopologyProdDensity(
     })),
   ];
 
+  const history30dEdges: BotGraphTopologyEdge[] = [
+    {
+      edgeKey: "bot_bot_history_30d:history_30d:bot:acme-coord->bot:acme-ops",
+      kind: "bot_bot_history_30d",
+      layer: "history_30d",
+      fromNodeKey: "bot:acme-coord",
+      toNodeKey: "bot:acme-ops",
+      count: 10,
+      severity: "normal",
+      rootTaskIds: [],
+      items: [],
+    },
+    {
+      edgeKey: "bot_bot_history_30d:history_30d:bot:acme-coord->bot:acme-eng",
+      kind: "bot_bot_history_30d",
+      layer: "history_30d",
+      fromNodeKey: "bot:acme-coord",
+      toNodeKey: "bot:acme-eng",
+      count: 23,
+      severity: "normal",
+      rootTaskIds: [],
+      items: [],
+    },
+    {
+      edgeKey: "bot_bot_history_30d:history_30d:bot:acme-ops->bot:acme-eng",
+      kind: "bot_bot_history_30d",
+      layer: "history_30d",
+      fromNodeKey: "bot:acme-ops",
+      toNodeKey: "bot:acme-eng",
+      count: 2,
+      severity: "normal",
+      rootTaskIds: [],
+      items: [],
+    },
+  ];
+
+  const resolvedEdges = isLive ? edges : [...edges, ...history30dEdges];
+
   return {
     hostId: effectiveHostId,
     hostName: "Acme Studio",
@@ -9193,7 +9231,7 @@ function buildShowcaseBotTopologyProdDensity(
     workspaceGroups: isLive
       ? settledWorkspaces
       : [...settledWorkspaces, ...emptyNamedWorkspaces, ...bareWorkspaces],
-    edges,
+    edges: resolvedEdges,
     rootTaskChoices: [
       {
         rootTaskId: "tsk_acme_recipes",

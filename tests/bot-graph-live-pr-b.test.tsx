@@ -46,7 +46,7 @@ import {
 import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
 import { registerTeamCollabHost } from "../client/host-registry.js";
-import { resetSidebarPreferencesForTests } from "../client/web.js";
+import { resetSidebarPreferencesForTests, updateSidebarPreferences } from "../client/web.js";
 import { collectTextContent, findByTestIdUnique, setPlatformOs } from "./helpers/rnw-test-utils.js";
 import { buildShowcaseBotTaskFlow, buildShowcaseBotTopology } from "../preview/showcase.js";
 
@@ -78,7 +78,9 @@ function makeProdLive(): BotGraphTopologyPayload {
 
 describe("PR-B Live Redesign", () => {
   beforeEach(() => {
+    previewHost.resetPreviewHostState();
     resetSidebarPreferencesForTests();
+    updateSidebarPreferences({ botGraphShowHistory30d: false });
     setPlatformOs("web");
   });
 
@@ -344,12 +346,13 @@ describe("PR-B Live Redesign", () => {
     expect(wsEdgePath).toBeDefined();
     expect(wsEdgePath!.midX).toBeLessThan(bounded.workspaceRects[0]!.x);
     expect(bounded.edgePaths.every((e) => e.midY > 0 && e.midY < bounded.height)).toBe(true);
-    // Verify top bypass arc control Y is never clipped above 0
+    // Verify top bypass arc control Y is never clipped above column headers (minArcTopY = 36)
     const topArc = bounded.edgePaths.find(
       (e) => e.fromNodeKey === "member:acme-owner" && e.toNodeKey === "bot:acme-ops",
     );
     const qMatch = topArc?.d.match(/Q\s+[\d.-]+\s+([\d.-]+)/);
-    expect(Number(qMatch?.[1])).toBeGreaterThanOrEqual(20);
+    expect(Number(qMatch?.[1])).toBeGreaterThanOrEqual(36);
+    expect(topArc?.d).toMatch(/\s+Q\s+/);
   });
 
   it("renders four-corner badges, fetches history_30d lazily for single 30d overlay toggle without zeroing hiddenSummary, uses i18n outgoing labels, and prevents bare-ID fallbacks in drawer", async () => {
@@ -448,9 +451,10 @@ describe("PR-B Live Redesign", () => {
         await flush();
       });
       expect(requestedModes).toContain("history_30d");
+      // 10 (coord->ops) + 2 (ops->eng) from prodFull history_30d + 14 custom hist edge = 26
       expect(
         collectTextContent(findByTestIdUnique(tree.root, "bot-badge-hist-acme-ops")).join(" "),
-      ).toContain("14");
+      ).toContain("26");
       expect(
         collectTextContent(findByTestIdUnique(tree.root, "bot-live-footer-triggers")).join(" "),
       ).toContain("20");
@@ -502,6 +506,17 @@ describe("PR-B Live Redesign", () => {
       const schText = collectTextContent(schDrawer).join(" ");
       expect(schText).toContain("Error sentinel check");
       expect(schText).not.toContain("Nightly retro digest");
+      // Right rail is hidden while drawer is open at 1440px (< 1720px) so 4-column canvas is not clipped
+      expect(tree.root.findAll((n) => n.props?.testID === "bot-live-right-rail")).toHaveLength(0);
+      // Close drawer -> right rail reappears
+      await act(async () => {
+        (
+          tree.root.find((n) => n.props?.accessibilityLabel === "botGraph.closeDrawerA11y")
+            .props as { onPress: () => void }
+        ).onPress();
+        await flush();
+      });
+      expect(findByTestIdUnique(tree.root, "bot-live-right-rail")).toBeDefined();
 
       // Zero bare IDs anywhere in Live view DOM text
       const liveTextTokens = collectTextContent(findByTestIdUnique(tree.root, "bot-live-view"));
@@ -723,8 +738,165 @@ describe("PR-B Live Redesign", () => {
       );
       await flush();
     });
-    // Human workspace owner must not trigger fake bot email inside rendered permission panel
-    expect(collectTextContent(wsDrawer.root).join(" ")).not.toContain("system-bot@paseo.local");
+    // Human workspace owner (bob vs acting alice) preserves cross-member guard and omits fake bot email
+    const bobWs = {
+      ...humanWs,
+      ownerId: "bob",
+      ownerName: "Bob",
+    };
+    await act(async () => {
+      wsDrawer.update(
+        <BotGraphDetailDrawer
+          selection={{ kind: "workspace", workspace: bobWs }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={prodLive}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const bobWsText = collectTextContent(wsDrawer.root).join(" ");
+    expect(bobWsText).not.toContain("system-bot@paseo.local");
+    // Pressing Allow on Bob's workspace while acting as Alice must trigger cross-member confirm prompt
+    const allowBtn = wsDrawer.root.find((n) => n.props?.accessibilityLabel === "Allow");
+    await act(async () => {
+      (allowBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
+    expect(collectTextContent(wsDrawer.root).join(" ")).toContain("crossMember");
     await act(async () => wsDrawer.unmount());
+  });
+
+  it("opens detail drawer when clicking a 30d overlay edge, clears stale overlay on includeHidden change and fetch failure, and swaps right rail with drawer at 1440px", async () => {
+    const prodLive = makeProdLive();
+    const makeHistEdge = (id: string, count: number): BotGraphTopologyEdge => ({
+      edgeKey: `hist:${id}`,
+      kind: "bot_bot_history_30d",
+      layer: "history_30d",
+      fromNodeKey: "bot:acme-ops",
+      toNodeKey: "bot:acme-eng",
+      count,
+      severity: "normal",
+      rootTaskIds: [],
+      items: [],
+    });
+
+    let failNextHistory = false;
+    const reg = registerTeamCollabHost({
+      hostId: "prb-r2-overlay-host",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async (input) => {
+        if (input?.mode === "history_30d") {
+          if (failNextHistory) {
+            failNextHistory = false;
+            throw new Error("overlay-fetch-failed");
+          }
+          return {
+            ...prodLive,
+            mode: "history_30d",
+            edges: [
+              ...prodLive.edges,
+              makeHistEdge(
+                input.includeHidden ? "with-hidden" : "visible-only",
+                input.includeHidden ? 99 : 14,
+              ),
+            ],
+          };
+        }
+        return prodLive;
+      },
+    });
+
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "prb-r2-overlay-host", label: "Acme Studio" } as never}
+            layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+            params={{ hostId: "prb-r2-overlay-host", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "bot-graph-screen").props as {
+            onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+          }
+        ).onLayout({ nativeEvent: { layout: { width: 1440, height: 900 } } });
+        await flush();
+      });
+
+      // Enable 30d overlay (assert starting state is false)
+      const overlayToggle = findByTestIdUnique(tree.root, "bot-live-overlay-30d-toggle");
+      expect(
+        (overlayToggle.props as { accessibilityState?: { selected?: boolean } }).accessibilityState
+          ?.selected,
+      ).toBe(false);
+      await act(async () => {
+        (overlayToggle.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      expect(
+        collectTextContent(findByTestIdUnique(tree.root, "bot-badge-hist-acme-ops")).join(" "),
+      ).toContain("14");
+
+      // Clicking 30d overlay edge capsule opens detail drawer AND hides right rail at 1440px
+      const histCap = findByTestIdUnique(
+        tree.root,
+        "bot-live-edge-cap-bot:acme-ops->bot:acme-eng:h",
+      );
+      await act(async () => {
+        (histCap.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      expect(findByTestIdUnique(tree.root, "bot-graph-detail-drawer")).toBeDefined();
+      expect(tree.root.findAll((n) => n.props?.testID === "bot-live-right-rail")).toHaveLength(0);
+
+      // Toggle includeHidden -> failure must NOT leave stale 14 edge and must show inline error banner
+      failNextHistory = true;
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "bot-graph-filter-btn").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "bot-graph-hidden-toggle").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+      expect(findByTestIdUnique(tree.root, "bot-graph-overlay-error")).toBeDefined();
+      expect(
+        collectTextContent(findByTestIdUnique(tree.root, "bot-badge-hist-acme-ops")).join(" "),
+      ).toContain("0");
+      expect(
+        tree.root.findAll(
+          (n) => n.props?.testID === "bot-live-edge-cap-bot:acme-ops->bot:acme-eng:h",
+        ),
+      ).toHaveLength(0);
+
+      await act(async () => tree.unmount());
+    } finally {
+      reg.dispose();
+    }
   });
 });
