@@ -44,6 +44,7 @@ import {
   type BotBrainDrafts,
   type BotDraftChangeOptions,
 } from "./bot-inspector-panels.js";
+import { BotWorkbenchQuickActions } from "./bot-workbench-quick-actions.js";
 import { getBotTaskStatusTone } from "./bot-task-timeline-card.js";
 import {
   cacheBotName,
@@ -57,6 +58,7 @@ import {
   openAgentWithHistory,
   openHostBotLearning,
   openHostBotTasks,
+  openHostBotWorkbench,
   setActiveTeamCollabBot,
   subscribeBotTasksChanged,
   subscribeBotWorkbenchNavigation,
@@ -321,6 +323,10 @@ export function BotWorkbenchScreen({
   tasksPanelMountedRef.current = tasksPanelMounted;
   const lastSummaryActiveCountByBotRef = useRef<Record<string, number>>({});
   const [draftMessage, setDraftMessage] = useState("");
+  const draftMessageRef = useRef(draftMessage);
+  draftMessageRef.current = draftMessage;
+  const composerInputRef = useRef<{ focus?: () => void } | null>(null);
+  const sendInFlightRef = useRef(false);
   const [sending, setSending] = useState(false);
   const [unhiding, setUnhiding] = useState(false);
   const [refreshSeq, setRefreshSeq] = useState(0);
@@ -1303,42 +1309,95 @@ export function BotWorkbenchScreen({
       ? (candidateAgentChat as ComponentType<{ agentId: string; composer?: unknown }>)
       : null;
 
-  const handleSendMessage = async () => {
-    const text = draftMessage.trim();
-    if (!text || !hostEntry?.sendBotMessage || !summary) return;
+  const sendMessageText = async (
+    rawText: string,
+    options?: { clearDraft?: boolean },
+  ): Promise<boolean> => {
+    const text = rawText.trim();
+    if (!text || !hostEntry?.sendBotMessage || !summary || sendInFlightRef.current) {
+      return false;
+    }
+    const capturedTargetKey = targetKey;
+    const capturedDraftKey = activeDraftKey;
+    const capturedHostId = targetHostId;
+    const capturedBotId = botId;
+    const capturedThreadId = activeThread?.threadId;
+    const capturedBotName = summary.bot.name;
+    sendInFlightRef.current = true;
     setSending(true);
     try {
       const res = await hostEntry.sendBotMessage({
         botId: summary.bot.id,
-        ...(activeThread?.threadId ? { threadId: activeThread.threadId } : {}),
+        ...(capturedThreadId ? { threadId: capturedThreadId } : {}),
         actorMemberId: effectiveActorMemberId ?? undefined,
         text,
       });
-      setDraftMessage("");
-      if (activeDraftKey) {
-        updateBotWorkbenchDraft(activeDraftKey, "");
-      }
-      if (res.threadId) {
-        updateBotWorkbenchDraft(
-          makeBotWorkbenchThreadDraftKey(targetHostId, botId, res.threadId),
-          "",
-        );
-        if (res.threadId !== activeThread?.threadId) {
-          recordThreadTransition(res.threadId, { archived: false });
+      if (options?.clearDraft !== false) {
+        if (mountedRef.current && activeTargetKeyRef.current === capturedTargetKey) {
+          setDraftMessage("");
+        }
+        if (capturedDraftKey) {
+          updateBotWorkbenchDraft(capturedDraftKey, "");
+        }
+        if (res.threadId) {
+          updateBotWorkbenchDraft(
+            makeBotWorkbenchThreadDraftKey(capturedHostId, capturedBotId, res.threadId),
+            "",
+          );
         }
       }
-      setSelectedThreadId(res.threadId);
-      toast.show(t("bots.toastSent", { name: summary.bot.name }), { variant: "success" });
-      emitTeamBotsChanged();
-      await loadData();
+      if (mountedRef.current && activeTargetKeyRef.current === capturedTargetKey) {
+        if (res.threadId && res.threadId !== capturedThreadId) {
+          recordThreadTransition(res.threadId, { archived: false });
+        }
+        setSelectedThreadId(res.threadId);
+        toast.show(t("bots.toastSent", { name: capturedBotName }), { variant: "success" });
+        emitTeamBotsChanged();
+        await loadData();
+      } else {
+        emitTeamBotsChanged();
+      }
+      return true;
     } catch (error) {
-      toast.error(
-        t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
-      );
+      if (mountedRef.current && activeTargetKeyRef.current === capturedTargetKey) {
+        toast.error(
+          t("bots.toastError", { error: error instanceof Error ? error.message : String(error) }),
+        );
+      }
+      return false;
     } finally {
-      setSending(false);
+      sendInFlightRef.current = false;
+      if (mountedRef.current) {
+        setSending(false);
+      }
     }
   };
+
+  const handleSendMessage = () => sendMessageText(draftMessage, { clearDraft: true });
+
+  const handleQuickPrefillDraft = useCallback(
+    (text: string) => {
+      const snippet = text.trim();
+      if (!snippet) return;
+      const current = draftMessageRef.current.trim();
+      const next = current ? `${current}\n\n${snippet}` : snippet;
+      handleDraftChange(next);
+      composerInputRef.current?.focus?.();
+      toast.show(t("bots.quickActionsPrefilledHint"));
+    },
+    [handleDraftChange, t, toast],
+  );
+
+  const handleQuickSwitchBot = useCallback(
+    (target: { hostId: string; botId: string; botName?: string }) =>
+      openHostBotWorkbench({
+        hostId: target.hostId,
+        botId: target.botId,
+        ...(target.botName ? { botName: target.botName } : {}),
+        ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
+      }),
+    [effectiveActorMemberId],
+  );
 
   const isCurrentThreadMutation = (capturedTargetKey: string, mutationSeq: number): boolean =>
     mountedRef.current &&
@@ -2842,6 +2901,22 @@ export function BotWorkbenchScreen({
         )}
       </View>
 
+      {!viewingArchivedThread ? (
+        <BotWorkbenchQuickActions
+          theme={theme}
+          bot={bot}
+          hostId={targetHostId}
+          hostEntry={hostEntry}
+          actorMemberId={effectiveActorMemberId}
+          skills={brain.skills}
+          sending={sending}
+          compact={layout.compact}
+          onPrefillDraft={handleQuickPrefillDraft}
+          onConfirmSend={(text) => sendMessageText(text, { clearDraft: false })}
+          onSwitchBot={handleQuickSwitchBot}
+        />
+      ) : null}
+
       {!viewingArchivedThread &&
       (!OptionalAgentChat || !displayedThread?.agentId || bot.scope === "team") ? (
         <View
@@ -2851,6 +2926,7 @@ export function BotWorkbenchScreen({
           ]}
         >
           <TextInput
+            ref={composerInputRef as never}
             value={draftMessage}
             onChangeText={handleDraftChange}
             placeholder={t("bots.composerPlaceholder", { name: bot.name })}

@@ -1539,6 +1539,18 @@ export function initShowcaseHostRegistry(): void {
             scriptFiles: [],
           };
         }
+        if (input.skillId === "release-gate") {
+          return {
+            found: true,
+            skillId: input.skillId,
+            relPath: input.relPath ?? "SKILL.md",
+            source: "private" as const,
+            content:
+              "---\nname: Release Gatekeeper\ndescription: Checks CI status, changelog entries, and pack:check before tagging.\n---\n\n# Release Gatekeeper\n\n- Confirm CI checks pass on release branch.\n- Verify CHANGELOG entry matches package version.\n- Run npm run pack:check before tagging.",
+            referenceFiles: [],
+            scriptFiles: [],
+          };
+        }
         return {
           found: true,
           skillId: input.skillId,
