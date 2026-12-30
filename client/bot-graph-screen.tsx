@@ -5,10 +5,12 @@ import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
 import {
   BOT_GRAPH_TASK_FLOW_DEFAULT_ROOTS,
   BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
+  BotGraphFutureViewModeSchema,
   aggregateFoldedTopologyEdges,
   computeTopologyNeedsReplySummary,
   getActiveTopologyTruncationKeys,
   isBotTaskActiveStatus,
+  type BotGraphFutureViewMode,
   type BotGraphRootTaskChoice,
   type BotGraphTaskFlowLayoutMode,
   type BotGraphTaskFlowPayload,
@@ -225,6 +227,9 @@ export function BotGraphScreen({
   );
   const [viewMode, setViewMode] = useState<BotGraphScreenTab>(() =>
     parseInitialViewMode(params.tab),
+  );
+  const [futureViewMode, setFutureViewMode] = useState<BotGraphFutureViewMode>(() =>
+    BotGraphFutureViewModeSchema.catch("indicator").parse(params.viewMode),
   );
   const [historySubTab, setHistorySubTab] = useState<BotGraphHistorySubTab>(() =>
     params.tab === "archived" ? "archived" : "events_30d",
@@ -1597,6 +1602,78 @@ export function BotGraphScreen({
     );
   };
 
+  const renderFutureViewModeToggle = (compact: boolean) => (
+    <View
+      testID="bot-graph-future-mode-toggle"
+      style={[
+        styles.futureModeWrap,
+        {
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.border,
+        },
+      ]}
+    >
+      <Pressable
+        testID="bot-graph-future-mode-indicator"
+        accessibilityRole="button"
+        accessibilityState={{ selected: futureViewMode === "indicator" }}
+        hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
+        onPress={() => setFutureViewMode("indicator")}
+        style={[
+          styles.futureModeBtn,
+          futureViewMode === "indicator" && {
+            backgroundColor: theme.colors.surface2,
+          },
+        ]}
+      >
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.futureModeText,
+            {
+              color:
+                futureViewMode === "indicator"
+                  ? theme.colors.foreground
+                  : theme.colors.foregroundMuted,
+              fontWeight: futureViewMode === "indicator" ? "600" : "400",
+            },
+          ]}
+        >
+          {t("botGraph.viewModeIndicator")}
+        </Text>
+      </Pressable>
+      <Pressable
+        testID="bot-graph-future-mode-office"
+        accessibilityRole="button"
+        accessibilityState={{ selected: futureViewMode === "office" }}
+        hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
+        onPress={() => setFutureViewMode("office")}
+        style={[
+          styles.futureModeBtn,
+          futureViewMode === "office" && {
+            backgroundColor: theme.colors.surface2,
+          },
+        ]}
+      >
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.futureModeText,
+            {
+              color:
+                futureViewMode === "office"
+                  ? theme.colors.foreground
+                  : theme.colors.foregroundMuted,
+              fontWeight: futureViewMode === "office" ? "600" : "400",
+            },
+          ]}
+        >
+          {t("botGraph.viewModeOffice")}
+        </Text>
+      </Pressable>
+    </View>
+  );
+
   const renderTruncatedPopoverCard = (compact: boolean) =>
     showTruncatedPopover && activeTruncationKeys.length > 0 ? (
       <View
@@ -1872,7 +1949,8 @@ export function BotGraphScreen({
                   },
                 ]}
               >
-                {renderP0ActionStrip(false)}
+                <View style={styles.desktopSubLeft}>{renderP0ActionStrip(false)}</View>
+                <View style={styles.desktopSubRight}>{renderFutureViewModeToggle(false)}</View>
               </View>
             ) : null}
           </View>
@@ -1931,15 +2009,18 @@ export function BotGraphScreen({
               {renderHostPills(layout.compact)}
               {viewMode === "topology" ? (
                 <>
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    style={styles.narrowFilterStrip}
-                    contentContainerStyle={styles.narrowFilterStripContent}
-                  >
-                    {renderNeedsReplyPill()}
-                    {renderRunningPill()}
-                  </ScrollView>
+                  <View style={styles.narrowFutureToggleRow}>
+                    <ScrollView
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      style={styles.narrowFilterStrip}
+                      contentContainerStyle={styles.narrowFilterStripContent}
+                    >
+                      {renderNeedsReplyPill()}
+                      {renderRunningPill()}
+                    </ScrollView>
+                    {renderFutureViewModeToggle(true)}
+                  </View>
                   {renderP0ActionStrip(true)}
                 </>
               ) : null}
@@ -1947,34 +2028,106 @@ export function BotGraphScreen({
           ) : null}
 
           {viewMode === "topology" && loadingTopo && !topology ? <Loading /> : null}
+          {viewMode === "topology" && futureViewMode === "office" ? (
+            <View
+              testID="bot-office-placeholder"
+              style={[
+                styles.officePlaceholderCard,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                },
+              ]}
+            >
+              <View
+                style={[
+                  styles.officePlaceholderIconWrap,
+                  {
+                    backgroundColor: theme.colors.surface2,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Icon name="Layers" size={20} color={theme.colors.foregroundMuted} />
+              </View>
+              <View style={styles.officePlaceholderTitleRow}>
+                <Text style={[styles.officePlaceholderTitle, { color: theme.colors.foreground }]}>
+                  {t("botGraph.officePlaceholderTitle")}
+                </Text>
+                <View
+                  testID="bot-office-phase3-badge"
+                  style={[
+                    styles.officePhaseBadge,
+                    {
+                      backgroundColor: theme.colors.surface2,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[styles.officePhaseBadgeText, { color: theme.colors.foregroundMuted }]}
+                  >
+                    {t("botGraph.officePlaceholderBadge")}
+                  </Text>
+                </View>
+              </View>
+              <Text style={[styles.officePlaceholderBody, { color: theme.colors.foregroundMuted }]}>
+                {t("botGraph.officePlaceholderBody")}
+              </Text>
+              <Pressable
+                testID="bot-office-back-btn"
+                accessibilityRole="button"
+                onPress={() => setFutureViewMode("indicator")}
+                style={[
+                  styles.officeBackBtn,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Text style={[styles.officeBackBtnText, { color: theme.colors.foreground }]}>
+                  {t("botGraph.officeBackToIndicator")}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
           {viewMode === "topology" && topology ? (
-            <BotGraphLiveView
-              topology={topology}
-              historyOverlayEdges={historyOverlayEdges}
-              show30dOverlay={show30dOverlay}
-              showIdleBots={showIdleBots}
-              hideRightRail={Boolean(resolvedSelection) && containerWidth < 1720}
-              selectedKey={selectedKey}
-              containerWidth={
-                wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+            <View
+              style={
+                futureViewMode === "office"
+                  ? styles.hiddenPreservedView
+                  : styles.visibleLiveViewWrap
               }
-              theme={theme}
-              onToggle30dOverlay={handleToggle30dOverlay}
-              onToggleIdleBots={() => setShowIdleBots((prev) => !prev)}
-              onSelect={(nextSel) => setSelection(nextSel)}
-              onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
-              onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
-              onOpenRootTask={(rootTaskId) => handleOpenTaskFlow(rootTaskId)}
-              onJumpToTriggers={() => {
-                setViewMode("triggers");
-                setSelection(null);
-              }}
-              onJumpToArchivedWorkspaces={() => {
-                setHistorySubTab("archived");
-                setViewMode("history");
-                setSelection(null);
-              }}
-            />
+            >
+              <BotGraphLiveView
+                topology={topology}
+                historyOverlayEdges={historyOverlayEdges}
+                show30dOverlay={show30dOverlay}
+                showIdleBots={showIdleBots}
+                hideRightRail={Boolean(resolvedSelection) && containerWidth < 1720}
+                selectedKey={selectedKey}
+                containerWidth={
+                  wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+                }
+                theme={theme}
+                onToggle30dOverlay={handleToggle30dOverlay}
+                onToggleIdleBots={() => setShowIdleBots((prev) => !prev)}
+                onSelect={(nextSel) => setSelection(nextSel)}
+                onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
+                onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
+                onOpenRootTask={(rootTaskId) => handleOpenTaskFlow(rootTaskId)}
+                onJumpToTriggers={() => {
+                  setViewMode("triggers");
+                  setSelection(null);
+                }}
+                onJumpToArchivedWorkspaces={() => {
+                  setHistorySubTab("archived");
+                  setViewMode("history");
+                  setSelection(null);
+                }}
+              />
+            </View>
           ) : null}
 
           {viewMode === "task_flow" ? (
@@ -2143,6 +2296,96 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 8,
     flexShrink: 0,
+  },
+  narrowFutureToggleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    flexWrap: "wrap",
+    marginBottom: 4,
+  },
+  futureModeWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 2,
+    gap: 2,
+    flexShrink: 0,
+  },
+  futureModeBtn: {
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  futureModeText: {
+    fontSize: 11,
+  },
+  hiddenPreservedView: {
+    display: "none",
+  },
+  visibleLiveViewWrap: {
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+  },
+  officePlaceholderCard: {
+    flex: 1,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 24,
+    paddingVertical: 40,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 12,
+    minHeight: 280,
+  },
+  officePlaceholderIconWrap: {
+    width: 44,
+    height: 44,
+    borderWidth: 1,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  officePlaceholderTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flexWrap: "wrap",
+    justifyContent: "center",
+  },
+  officePlaceholderTitle: {
+    fontSize: 15,
+    fontWeight: "600",
+  },
+  officePhaseBadge: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  officePhaseBadgeText: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  officePlaceholderBody: {
+    fontSize: 12,
+    lineHeight: 18,
+    maxWidth: 420,
+    textAlign: "center",
+  },
+  officeBackBtn: {
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    marginTop: 4,
+  },
+  officeBackBtnText: {
+    fontSize: 12,
+    fontWeight: "500",
   },
   compactTitleRow: {
     position: "relative",

@@ -1,8 +1,13 @@
 import {
+  inferOrgArchetype,
   isBareTopologyId,
   isBareWorkspaceId,
   isStructuredCoordinatorCandidate,
   resolveThreadWaitingDurationMs,
+  traceConnectedChain,
+  type BotGraphArchetypeInferenceResult,
+  type BotGraphChainTraceResult,
+  type BotGraphOrgArchetype,
   type BotGraphRootTaskChoice,
   type BotGraphTopologyBotNode,
   type BotGraphTopologyEdge,
@@ -10,6 +15,8 @@ import {
   type BotGraphTopologyWorkspaceGroup,
   type BotGraphUpcomingSchedule,
 } from "../shared/contracts.js";
+
+export type LiveEdgeSemantic = "delegate" | "handoff" | "subagent" | "blocked";
 
 export type LiveBusinessStage =
   | "pending_confirm"
@@ -95,6 +102,7 @@ export interface LiveGraphEdgePath {
   readonly toNodeKey: string;
   readonly count: number;
   readonly severity: BotGraphTopologyEdge["severity"];
+  readonly semantic: LiveEdgeSemantic;
   readonly isBypass: boolean;
   readonly isHistory: boolean;
   readonly sourceEdges: readonly BotGraphTopologyEdge[];
@@ -109,13 +117,36 @@ export interface LiveGraphColumnHeader {
   readonly role: "owner" | "coord" | "exec" | "ws";
   readonly x: number;
   readonly width: number;
+  readonly labelVariant?: "subagents" | "parallel_exec";
+}
+
+export interface LiveGraphGroupBox {
+  readonly groupKey: string;
+  readonly kind: "personal" | "team";
+  readonly count: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface LiveChainHighlightResult {
+  readonly active: boolean;
+  readonly trace: BotGraphChainTraceResult | null;
+  readonly highlightedNodeKeys: ReadonlySet<string>;
+  readonly highlightedEdgeKeys: ReadonlySet<string>;
+  readonly nodeCount: number;
+  readonly edgeCount: number;
 }
 
 export interface LiveGraphLayout {
   readonly width: number;
   readonly height: number;
   readonly columnCount: 3 | 4;
+  readonly archetype: BotGraphOrgArchetype;
+  readonly archetypeInfo: BotGraphArchetypeInferenceResult;
   readonly columns: readonly LiveGraphColumnHeader[];
+  readonly groupBoxes: readonly LiveGraphGroupBox[];
   readonly ownerRects: readonly LiveGraphNodeRect[];
   readonly botRects: readonly LiveGraphNodeRect[];
   readonly workspaceRects: readonly LiveGraphNodeRect[];
@@ -325,6 +356,122 @@ export function deriveRootTaskBusinessStage(choice: BotGraphRootTaskChoice): Liv
     return "pending_review";
   }
   return "in_progress";
+}
+
+export function deriveTaskFlowBusinessStage(task: {
+  status: string;
+  driftState?: string | null;
+}): LiveBusinessStage {
+  if (task.status === "blocked") return "blocked";
+  if (task.status === "done" || task.status === "cancelled") return "done";
+  if (task.driftState === "pending_confirm" || task.status === "pending") {
+    return "pending_confirm";
+  }
+  if (task.driftState === "needs_review" || task.status === "waiting") {
+    return "pending_review";
+  }
+  return "in_progress";
+}
+
+export function resolveLiveEdgeSemantic(bucket: {
+  severity: BotGraphTopologyEdge["severity"];
+  isHistory?: boolean;
+  sourceEdges: readonly BotGraphTopologyEdge[];
+}): LiveEdgeSemantic {
+  if (bucket.isHistory) {
+    return "delegate";
+  }
+  const allItems = bucket.sourceEdges.flatMap((edge) => edge.items);
+  const hasExplicitBlockedItem = allItems.some(
+    (item) => item.status.trim().toLowerCase() === "blocked",
+  );
+  const hasOnlyNonBlockedItems =
+    allItems.length > 0 &&
+    !hasExplicitBlockedItem &&
+    allItems.every((item) => item.status.trim().toLowerCase() !== "blocked");
+  if (hasExplicitBlockedItem || (bucket.severity === "danger" && !hasOnlyNonBlockedItems)) {
+    return "blocked";
+  }
+  if (bucket.sourceEdges.some((edge) => edge.kind === "handoff")) {
+    return "handoff";
+  }
+  if (
+    bucket.sourceEdges.some(
+      (edge) =>
+        edge.kind === "agent_dispatch" ||
+        edge.kind === "bot_agent" ||
+        edge.kind === "workspace_link" ||
+        edge.kind === "bot_workspace",
+    )
+  ) {
+    return "subagent";
+  }
+  return "delegate";
+}
+
+export function computeLiveChainHighlight(params: {
+  layout: Pick<LiveGraphLayout, "ownerRects" | "botRects" | "workspaceRects" | "edgePaths">;
+  focusNodeKey?: string | null;
+  focusEdgeKey?: string | null;
+}): LiveChainHighlightResult {
+  const focusNode = params.focusNodeKey?.trim() || null;
+  const focusEdge = params.focusEdgeKey?.trim() || null;
+  if (!focusNode && !focusEdge) {
+    return {
+      active: false,
+      trace: null,
+      highlightedNodeKeys: new Set<string>(),
+      highlightedEdgeKeys: new Set<string>(),
+      nodeCount: 0,
+      edgeCount: 0,
+    };
+  }
+
+  const allNodes = [
+    ...params.layout.ownerRects.map((r) => ({ nodeKey: r.nodeKey })),
+    ...params.layout.botRects.map((r) => ({ nodeKey: r.nodeKey })),
+    ...params.layout.workspaceRects.map((r) => ({ nodeKey: r.nodeKey })),
+  ];
+  const focusIsHistoryEdge = focusEdge
+    ? params.layout.edgePaths.some((e) => e.edgeKey === focusEdge && e.isHistory)
+    : false;
+  const candidateEdges = params.layout.edgePaths
+    .filter((e) => focusIsHistoryEdge || !e.isHistory)
+    .map((e) => ({
+      edgeKey: e.edgeKey,
+      fromNodeKey: e.fromNodeKey,
+      toNodeKey: e.toNodeKey,
+      kind: e.semantic,
+    }));
+
+  const trace = traceConnectedChain({
+    nodes: allNodes,
+    edges: candidateEdges,
+    startNodeKey: focusNode,
+    startEdgeKey: focusNode ? null : focusEdge,
+  });
+
+  if (!trace.found) {
+    return {
+      active: false,
+      trace: null,
+      highlightedNodeKeys: new Set<string>(),
+      highlightedEdgeKeys: new Set<string>(),
+      nodeCount: 0,
+      edgeCount: 0,
+    };
+  }
+
+  const highlightedNodeKeys = new Set<string>(trace.allNodeKeys);
+  const highlightedEdgeKeys = new Set<string>(trace.allEdgeKeys);
+  return {
+    active: true,
+    trace,
+    highlightedNodeKeys,
+    highlightedEdgeKeys,
+    nodeCount: highlightedNodeKeys.size,
+    edgeCount: highlightedEdgeKeys.size,
+  };
 }
 
 export function sortRootTasksByUrgency(
@@ -668,10 +815,14 @@ function isCoordinatorBotCandidate(
 }
 
 /**
- * Deterministic 4-column (or 3-column if no coordinator) Live canvas layout.
+ * Archetype-aware Live canvas layout driven by `inferOrgArchetype`:
+ * - `single`: 1 primary bot + subagent/workspace strip (omits coordinator column)
+ * - `flat`: omits coordinator column, owner connects straight to parallel assistants
+ * - `hub_spoke`: keeps 4 columns (owner -> coordinator -> execution -> workspaces)
+ * - `hybrid`: separates personal vs shared-team groups with subtle hairline bands
  * Completely decoupled from `edges.length > 120` / `autoFolded`:
  * - Never renders trigger nodes (`liveTriggerNodes === 0`)
- * - Bypasses intermediate column cards with clean curved arcs (e.g. Owner -> OPS)
+ * - Bypasses intermediate column cards with clean curved arcs
  */
 export function computeLiveGraphLayout(params: {
   topology: BotGraphTopologyPayload;
@@ -686,11 +837,19 @@ export function computeLiveGraphLayout(params: {
   const totalWidth = Math.max(760, Math.round(safeWidth));
   const combinedEdges = extraEdges ? [...topology.edges, ...extraEdges] : topology.edges;
 
+  const archetypeInfo = inferOrgArchetype({
+    bots: visibleBots,
+    edges: topology.edges,
+  });
+  const archetype = archetypeInfo.archetype;
+
   const visibleBotKeySet = new Set(visibleBots.map((b) => b.nodeKey));
   const coordBots: BotGraphTopologyBotNode[] = [];
   const execBots: BotGraphTopologyBotNode[] = [];
 
-  if (visibleBots.length >= 2) {
+  if (archetype === "single") {
+    visibleBots.forEach((bot) => execBots.push(bot));
+  } else if (visibleBots.length >= 2) {
     visibleBots.forEach((bot) => {
       if (isCoordinatorBotCandidate(bot, visibleBotKeySet, topology.edges)) {
         coordBots.push(bot);
@@ -702,18 +861,18 @@ export function computeLiveGraphLayout(params: {
     visibleBots.forEach((bot) => execBots.push(bot));
   }
 
-  // Keep at least one execution bot so the 4-column layout stays balanced.
+  // Keep at least one execution bot so the layout stays balanced.
   if (coordBots.length > 0 && execBots.length === 0) {
     const moved = coordBots.pop();
     if (moved) execBots.push(moved);
   }
 
-  const hasCoordinator = coordBots.length > 0;
+  const hasCoordinator = coordBots.length > 0 && archetype !== "single";
   const columnCount: 3 | 4 = hasCoordinator ? 4 : 3;
 
   const padX = 20;
-  const topY = 44;
-  const bottomPad = 32;
+  const topY = archetype === "hybrid" ? 56 : 44;
+  const bottomPad = archetype === "hybrid" ? 40 : 32;
 
   const ownerW = Math.min(124, Math.max(100, Math.round(totalWidth * 0.13)));
   const wsW = Math.min(220, Math.max(182, Math.round(totalWidth * 0.25)));
@@ -746,15 +905,28 @@ export function computeLiveGraphLayout(params: {
     wsX = totalWidth - padX - wsW;
     columns.push(
       { col: 0, role: "owner", x: ownerX, width: ownerW },
-      { col: 1, role: "exec", x: execX, width: botW },
-      { col: 2, role: "ws", x: wsX, width: wsW },
+      {
+        col: 1,
+        role: "exec",
+        x: execX,
+        width: botW,
+        ...(archetype === "flat" ? { labelVariant: "parallel_exec" as const } : {}),
+      },
+      {
+        col: 2,
+        role: "ws",
+        x: wsX,
+        width: wsW,
+        ...(archetype === "single" ? { labelVariant: "subagents" as const } : {}),
+      },
     );
   }
 
   const ownerH = 66;
   const botH = 74;
   const wsH = 76;
-  const gapY = 36;
+  const gapY = archetype === "hybrid" ? 42 : 36;
+  const hybridGroupGap = 54;
 
   // Estimate vertical stage height from largest column
   const ownerCount = Math.max(1, topology.members.length);
@@ -763,8 +935,40 @@ export function computeLiveGraphLayout(params: {
   const wsCount = visibleWorkspaces.length;
 
   const colHeight = (n: number, h: number) => (n > 0 ? n * h + (n - 1) * gapY : 0);
+  const personalVisibleBots = visibleBots.filter((b) => b.scope === "personal");
+  const teamVisibleBots = visibleBots.filter((b) => b.scope !== "personal");
+  const hasHybridScopeSplit =
+    archetype === "hybrid" && personalVisibleBots.length > 0 && teamVisibleBots.length > 0;
+
+  const hybridPersonalBandH = hasHybridScopeSplit
+    ? Math.max(
+        botH + 40,
+        colHeight(
+          Math.max(
+            personalVisibleBots.filter((b) => coordBots.includes(b)).length,
+            personalVisibleBots.filter((b) => !coordBots.includes(b)).length,
+            1,
+          ),
+          botH,
+        ) + 40,
+      )
+    : 0;
+  const hybridTeamBandH = hasHybridScopeSplit
+    ? Math.max(
+        botH + 40,
+        colHeight(
+          Math.max(
+            teamVisibleBots.filter((b) => coordBots.includes(b)).length,
+            teamVisibleBots.filter((b) => !coordBots.includes(b)).length,
+            1,
+          ),
+          botH,
+        ) + 40,
+      )
+    : 0;
+
   const contentHeight = Math.max(
-    360,
+    hasHybridScopeSplit ? hybridPersonalBandH + hybridGroupGap + hybridTeamBandH + 24 : 360,
     colHeight(ownerCount, ownerH),
     colHeight(coordCount, botH),
     colHeight(execCount, botH),
@@ -798,15 +1002,107 @@ export function computeLiveGraphLayout(params: {
   });
 
   const botRects: LiveGraphNodeRect[] = [];
-  if (hasCoordinator) {
-    const coordYs = distributeColumn(coordBots.length, botH);
-    coordBots.forEach((b, idx) => {
+  const groupBoxes: LiveGraphGroupBox[] = [];
+  const sortExecList = (list: readonly BotGraphTopologyBotNode[]) =>
+    [...list].sort((a, b) => {
+      const aUrgent =
+        a.waitingPermissionCount > 0 ||
+        (a.needsReplyThreadCount ?? 0) > 0 ||
+        a.status === "needs_input"
+          ? 0
+          : 1;
+      const bUrgent =
+        b.waitingPermissionCount > 0 ||
+        (b.needsReplyThreadCount ?? 0) > 0 ||
+        b.status === "needs_input"
+          ? 0
+          : 1;
+      if (aUrgent !== bUrgent) return aUrgent - bUrgent;
+      return getBotDisplayShortLabel(a).localeCompare(getBotDisplayShortLabel(b));
+    });
+
+  const execColIndex: 1 | 2 = hasCoordinator ? 2 : 1;
+
+  if (hasHybridScopeSplit) {
+    const personalTopY = topY + 12;
+    const teamTopY = personalTopY + hybridPersonalBandH + hybridGroupGap;
+    const bandX = (hasCoordinator ? coordX : execX) - 18;
+    const bandRight = execX + botW + 18;
+    const bandW = Math.max(botW + 36, bandRight - bandX);
+
+    const placeBand = (
+      kind: "personal" | "team",
+      bandBots: readonly BotGraphTopologyBotNode[],
+      bandTop: number,
+      bandH: number,
+    ) => {
+      const bandCoords = bandBots.filter((b) => coordBots.includes(b));
+      const bandExecs = sortExecList(bandBots.filter((b) => !coordBots.includes(b)));
+
+      const placeSubCol = (items: readonly BotGraphTopologyBotNode[], col: 1 | 2, xPos: number) => {
+        if (items.length === 0) return;
+        const innerH = colHeight(items.length, botH);
+        const startY = bandTop + Math.max(26, Math.round((bandH - innerH + 14) / 2));
+        items.forEach((b, idx) => {
+          const rect: LiveGraphNodeRect = {
+            nodeKey: b.nodeKey,
+            kind: "bot",
+            col,
+            x: xPos,
+            y: startY + idx * (botH + gapY),
+            width: botW,
+            height: botH,
+          };
+          botRects.push(rect);
+          rectByKey.set(rect.nodeKey, rect);
+        });
+      };
+
+      if (hasCoordinator) {
+        placeSubCol(bandCoords, 1, coordX);
+      }
+      placeSubCol(bandExecs, execColIndex, execX);
+
+      groupBoxes.push({
+        groupKey: `group:${kind}`,
+        kind,
+        count: bandBots.length,
+        x: bandX,
+        y: bandTop,
+        width: bandW,
+        height: bandH,
+      });
+    };
+
+    placeBand("personal", personalVisibleBots, personalTopY, hybridPersonalBandH);
+    placeBand("team", teamVisibleBots, teamTopY, hybridTeamBandH);
+  } else {
+    if (hasCoordinator) {
+      const coordYs = distributeColumn(coordBots.length, botH);
+      coordBots.forEach((b, idx) => {
+        const rect: LiveGraphNodeRect = {
+          nodeKey: b.nodeKey,
+          kind: "bot",
+          col: 1,
+          x: coordX,
+          y: coordYs[idx]!,
+          width: botW,
+          height: botH,
+        };
+        botRects.push(rect);
+        rectByKey.set(rect.nodeKey, rect);
+      });
+    }
+
+    const sortedExecBots = sortExecList(execBots);
+    const execYs = distributeColumn(sortedExecBots.length, botH);
+    sortedExecBots.forEach((b, idx) => {
       const rect: LiveGraphNodeRect = {
         nodeKey: b.nodeKey,
         kind: "bot",
-        col: 1,
-        x: coordX,
-        y: coordYs[idx]!,
+        col: execColIndex,
+        x: execX,
+        y: execYs[idx]!,
         width: botW,
         height: botH,
       };
@@ -814,40 +1110,6 @@ export function computeLiveGraphLayout(params: {
       rectByKey.set(rect.nodeKey, rect);
     });
   }
-
-  // Sort execution bots: waiting/attention first so bypass arc curves cleanly above coord
-  const sortedExecBots = [...execBots].sort((a, b) => {
-    const aUrgent =
-      a.waitingPermissionCount > 0 ||
-      (a.needsReplyThreadCount ?? 0) > 0 ||
-      a.status === "needs_input"
-        ? 0
-        : 1;
-    const bUrgent =
-      b.waitingPermissionCount > 0 ||
-      (b.needsReplyThreadCount ?? 0) > 0 ||
-      b.status === "needs_input"
-        ? 0
-        : 1;
-    if (aUrgent !== bUrgent) return aUrgent - bUrgent;
-    return getBotDisplayShortLabel(a).localeCompare(getBotDisplayShortLabel(b));
-  });
-
-  const execColIndex: 1 | 2 = hasCoordinator ? 2 : 1;
-  const execYs = distributeColumn(sortedExecBots.length, botH);
-  sortedExecBots.forEach((b, idx) => {
-    const rect: LiveGraphNodeRect = {
-      nodeKey: b.nodeKey,
-      kind: "bot",
-      col: execColIndex,
-      x: execX,
-      y: execYs[idx]!,
-      width: botW,
-      height: botH,
-    };
-    botRects.push(rect);
-    rectByKey.set(rect.nodeKey, rect);
-  });
 
   const wsColIndex: 2 | 3 = hasCoordinator ? 3 : 2;
   const workspaceRects: LiveGraphNodeRect[] = [];
@@ -1006,6 +1268,7 @@ export function computeLiveGraphLayout(params: {
         toNodeKey: bucket.toNodeKey,
         count: bucket.count,
         severity: bucket.severity,
+        semantic: resolveLiveEdgeSemantic(bucket),
         isBypass: false,
         isHistory: bucket.isHistory,
         sourceEdges: bucket.sourceEdges,
@@ -1061,6 +1324,7 @@ export function computeLiveGraphLayout(params: {
         toNodeKey: bucket.toNodeKey,
         count: bucket.count,
         severity: bucket.severity,
+        semantic: resolveLiveEdgeSemantic(bucket),
         isBypass: true,
         isHistory: bucket.isHistory,
         sourceEdges: bucket.sourceEdges,
@@ -1092,6 +1356,7 @@ export function computeLiveGraphLayout(params: {
       toNodeKey: bucket.toNodeKey,
       count: bucket.count,
       severity: bucket.severity,
+      semantic: resolveLiveEdgeSemantic(bucket),
       isBypass: false,
       isHistory: bucket.isHistory,
       sourceEdges: bucket.sourceEdges,
@@ -1139,7 +1404,10 @@ export function computeLiveGraphLayout(params: {
     width: Math.max(totalWidth, Math.round(maxRightX)),
     height: Math.max(stageHeight, Math.ceil(maxBottomY)) + maxTopShift,
     columnCount,
+    archetype,
+    archetypeInfo,
     columns,
+    groupBoxes: groupBoxes.map((gb) => (maxTopShift > 0 ? { ...gb, y: gb.y + maxTopShift } : gb)),
     ownerRects: ownerRects.map(shiftRect),
     botRects: botRects.map(shiftRect),
     workspaceRects: workspaceRects.map(shiftRect),

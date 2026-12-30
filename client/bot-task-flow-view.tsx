@@ -26,7 +26,7 @@ import {
 } from "../shared/contracts.js";
 import { withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
-import { getBotTaskStatusLabelKey, getBotTaskStatusTone } from "./bot-task-timeline-card.js";
+import { deriveTaskFlowBusinessStage, type LiveBusinessStage } from "./bot-graph-live-model.js";
 import { formatWorkspaceLabel } from "./bot-topology-view.js";
 import { translateCount, useTeamCollabTranslation } from "./messages.js";
 import { SegmentedTabs } from "./ui-primitives.js";
@@ -100,6 +100,21 @@ function computeExecutionTotals(
     total: active + done,
     pendingPermissions: isTerminal ? 0 : exec.pendingPermissions,
   };
+}
+
+function getBusinessStageLabelKey(stage: LiveBusinessStage) {
+  if (stage === "blocked") return "botGraph.liveStageBlocked" as const;
+  if (stage === "pending_confirm") return "botGraph.liveStagePendingConfirm" as const;
+  if (stage === "pending_review") return "botGraph.liveStagePendingReview" as const;
+  if (stage === "done") return "botGraph.liveStageDone" as const;
+  return "botGraph.liveStageInProgress" as const;
+}
+
+function getBusinessStageTone(stage: LiveBusinessStage, theme: PluginHostProps["theme"]): string {
+  if (stage === "blocked") return theme.colors.statusDanger;
+  if (stage === "pending_confirm" || stage === "pending_review") return theme.colors.statusWarning;
+  if (stage === "done") return theme.colors.statusSuccess;
+  return theme.colors.accent;
 }
 
 function getRatioPct(done: number, total: number): number {
@@ -468,7 +483,11 @@ export function BotTaskFlowView({
     const rootNode = group?.rootTask ?? null;
     const title = rootNode?.title ?? choice?.title ?? rootTaskId;
     const status: BotTaskStatus = rootNode?.status ?? choice?.status ?? "pending";
-    const statusColor = getBotTaskStatusTone(status, theme);
+    const stage = deriveTaskFlowBusinessStage({
+      status,
+      driftState: rootNode?.driftState,
+    });
+    const statusColor = getBusinessStageTone(stage, theme);
     const groupTasks = group?.tasks ?? [];
     const activeCount = groupTasks.filter((item) => isBotTaskActiveStatus(item.status)).length;
     const blockedCount = groupTasks.filter((item) => item.status === "blocked").length;
@@ -516,7 +535,7 @@ export function BotTaskFlowView({
           />
           <View style={[styles.statusBadge, { borderColor: statusColor }]}>
             <Text style={{ fontSize: 10, fontWeight: "700", color: statusColor }}>
-              {t(getBotTaskStatusLabelKey(status))}
+              {t(getBusinessStageLabelKey(stage))}
             </Text>
           </View>
           <Text
@@ -574,7 +593,11 @@ export function BotTaskFlowView({
   };
 
   const renderTaskCardContent = (task: BotGraphTaskFlowNode) => {
-    const statusColor = getBotTaskStatusTone(task.status, theme);
+    const taskStage = deriveTaskFlowBusinessStage({
+      status: task.status,
+      driftState: task.driftState,
+    });
+    const statusColor = getBusinessStageTone(taskStage, theme);
     const isTerminal = isBotTaskTerminalStatus(task.status);
     const hasPendingPerm =
       !isTerminal && task.mountedAgents.some((a) => a.pendingPermissions.length > 0);
@@ -781,6 +804,7 @@ export function BotTaskFlowView({
             </Text>
             <View style={styles.headerBadgesRow}>
               <View
+                testID={`bot-flow-stage-${task.taskId}`}
                 style={[
                   styles.statusBadge,
                   {
@@ -790,7 +814,7 @@ export function BotTaskFlowView({
                 ]}
               >
                 <Text style={{ fontSize: 10, fontWeight: "700", color: statusColor }}>
-                  {t(getBotTaskStatusLabelKey(task.status))}
+                  {t(getBusinessStageLabelKey(taskStage))}
                 </Text>
               </View>
               {hasPendingPerm ? (
