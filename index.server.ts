@@ -50,6 +50,7 @@ import {
 import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-discovery.js";
 import { loadHubCredentials } from "./server/hub-credentials.js";
 import { HubLeaseBroker, maskLeaseIdForLog } from "./server/hub-lease-broker.js";
+import { HubRecipeRunsReporter } from "./server/hub-recipe-runs-reporter.js";
 import { LabelColorsReader } from "./server/label-colors.js";
 import { MemberPrefsStore } from "./server/member-prefs-store.js";
 import { recommendModelPool } from "./server/model-pool-recommender.js";
@@ -1339,6 +1340,14 @@ export default function contribute(
   const RESULT_OVERFLOW_GC_INITIAL_DELAY_MS = 2 * 60_000;
   const DAILY_MEMORY_FOLD_INTERVAL_MS = 6 * 60 * 60_000;
   const DAILY_MEMORY_FOLD_INITIAL_DELAY_MS = 5 * 60_000;
+  const RECIPE_RUNS_INGEST_INTERVAL_MS = 60_000;
+  const RECIPE_RUNS_INGEST_INITIAL_DELAY_MS = 60_000;
+  const hubRecipeRunsReporter = new HubRecipeRunsReporter({
+    botStore,
+    memoryStore: botMemoryStore,
+    usageLedger,
+    loadCredentials: loadHubCredentials,
+  });
   let lastStaleSweepMs = 0;
   let lastTaskCompletedSweepMs = 0;
   let lastHostArchiveSyncMs = 0;
@@ -1346,6 +1355,7 @@ export default function contribute(
   let lastOrphanDelegationReconcileMs = 0;
   let lastResultOverflowGcMs = 0;
   let lastDailyMemoryFoldMs = 0;
+  let lastRecipeRunsIngestMs = 0;
   let staleDelegationSweepInFlight = false;
   let taskCompletedSweepInFlight = false;
   let hostArchiveSyncInFlight = false;
@@ -1495,6 +1505,18 @@ export default function contribute(
           console.warn("[TeamCollab] Auto daily memory fold failed:", err);
         } finally {
           dailyMemoryFoldInFlight = false;
+        }
+      }
+      const recipeRunsIngestDue =
+        lastRecipeRunsIngestMs === 0
+          ? nowMs - daemonStartedAtMs >= RECIPE_RUNS_INGEST_INITIAL_DELAY_MS
+          : nowMs - lastRecipeRunsIngestMs >= RECIPE_RUNS_INGEST_INTERVAL_MS;
+      if (recipeRunsIngestDue) {
+        lastRecipeRunsIngestMs = nowMs;
+        try {
+          await hubRecipeRunsReporter.flush(nowMs);
+        } catch (err) {
+          console.warn("[TeamCollab] Hub recipe runs ingest tick failed:", err);
         }
       }
     },
@@ -4958,6 +4980,7 @@ export default function contribute(
     botTaskService.dispose();
     void giteaUdsServer.dispose();
     void hubLeaseBroker.dispose();
+    hubRecipeRunsReporter.dispose();
     botMemoryStore.close();
     usageLedger.close();
   };

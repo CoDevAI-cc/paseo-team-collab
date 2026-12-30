@@ -221,21 +221,37 @@ function matchesUnsafeCandidate(candidate: string): boolean {
   return false;
 }
 
+function decodePercentSegmentsTolerant(raw: string): string {
+  return raw.replace(/(?:%[0-9A-Fa-f]{2})+/g, (segment) => {
+    try {
+      return decodeURIComponent(segment);
+    } catch {
+      return segment.replace(/%[0-9A-Fa-f]{2}/g, (byteSeq) => {
+        try {
+          return decodeURIComponent(byteSeq);
+        } catch {
+          return byteSeq;
+        }
+      });
+    }
+  });
+}
+
 function containsUnsafeTagContent(raw: string): boolean {
   if (matchesUnsafeCandidate(raw)) {
     return true;
   }
   if (raw.includes("%")) {
-    let decoded = raw;
-    try {
-      decoded = decodeURIComponent(raw);
-    } catch {
-      return false;
-    }
-    if (decoded !== raw) {
+    let current = raw;
+    for (let round = 0; round < 2; round += 1) {
+      const decoded = decodePercentSegmentsTolerant(current);
+      if (decoded === current) {
+        break;
+      }
       if (hasControlChar(decoded) || matchesUnsafeCandidate(decoded)) {
         return true;
       }
+      current = decoded;
     }
   }
   return false;

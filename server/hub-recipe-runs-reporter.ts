@@ -1,0 +1,1032 @@
+import crypto from "node:crypto";
+import { z } from "zod";
+import { normalizeHubBaseUrl } from "../shared/bots.js";
+import {
+  isRecipeReviewOutcome,
+  normalizeModelTierForStorage,
+  normalizeRecipeDigestForStorage,
+  normalizeRecipeVersionForStorage,
+  sanitizeMissTags,
+  type RecipeReviewOutcome,
+} from "../shared/recipe-score.js";
+import {
+  joinDispatchesWithTurnUsage,
+  type BotDispatchRecord,
+  type BotDispatchStatus,
+  type BotMemoryStore,
+  type DispatchWithUsageRecord,
+} from "./bot-memory.js";
+import type { BotStore } from "./bot-store.js";
+import { doesHubMatchBinding, extractSafeErrorCode } from "./hub-baseline-client.js";
+import {
+  loadHubCredentials,
+  type HubCredentials,
+  type HubCredentialsLoadResult,
+} from "./hub-credentials.js";
+import type { UsageLedger } from "./usage-ledger.js";
+
+export const RECIPE_RUNS_INGEST_PATH =
+  "/api/agent-hub/env-daemon/team-bots/expert-recipes/runs/ingest";
+export const MAX_RECIPE_RUNS_INGEST_BATCH_SIZE = 100;
+export const MAX_RECIPE_RUNS_INGEST_BODY_BYTES = 262_144;
+export const SAFE_RECIPE_RUNS_INGEST_BODY_BYTES = MAX_RECIPE_RUNS_INGEST_BODY_BYTES - 1;
+const MAX_RESPONSE_BODY_BYTES = 2 * 1024 * 1024;
+const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_BATCHES_PER_TICK = 5;
+const DEFAULT_QUERY_LIMIT = 500;
+const DEFAULT_RETRY_AFTER_MS = 60_000;
+const MIN_RETRY_AFTER_MS = 1_000;
+const MAX_RETRY_AFTER_MS = 15 * 60_000;
+const BASE_ERROR_BACKOFF_MS = 30_000;
+const MAX_ERROR_BACKOFF_MS = 15 * 60_000;
+const BASE_AUTH_BACKOFF_MS = 5 * 60_000;
+const MAX_AUTH_BACKOFF_MS = 30 * 60_000;
+const MAX_SUPPRESSED_ENTRIES = 2_000;
+const MAX_INT32 = 2_147_483_647;
+const MAX_COST_USD = 100_000;
+
+const DISPATCH_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const MEMBER_OR_BOT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const TEAM_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/i;
+const FORMAL_RECIPE_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const MODEL_TIER_RE = /^[a-z0-9._-]{1,32}$/;
+const USAGE_PROVIDER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const USAGE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?$/;
+const SAFE_CODE_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+
+const SENSITIVE_TOKEN_PATTERNS: readonly RegExp[] = [
+  /\/Users\//i,
+  /\/home\//i,
+  /\/etc\//i,
+  /\/root\//i,
+  /~\/\.(?:ssh|paseo)\b/i,
+  /\bMEMORY\.md\b/i,
+  /\bUSER\.md\b/i,
+  /\bprofiles\//i,
+  /(?:^|[\s/\\])\.(?:env)(?:$|[.\s/\\])/i,
+  /\bsecrets\.json\b/i,
+  /\bbots\.sqlite\b/i,
+  /\busage\.sqlite\b/i,
+  /cdah_(?:env|enroll|pat)_/i,
+  /sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}/,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}/,
+  /\bglpat[-_][A-Za-z0-9_-]{12,}/,
+  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
+  /\bBearer\s+/i,
+  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----/,
+];
+
+function hasControlOrBidiChar(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (
+      (code >= 0 && code <= 8) ||
+      code === 11 ||
+      code === 12 ||
+      (code >= 14 && code <= 31) ||
+      (code >= 127 && code <= 159) ||
+      (code >= 0x200b && code <= 0x200f) ||
+      (code >= 0x202a && code <= 0x202e) ||
+      code === 0x2060 ||
+      (code >= 0x2066 && code <= 0x2069) ||
+      code === 0xfeff
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isSafeIdentifierToken(raw: string): boolean {
+  if (!raw || raw.includes("..") || raw.includes("\\") || hasControlOrBidiChar(raw)) {
+    return false;
+  }
+  for (const pattern of SENSITIVE_TOKEN_PATTERNS) {
+    if (pattern.test(raw)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sanitizeUsageProvider(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !USAGE_PROVIDER_RE.test(trimmed) || !isSafeIdentifierToken(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function sanitizeUsageModel(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.includes("//") ||
+    !USAGE_MODEL_RE.test(trimmed) ||
+    !isSafeIdentifierToken(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function sanitizeIsoTimestamp(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64 || !ISO_8601_RE.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function toSafeNonNegInt(
+  raw: number | null | undefined,
+  max = Number.MAX_SAFE_INTEGER,
+): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  const floored = Math.floor(raw);
+  if (floored < 0 || floored > max) return null;
+  return floored;
+}
+
+function toSafeCostUsd(raw: number | null | undefined): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > MAX_COST_USD) {
+    return null;
+  }
+  return Math.round(raw * 1e8) / 1e8;
+}
+
+function sanitizeRecipeIdForIngest(raw: string | null | undefined): {
+  recipeId: string;
+  isAdhoc: boolean;
+} | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256 || !isSafeIdentifierToken(trimmed)) {
+    return null;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("adhoc:")) {
+    const suffix = lower.slice("adhoc:".length);
+    if (
+      !FORMAL_RECIPE_SLUG_RE.test(suffix) ||
+      suffix === "memory.md" ||
+      suffix === "secrets.json"
+    ) {
+      return null;
+    }
+    return { recipeId: `adhoc:${suffix}`, isAdhoc: true };
+  }
+  if (!FORMAL_RECIPE_SLUG_RE.test(lower) || lower === "memory.md" || lower === "secrets.json") {
+    return null;
+  }
+  return { recipeId: lower, isAdhoc: false };
+}
+
+function sanitizeSafeLogCode(raw: string | undefined, secretCredential?: string): string {
+  if (!raw) return "UNKNOWN";
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    !SAFE_CODE_RE.test(trimmed) ||
+    trimmed.includes("cdah_env_") ||
+    (secretCredential && trimmed.includes(secretCredential))
+  ) {
+    return "UNKNOWN";
+  }
+  return trimmed;
+}
+
+export interface RecipeRunIngestUsage {
+  turnCount: number;
+  provider: string | null;
+  model: string | null;
+  durationMs: number | null;
+  inputTokens: number | null;
+  cachedInputTokens: number | null;
+  outputTokens: number | null;
+  costUsd: number | null;
+  toolCallCount: number | null;
+}
+
+/**
+ * Whitelisted item shape matching Hub P3-2 `RunIngestItemInput` (`.strict()`).
+ * Never includes `env_id`/`envId`, `prompt_preview`, `result_summary`, or memory file paths.
+ */
+export interface RecipeRunIngestItem {
+  dispatchId: string;
+  memberId?: string;
+  scope: "host" | "team";
+  teamSlug: string | null;
+  sourceBotId: string | null;
+  targetBotId: null;
+  recipeId: string;
+  recipeVersion: string | null;
+  recipeDigest: string | null;
+  dispatchStatus: BotDispatchStatus;
+  modelTier: string | null;
+  reviewScore: number | null;
+  reviewOutcome: RecipeReviewOutcome | null;
+  missTags: string[] | null;
+  usageJoinQuality: "exact" | "unlinked";
+  usageJoinSource: "dispatch_id" | "agent_turn" | null;
+  usage: RecipeRunIngestUsage | null;
+  dispatchedAt: string;
+  completedAt: string | null;
+  reviewedAt: string | null;
+}
+
+export const RecipeRunsIngestResponseSchema = z.object({
+  ok: z.literal(true),
+  envId: z.number().int().positive(),
+  envSlug: z.string(),
+  summary: z.object({
+    total: z.number().int().nonnegative(),
+    inserted: z.number().int().nonnegative(),
+    updated: z.number().int().nonnegative(),
+    duplicate: z.number().int().nonnegative(),
+    conflict: z.number().int().nonnegative(),
+    rejected: z.number().int().nonnegative(),
+  }),
+  results: z.array(
+    z.union([
+      z.object({
+        index: z.number().int().nonnegative(),
+        dispatchId: z.string(),
+        status: z.enum(["inserted", "updated", "duplicate"]),
+        runId: z.number().int().positive(),
+        droppedUnsafeTagCount: z.number().int().nonnegative(),
+      }),
+      z.object({
+        index: z.number().int().nonnegative(),
+        dispatchId: z.string(),
+        status: z.enum(["conflict", "rejected"]),
+        code: z.string(),
+        error: z.string(),
+      }),
+    ]),
+  ),
+});
+export type RecipeRunsIngestResponse = z.infer<typeof RecipeRunsIngestResponseSchema>;
+
+export type PostRecipeRunsIngestResult =
+  | { kind: "ok"; status: number; body: RecipeRunsIngestResponse }
+  | { kind: "rate_limited"; status: 429; retryAfterMs: number; code?: string }
+  | { kind: "http"; status: number; code?: string }
+  | { kind: "network" }
+  | { kind: "timeout" }
+  | { kind: "invalid_response" };
+
+export function parseRetryAfterMs(
+  headerValue: string | null | undefined,
+  bodyRetryAfterSec: unknown,
+  nowMs: number,
+): number {
+  const clamp = (ms: number): number =>
+    Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, Math.ceil(ms)));
+
+  if (typeof headerValue === "string") {
+    const trimmed = headerValue.trim();
+    if (trimmed) {
+      if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        const seconds = Number(trimmed);
+        if (Number.isFinite(seconds)) {
+          return clamp(seconds * 1000);
+        }
+      } else {
+        const parsedMs = Date.parse(trimmed);
+        if (Number.isFinite(parsedMs)) {
+          return clamp(parsedMs - nowMs);
+        }
+      }
+    }
+  }
+  if (typeof bodyRetryAfterSec === "number" && Number.isFinite(bodyRetryAfterSec)) {
+    return clamp(bodyRetryAfterSec * 1000);
+  }
+  return DEFAULT_RETRY_AFTER_MS;
+}
+
+export function buildRecipeRunIngestItem(
+  joined: DispatchWithUsageRecord,
+  botContext?: {
+    scope: "personal" | "team";
+    ownerMemberId?: string | null;
+    teamSlug?: string | null;
+  } | null,
+): { ok: true; item: RecipeRunIngestItem } | { ok: false; reason: string } {
+  const dispatch: BotDispatchRecord = joined.dispatch;
+  const dispatchId = dispatch.dispatchId.trim();
+  if (!DISPATCH_ID_RE.test(dispatchId) || !isSafeIdentifierToken(dispatchId)) {
+    return { ok: false, reason: "invalid_dispatch_id" };
+  }
+  const recipeInfo = sanitizeRecipeIdForIngest(dispatch.recipeId);
+  if (!recipeInfo) {
+    return { ok: false, reason: "invalid_recipe_id" };
+  }
+  const dispatchedAt = sanitizeIsoTimestamp(dispatch.createdAt);
+  if (!dispatchedAt) {
+    return { ok: false, reason: "invalid_dispatched_at" };
+  }
+
+  const rawTeamSlug = botContext?.teamSlug?.trim() || "";
+  const safeTeamSlug =
+    rawTeamSlug && TEAM_SLUG_RE.test(rawTeamSlug) && isSafeIdentifierToken(rawTeamSlug)
+      ? rawTeamSlug
+      : null;
+  const isTeamScope = botContext?.scope === "team" && safeTeamSlug !== null;
+  const scope: "host" | "team" = isTeamScope ? "team" : "host";
+
+  const rawMemberId = botContext?.ownerMemberId?.trim() || "";
+  const safeMemberId =
+    rawMemberId && MEMBER_OR_BOT_ID_RE.test(rawMemberId) && isSafeIdentifierToken(rawMemberId)
+      ? rawMemberId
+      : undefined;
+
+  const rawSourceBotId = dispatch.sourceBotId?.trim() || "";
+  const safeSourceBotId =
+    rawSourceBotId &&
+    MEMBER_OR_BOT_ID_RE.test(rawSourceBotId) &&
+    isSafeIdentifierToken(rawSourceBotId)
+      ? rawSourceBotId
+      : null;
+
+  // Enforce Hub invariant: adhoc:* recipes must always send recipeVersion = null.
+  const recipeVersion = recipeInfo.isAdhoc
+    ? null
+    : normalizeRecipeVersionForStorage(dispatch.recipeVersion);
+  const recipeDigest = normalizeRecipeDigestForStorage(dispatch.recipeDigest);
+  const normalizedTier = normalizeModelTierForStorage(dispatch.modelTier);
+  const modelTier =
+    normalizedTier && MODEL_TIER_RE.test(normalizedTier) && isSafeIdentifierToken(normalizedTier)
+      ? normalizedTier
+      : null;
+
+  const hasValidScore =
+    typeof dispatch.reviewScore === "number" &&
+    Number.isInteger(dispatch.reviewScore) &&
+    dispatch.reviewScore >= 0 &&
+    dispatch.reviewScore <= 100 &&
+    isRecipeReviewOutcome(dispatch.reviewOutcome);
+
+  let reviewScore: number | null = null;
+  let reviewOutcome: RecipeReviewOutcome | null = null;
+  let missTags: string[] | null = null;
+  let reviewedAt: string | null = null;
+  if (hasValidScore) {
+    reviewScore = dispatch.reviewScore;
+    reviewOutcome = dispatch.reviewOutcome;
+    const sanitized = sanitizeMissTags(dispatch.missTags ?? []);
+    missTags = sanitized.tags.length > 0 ? sanitized.tags : null;
+    reviewedAt =
+      sanitizeIsoTimestamp(dispatch.updatedAt) ??
+      sanitizeIsoTimestamp(dispatch.completedAt) ??
+      dispatchedAt;
+  }
+
+  let usageJoinQuality: "exact" | "unlinked" = "unlinked";
+  let usageJoinSource: "dispatch_id" | "agent_turn" | null = null;
+  let usage: RecipeRunIngestUsage | null = null;
+
+  if (
+    joined.joinQuality === "exact" &&
+    (joined.joinSource === "dispatch_id" || joined.joinSource === "agent_turn") &&
+    joined.usage !== null &&
+    Number.isInteger(joined.usage.turnCount) &&
+    joined.usage.turnCount >= 1 &&
+    joined.usage.turnCount <= MAX_INT32
+  ) {
+    usageJoinQuality = "exact";
+    usageJoinSource = joined.joinSource;
+    usage = {
+      turnCount: joined.usage.turnCount,
+      provider: sanitizeUsageProvider(joined.usage.provider),
+      model: sanitizeUsageModel(joined.usage.model),
+      durationMs: toSafeNonNegInt(joined.usage.durationMs),
+      inputTokens: toSafeNonNegInt(joined.usage.inputTokens),
+      cachedInputTokens: toSafeNonNegInt(joined.usage.cachedInputTokens),
+      outputTokens: toSafeNonNegInt(joined.usage.outputTokens),
+      costUsd: toSafeCostUsd(joined.usage.costUsd),
+      toolCallCount: toSafeNonNegInt(joined.usage.toolCallCount, MAX_INT32),
+    };
+  }
+
+  const completedAt =
+    dispatch.status === "running"
+      ? null
+      : (sanitizeIsoTimestamp(dispatch.completedAt) ?? sanitizeIsoTimestamp(dispatch.updatedAt));
+
+  // Explicit whitelist construction — never spread raw DB records.
+  const item: RecipeRunIngestItem = {
+    dispatchId,
+    ...(safeMemberId ? { memberId: safeMemberId } : {}),
+    scope,
+    teamSlug: isTeamScope ? safeTeamSlug : null,
+    sourceBotId: safeSourceBotId,
+    targetBotId: null,
+    recipeId: recipeInfo.recipeId,
+    recipeVersion,
+    recipeDigest,
+    dispatchStatus: dispatch.status,
+    modelTier,
+    reviewScore,
+    reviewOutcome,
+    missTags,
+    usageJoinQuality,
+    usageJoinSource,
+    usage,
+    dispatchedAt,
+    completedAt,
+    reviewedAt,
+  };
+  return { ok: true, item };
+}
+
+export interface PackedIngestBatch {
+  items: RecipeRunIngestItem[];
+  body: string;
+  byteLength: number;
+  fingerprints: Map<string, string>;
+}
+
+export function computeIngestItemFingerprint(item: RecipeRunIngestItem): string {
+  return crypto.createHash("sha256").update(JSON.stringify(item)).digest("hex");
+}
+
+/**
+ * Splits items into batches with `<= 100` items and UTF-8 body strictly `< 262144` bytes.
+ * Oversized single items are returned separately so callers can skip/suppress them without stalling the queue.
+ */
+export function packRecipeRunIngestBatches(
+  items: readonly RecipeRunIngestItem[],
+  options?: { maxItems?: number; maxBytes?: number },
+): {
+  batches: PackedIngestBatch[];
+  oversized: Array<{ dispatchId: string; fingerprint: string; byteLength: number }>;
+} {
+  const maxItems = Math.max(
+    1,
+    Math.min(
+      MAX_RECIPE_RUNS_INGEST_BATCH_SIZE,
+      options?.maxItems ?? MAX_RECIPE_RUNS_INGEST_BATCH_SIZE,
+    ),
+  );
+  const maxBytes = Math.max(
+    128,
+    Math.min(
+      SAFE_RECIPE_RUNS_INGEST_BODY_BYTES,
+      options?.maxBytes ?? SAFE_RECIPE_RUNS_INGEST_BODY_BYTES,
+    ),
+  );
+  const envelopeOverhead = Buffer.byteLength('{"items":[]}', "utf8");
+
+  const batches: PackedIngestBatch[] = [];
+  const oversized: Array<{ dispatchId: string; fingerprint: string; byteLength: number }> = [];
+
+  let currentItems: RecipeRunIngestItem[] = [];
+  let currentJsonParts: string[] = [];
+  let currentBytes = envelopeOverhead;
+  let currentFingerprints = new Map<string, string>();
+
+  const flushCurrent = () => {
+    if (currentItems.length === 0) return;
+    const body = `{"items":[${currentJsonParts.join(",")}]}`;
+    batches.push({
+      items: currentItems,
+      body,
+      byteLength: Buffer.byteLength(body, "utf8"),
+      fingerprints: currentFingerprints,
+    });
+    currentItems = [];
+    currentJsonParts = [];
+    currentBytes = envelopeOverhead;
+    currentFingerprints = new Map<string, string>();
+  };
+
+  for (const item of items) {
+    const serialized = JSON.stringify(item);
+    const itemBytes = Buffer.byteLength(serialized, "utf8");
+    const fingerprint = crypto.createHash("sha256").update(serialized).digest("hex");
+    if (envelopeOverhead + itemBytes > maxBytes) {
+      oversized.push({
+        dispatchId: item.dispatchId,
+        fingerprint,
+        byteLength: envelopeOverhead + itemBytes,
+      });
+      continue;
+    }
+    const separatorBytes = currentItems.length > 0 ? 1 : 0;
+    if (currentItems.length >= maxItems || currentBytes + separatorBytes + itemBytes > maxBytes) {
+      flushCurrent();
+    }
+    const nextSeparator = currentItems.length > 0 ? 1 : 0;
+    currentItems.push(item);
+    currentJsonParts.push(serialized);
+    currentBytes += nextSeparator + itemBytes;
+    currentFingerprints.set(item.dispatchId, fingerprint);
+  }
+  flushCurrent();
+
+  return { batches, oversized };
+}
+
+async function readBoundedText(
+  response: Response,
+  maxBytes: number,
+  controller: AbortController,
+): Promise<{ ok: true; text: string } | { ok: false }> {
+  const contentLength = response.headers.get("content-length");
+  if (contentLength) {
+    const parsedLen = Number(contentLength);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      controller.abort();
+      return { ok: false };
+    }
+  }
+  if (!response.body) {
+    const text = await response.text();
+    return Buffer.byteLength(text, "utf8") <= maxBytes ? { ok: true, text } : { ok: false };
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        controller.abort();
+        return { ok: false };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { ok: true, text: Buffer.concat(chunks).toString("utf8") };
+}
+
+export async function postRecipeRunsIngestBatch(options: {
+  hub: HubCredentials;
+  body: string;
+  nowMs?: number;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<PostRecipeRunsIngestResult> {
+  const {
+    hub,
+    body,
+    nowMs = Date.now(),
+    signal,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    fetchImpl,
+  } = options;
+  const baseUrl = normalizeHubBaseUrl(hub.hubUrl);
+  if (!baseUrl) {
+    return { kind: "invalid_response" };
+  }
+  const url = `${baseUrl}${RECIPE_RUNS_INGEST_PATH}`;
+  const effectiveFetch = fetchImpl ?? globalThis.fetch;
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const response = await effectiveFetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${hub.envCredential}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body,
+      redirect: "error",
+      signal: controller.signal,
+    });
+
+    const readRes = await readBoundedText(response, MAX_RESPONSE_BODY_BYTES, controller);
+    let json: unknown = null;
+    let jsonValid = false;
+    if (readRes.ok) {
+      try {
+        json = JSON.parse(readRes.text);
+        jsonValid = true;
+      } catch {
+        jsonValid = false;
+      }
+    }
+
+    if (response.status === 429) {
+      const retryAfterBody =
+        jsonValid && typeof json === "object" && json !== null && !Array.isArray(json)
+          ? (json as Record<string, unknown>).retry_after
+          : undefined;
+      const retryAfterMs = parseRetryAfterMs(
+        response.headers.get("retry-after"),
+        retryAfterBody,
+        nowMs,
+      );
+      const code = jsonValid ? extractSafeErrorCode(json, hub.envCredential) : undefined;
+      return code
+        ? { kind: "rate_limited", status: 429, retryAfterMs, code }
+        : { kind: "rate_limited", status: 429, retryAfterMs };
+    }
+
+    if (!response.ok) {
+      const code = jsonValid ? extractSafeErrorCode(json, hub.envCredential) : undefined;
+      return code
+        ? { kind: "http", status: response.status, code }
+        : { kind: "http", status: response.status };
+    }
+
+    if (!readRes.ok || !jsonValid) {
+      return { kind: "invalid_response" };
+    }
+    const parsed = RecipeRunsIngestResponseSchema.safeParse(json);
+    if (!parsed.success) {
+      return { kind: "invalid_response" };
+    }
+    return { kind: "ok", status: response.status, body: parsed.data };
+  } catch {
+    return timedOut ? { kind: "timeout" } : { kind: "network" };
+  } finally {
+    clearTimeout(timer);
+    if (signal) {
+      signal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
+
+export type HubRecipeRunsFlushResult =
+  | { status: "disposed" }
+  | { status: "in_flight" }
+  | { status: "backoff"; nextAttemptAtMs: number }
+  | { status: "idle" }
+  | { status: "skipped"; reason: "no_credentials" | "invalid_credentials" }
+  | {
+      status: "ok";
+      batchesSent: number;
+      markedReported: number;
+      conflicts: number;
+      rejected: number;
+      skippedOversized: number;
+    }
+  | {
+      status: "stopped";
+      reason:
+        | "rate_limited"
+        | "auth_error"
+        | "http_error"
+        | "network"
+        | "timeout"
+        | "invalid_response";
+      httpStatus?: number;
+      code?: string;
+      nextAttemptAtMs: number;
+      batchesSent: number;
+      markedReported: number;
+      conflicts: number;
+      rejected: number;
+    };
+
+export interface HubRecipeRunsReporterOptions {
+  botStore: BotStore;
+  memoryStore: BotMemoryStore;
+  usageLedger: UsageLedger;
+  loadCredentials?: () => HubCredentialsLoadResult;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  maxBatchesPerTick?: number;
+  queryLimit?: number;
+  now?: () => number;
+  warn?: (message: string) => void;
+}
+
+export class HubRecipeRunsReporter {
+  private readonly botStore: BotStore;
+  private readonly memoryStore: BotMemoryStore;
+  private readonly usageLedger: UsageLedger;
+  private readonly loadCredentials: () => HubCredentialsLoadResult;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly timeoutMs: number;
+  private readonly maxBatchesPerTick: number;
+  private readonly queryLimit: number;
+  private readonly now: () => number;
+  private readonly warn: (message: string) => void;
+
+  private inFlight = false;
+  private disposed = false;
+  private activeAbort: AbortController | null = null;
+  private nextAttemptAtMs = 0;
+  private consecutiveFailures = 0;
+  // In-memory suppression map keyed by dispatchId -> SHA-256 fingerprint of last conflict/rejected/oversized payload.
+  // Keeps SQLite schema unchanged at v18 while preventing infinite retry loops on unchanged payloads.
+  private readonly suppressedByDispatchId = new Map<string, string>();
+
+  constructor(options: HubRecipeRunsReporterOptions) {
+    this.botStore = options.botStore;
+    this.memoryStore = options.memoryStore;
+    this.usageLedger = options.usageLedger;
+    this.loadCredentials = options.loadCredentials ?? loadHubCredentials;
+    this.fetchImpl = options.fetchImpl;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.maxBatchesPerTick = Math.max(1, options.maxBatchesPerTick ?? DEFAULT_MAX_BATCHES_PER_TICK);
+    this.queryLimit = Math.max(1, Math.min(500, options.queryLimit ?? DEFAULT_QUERY_LIMIT));
+    this.now = options.now ?? (() => Date.now());
+    this.warn = options.warn ?? ((msg) => console.warn(msg));
+  }
+
+  private suppress(dispatchId: string, fingerprint: string): void {
+    if (this.suppressedByDispatchId.has(dispatchId)) {
+      this.suppressedByDispatchId.delete(dispatchId);
+    } else if (this.suppressedByDispatchId.size >= MAX_SUPPRESSED_ENTRIES) {
+      const oldestKey = this.suppressedByDispatchId.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.suppressedByDispatchId.delete(oldestKey);
+      }
+    }
+    this.suppressedByDispatchId.set(dispatchId, fingerprint);
+  }
+
+  private computeBackoffMs(kind: "auth" | "transient"): number {
+    this.consecutiveFailures += 1;
+    const exp = Math.min(this.consecutiveFailures - 1, 6);
+    if (kind === "auth") {
+      return Math.min(MAX_AUTH_BACKOFF_MS, BASE_AUTH_BACKOFF_MS * 2 ** exp);
+    }
+    return Math.min(MAX_ERROR_BACKOFF_MS, BASE_ERROR_BACKOFF_MS * 2 ** exp);
+  }
+
+  async flush(nowMs: number = this.now()): Promise<HubRecipeRunsFlushResult> {
+    if (this.disposed) {
+      return { status: "disposed" };
+    }
+    if (this.inFlight) {
+      return { status: "in_flight" };
+    }
+    if (nowMs < this.nextAttemptAtMs) {
+      return { status: "backoff", nextAttemptAtMs: this.nextAttemptAtMs };
+    }
+
+    this.inFlight = true;
+    const controller = new AbortController();
+    this.activeAbort = controller;
+
+    let batchesSent = 0;
+    let markedReported = 0;
+    let conflicts = 0;
+    let rejected = 0;
+    let skippedOversized = 0;
+
+    try {
+      const pending = this.memoryStore.listPendingHubReportDispatches(this.queryLimit, {
+        terminalOnly: true,
+      });
+      if (pending.length === 0) {
+        return { status: "idle" };
+      }
+
+      const credResult = this.loadCredentials();
+      if (!credResult.ok) {
+        // Silent skip when Hub env credentials are absent, unconfigured, or malformed.
+        return {
+          status: "skipped",
+          reason: credResult.reason === "file_missing" ? "no_credentials" : "invalid_credentials",
+        };
+      }
+      const hub = credResult.hub;
+
+      const eligible: BotDispatchRecord[] = [];
+      const botById = new Map<string, ReturnType<BotStore["getBot"]>>();
+      for (const dsp of pending) {
+        let bot = botById.get(dsp.sourceBotId);
+        if (bot === undefined) {
+          bot = this.botStore.getBot(dsp.sourceBotId);
+          botById.set(dsp.sourceBotId, bot);
+        }
+        if (bot?.hubBinding) {
+          if (bot.hubBinding.state === "detached") continue;
+          if (!doesHubMatchBinding(hub, bot.hubBinding)) continue;
+        }
+        eligible.push(dsp);
+      }
+      if (eligible.length === 0) {
+        return { status: "idle" };
+      }
+
+      const lookup = this.usageLedger.lookupTurnEventsForDispatches({
+        dispatchIds: eligible.map((d) => d.dispatchId),
+        agentTurns: eligible
+          .filter((d): d is BotDispatchRecord & { turnId: string } => Boolean(d.turnId))
+          .map((d) => ({ agentId: d.targetAgentId, turnId: d.turnId })),
+      });
+      const joinedRows = joinDispatchesWithTurnUsage(eligible, lookup);
+
+      const candidateItems: RecipeRunIngestItem[] = [];
+      for (const row of joinedRows) {
+        const bot = botById.get(row.dispatch.sourceBotId) ?? null;
+        const built = buildRecipeRunIngestItem(
+          row,
+          bot
+            ? {
+                scope: bot.scope,
+                ownerMemberId: bot.ownerMemberId,
+                teamSlug: bot.teamSlug,
+              }
+            : null,
+        );
+        if (!built.ok) {
+          const skipFingerprint = `local_invalid:${built.reason}`;
+          if (this.suppressedByDispatchId.get(row.dispatch.dispatchId) !== skipFingerprint) {
+            this.suppress(row.dispatch.dispatchId, skipFingerprint);
+            this.warn(
+              `[TeamCollab] Hub recipe runs ingest skipped dispatchId=${row.dispatch.dispatchId} reason=${built.reason}`,
+            );
+          }
+          continue;
+        }
+        const fp = computeIngestItemFingerprint(built.item);
+        if (this.suppressedByDispatchId.get(built.item.dispatchId) === fp) {
+          continue;
+        }
+        candidateItems.push(built.item);
+      }
+      if (candidateItems.length === 0) {
+        return { status: "idle" };
+      }
+
+      const packed = packRecipeRunIngestBatches(candidateItems);
+      for (const over of packed.oversized) {
+        skippedOversized += 1;
+        this.suppress(over.dispatchId, over.fingerprint);
+        this.warn(
+          `[TeamCollab] Hub recipe runs ingest skipped oversized dispatchId=${over.dispatchId} bytes=${over.byteLength}`,
+        );
+      }
+      if (packed.batches.length === 0) {
+        return {
+          status: "ok",
+          batchesSent: 0,
+          markedReported: 0,
+          conflicts: 0,
+          rejected: 0,
+          skippedOversized,
+        };
+      }
+
+      const batchesToSend = packed.batches.slice(0, this.maxBatchesPerTick);
+      for (const batch of batchesToSend) {
+        if (this.disposed) {
+          return { status: "disposed" };
+        }
+        batchesSent += 1;
+        const res = await postRecipeRunsIngestBatch({
+          hub,
+          body: batch.body,
+          nowMs,
+          signal: controller.signal,
+          timeoutMs: this.timeoutMs,
+          fetchImpl: this.fetchImpl,
+        });
+
+        if (res.kind === "rate_limited") {
+          this.nextAttemptAtMs = nowMs + res.retryAfterMs;
+          const safeCode = sanitizeSafeLogCode(res.code, hub.envCredential);
+          this.warn(
+            `[TeamCollab] Hub recipe runs ingest rate limited status=429 code=${safeCode} retryAfterMs=${res.retryAfterMs}`,
+          );
+          return {
+            status: "stopped",
+            reason: "rate_limited",
+            httpStatus: 429,
+            code: safeCode,
+            nextAttemptAtMs: this.nextAttemptAtMs,
+            batchesSent,
+            markedReported,
+            conflicts,
+            rejected,
+          };
+        }
+
+        if (res.kind === "http") {
+          const isAuth = res.status === 401 || res.status === 403;
+          const backoffMs = this.computeBackoffMs(isAuth ? "auth" : "transient");
+          this.nextAttemptAtMs = nowMs + backoffMs;
+          const safeCode = sanitizeSafeLogCode(res.code, hub.envCredential);
+          this.warn(
+            `[TeamCollab] Hub recipe runs ingest failed status=${res.status} code=${safeCode} batchSize=${batch.items.length} bytes=${batch.byteLength} backoffMs=${backoffMs}`,
+          );
+          return {
+            status: "stopped",
+            reason: isAuth ? "auth_error" : "http_error",
+            httpStatus: res.status,
+            code: safeCode,
+            nextAttemptAtMs: this.nextAttemptAtMs,
+            batchesSent,
+            markedReported,
+            conflicts,
+            rejected,
+          };
+        }
+
+        if (res.kind === "network" || res.kind === "timeout" || res.kind === "invalid_response") {
+          const backoffMs = this.computeBackoffMs("transient");
+          this.nextAttemptAtMs = nowMs + backoffMs;
+          this.warn(
+            `[TeamCollab] Hub recipe runs ingest failed reason=${res.kind} batchSize=${batch.items.length} backoffMs=${backoffMs}`,
+          );
+          return {
+            status: "stopped",
+            reason: res.kind,
+            nextAttemptAtMs: this.nextAttemptAtMs,
+            batchesSent,
+            markedReported,
+            conflicts,
+            rejected,
+          };
+        }
+
+        this.consecutiveFailures = 0;
+        this.nextAttemptAtMs = 0;
+        const reportedIds: string[] = [];
+        for (const itemResult of res.body.results) {
+          const sentFingerprint = batch.fingerprints.get(itemResult.dispatchId);
+          if (!sentFingerprint) {
+            continue;
+          }
+          if (
+            itemResult.status === "inserted" ||
+            itemResult.status === "updated" ||
+            itemResult.status === "duplicate"
+          ) {
+            reportedIds.push(itemResult.dispatchId);
+            this.suppressedByDispatchId.delete(itemResult.dispatchId);
+          } else if (itemResult.status === "conflict" || itemResult.status === "rejected") {
+            if (itemResult.status === "conflict") conflicts += 1;
+            else rejected += 1;
+            this.suppress(itemResult.dispatchId, sentFingerprint);
+            const safeCode = sanitizeSafeLogCode(itemResult.code, hub.envCredential);
+            this.warn(
+              `[TeamCollab] Hub recipe runs ingest item ${itemResult.status} dispatchId=${itemResult.dispatchId} code=${safeCode}`,
+            );
+          }
+        }
+        if (reportedIds.length > 0) {
+          const reportedAt = new Date(nowMs).toISOString();
+          markedReported += this.memoryStore.markDispatchesHubReported(reportedIds, reportedAt);
+        }
+      }
+
+      return {
+        status: "ok",
+        batchesSent,
+        markedReported,
+        conflicts,
+        rejected,
+        skippedOversized,
+      };
+    } finally {
+      this.inFlight = false;
+      if (this.activeAbort === controller) {
+        this.activeAbort = null;
+      }
+    }
+  }
+
+  getSuppressedCount(): number {
+    return this.suppressedByDispatchId.size;
+  }
+
+  getNextAttemptAtMs(): number {
+    return this.nextAttemptAtMs;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.activeAbort) {
+      this.activeAbort.abort();
+      this.activeAbort = null;
+    }
+    this.suppressedByDispatchId.clear();
+  }
+}

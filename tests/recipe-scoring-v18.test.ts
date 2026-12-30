@@ -846,7 +846,53 @@ describe("P3-1 R1 review regression guards", () => {
     expect(adhocVer.ok).toBe(false);
     if (!adhocVer.ok) expect(adhocVer.errorCode).toBe("recipe_mismatch");
 
+    // Dispatch with recipe_id = NULL rejects orphaned recipeVersion (P3-1 R2)
+    mem.createBotDispatch({
+      dispatchId: "dsp_no_recipe",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag-nr",
+      action: "create",
+      recipeId: null,
+    });
+    const orphanVer = mem.recordDispatchScore("dsp_no_recipe", {
+      recipeVersion: "v2",
+      reviewScore: 90,
+      reviewOutcome: "pass",
+    });
+    expect(orphanVer.ok).toBe(false);
+    if (!orphanVer.ok) expect(orphanVer.errorCode).toBe("invalid_recipe_ref");
+    expect(mem.getBotDispatch("dsp_no_recipe")?.recipeVersion).toBeNull();
+
+    // Late scoring resets hub_reported_at to NULL so terminal rows get re-uploaded (P3-3a)
+    mem.markDispatchesHubReported(["dsp_formal"], "2026-12-30T01:00:00.000Z");
+    expect(mem.getBotDispatch("dsp_formal")?.hubReportedAt).toBe("2026-12-30T01:00:00.000Z");
+    const lateScore = mem.recordDispatchScore("dsp_formal", {
+      reviewScore: 91,
+      reviewOutcome: "pass",
+      missTags: ["minor_doc"],
+    });
+    expect(lateScore.ok).toBe(true);
+    expect(mem.getBotDispatch("dsp_formal")?.hubReportedAt).toBeNull();
+
     mem.close();
+  });
+
+  it("P3-1 R2: containsUnsafeTagContent decodes mixed literal '%' and '%2F' segments without swallowing errors", () => {
+    const res = parseRecipeScoreLine(
+      [
+        "SCORE: sec@v1 | rework | 60 | miss=100% ok",
+        "50%..%2Fetc%2Fpasswd",
+        "100% %2FUsers%2Falice%2F.ssh%2Fid_rsa",
+        "50%%252Fetc%252Fpasswd",
+        "%C0%AF%2Fetc%2Fpasswd",
+        "50% normal_tag",
+      ].join(", "),
+    );
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.score.missTags).toEqual(["100% ok", "50% normal_tag"]);
+      expect(res.score.droppedUnsafeTagCount).toBe(4);
+    }
   });
 
   it("MEDIUM-2: atomic backup retains max 2 backups, leaves no temp dir, and degrades cleanly with warn on failure", () => {
