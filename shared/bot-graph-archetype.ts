@@ -308,12 +308,10 @@ export function inferOrgArchetype(input: {
   const singleHub = hubBotNodeKeys.length === 1 ? hubBotNodeKeys[0]! : null;
 
   let hasLateralEdge = false;
-  if (filteredEdges.length > 0) {
-    for (const edge of filteredEdges) {
-      if (!singleHub || (edge.from !== singleHub && edge.to !== singleHub)) {
-        hasLateralEdge = true;
-        break;
-      }
+  for (const edge of filteredEdges) {
+    if (!singleHub || (edge.from !== singleHub && edge.to !== singleHub)) {
+      hasLateralEdge = true;
+      break;
     }
   }
 
@@ -463,7 +461,7 @@ export function traceConnectedChain(input: BotGraphChainTraceInput): BotGraphCha
     if (allowedKindSet && (!edge.kind || !allowedKindSet.has(edge.kind))) continue;
     const from = edge.fromNodeKey.trim();
     const to = edge.toNodeKey.trim();
-    if (!from || !to) continue;
+    if (!from || !to || from === to) continue;
     if (hasExplicitNodes && (!validNodeSet.has(from) || !validNodeSet.has(to))) continue;
 
     const id = resolveEdgeId(edge);
@@ -477,8 +475,6 @@ export function traceConnectedChain(input: BotGraphChainTraceInput): BotGraphCha
     edgeList.push(normalized);
     knownEdgeNodeSet.add(from);
     knownEdgeNodeSet.add(to);
-
-    if (from === to) continue;
 
     let fwd = forwardAdj.get(from);
     if (!fwd) {

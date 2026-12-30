@@ -384,6 +384,28 @@ describe("shared/bot-graph-archetype", () => {
       expect(forward.downstreamNodeKeys).toEqual(["B", "C"]);
       expect(forward.allEdgeKeys).not.toContain("e:A->A");
       expect(forward.allEdgeKeys).toEqual(["e:A->B:1", "e:A->B:2", "e:B->C", "e:C->A"]);
+
+      // Starting from a self-loop edge returns found=false.
+      expect(traceConnectedChain({ edges, startEdgeKey: "e:A->A" }).found).toBe(false);
+
+      // Starting from an edge inside a cycle terminates deterministically with all cycle nodes/edges.
+      const fromCycleEdge = traceConnectedChain({
+        edges: [
+          { edgeKey: "e:A->B", fromNodeKey: "A", toNodeKey: "B" },
+          { edgeKey: "e:B->C", fromNodeKey: "B", toNodeKey: "C" },
+          { edgeKey: "e:C->A", fromNodeKey: "C", toNodeKey: "A" },
+        ],
+        startEdgeKey: "e:B->C",
+      });
+      expect(fromCycleEdge.found).toBe(true);
+      expect(fromCycleEdge.startKind).toBe("edge");
+      expect(fromCycleEdge.startId).toBe("e:B->C");
+      expect(fromCycleEdge.seedNodeKeys).toEqual(["B", "C"]);
+      expect(fromCycleEdge.upstreamNodeKeys).toEqual(["A", "C"]);
+      expect(fromCycleEdge.downstreamNodeKeys).toEqual(["A", "B"]);
+      expect(fromCycleEdge.allNodeKeys).toEqual(["A", "B", "C"]);
+      expect(fromCycleEdge.allEdgeKeys).toEqual(["e:A->B", "e:B->C", "e:C->A"]);
+      expect(fromCycleEdge.truncated).toBe(false);
     });
 
     it("ignores dangling edges, respects allowedEdgeKinds, and returns found=false for missing starts", () => {
@@ -450,6 +472,22 @@ describe("shared/bot-graph-archetype", () => {
         expect(keptNodes.has(edge.fromNodeKey)).toBe(true);
         expect(keptNodes.has(edge.toNodeKey)).toBe(true);
       }
+
+      // Starting from an edge with maxNodes=1 truncates the second endpoint and blocks traversal.
+      const edgeOneNodeTrunc = traceConnectedChain({
+        nodes: chainNodes,
+        edges: chainEdges,
+        startEdgeKey: "e:M->D1",
+        maxNodes: 1,
+      });
+      expect(edgeOneNodeTrunc.found).toBe(true);
+      expect(edgeOneNodeTrunc.startKind).toBe("edge");
+      expect(edgeOneNodeTrunc.truncated).toBe(true);
+      expect(edgeOneNodeTrunc.seedNodeKeys).toEqual(["M"]);
+      expect(edgeOneNodeTrunc.allNodeKeys).toEqual(["M"]);
+      expect(edgeOneNodeTrunc.upstreamNodeKeys).toEqual([]);
+      expect(edgeOneNodeTrunc.downstreamNodeKeys).toEqual([]);
+      expect(edgeOneNodeTrunc.allEdgeKeys).toEqual(["e:M->D1"]);
     });
   });
 
