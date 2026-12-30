@@ -483,6 +483,10 @@ export function BotGraphScreen({
         setHistorySubTab("events_30d");
       }
     }
+    if (params.viewMode !== undefined) {
+      const parsedViewMode = BotGraphFutureViewModeSchema.safeParse(params.viewMode);
+      setFutureViewMode(parsedViewMode.success ? parsedViewMode.data : "indicator");
+    }
     const nextParamRoots = paramRootTaskIdsRef.current;
     if (nextParamRoots.length > 0) {
       userTouchedRootsRef.current = true;
@@ -501,7 +505,14 @@ export function BotGraphScreen({
     if (paramTaskId) {
       setPendingHighlightTaskId(paramTaskId);
     }
-  }, [params.tab, paramRootTaskIdsKey, paramTaskId, nextFocusTick, persistRootTaskIdsForHost]);
+  }, [
+    params.tab,
+    params.viewMode,
+    paramRootTaskIdsKey,
+    paramTaskId,
+    nextFocusTick,
+    persistRootTaskIdsForHost,
+  ]);
 
   const loadTopology = useCallback(
     async (options?: { force?: boolean }) => {
@@ -1568,7 +1579,7 @@ export function BotGraphScreen({
           <View style={styles.p0LabelWrap}>
             <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusWarning }]} />
             <Text style={[styles.p0LabelText, { color: theme.colors.statusWarning }]}>
-              {t("botGraph.p0Label")}
+              {t("botGraph.liveP0LabelClean")}
             </Text>
           </View>
           <ScrollView
@@ -1587,7 +1598,7 @@ export function BotGraphScreen({
         <View style={styles.p0LabelWrap}>
           <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusWarning }]} />
           <Text style={[styles.p0LabelText, { color: theme.colors.statusWarning }]}>
-            {t("botGraph.p0Label")}
+            {t("botGraph.liveP0LabelClean")}
           </Text>
         </View>
         <ScrollView
@@ -2106,6 +2117,7 @@ export function BotGraphScreen({
                 show30dOverlay={show30dOverlay}
                 showIdleBots={showIdleBots}
                 hideRightRail={Boolean(resolvedSelection) && containerWidth < 1720}
+                isActive={futureViewMode !== "office"}
                 selectedKey={selectedKey}
                 containerWidth={
                   wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
@@ -2113,6 +2125,7 @@ export function BotGraphScreen({
                 theme={theme}
                 onToggle30dOverlay={handleToggle30dOverlay}
                 onToggleIdleBots={() => setShowIdleBots((prev) => !prev)}
+                onClearSelection={() => setSelection(null)}
                 onSelect={(nextSel) => setSelection(nextSel)}
                 onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
                 onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
@@ -2200,7 +2213,9 @@ export function BotGraphScreen({
         </View>
 
         <BotGraphDetailDrawer
-          selection={resolvedSelection}
+          selection={
+            viewMode === "topology" && futureViewMode === "office" ? null : resolvedSelection
+          }
           hostId={resolvedHostId}
           actorMemberId={effectiveActorMemberId}
           topology={activeDrawerTopology}

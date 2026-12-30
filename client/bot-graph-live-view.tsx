@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
@@ -47,11 +47,13 @@ export interface BotGraphLiveViewProps {
   show30dOverlay: boolean;
   showIdleBots: boolean;
   hideRightRail?: boolean;
+  isActive?: boolean;
   selectedKey: string | null;
   containerWidth: number;
   theme: PluginHostProps["theme"];
   onToggle30dOverlay(): void;
   onToggleIdleBots(): void;
+  onClearSelection?(): void;
   onSelect(selection: BotGraphSelection): void;
   onOpenBotSchedules(bot: BotGraphTopologyBotNode): void;
   onOpenBotBlockedTasks?(bot: BotGraphTopologyBotNode): void;
@@ -89,9 +91,9 @@ function getStageMeta(
   if (stage === "pending_review") {
     return {
       label: t("botGraph.liveStagePendingReview"),
-      color: theme.colors.statusWarning,
-      softBg: withColorAlpha(theme.colors.statusWarning, 0.12),
-      borderColor: withColorAlpha(theme.colors.statusWarning, 0.38),
+      color: theme.colors.foreground,
+      softBg: theme.colors.surface2,
+      borderColor: withColorAlpha(theme.colors.foreground, 0.35),
     };
   }
   if (stage === "done") {
@@ -242,11 +244,13 @@ export function BotGraphLiveView({
   show30dOverlay,
   showIdleBots,
   hideRightRail = false,
+  isActive = true,
   selectedKey,
   containerWidth,
   theme,
   onToggle30dOverlay,
   onToggleIdleBots,
+  onClearSelection,
   onSelect,
   onOpenBotSchedules,
   onOpenBotBlockedTasks,
@@ -264,7 +268,10 @@ export function BotGraphLiveView({
   const outgoingFormatters = useMemo(
     () => ({
       wsAgents: (ws: number, agents: number) =>
-        t("botGraph.liveOutSummaryWsAgents", { ws, agents }),
+        t(agents === 1 ? "botGraph.liveOutSummaryWsAgentsOne" : "botGraph.liveOutSummaryWsAgents", {
+          ws,
+          agents,
+        }),
       agents: (agents: number) =>
         translateCount(
           t,
@@ -287,6 +294,13 @@ export function BotGraphLiveView({
   const [hoveredNodeKey, setHoveredNodeKey] = useState<string | null>(null);
   const [p1ViewportHeight, setP1ViewportHeight] = useState(0);
   const [p1ContentHeight, setP1ContentHeight] = useState(0);
+
+  useEffect(() => {
+    if (!isActive) {
+      setHoveredEdgeKey(null);
+      setHoveredNodeKey(null);
+    }
+  }, [isActive]);
 
   const isWideSplit = containerWidth >= 1020 && !hideRightRail;
   const isCompactHeader = containerWidth < 760;
@@ -414,12 +428,25 @@ export function BotGraphLiveView({
     if (ep.semantic === "blocked" && onOpenBotBlockedTasks) {
       const fromBot = botByKey.get(ep.fromNodeKey);
       const toBot = botByKey.get(ep.toNodeKey);
-      if (fromBot) {
-        onOpenBotBlockedTasks(fromBot);
-        return;
+      const botHasBlocked = (bot: BotGraphTopologyBotNode | undefined): boolean => {
+        if (!bot) return false;
+        const hasTask = (topology.tasks ?? []).some(
+          (tk) => tk.ownerBotId === bot.botId && tk.status === "blocked",
+        );
+        return hasTask || (bot.outgoingSummary?.blockedCount ?? 0) > 0;
+      };
+      const fromBlocked = botHasBlocked(fromBot);
+      const toBlocked = botHasBlocked(toBot);
+      let targetBot: BotGraphTopologyBotNode | undefined;
+      if (fromBlocked && !toBlocked) {
+        targetBot = fromBot;
+      } else if (toBlocked && !fromBlocked) {
+        targetBot = toBot;
+      } else {
+        targetBot = toBot ?? fromBot;
       }
-      if (toBot) {
-        onOpenBotBlockedTasks(toBot);
+      if (targetBot) {
+        onOpenBotBlockedTasks(targetBot);
         return;
       }
     }
@@ -795,17 +822,30 @@ export function BotGraphLiveView({
               </Text>
             </View>
             <View style={styles.badgeKeyItem}>
-              <View
-                style={[styles.legendLineDashed, { borderColor: theme.colors.statusWarning }]}
-              />
+              <View style={styles.legendLineSegmented}>
+                <View
+                  style={[styles.legendDashSeg, { backgroundColor: theme.colors.statusWarning }]}
+                />
+                <View
+                  style={[styles.legendDashSeg, { backgroundColor: theme.colors.statusWarning }]}
+                />
+              </View>
               <Text style={[styles.badgeKeyLabel, { color: theme.colors.foregroundMuted }]}>
                 {t("botGraph.liveEdgeKindHandoff")}
               </Text>
             </View>
             <View style={styles.badgeKeyItem}>
-              <View
-                style={[styles.legendLineDotted, { borderColor: theme.colors.foregroundMuted }]}
-              />
+              <View style={styles.legendLineSegmented}>
+                <View
+                  style={[styles.legendDotSeg, { backgroundColor: theme.colors.foregroundMuted }]}
+                />
+                <View
+                  style={[styles.legendDotSeg, { backgroundColor: theme.colors.foregroundMuted }]}
+                />
+                <View
+                  style={[styles.legendDotSeg, { backgroundColor: theme.colors.foregroundMuted }]}
+                />
+              </View>
               <Text style={[styles.badgeKeyLabel, { color: theme.colors.foregroundMuted }]}>
                 {t("botGraph.liveEdgeKindSubagent")}
               </Text>
@@ -835,6 +875,25 @@ export function BotGraphLiveView({
                     edges: chainHighlight.edgeCount,
                   })}
                 </Text>
+                {(selectedNodeKey || selectedEdgeKey) && onClearSelection ? (
+                  <Pressable
+                    testID="bot-live-chain-clear-btn"
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setHoveredNodeKey(null);
+                      setHoveredEdgeKey(null);
+                      onClearSelection();
+                    }}
+                    style={[
+                      styles.chainClearBtn,
+                      { borderColor: withColorAlpha(theme.colors.accent, 0.45) },
+                    ]}
+                  >
+                    <Text style={[styles.chainClearText, { color: readableAccentOnSurface1 }]}>
+                      {t("botGraph.liveChainClearAction")}
+                    </Text>
+                  </Pressable>
+                ) : null}
               </View>
             ) : null}
           </View>
@@ -933,6 +992,7 @@ export function BotGraphLiveView({
               <View
                 key={gb.groupKey}
                 testID={`bot-live-group-${gb.kind}`}
+                pointerEvents="none"
                 style={[
                   styles.hybridGroupBand,
                   {
@@ -1554,7 +1614,7 @@ export function BotGraphLiveView({
       >
         <View style={[styles.panelHead, { borderBottomColor: theme.colors.border }]}>
           <Text style={[styles.panelTitle, { color: theme.colors.foreground }]}>
-            {t("botGraph.liveP1TitleRanked")}
+            {t("botGraph.liveP1TitleRankedClean")}
           </Text>
           <View style={[styles.countBadge, { backgroundColor: theme.colors.surface2 }]}>
             <Text style={[styles.countBadgeText, { color: theme.colors.foregroundMuted }]}>
@@ -1812,17 +1872,23 @@ const styles = StyleSheet.create({
     height: 2,
     borderRadius: 1,
   },
-  legendLineDashed: {
+  legendLineSegmented: {
     width: 14,
-    height: 0,
-    borderTopWidth: 2,
-    borderStyle: "dashed",
+    height: 2,
+    overflow: "hidden",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
   },
-  legendLineDotted: {
-    width: 14,
-    height: 0,
-    borderTopWidth: 1.5,
-    borderStyle: "dotted",
+  legendDashSeg: {
+    width: 5.5,
+    height: 2,
+    borderRadius: 1,
+  },
+  legendDotSeg: {
+    width: 2.5,
+    height: 2,
+    borderRadius: 1,
   },
   legendLineBlocked: {
     width: 14,
@@ -1830,6 +1896,9 @@ const styles = StyleSheet.create({
     borderRadius: 1,
   },
   chainBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 8,
@@ -1840,13 +1909,23 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     fontVariant: ["tabular-nums"],
   },
+  chainClearBtn: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  chainClearText: {
+    fontSize: 10,
+    fontWeight: "600",
+  },
   hybridGroupBand: {
     position: "absolute",
     borderWidth: 1,
     borderRadius: 12,
     paddingHorizontal: 10,
     paddingTop: 6,
-    zIndex: 1,
+    zIndex: 0,
   },
   hybridGroupLabelRow: {
     flexDirection: "row",

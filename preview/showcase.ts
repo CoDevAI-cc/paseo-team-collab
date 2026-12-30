@@ -9088,7 +9088,7 @@ function buildShowcaseBotTopologyProdDensity(
     displayLabel: `${w.project} / ${w.branch}`,
     branch: w.branch,
     ownerId: "acme-owner",
-    ownerName: "Acme Owner",
+    ownerName: "Maya Lin",
     activeAgents: [],
     archivedAgents: [],
     archivedCount: 0,
@@ -9228,7 +9228,7 @@ function buildShowcaseBotTopologyProdDensity(
       {
         nodeKey: "member:acme-owner",
         memberId: "acme-owner",
-        name: "Acme Owner",
+        name: "Maya Lin",
         activeBotCount: 5,
         lifecycleSummary: {
           totalBots: 5,

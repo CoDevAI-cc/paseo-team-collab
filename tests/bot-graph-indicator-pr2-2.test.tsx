@@ -40,12 +40,15 @@ import {
 import {
   computeLiveChainHighlight,
   computeLiveGraphLayout,
+  deriveRootTaskBusinessStage,
   deriveTaskFlowBusinessStage,
   filterLiveWorkspaces,
+  isSilentIdleBot,
   resolveLiveEdgeSemantic,
 } from "../client/bot-graph-live-model.js";
 import { BotGraphLiveView } from "../client/bot-graph-live-view.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
+import { BotTaskFlowView } from "../client/bot-task-flow-view.js";
 import { registerTeamCollabHost } from "../client/host-registry.js";
 import enLocale from "../client/locales/en.json" with { type: "json" };
 import zhLocale from "../client/locales/zh-CN.json" with { type: "json" };
@@ -98,7 +101,7 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       const visibleWorkspaces = filterLiveWorkspaces(payload.workspaceGroups).visible;
       const visibleBots =
         arch === "hub_spoke"
-          ? payload.bots.filter((b) => ["acme-coord", "acme-ops", "acme-eng"].includes(b.botId))
+          ? payload.bots.filter((b) => !isSilentIdleBot(b, visibleWorkspaces))
           : payload.bots;
       const inferred = inferOrgArchetype({ bots: visibleBots, edges: payload.edges });
       const layout = computeLiveGraphLayout({
@@ -142,13 +145,37 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       "ws",
     ]);
 
-    // hybrid: personal + shared team group boxes rendered
+    // hybrid: personal + shared team group boxes rendered with badge clearance >= 28px
+    const hybridLayout = byArch.get("hybrid")!.layout;
     expect(byArch.get("hybrid")!.inferred.archetype).toBe("hybrid");
-    expect(byArch.get("hybrid")!.layout.archetype).toBe("hybrid");
-    expect(byArch.get("hybrid")!.layout.groupBoxes.map((g) => g.kind)).toEqual([
-      "personal",
-      "team",
-    ]);
+    expect(hybridLayout.archetype).toBe("hybrid");
+    expect(hybridLayout.groupBoxes.map((g) => g.kind)).toEqual(["personal", "team"]);
+    hybridLayout.groupBoxes.forEach((gb) => {
+      const botsInBand = hybridLayout.botRects.filter((r) => {
+        const b = byArch.get("hybrid")!.payload.bots.find((x) => x.nodeKey === r.nodeKey);
+        return gb.kind === "personal" ? b?.scope === "personal" : b?.scope !== "personal";
+      });
+      botsInBand.forEach((r) => {
+        // Group label occupies top ~24px; node floating corner badge extends 11px above r.y
+        expect(r.y - 11 - (gb.y + 24)).toBeGreaterThanOrEqual(20);
+      });
+    });
+
+    // flat with isPrimaryPersonalBot: true still omits coordinator column
+    const flatBase = byArch.get("flat")!.payload;
+    const flatWithPrimary = {
+      ...flatBase,
+      bots: flatBase.bots.map((b, idx) => (idx === 0 ? { ...b, isPrimaryPersonalBot: true } : b)),
+    };
+    const flatPrimaryLayout = computeLiveGraphLayout({
+      topology: flatWithPrimary,
+      visibleBots: flatWithPrimary.bots,
+      visibleWorkspaces: filterLiveWorkspaces(flatWithPrimary.workspaceGroups).visible,
+      show30dOverlay: false,
+      width: 1080,
+    });
+    expect(flatPrimaryLayout.archetype).toBe("flat");
+    expect(flatPrimaryLayout.columnCount).toBe(3);
   });
 
   it("traces multi-hop (3+ hops) upstream and downstream collaboration chains via traceConnectedChain", () => {
@@ -201,7 +228,7 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
     expect(fromEdge.highlightedNodeKeys.has("ws:ws-acme-checkout")).toBe(true);
     expect(fromEdge.highlightedNodeKeys.has("member:bob")).toBe(false);
 
-    // Verify helper semantics mapping directly
+    // Verify helper semantics mapping directly (including danger edge mixed with non-blocked edge)
     expect(
       resolveLiveEdgeSemantic({
         severity: "normal",
@@ -219,6 +246,105 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
         ],
       }),
     ).toBe("handoff");
+    expect(
+      resolveLiveEdgeSemantic({
+        severity: "danger",
+        sourceEdges: [
+          {
+            edgeKey: "d_ok",
+            kind: "delegation",
+            fromNodeKey: "bot:a",
+            toNodeKey: "bot:b",
+            count: 1,
+            severity: "normal",
+            rootTaskIds: [],
+            items: [
+              {
+                kind: "delegation",
+                id: "i1",
+                title: "Completed",
+                status: "completed",
+                rootTaskId: null,
+                createdAt: "2026-12-30T00:00:00.000Z",
+              },
+            ],
+          },
+          {
+            edgeKey: "d_blk",
+            kind: "cross_bot_task",
+            fromNodeKey: "bot:a",
+            toNodeKey: "bot:b",
+            count: 1,
+            severity: "danger",
+            rootTaskIds: [],
+            items: [],
+          },
+        ],
+      }),
+    ).toBe("blocked");
+
+    // Edge cases for computeLiveChainHighlight: empty graph, self-loop, isolated node
+    expect(
+      computeLiveChainHighlight({
+        layout: { ownerRects: [], botRects: [], workspaceRects: [], edgePaths: [] },
+        focusNodeKey: "bot:missing",
+      }).active,
+    ).toBe(false);
+    const selfLoopLayout = {
+      ownerRects: [],
+      botRects: [
+        {
+          nodeKey: "bot:solo",
+          kind: "bot" as const,
+          col: 1 as const,
+          x: 0,
+          y: 0,
+          width: 100,
+          height: 60,
+        },
+        {
+          nodeKey: "bot:iso",
+          kind: "bot" as const,
+          col: 1 as const,
+          x: 0,
+          y: 120,
+          width: 100,
+          height: 60,
+        },
+      ],
+      workspaceRects: [],
+      edgePaths: [
+        {
+          edgeKey: "self",
+          fromNodeKey: "bot:solo",
+          toNodeKey: "bot:solo",
+          count: 1,
+          severity: "normal" as const,
+          semantic: "delegate" as const,
+          isBypass: false,
+          isHistory: false,
+          sourceEdges: [],
+          d: "M 0 0",
+          arrowPoints: "0,0",
+          midX: 0,
+          midY: 0,
+        },
+      ],
+    };
+    const isoResult = computeLiveChainHighlight({
+      layout: selfLoopLayout,
+      focusNodeKey: "bot:iso",
+    });
+    expect(isoResult.active).toBe(true);
+    expect(isoResult.nodeCount).toBe(1);
+    expect(isoResult.edgeCount).toBe(0);
+    const selfResult = computeLiveChainHighlight({
+      layout: selfLoopLayout,
+      focusNodeKey: "bot:solo",
+    });
+    expect(selfResult.active).toBe(true);
+    expect(selfResult.nodeCount).toBe(1);
+    expect(selfResult.edgeCount).toBe(0);
   });
 
   it("renders hybrid group bands, dims non-chain nodes with readable opacity on hover, and opens blocked drawer on blocked edge press", async () => {
@@ -252,12 +378,17 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       await flush();
     });
 
-    // Hybrid badge + personal & team bands visible
+    // Hybrid badge + personal & team bands visible and pointer-events safe (do not block SVG overlay)
     expect(
       collectTextContent(findByTestIdUnique(tree.root, "bot-live-archetype-badge")).join(" "),
     ).toContain("botGraph.archetypeHybrid");
-    expect(findByTestIdUnique(tree.root, "bot-live-group-personal")).toBeDefined();
-    expect(findByTestIdUnique(tree.root, "bot-live-group-team")).toBeDefined();
+    const personalBand = findByTestIdUnique(tree.root, "bot-live-group-personal");
+    const teamBand = findByTestIdUnique(tree.root, "bot-live-group-team");
+    expect(personalBand.props.pointerEvents).toBe("none");
+    expect(teamBand.props.pointerEvents).toBe("none");
+    expect(
+      (StyleSheet.flatten(personalBand.props.style as never) as { zIndex?: number }).zIndex,
+    ).toBe(0);
 
     // Hover bot:acme-api -> chain summary appears & unrelated member:bob dims (still readable >= 0.3)
     await act(async () => {
@@ -289,6 +420,40 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
     });
     expect(onOpenBlocked).toHaveBeenCalledTimes(1);
     expect(onOpenBlocked.mock.calls[0]![0].botId).toBe("acme-api");
+
+    // Clear selection button appears when pinned via selectedKey
+    const onClear = vi.fn();
+    await act(async () => {
+      tree.update(
+        <BotGraphLiveView
+          topology={hybrid}
+          show30dOverlay={false}
+          showIdleBots={false}
+          selectedKey="bot:acme-api"
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onClearSelection={onClear}
+          onSelect={onSelect}
+          onOpenBotSchedules={() => {}}
+          onOpenBotBlockedTasks={onOpenBlocked}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
+      await flush();
+    });
+    await act(async () => {
+      (
+        findByTestIdUnique(tree.root, "bot-live-chain-clear-btn").props as {
+          onPress: () => void;
+        }
+      ).onPress();
+      await flush();
+    });
+    expect(onClear).toHaveBeenCalledTimes(1);
 
     await act(async () => tree.unmount());
   });
@@ -375,13 +540,50 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       );
       expect(findByTestIdUnique(tree.root, "bot-live-view")).toBeDefined();
 
+      // Invalid params.viewMode falls back to indicator
+      await act(async () => {
+        tree.update(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "pr22-host", label: "Acme Studio" } as never}
+            layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+            params={{ hostId: "pr22-host", actorMemberId: "alice", viewMode: "invalid_mode" }}
+          />,
+        );
+        await flush();
+      });
+      expect(
+        (
+          findByTestIdUnique(tree.root, "bot-graph-future-mode-indicator").props as {
+            accessibilityState?: { selected?: boolean };
+          }
+        ).accessibilityState?.selected,
+      ).toBe(true);
+
+      // Route update to office hides detail drawer too
+      await act(async () => {
+        tree.update(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "pr22-host", label: "Acme Studio" } as never}
+            layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+            params={{ hostId: "pr22-host", actorMemberId: "alice", viewMode: "office" }}
+          />,
+        );
+        await flush();
+      });
+      expect(findByTestIdUnique(tree.root, "bot-office-placeholder")).toBeDefined();
+      expect(tree.root.findAll((n) => n.props?.testID === "bot-graph-detail-drawer")).toHaveLength(
+        0,
+      );
+
       await act(async () => tree.unmount());
     } finally {
       reg.dispose();
     }
   });
 
-  it("unifies 5 business stage labels across Live and Task Flow", () => {
+  it("unifies 5 business stage labels across Live and Task Flow (including rendered BotTaskFlowView and failed status)", async () => {
     expect(deriveTaskFlowBusinessStage({ status: "pending" })).toBe("pending_confirm");
     expect(deriveTaskFlowBusinessStage({ status: "in_progress" })).toBe("in_progress");
     expect(deriveTaskFlowBusinessStage({ status: "waiting" })).toBe("pending_review");
@@ -389,8 +591,147 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       "pending_review",
     );
     expect(deriveTaskFlowBusinessStage({ status: "blocked" })).toBe("blocked");
+    expect(deriveTaskFlowBusinessStage({ status: "failed" })).toBe("blocked");
     expect(deriveTaskFlowBusinessStage({ status: "done" })).toBe("done");
     expect(deriveTaskFlowBusinessStage({ status: "cancelled" })).toBe("done");
+    expect(
+      deriveRootTaskBusinessStage({
+        rootTaskId: "tsk_p",
+        title: "Pending root",
+        status: "pending",
+        priority: "normal",
+        ownerBotId: "b1",
+        ownerBotName: "B1",
+        totalTasks: 1,
+        activeTasks: 1,
+        blockedTasks: 0,
+        driftAlertTasks: 0,
+        updatedAt: "2026-12-30T00:00:00.000Z",
+      }),
+    ).toBe("pending_confirm");
+    expect(
+      deriveRootTaskBusinessStage({
+        rootTaskId: "tsk_f",
+        title: "Failed subtree root",
+        status: "in_progress",
+        priority: "normal",
+        ownerBotId: "b1",
+        ownerBotName: "B1",
+        totalTasks: 1,
+        activeTasks: 1,
+        blockedTasks: 0,
+        driftAlertTasks: 0,
+        updatedAt: "2026-12-30T00:00:00.000Z",
+        progress: {
+          self: { acceptanceTotal: 1, acceptanceDone: 0, lastNote: null },
+          subtree: {
+            total: 1,
+            pending: 0,
+            inProgress: 0,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            failed: 1,
+            effectiveTotal: 1,
+            blockedReasons: [],
+            settled: false,
+            stuck: false,
+          },
+          execution: {
+            agentActive: 0,
+            agentTerminal: 0,
+            agentFailed: 1,
+            delegationActive: 0,
+            delegationSettled: 0,
+            delegationFailed: 0,
+            handoffActive: 0,
+            handoffSettled: 0,
+            pendingPermissions: 0,
+          },
+        },
+      }),
+    ).toBe("blocked");
+
+    const baseFlow = buildShowcaseBotTaskFlow("mac-studio-01", ["tsk_checkout_cutover"]);
+    const baseTask = baseFlow.tasks[0]!;
+    const fiveStageFlow = {
+      ...baseFlow,
+      rootTaskIds: [baseFlow.rootTaskId],
+      tasks: [
+        {
+          ...baseTask,
+          taskId: "tsk_s_pending",
+          status: "pending" as const,
+          driftState: "none" as const,
+        },
+        {
+          ...baseTask,
+          taskId: "tsk_s_progress",
+          status: "in_progress" as const,
+          driftState: "none" as const,
+        },
+        {
+          ...baseTask,
+          taskId: "tsk_s_review",
+          status: "waiting" as const,
+          driftState: "none" as const,
+        },
+        {
+          ...baseTask,
+          taskId: "tsk_s_blocked",
+          status: "blocked" as const,
+          driftState: "none" as const,
+        },
+        { ...baseTask, taskId: "tsk_s_done", status: "done" as const, driftState: "none" as const },
+      ],
+      edges: [],
+    };
+    let flowTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      flowTree = TestRenderer.create(
+        <BotTaskFlowView
+          rootTaskChoices={[]}
+          selectedRootTaskIds={[baseFlow.rootTaskId]}
+          flow={fiveStageFlow}
+          loading={false}
+          layoutMode="tree"
+          selectedTaskId={null}
+          containerWidth={1280}
+          compactLayout={false}
+          theme={TEST_THEME}
+          onToggleRootTask={() => {}}
+          onRemoveRootTask={() => {}}
+          onChangeLayoutMode={() => {}}
+          onSelectTask={() => {}}
+          onLocateInTopology={() => {}}
+          onSelectAgent={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      collectTextContent(findByTestIdUnique(flowTree.root, "bot-flow-stage-tsk_s_pending")).join(
+        "",
+      ),
+    ).toContain("botGraph.liveStagePendingConfirm");
+    expect(
+      collectTextContent(findByTestIdUnique(flowTree.root, "bot-flow-stage-tsk_s_progress")).join(
+        "",
+      ),
+    ).toContain("botGraph.liveStageInProgress");
+    expect(
+      collectTextContent(findByTestIdUnique(flowTree.root, "bot-flow-stage-tsk_s_review")).join(""),
+    ).toContain("botGraph.liveStagePendingReview");
+    expect(
+      collectTextContent(findByTestIdUnique(flowTree.root, "bot-flow-stage-tsk_s_blocked")).join(
+        "",
+      ),
+    ).toContain("botGraph.liveStageBlocked");
+    expect(
+      collectTextContent(findByTestIdUnique(flowTree.root, "bot-flow-stage-tsk_s_done")).join(""),
+    ).toContain("botGraph.liveStageDone");
+    await act(async () => flowTree.unmount());
 
     const zh = zhLocale.botGraph;
     const en = enLocale.botGraph;
@@ -408,53 +749,22 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       en.liveStageBlocked,
       en.liveStageDone,
     ]).toEqual(["Pending", "In Progress", "Review", "Blocked", "Done"]);
+    expect(en.liveOutSummaryWsAgentsOne).toBe("{{ws}} ws · {{agents}} agent");
   });
 
-  it("enforces CMO glossary hygiene: EN has no CJK, ZH live keys have no Bot/Owner mixing, and fixtures have zero bare IDs", () => {
+  it("enforces CMO glossary hygiene across ALL botGraph keys: EN has no CJK, ZH has no Bot/Owner/Agent/P0/P1 mixing, and fixtures have zero bare IDs", () => {
     const enBotGraph = enLocale.botGraph as Record<string, string>;
     Object.entries(enBotGraph).forEach(([key, val]) => {
       expect(CJK_RE.test(val), `EN key botGraph.${key} contains CJK: ${val}`).toBe(false);
     });
 
     const zhBotGraph = zhLocale.botGraph as Record<string, string>;
-    const strictZhKeys = [
-      "viewModeIndicator",
-      "viewModeOffice",
-      "officePlaceholderTitle",
-      "officePlaceholderBadge",
-      "officePlaceholderBody",
-      "officeBackToIndicator",
-      "archetypeSingle",
-      "archetypeFlat",
-      "archetypeHubSpoke",
-      "archetypeHybrid",
-      "liveColOwner",
-      "liveColCoord",
-      "liveColExec",
-      "liveColParallelExec",
-      "liveColSubagents",
-      "liveOwnerRole",
-      "liveShowIdleBots",
-      "liveHideIdleBots",
-      "liveFooterIdleBots",
-      "liveFooterIdleBotsNamed",
-      "liveFallbackBot",
-      "liveBlockedDrawerOpenAll",
-      "liveEdgeKindDelegate",
-      "liveEdgeKindHandoff",
-      "liveEdgeKindSubagent",
-      "liveEdgeKindBlocked",
-      "liveGroupPersonalCount",
-      "liveGroupTeamCount",
-      "liveChainHighlightSummary",
-      "liveChainClearAction",
-    ];
-    strictZhKeys.forEach((key) => {
-      const val = zhBotGraph[key] ?? "";
-      expect(val.length, `Missing ZH key botGraph.${key}`).toBeGreaterThan(0);
-      expect(/\b(Bot|Owner)\b/i.test(val), `ZH key botGraph.${key} mixes Bot/Owner: ${val}`).toBe(
-        false,
-      );
+    Object.entries(zhBotGraph).forEach(([key, val]) => {
+      const visibleText = val.replace(/\{\{[^}]+\}\}/g, "");
+      expect(
+        /\b(Bot|Bots|Owner|Agent|Agents|P0|P1)\b/i.test(visibleText),
+        `ZH key botGraph.${key} mixes jargon/English: ${val}`,
+      ).toBe(false);
     });
 
     (["single", "flat", "hub_spoke", "hybrid"] as const).forEach((arch) => {

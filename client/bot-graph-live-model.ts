@@ -340,8 +340,10 @@ export function deriveRootTaskBusinessStage(choice: BotGraphRootTaskChoice): Liv
 
   if (
     choice.status === "blocked" ||
+    String(choice.status) === "failed" ||
     choice.blockedTasks > 0 ||
     (subtree?.blocked ?? 0) > 0 ||
+    (subtree?.failed ?? 0) > 0 ||
     Boolean(subtree?.stuck)
   ) {
     return "blocked";
@@ -349,7 +351,11 @@ export function deriveRootTaskBusinessStage(choice: BotGraphRootTaskChoice): Liv
   if (choice.status === "done" || choice.status === "cancelled") {
     return "done";
   }
-  if ((choice.pendingConfirmTasks ?? 0) > 0 || (choice.subtreePendingRollupTasks ?? 0) > 0) {
+  if (
+    choice.status === "pending" ||
+    (choice.pendingConfirmTasks ?? 0) > 0 ||
+    (choice.subtreePendingRollupTasks ?? 0) > 0
+  ) {
     return "pending_confirm";
   }
   if (choice.driftAlertTasks > 0 || progress.isRunsStoppedWithOpenTasks) {
@@ -362,7 +368,7 @@ export function deriveTaskFlowBusinessStage(task: {
   status: string;
   driftState?: string | null;
 }): LiveBusinessStage {
-  if (task.status === "blocked") return "blocked";
+  if (task.status === "blocked" || task.status === "failed") return "blocked";
   if (task.status === "done" || task.status === "cancelled") return "done";
   if (task.driftState === "pending_confirm" || task.status === "pending") {
     return "pending_confirm";
@@ -381,15 +387,12 @@ export function resolveLiveEdgeSemantic(bucket: {
   if (bucket.isHistory) {
     return "delegate";
   }
-  const allItems = bucket.sourceEdges.flatMap((edge) => edge.items);
-  const hasExplicitBlockedItem = allItems.some(
-    (item) => item.status.trim().toLowerCase() === "blocked",
+  const hasBlockedEdge = bucket.sourceEdges.some(
+    (edge) =>
+      edge.items.some((item) => item.status.trim().toLowerCase() === "blocked") ||
+      (edge.severity === "danger" && edge.items.length === 0),
   );
-  const hasOnlyNonBlockedItems =
-    allItems.length > 0 &&
-    !hasExplicitBlockedItem &&
-    allItems.every((item) => item.status.trim().toLowerCase() !== "blocked");
-  if (hasExplicitBlockedItem || (bucket.severity === "danger" && !hasOnlyNonBlockedItems)) {
+  if (hasBlockedEdge) {
     return "blocked";
   }
   if (bucket.sourceEdges.some((edge) => edge.kind === "handoff")) {
@@ -847,7 +850,7 @@ export function computeLiveGraphLayout(params: {
   const coordBots: BotGraphTopologyBotNode[] = [];
   const execBots: BotGraphTopologyBotNode[] = [];
 
-  if (archetype === "single") {
+  if (archetype === "single" || archetype === "flat") {
     visibleBots.forEach((bot) => execBots.push(bot));
   } else if (visibleBots.length >= 2) {
     visibleBots.forEach((bot) => {
@@ -867,7 +870,7 @@ export function computeLiveGraphLayout(params: {
     if (moved) execBots.push(moved);
   }
 
-  const hasCoordinator = coordBots.length > 0 && archetype !== "single";
+  const hasCoordinator = coordBots.length > 0 && archetype !== "single" && archetype !== "flat";
   const columnCount: 3 | 4 = hasCoordinator ? 4 : 3;
 
   const padX = 20;
@@ -925,8 +928,11 @@ export function computeLiveGraphLayout(params: {
   const ownerH = 66;
   const botH = 74;
   const wsH = 76;
-  const gapY = archetype === "hybrid" ? 42 : 36;
-  const hybridGroupGap = 54;
+  const gapY = archetype === "hybrid" ? 58 : 36;
+  const hybridGroupGap = 64;
+  // Reserve headroom inside each hybrid band: 6px pad + 18px label + 20px gap + 12px top port badge overhang = 56px.
+  const hybridBandTopPad = 56;
+  const hybridBandBottomPad = 28;
 
   // Estimate vertical stage height from largest column
   const ownerCount = Math.max(1, topology.members.length);
@@ -941,30 +947,28 @@ export function computeLiveGraphLayout(params: {
     archetype === "hybrid" && personalVisibleBots.length > 0 && teamVisibleBots.length > 0;
 
   const hybridPersonalBandH = hasHybridScopeSplit
-    ? Math.max(
-        botH + 40,
-        colHeight(
-          Math.max(
-            personalVisibleBots.filter((b) => coordBots.includes(b)).length,
-            personalVisibleBots.filter((b) => !coordBots.includes(b)).length,
-            1,
-          ),
-          botH,
-        ) + 40,
-      )
+    ? hybridBandTopPad +
+      colHeight(
+        Math.max(
+          personalVisibleBots.filter((b) => coordBots.includes(b)).length,
+          personalVisibleBots.filter((b) => !coordBots.includes(b)).length,
+          1,
+        ),
+        botH,
+      ) +
+      hybridBandBottomPad
     : 0;
   const hybridTeamBandH = hasHybridScopeSplit
-    ? Math.max(
-        botH + 40,
-        colHeight(
-          Math.max(
-            teamVisibleBots.filter((b) => coordBots.includes(b)).length,
-            teamVisibleBots.filter((b) => !coordBots.includes(b)).length,
-            1,
-          ),
-          botH,
-        ) + 40,
-      )
+    ? hybridBandTopPad +
+      colHeight(
+        Math.max(
+          teamVisibleBots.filter((b) => coordBots.includes(b)).length,
+          teamVisibleBots.filter((b) => !coordBots.includes(b)).length,
+          1,
+        ),
+        botH,
+      ) +
+      hybridBandBottomPad
     : 0;
 
   const contentHeight = Math.max(
@@ -1042,7 +1046,9 @@ export function computeLiveGraphLayout(params: {
       const placeSubCol = (items: readonly BotGraphTopologyBotNode[], col: 1 | 2, xPos: number) => {
         if (items.length === 0) return;
         const innerH = colHeight(items.length, botH);
-        const startY = bandTop + Math.max(26, Math.round((bandH - innerH + 14) / 2));
+        const availableH = bandH - hybridBandTopPad - hybridBandBottomPad;
+        const startY =
+          bandTop + hybridBandTopPad + Math.max(0, Math.round((availableH - innerH) / 2));
         items.forEach((b, idx) => {
           const rect: LiveGraphNodeRect = {
             nodeKey: b.nodeKey,

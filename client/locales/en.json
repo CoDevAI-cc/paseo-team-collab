@@ -3422,6 +3422,7 @@
     "liveWsAgentsAttention": "{{count}} agents · approval",
     "liveWsOwnerPrefix": "Owner: {{owner}}",
     "liveHistoryBadge": "30d:{{count}}",
+    "liveOutSummaryWsAgentsOne": "{{ws}} ws · {{agents}} agent",
     "liveOutSummaryWsAgents": "{{ws}} ws · {{agents}} agents",
     "liveOutSummaryAgentsOne": "{{count}} agent",
     "liveOutSummaryAgents": "{{count}} agents",

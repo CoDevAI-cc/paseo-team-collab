@@ -112,7 +112,8 @@ function getBusinessStageLabelKey(stage: LiveBusinessStage) {
 
 function getBusinessStageTone(stage: LiveBusinessStage, theme: PluginHostProps["theme"]): string {
   if (stage === "blocked") return theme.colors.statusDanger;
-  if (stage === "pending_confirm" || stage === "pending_review") return theme.colors.statusWarning;
+  if (stage === "pending_confirm") return theme.colors.statusWarning;
+  if (stage === "pending_review") return theme.colors.foreground;
   if (stage === "done") return theme.colors.statusSuccess;
   return theme.colors.accent;
 }
@@ -144,11 +145,12 @@ function hasCrossRootLabelCollision(
 }
 
 function layoutCrossRootTargetLabels<
-  T extends { edge: { edgeKey: string }; endX: number; endY: number },
+  T extends { edge: { edgeKey: string; toTaskId: string }; endX: number; endY: number },
 >(
   edgePaths: readonly T[],
   crossRootEdgeKeySet: ReadonlySet<string>,
   layoutWidth: number,
+  targetRectByTaskId?: ReadonlyMap<string, { x: number; y: number; width: number; height: number }>,
 ): Array<{ ep: T; left: number; top: number }> {
   const placed: Array<{ left: number; top: number }> = [];
   const result: Array<{ ep: T; left: number; top: number }> = [];
@@ -157,8 +159,24 @@ function layoutCrossRootTargetLabels<
     if (!crossRootEdgeKeySet.has(ep.edge.edgeKey)) {
       continue;
     }
-    const left = Math.min(Math.max(8, ep.endX - 118), Math.max(8, layoutWidth - 134));
-    let top = Math.max(4, ep.endY - 22);
+    const targetRect = targetRectByTaskId?.get(ep.edge.toTaskId);
+    const pillWidth = 126;
+    let left: number;
+    let top: number;
+    if (targetRect && targetRect.x >= pillWidth + 16) {
+      // Place cleanly in the gutter left of the target card so title text is never covered.
+      left = Math.max(8, targetRect.x - pillWidth - 8);
+      top = Math.max(4, targetRect.y + 4);
+    } else if (targetRect) {
+      left = Math.min(Math.max(8, targetRect.x), Math.max(8, layoutWidth - (pillWidth + 8)));
+      top = Math.max(4, targetRect.y - 22);
+    } else {
+      left = Math.min(
+        Math.max(8, ep.endX - pillWidth - 8),
+        Math.max(8, layoutWidth - (pillWidth + 8)),
+      );
+      top = Math.max(4, ep.endY - 26);
+    }
     let attempts = 0;
     const maxAttempts = placed.length * 2 + 2;
     while (hasCrossRootLabelCollision(placed, left, top) && attempts < maxAttempts) {
@@ -1363,6 +1381,12 @@ export function BotTaskFlowView({
                 dagLayout.edgePaths,
                 crossRootEdgeKeySet,
                 dagLayout.width,
+                new Map(
+                  dagLayout.nodeRects.map((rect) => [
+                    rect.node.taskId,
+                    { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+                  ]),
+                ),
               ).map(({ ep, left, top }) => {
                 const targetTask = taskById.get(ep.edge.toTaskId);
                 const edgeColor = resolveFlowEdgeColor(ep.edge, theme, true);

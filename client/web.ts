@@ -5282,6 +5282,7 @@ export function GraphEdgeSvgOverlay({
         height,
         pointerEvents: "none",
         overflow: "visible",
+        zIndex: 2,
       },
     },
     ...paths.flatMap((p) => {

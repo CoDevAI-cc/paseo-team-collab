@@ -1369,7 +1369,13 @@ export function BotGraphDetailDrawer({
 
           {(() => {
             const cleanOutgoing = formatOutgoingSummaryLabel(b.outgoingSummary, {
-              wsAgents: (ws, agents) => t("botGraph.liveOutSummaryWsAgents", { ws, agents }),
+              wsAgents: (ws, agents) =>
+                t(
+                  agents === 1
+                    ? "botGraph.liveOutSummaryWsAgentsOne"
+                    : "botGraph.liveOutSummaryWsAgents",
+                  { ws, agents },
+                ),
               agents: (agents) =>
                 translateCount(
                   t,
