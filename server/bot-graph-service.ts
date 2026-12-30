@@ -12,12 +12,15 @@ import {
   BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_TASKS,
   BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_THREADS,
   buildSplitTopologyEdges,
+  computeScheduleNextRunAt,
   computeTaskFlowDagLayers,
   deriveBotRoomKey,
   deriveBotTaskThreadLifecycleState,
   filterTopologyEdgesByHistoryToggle,
   foldArchivedAgentsByWorkspace,
   hasBotTaskPendingPermission,
+  isBareTopologyId,
+  isBareWorkspaceId,
   isBotTaskActiveStatus,
   isBotTaskLinkActiveRuntimeStatus,
   isBotTaskLinkFailureRuntimeStatus,
@@ -29,6 +32,8 @@ import {
   summarizeMemberBotLifecycle,
   type BotDefinition,
   type BotGraphBotThreadSummary,
+  type BotGraphHiddenSummary,
+  type BotGraphOutgoingSummary,
   type BotGraphPendingPermissionEntry,
   type BotGraphRootTaskChoice,
   type BotGraphSemanticEdgeSignal,
@@ -51,6 +56,8 @@ import {
   type BotGraphTopologyTriggerSourceKind,
   type BotGraphTopologyTriggerStatus,
   type BotGraphTopologyTruncated,
+  type BotGraphTopologyWorkspaceGroup,
+  type BotGraphUpcomingSchedule,
   type BotRuntimeStatus,
   type BotTaskLink,
   type BotTaskRecord,
@@ -234,6 +241,50 @@ function formatScheduleSpec(sch: {
     return `every ${Math.floor(sch.intervalMinutes)}m`;
   }
   return null;
+}
+
+function isBareWorkspaceGroup(wsGroup: BotGraphTopologyWorkspaceGroup): boolean {
+  if (wsGroup.workspaceId === null) return false;
+  const hasMeta = Boolean(wsGroup.projectName?.trim() || wsGroup.branch?.trim());
+  const label = (wsGroup.displayLabel ?? wsGroup.name).trim();
+  if (!hasMeta && (isBareWorkspaceId(wsGroup.name) || isBareWorkspaceId(label))) {
+    return true;
+  }
+  return isBareWorkspaceId(label);
+}
+
+function buildBotUpcomingSchedules(
+  bot: BotDefinition,
+  memoryStore: BotMemoryStore,
+  nowMs: number,
+): BotGraphUpcomingSchedule[] {
+  const entries: Array<{ item: BotGraphUpcomingSchedule; nextMs: number }> = [];
+  for (const sch of bot.schedules ?? []) {
+    if (!sch.enabled) continue;
+    if (sch.kind !== "cron" && sch.kind !== "interval") continue;
+    const id = sch.id.trim();
+    const label = sch.name?.trim() || "";
+    const scheduleSummary = formatScheduleSpec(sch);
+    if (!id || !label || !scheduleSummary) continue;
+    if (isBareTopologyId(id) || isBareTopologyId(label) || isBareTopologyId(scheduleSummary)) {
+      continue;
+    }
+    const lastTriggerAt =
+      sch.kind === "interval" ? memoryStore.getLastTriggerRunAt(bot.id, sch.id) : null;
+    const nextRunAt = computeScheduleNextRunAt(sch, { nowMs, lastTriggerAt });
+    if (!nextRunAt) continue;
+    const nextMs = Date.parse(nextRunAt);
+    if (!Number.isFinite(nextMs) || nextMs <= nowMs) continue;
+    entries.push({
+      item: { id, label, nextRunAt, scheduleSummary },
+      nextMs,
+    });
+  }
+  entries.sort((a, b) => {
+    if (a.nextMs !== b.nextMs) return a.nextMs - b.nextMs;
+    return a.item.id.localeCompare(b.item.id);
+  });
+  return entries.map((entry) => entry.item);
 }
 
 function pickWorkspaceDisplayName(ws: GraphWorkspaceSnapshot): string {
@@ -817,6 +868,11 @@ export class BotGraphService {
         hiddenHistoryEdgeCount: 0,
         foldedThreadCount: 0,
         foldedTaskCount: 0,
+        hiddenSummary: {
+          omittedTriggers: 0,
+          omittedEmptyWorkspaces: 0,
+          omittedIdleBots: 0,
+        },
       };
     }
 
@@ -873,12 +929,16 @@ export class BotGraphService {
       ? rawDelegations.slice(0, TOPOLOGY_DELEGATIONS_LIMIT)
       : rawDelegations;
 
-    const rawTriggerRuns = this.memoryStore.listRecentTriggerRunsForBots(
-      visibleBotIds,
-      since30dIso,
-      TOPOLOGY_TRIGGER_RUNS_LIMIT,
-    );
+    const skipTriggerRuns = mode === "live";
+    const rawTriggerRuns = skipTriggerRuns
+      ? []
+      : this.memoryStore.listRecentTriggerRunsForBots(
+          visibleBotIds,
+          since30dIso,
+          TOPOLOGY_TRIGGER_RUNS_LIMIT,
+        );
     const triggerRunsTruncated =
+      !skipTriggerRuns &&
       rawTriggerRuns.length >= TOPOLOGY_TRIGGER_RUNS_LIMIT &&
       this.memoryStore.hasMoreRecentTriggerRunsForBots(
         visibleBotIds,
@@ -886,6 +946,9 @@ export class BotGraphService {
         TOPOLOGY_TRIGGER_RUNS_LIMIT,
       );
     const recentTriggerRuns = rawTriggerRuns;
+    const distinctTriggerKeysForHiddenSummary = skipTriggerRuns
+      ? this.memoryStore.listDistinctTriggerKeysForBots(visibleBotIds, since30dIso)
+      : [];
 
     const skipTaskEvents = mode === "live" || mode === "triggers";
     const rawTaskEvents = skipTaskEvents
@@ -1029,6 +1092,11 @@ export class BotGraphService {
     const referencedTaskIds = new Set<string>();
     for (const run of recentTriggerRuns) {
       if (run.taskId) referencedTaskIds.add(run.taskId);
+    }
+    for (const entry of distinctTriggerKeysForHiddenSummary) {
+      for (const tid of entry.taskIdsNeedingCheck) {
+        referencedTaskIds.add(tid);
+      }
     }
     for (const del of recentDelegations) {
       if (del.taskId) referencedTaskIds.add(del.taskId);
@@ -1298,6 +1366,7 @@ export class BotGraphService {
         ),
         hostName,
         roomKey: deriveBotRoomKey(bot),
+        upcomingSchedules: buildBotUpcomingSchedules(bot, this.memoryStore, nowMs),
       });
     }
 
@@ -1418,208 +1487,246 @@ export class BotGraphService {
     >();
     const eventSubMetaByBotAndId = new Map<string, { name: string; enabled: boolean }>();
     const pruneZeroRunTriggers = mode === "live" || mode === "archived";
+    let omittedTriggers = 0;
 
-    for (const bot of visibleBots) {
-      const botTag = bot.shortName || bot.name;
-      for (const sch of bot.schedules) {
-        const schName = sch.name || sch.id;
-        const schSpec = formatScheduleSpec(sch);
-        scheduleMetaByBotAndId.set(`${bot.id}:${sch.id}`, {
-          name: schName,
-          schedule: schSpec,
-          enabled: sch.enabled,
+    if (mode === "live") {
+      // Skip emitting trigger nodes and trigger_thread edges in live mode;
+      // count distinct viewer-visible omitted triggers without scanning 30d run details.
+      const omittedTriggerKeys = new Set<string>();
+      for (const bot of visibleBots) {
+        for (const sch of bot.schedules) {
+          if (sch.enabled) {
+            omittedTriggerKeys.add(`trig:schedule:${bot.id}:${sch.id}`);
+          }
+        }
+        for (const sub of bot.eventSubscriptions) {
+          if (sub.enabled) {
+            omittedTriggerKeys.add(`trig:event:${bot.id}:${sub.id}`);
+          }
+        }
+      }
+      for (const entry of distinctTriggerKeysForHiddenSummary) {
+        if (!visibleBotIdSet.has(entry.botId)) continue;
+        if (entry.hasTasklessRun) {
+          omittedTriggerKeys.add(`trig:${entry.kind}:${entry.botId}:${entry.triggerId}`);
+          continue;
+        }
+        if (entry.taskIdsNeedingCheck.some((tid) => getTaskVisibility(tid).state === "visible")) {
+          omittedTriggerKeys.add(`trig:${entry.kind}:${entry.botId}:${entry.triggerId}`);
+        }
+      }
+      for (const task of hydratedTasks) {
+        if (task.sourceScheduleId && visibleBotIdSet.has(task.ownerBotId)) {
+          omittedTriggerKeys.add(`trig:schedule:${task.ownerBotId}:${task.sourceScheduleId}`);
+        }
+      }
+      omittedTriggers = omittedTriggerKeys.size;
+    } else {
+      for (const bot of visibleBots) {
+        const botTag = bot.shortName || bot.name;
+        for (const sch of bot.schedules) {
+          const schName = sch.name || sch.id;
+          const schSpec = formatScheduleSpec(sch);
+          scheduleMetaByBotAndId.set(`${bot.id}:${sch.id}`, {
+            name: schName,
+            schedule: schSpec,
+            enabled: sch.enabled,
+          });
+          if (sch.enabled || mode === "triggers") {
+            const nodeKey = `trig:schedule:${bot.id}:${sch.id}`;
+            triggerAccum.set(nodeKey, {
+              nodeKey,
+              kind: "schedule",
+              sourceKind: "schedule",
+              triggerId: sch.id,
+              name: schName,
+              label: `${schName} (${botTag})`,
+              botId: bot.id,
+              botName: botTag,
+              schedule: schSpec,
+              enabled: sch.enabled,
+              activeTaskIds: new Set(),
+              recentRunCount: 0,
+              lastRunAt: null,
+              lastRunStatus: null,
+              severity: "normal",
+            });
+          }
+        }
+        for (const sub of bot.eventSubscriptions) {
+          const subName = sub.eventKind || sub.id;
+          eventSubMetaByBotAndId.set(`${bot.id}:${sub.id}`, {
+            name: subName,
+            enabled: sub.enabled,
+          });
+          if (sub.enabled || mode === "triggers") {
+            const nodeKey = `trig:event:${bot.id}:${sub.id}`;
+            triggerAccum.set(nodeKey, {
+              nodeKey,
+              kind: "event",
+              sourceKind: "event",
+              triggerId: sub.id,
+              name: subName,
+              label: `${subName} (${botTag})`,
+              botId: bot.id,
+              botName: botTag,
+              schedule: null,
+              enabled: sub.enabled,
+              activeTaskIds: new Set(),
+              recentRunCount: 0,
+              lastRunAt: null,
+              lastRunStatus: null,
+              severity: "normal",
+            });
+          }
+        }
+      }
+
+      for (const run of recentTriggerRuns) {
+        if (!visibleBotIdSet.has(run.botId)) continue;
+        if (isDispatchCallbackTriggerRun(run)) continue;
+        const runTaskVis = run.taskId ? getTaskVisibility(run.taskId) : null;
+        if (runTaskVis?.state === "hidden") {
+          continue;
+        }
+        const runTaskRow = runTaskVis?.state === "visible" ? runTaskVis.row : null;
+        const trigKind: "schedule" | "event" = isTriggerKindSchedule(run.source)
+          ? "schedule"
+          : "event";
+        const rawTrigId = run.triggerId || run.source;
+        const isTaskReconcile = run.triggerId?.startsWith("task_reconcile:") === true;
+        const trigId = isTaskReconcile ? "task_reconcile" : rawTrigId;
+        const sourceKind: BotGraphTopologyTriggerSourceKind = isTaskReconcile
+          ? "task_reconcile"
+          : trigKind;
+        const nodeKey = `trig:${trigKind}:${run.botId}:${trigId}`;
+        const bot = visibleBotMap.get(run.botId);
+        const botTag = bot?.shortName || bot?.name || run.botId;
+        const schMeta = scheduleMetaByBotAndId.get(`${run.botId}:${trigId}`);
+        const evtMeta = eventSubMetaByBotAndId.get(`${run.botId}:${trigId}`);
+        let acc = triggerAccum.get(nodeKey);
+        if (!acc) {
+          const rawName = isTaskReconcile
+            ? "task_reconcile"
+            : (schMeta?.name ?? evtMeta?.name ?? trigId);
+          const label = isTaskReconcile
+            ? `Task Reconciliation (${botTag})`
+            : `${rawName} (${botTag})`;
+          acc = {
+            nodeKey,
+            kind: trigKind,
+            sourceKind,
+            triggerId: trigId,
+            name: rawName,
+            label,
+            botId: run.botId,
+            botName: botTag,
+            schedule: schMeta?.schedule ?? null,
+            enabled: schMeta?.enabled ?? evtMeta?.enabled ?? true,
+            activeTaskIds: new Set(),
+            recentRunCount: 0,
+            lastRunAt: null,
+            lastRunStatus: null,
+            severity: "normal",
+          };
+          triggerAccum.set(nodeKey, acc);
+        }
+        acc.recentRunCount += 1;
+        if (!acc.lastRunAt || run.createdAt > acc.lastRunAt) {
+          acc.lastRunAt = run.createdAt;
+          acc.lastRunStatus = run.status;
+        }
+        if (
+          run.status === "blocked_budget" ||
+          run.status === "blocked_rate_limit" ||
+          run.status === "blocked_paused"
+        ) {
+          acc.severity = pickHigherSeverity(acc.severity, "warning");
+        }
+        const triggerRootTaskId = runTaskRow
+          ? toSafeRootId(runTaskRow.rootTaskId ?? runTaskRow.taskId)
+          : null;
+        semanticSignals.push({
+          kind: "trigger_thread",
+          layer: "active",
+          fromNodeKey: nodeKey,
+          toNodeKey: resolveThreadOrBotNodeKey(
+            run.botId,
+            runTaskRow ? threadIdByTaskId.get(runTaskRow.taskId) : null,
+          ),
+          severity: acc.severity,
+          rootTaskId: triggerRootTaskId,
+          item: {
+            kind: "event",
+            id: run.runId,
+            title: run.summary || `${trigKind}:${rawTrigId}`,
+            status: run.status,
+            rootTaskId: triggerRootTaskId,
+            createdAt: run.createdAt,
+          },
         });
-        if (sch.enabled || mode === "triggers") {
-          const nodeKey = `trig:schedule:${bot.id}:${sch.id}`;
-          triggerAccum.set(nodeKey, {
+      }
+
+      for (const task of hydratedTasks) {
+        if (!task.sourceScheduleId) continue;
+        const bot = visibleBotMap.get(task.ownerBotId);
+        const botTag = bot?.shortName || bot?.name || task.ownerBotId;
+        const nodeKey = `trig:schedule:${task.ownerBotId}:${task.sourceScheduleId}`;
+        const schMeta = scheduleMetaByBotAndId.get(`${task.ownerBotId}:${task.sourceScheduleId}`);
+        let acc = triggerAccum.get(nodeKey);
+        if (!acc) {
+          const rawName = schMeta?.name ?? task.sourceScheduleId;
+          acc = {
             nodeKey,
             kind: "schedule",
             sourceKind: "schedule",
-            triggerId: sch.id,
-            name: schName,
-            label: `${schName} (${botTag})`,
-            botId: bot.id,
+            triggerId: task.sourceScheduleId,
+            name: rawName,
+            label: `${rawName} (${botTag})`,
+            botId: task.ownerBotId,
             botName: botTag,
-            schedule: schSpec,
-            enabled: sch.enabled,
+            schedule: schMeta?.schedule ?? null,
+            enabled: schMeta?.enabled ?? true,
             activeTaskIds: new Set(),
             recentRunCount: 0,
             lastRunAt: null,
             lastRunStatus: null,
             severity: "normal",
-          });
+          };
+          triggerAccum.set(nodeKey, acc);
         }
-      }
-      for (const sub of bot.eventSubscriptions) {
-        const subName = sub.eventKind || sub.id;
-        eventSubMetaByBotAndId.set(`${bot.id}:${sub.id}`, {
-          name: subName,
-          enabled: sub.enabled,
-        });
-        if (sub.enabled || mode === "triggers") {
-          const nodeKey = `trig:event:${bot.id}:${sub.id}`;
-          triggerAccum.set(nodeKey, {
-            nodeKey,
-            kind: "event",
-            sourceKind: "event",
-            triggerId: sub.id,
-            name: subName,
-            label: `${subName} (${botTag})`,
-            botId: bot.id,
-            botName: botTag,
-            schedule: null,
-            enabled: sub.enabled,
-            activeTaskIds: new Set(),
-            recentRunCount: 0,
-            lastRunAt: null,
-            lastRunStatus: null,
-            severity: "normal",
-          });
+        const isActive = isBotTaskActiveStatus(task.status);
+        if (isActive) {
+          acc.activeTaskIds.add(task.taskId);
+          acc.severity = pickHigherSeverity(acc.severity, computeTaskSeverity(task));
         }
-      }
-    }
-
-    for (const run of recentTriggerRuns) {
-      if (!visibleBotIdSet.has(run.botId)) continue;
-      if (isDispatchCallbackTriggerRun(run)) continue;
-      const runTaskVis = run.taskId ? getTaskVisibility(run.taskId) : null;
-      if (runTaskVis?.state === "hidden") {
-        continue;
-      }
-      const runTaskRow = runTaskVis?.state === "visible" ? runTaskVis.row : null;
-      const trigKind: "schedule" | "event" = isTriggerKindSchedule(run.source)
-        ? "schedule"
-        : "event";
-      const rawTrigId = run.triggerId || run.source;
-      const isTaskReconcile = run.triggerId?.startsWith("task_reconcile:") === true;
-      const trigId = isTaskReconcile ? "task_reconcile" : rawTrigId;
-      const sourceKind: BotGraphTopologyTriggerSourceKind = isTaskReconcile
-        ? "task_reconcile"
-        : trigKind;
-      const nodeKey = `trig:${trigKind}:${run.botId}:${trigId}`;
-      const bot = visibleBotMap.get(run.botId);
-      const botTag = bot?.shortName || bot?.name || run.botId;
-      const schMeta = scheduleMetaByBotAndId.get(`${run.botId}:${trigId}`);
-      const evtMeta = eventSubMetaByBotAndId.get(`${run.botId}:${trigId}`);
-      let acc = triggerAccum.get(nodeKey);
-      if (!acc) {
-        const rawName = isTaskReconcile
-          ? "task_reconcile"
-          : (schMeta?.name ?? evtMeta?.name ?? trigId);
-        const label = isTaskReconcile
-          ? `Task Reconciliation (${botTag})`
-          : `${rawName} (${botTag})`;
-        acc = {
-          nodeKey,
-          kind: trigKind,
-          sourceKind,
-          triggerId: trigId,
-          name: rawName,
-          label,
-          botId: run.botId,
-          botName: botTag,
-          schedule: schMeta?.schedule ?? null,
-          enabled: schMeta?.enabled ?? evtMeta?.enabled ?? true,
-          activeTaskIds: new Set(),
-          recentRunCount: 0,
-          lastRunAt: null,
-          lastRunStatus: null,
-          severity: "normal",
-        };
-        triggerAccum.set(nodeKey, acc);
-      }
-      acc.recentRunCount += 1;
-      if (!acc.lastRunAt || run.createdAt > acc.lastRunAt) {
-        acc.lastRunAt = run.createdAt;
-        acc.lastRunStatus = run.status;
-      }
-      if (
-        run.status === "blocked_budget" ||
-        run.status === "blocked_rate_limit" ||
-        run.status === "blocked_paused"
-      ) {
-        acc.severity = pickHigherSeverity(acc.severity, "warning");
-      }
-      const triggerRootTaskId = runTaskRow
-        ? toSafeRootId(runTaskRow.rootTaskId ?? runTaskRow.taskId)
-        : null;
-      semanticSignals.push({
-        kind: "trigger_thread",
-        layer: "active",
-        fromNodeKey: nodeKey,
-        toNodeKey: resolveThreadOrBotNodeKey(
-          run.botId,
-          runTaskRow ? threadIdByTaskId.get(runTaskRow.taskId) : null,
-        ),
-        severity: acc.severity,
-        rootTaskId: triggerRootTaskId,
-        item: {
-          kind: "event",
-          id: run.runId,
-          title: run.summary || `${trigKind}:${rawTrigId}`,
-          status: run.status,
-          rootTaskId: triggerRootTaskId,
-          createdAt: run.createdAt,
-        },
-      });
-    }
-
-    for (const task of hydratedTasks) {
-      if (!task.sourceScheduleId) continue;
-      const bot = visibleBotMap.get(task.ownerBotId);
-      const botTag = bot?.shortName || bot?.name || task.ownerBotId;
-      const nodeKey = `trig:schedule:${task.ownerBotId}:${task.sourceScheduleId}`;
-      const schMeta = scheduleMetaByBotAndId.get(`${task.ownerBotId}:${task.sourceScheduleId}`);
-      let acc = triggerAccum.get(nodeKey);
-      if (!acc) {
-        const rawName = schMeta?.name ?? task.sourceScheduleId;
-        acc = {
-          nodeKey,
-          kind: "schedule",
-          sourceKind: "schedule",
-          triggerId: task.sourceScheduleId,
-          name: rawName,
-          label: `${rawName} (${botTag})`,
-          botId: task.ownerBotId,
-          botName: botTag,
-          schedule: schMeta?.schedule ?? null,
-          enabled: schMeta?.enabled ?? true,
-          activeTaskIds: new Set(),
-          recentRunCount: 0,
-          lastRunAt: null,
-          lastRunStatus: null,
-          severity: "normal",
-        };
-        triggerAccum.set(nodeKey, acc);
-      }
-      const isActive = isBotTaskActiveStatus(task.status);
-      if (isActive) {
-        acc.activeTaskIds.add(task.taskId);
-        acc.severity = pickHigherSeverity(acc.severity, computeTaskSeverity(task));
-      }
-      const safeRoot = toSafeRootId(task.rootTaskId);
-      semanticSignals.push({
-        kind: "trigger_thread",
-        layer: isActive ? "active" : "history_30d",
-        fromNodeKey: nodeKey,
-        toNodeKey: resolveThreadOrBotNodeKey(task.ownerBotId, threadIdByTaskId.get(task.taskId)),
-        severity: isActive ? computeTaskSeverity(task) : "normal",
-        rootTaskId: safeRoot,
-        item: {
-          kind: "task",
-          id: task.taskId,
-          title: task.title,
-          status: task.status,
+        const safeRoot = toSafeRootId(task.rootTaskId);
+        semanticSignals.push({
+          kind: "trigger_thread",
+          layer: isActive ? "active" : "history_30d",
+          fromNodeKey: nodeKey,
+          toNodeKey: resolveThreadOrBotNodeKey(task.ownerBotId, threadIdByTaskId.get(task.taskId)),
+          severity: isActive ? computeTaskSeverity(task) : "normal",
           rootTaskId: safeRoot,
-          createdAt: task.updatedAt,
-        },
-      });
+          item: {
+            kind: "task",
+            id: task.taskId,
+            title: task.title,
+            status: task.status,
+            rootTaskId: safeRoot,
+            createdAt: task.updatedAt,
+          },
+        });
+      }
     }
 
-    const activeTriggerEntries = Array.from(triggerAccum.values()).filter((acc) => {
-      if (!pruneZeroRunTriggers) return true;
-      return acc.recentRunCount > 0 || acc.activeTaskIds.size > 0;
-    });
+    const activeTriggerEntries =
+      mode === "live"
+        ? []
+        : Array.from(triggerAccum.values()).filter((acc) => {
+            if (!pruneZeroRunTriggers) return true;
+            return acc.recentRunCount > 0 || acc.activeTaskIds.size > 0;
+          });
 
     for (const acc of activeTriggerEntries) {
       semanticSignals.push({
@@ -2277,13 +2384,13 @@ export class BotGraphService {
     const agentsForGrouping = dropArchivedAgents
       ? Array.from(agentMap.values()).filter((ag) => !ag.isArchived)
       : Array.from(agentMap.values());
-    const workspaceGroups = foldArchivedAgentsByWorkspace({
+    const rawWorkspaceGroups = foldArchivedAgentsByWorkspace({
       agents: agentsForGrouping,
       workspacesById,
       referencedWorkspaceIds: filteredRefWsIds,
     });
     const agentRelatedTaskIds: string[] = [];
-    for (const wsGroup of workspaceGroups) {
+    for (const wsGroup of rawWorkspaceGroups) {
       for (const ag of wsGroup.activeAgents) {
         for (const tid of ag.relatedTaskIds) agentRelatedTaskIds.push(tid);
       }
@@ -2292,6 +2399,148 @@ export class BotGraphService {
       }
     }
     prefetchTaskVisibility(agentRelatedTaskIds);
+
+    const focusWorkspaceIdSet = new Set<string>();
+    if (mode === "live" && focusRootSet.size > 0) {
+      for (const ref of taskLinksForWsEdge) {
+        const safeRoot = toSafeRootId(ref.task.rootTaskId) ?? ref.task.rootTaskId;
+        if (focusRootSet.has(safeRoot) || focusRootSet.has(ref.task.taskId)) {
+          focusWorkspaceIdSet.add(ref.wsId);
+        }
+      }
+      for (const wsGroup of rawWorkspaceGroups) {
+        if (!wsGroup.workspaceId) continue;
+        for (const ag of wsGroup.activeAgents) {
+          const hit = ag.relatedTaskIds.some((tid) => {
+            const tr = getVisibleTaskRow(tid);
+            if (!tr) return false;
+            const safeRoot = toSafeRootId(tr.rootTaskId ?? tr.taskId) ?? tr.taskId;
+            return focusRootSet.has(safeRoot) || focusRootSet.has(tr.taskId);
+          });
+          if (hit) {
+            focusWorkspaceIdSet.add(wsGroup.workspaceId);
+            break;
+          }
+        }
+      }
+    }
+
+    let omittedEmptyWorkspaces = 0;
+    const workspaceGroups: BotGraphTopologyWorkspaceGroup[] = [];
+    for (const wsGroup of rawWorkspaceGroups) {
+      if (mode === "live") {
+        const isBare = isBareWorkspaceGroup(wsGroup);
+        const hasRetainedAgents = wsGroup.activeAgents.length > 0;
+        const matchesFocus =
+          wsGroup.workspaceId !== null && focusWorkspaceIdSet.has(wsGroup.workspaceId);
+        if (isBare || (!hasRetainedAgents && !matchesFocus)) {
+          omittedEmptyWorkspaces += 1;
+          continue;
+        }
+      }
+      const wsAgentCount = wsGroup.activeAgents.length;
+      const wsBlockedCount = wsGroup.activeAgents.filter(
+        (ag) =>
+          ag.pendingPermissions.length > 0 ||
+          ag.runtimeStatus === "waiting_permission" ||
+          ag.runtimeStatus === "failed",
+      ).length;
+      const wsHasRunning = wsGroup.activeAgents.some((ag) => ag.runtimeStatus === "running");
+      let wsLabel: string | undefined;
+      if (wsAgentCount > 0 && wsBlockedCount > 0) {
+        wsLabel = `${wsAgentCount} 代理 · ${wsBlockedCount} 阻塞`;
+      } else if (wsAgentCount > 0 && !wsHasRunning) {
+        wsLabel = `${wsAgentCount} 代理 · 待收口`;
+      } else if (wsAgentCount > 0) {
+        wsLabel = `${wsAgentCount} 代理`;
+      }
+      const outgoingSummary: BotGraphOutgoingSummary = {
+        ...(wsLabel ? { label: wsLabel } : {}),
+        agentCount: wsAgentCount,
+        blockedCount: wsBlockedCount,
+      };
+      workspaceGroups.push({
+        ...wsGroup,
+        outgoingSummary,
+      });
+    }
+
+    const keptWorkspaceNodeKeySet = new Set(workspaceGroups.map((w) => w.nodeKey));
+    const keptAgentNodeKeySet = new Set<string>();
+    const activeWorkspaceNodeKeysByBot = new Map<string, Set<string>>();
+    const activeAgentCountByBot = new Map<string, number>();
+    for (const wsGroup of workspaceGroups) {
+      for (const ag of wsGroup.activeAgents) {
+        keptAgentNodeKeySet.add(ag.nodeKey);
+        if (ag.ownerBotId && visibleBotIdSet.has(ag.ownerBotId)) {
+          let wsSet = activeWorkspaceNodeKeysByBot.get(ag.ownerBotId);
+          if (!wsSet) {
+            wsSet = new Set<string>();
+            activeWorkspaceNodeKeysByBot.set(ag.ownerBotId, wsSet);
+          }
+          wsSet.add(wsGroup.nodeKey);
+          activeAgentCountByBot.set(
+            ag.ownerBotId,
+            (activeAgentCountByBot.get(ag.ownerBotId) ?? 0) + 1,
+          );
+        }
+      }
+      for (const arch of wsGroup.archivedAgents) {
+        keptAgentNodeKeySet.add(arch.nodeKey);
+      }
+    }
+
+    const blockedTaskCountByBot = new Map<string, number>();
+    for (const task of hydratedTasks) {
+      if (task.status === "blocked") {
+        blockedTaskCountByBot.set(
+          task.ownerBotId,
+          (blockedTaskCountByBot.get(task.ownerBotId) ?? 0) + 1,
+        );
+      }
+    }
+    for (const botNode of botNodes) {
+      const workspaceCount = activeWorkspaceNodeKeysByBot.get(botNode.botId)?.size ?? 0;
+      const agentCount = activeAgentCountByBot.get(botNode.botId) ?? 0;
+      const blockedCount = blockedTaskCountByBot.get(botNode.botId) ?? 0;
+      let label: string | undefined;
+      if (workspaceCount > 0 || agentCount > 0) {
+        label = `${workspaceCount} 工作区 · ${agentCount} 代理${blockedCount > 0 ? ` · ${blockedCount} 阻塞` : ""}`;
+      } else if (blockedCount > 0) {
+        label = `${blockedCount} 阻塞任务`;
+      } else if (botNode.activeTaskCount > 0) {
+        label = `${botNode.activeTaskCount} 进行中任务`;
+      }
+      botNode.outgoingSummary = {
+        ...(label ? { label } : {}),
+        workspaceCount,
+        agentCount,
+        blockedCount,
+      };
+    }
+
+    /**
+     * `omittedIdleBots` counts viewer-visible bots that are completely quiet in live mode:
+     * `status === "idle"`, zero pending-reply threads, zero waiting permissions, zero active tasks,
+     * and zero retained live workspace agents. PR-A keeps them in `bots[]` for visibility
+     * compatibility while exposing this count for PR-B's collapsible footer pill.
+     */
+    const omittedIdleBots =
+      mode === "live"
+        ? botNodes.filter(
+            (b) =>
+              b.status === "idle" &&
+              b.needsReplyThreadCount === 0 &&
+              b.waitingPermissionCount === 0 &&
+              b.activeTaskCount === 0 &&
+              (activeAgentCountByBot.get(b.botId) ?? 0) === 0,
+          ).length
+        : 0;
+    const hiddenSummary: BotGraphHiddenSummary = {
+      omittedTriggers: mode === "live" ? omittedTriggers : 0,
+      omittedEmptyWorkspaces: mode === "live" ? omittedEmptyWorkspaces : 0,
+      omittedIdleBots,
+    };
 
     // Connect Tasks/Bots -> Active Agents (`agent_dispatch`) and Tasks/Bots -> Workspaces (`workspace_link`)
     const botConnectedToWsViaActiveAgent = new Set<string>();
@@ -2442,11 +2691,30 @@ export class BotGraphService {
     }
 
     const activeTriggerNodeKeySet = new Set(triggerNodes.map((tr) => tr.nodeKey));
-    const prunedSemanticSignals = pruneZeroRunTriggers
-      ? semanticSignals.filter(
-          (sig) => sig.kind !== "trigger_thread" || activeTriggerNodeKeySet.has(sig.fromNodeKey),
-        )
-      : semanticSignals;
+    const prunedSemanticSignals = semanticSignals.filter((sig) => {
+      if (pruneZeroRunTriggers && sig.kind === "trigger_thread") {
+        if (!activeTriggerNodeKeySet.has(sig.fromNodeKey)) return false;
+      }
+      if (mode === "live") {
+        if (sig.kind === "workspace_link" || sig.kind === "bot_workspace") {
+          if (sig.toNodeKey.startsWith("ws:") && !keptWorkspaceNodeKeySet.has(sig.toNodeKey)) {
+            return false;
+          }
+          if (sig.fromNodeKey.startsWith("ws:") && !keptWorkspaceNodeKeySet.has(sig.fromNodeKey)) {
+            return false;
+          }
+        }
+        if (sig.kind === "agent_dispatch" || sig.kind === "bot_agent") {
+          if (sig.toNodeKey.startsWith("agent:") && !keptAgentNodeKeySet.has(sig.toNodeKey)) {
+            return false;
+          }
+          if (sig.fromNodeKey.startsWith("agent:") && !keptAgentNodeKeySet.has(sig.fromNodeKey)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    });
     const allSplitEdges = buildSplitTopologyEdges(prunedSemanticSignals);
     let includeHistory30d = params.includeHistory30d === true;
     if (mode === "live") {
@@ -2650,6 +2918,7 @@ export class BotGraphService {
       hiddenHistoryEdgeCount,
       foldedThreadCount,
       foldedTaskCount,
+      hiddenSummary,
     };
   }
 

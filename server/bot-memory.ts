@@ -8991,6 +8991,108 @@ export class BotMemoryStore {
     return row !== undefined;
   }
 
+  /**
+   * Lightweight distinct trigger-key aggregate for live-mode `hiddenSummary.omittedTriggers`.
+   * Avoids scanning full 30-day `bot_trigger_runs` detail rows (`summary`, `delivery`, etc.)
+   * and excludes runs linked to tasks owned by bots outside `botIds`.
+   */
+  listDistinctTriggerKeysForBots(
+    botIds: readonly string[],
+    sinceIso: string,
+  ): Array<{
+    botId: string;
+    kind: "schedule" | "event";
+    triggerId: string;
+    hasTasklessRun: boolean;
+    taskIdsNeedingCheck: string[];
+  }> {
+    if (this.closed || botIds.length === 0) return [];
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+    const placeholders = unique.map(() => "?").join(", ");
+    const byKey = new Map<
+      string,
+      {
+        botId: string;
+        kind: "schedule" | "event";
+        triggerId: string;
+        hasTasklessRun: boolean;
+        taskIds: Set<string>;
+      }
+    >();
+
+    const ensure = (botId: string, kind: "schedule" | "event", triggerId: string) => {
+      const key = `${kind}:${botId}:${triggerId}`;
+      let entry = byKey.get(key);
+      if (!entry) {
+        entry = { botId, kind, triggerId, hasTasklessRun: false, taskIds: new Set() };
+        byKey.set(key, entry);
+      }
+      return entry;
+    };
+
+    const tasklessRows = this.db
+      .prepare(
+        `SELECT bot_id,
+                CASE WHEN source = 'schedule' THEN 'schedule' ELSE 'event' END AS kind,
+                CASE WHEN trigger_id LIKE 'task_reconcile:%' THEN 'task_reconcile' ELSE COALESCE(trigger_id, source) END AS trig_id
+         FROM bot_trigger_runs
+         WHERE bot_id IN (${placeholders})
+           AND source != 'delegation'
+           AND (trigger_id IS NULL OR trigger_id NOT LIKE 'dispatch:%')
+           AND source NOT LIKE 'dispatch:%'
+           AND created_at >= ?
+           AND (task_id IS NULL OR NOT EXISTS (SELECT 1 FROM bot_tasks t WHERE t.task_id = bot_trigger_runs.task_id))
+         GROUP BY bot_id, kind, trig_id`,
+      )
+      .all(...unique, sinceIso) as Array<{
+      bot_id: string;
+      kind: string;
+      trig_id: string;
+    }>;
+    for (const row of tasklessRows) {
+      const entry = ensure(row.bot_id, row.kind === "schedule" ? "schedule" : "event", row.trig_id);
+      entry.hasTasklessRun = true;
+    }
+
+    const linkedRows = this.db
+      .prepare(
+        `SELECT DISTINCT
+                r.bot_id AS bot_id,
+                CASE WHEN r.source = 'schedule' THEN 'schedule' ELSE 'event' END AS kind,
+                CASE WHEN r.trigger_id LIKE 'task_reconcile:%' THEN 'task_reconcile' ELSE COALESCE(r.trigger_id, r.source) END AS trig_id,
+                r.task_id AS task_id
+         FROM bot_trigger_runs r
+         JOIN bot_tasks t ON t.task_id = r.task_id
+         WHERE r.bot_id IN (${placeholders})
+           AND t.owner_bot_id IN (${placeholders})
+           AND r.source != 'delegation'
+           AND (r.trigger_id IS NULL OR r.trigger_id NOT LIKE 'dispatch:%')
+           AND r.source NOT LIKE 'dispatch:%'
+           AND r.created_at >= ?`,
+      )
+      .all(...unique, ...unique, sinceIso) as Array<{
+      bot_id: string;
+      kind: string;
+      trig_id: string;
+      task_id: string;
+    }>;
+    for (const row of linkedRows) {
+      const entry = ensure(row.bot_id, row.kind === "schedule" ? "schedule" : "event", row.trig_id);
+      if (!entry.hasTasklessRun && row.task_id) {
+        entry.taskIds.add(row.task_id);
+      }
+    }
+
+    return Array.from(byKey.values()).map((entry) => ({
+      botId: entry.botId,
+      kind: entry.kind,
+      triggerId: entry.triggerId,
+      hasTasklessRun: entry.hasTasklessRun,
+      taskIdsNeedingCheck: entry.hasTasklessRun ? [] : Array.from(entry.taskIds),
+    }));
+  }
+
   listRecentTasksForBots(botIds: readonly string[], sinceIso: string, limit = 500): BotTaskDbRow[] {
     if (this.closed || botIds.length === 0) return [];
     const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));

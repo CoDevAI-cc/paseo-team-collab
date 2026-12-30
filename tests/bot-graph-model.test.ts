@@ -2,12 +2,17 @@
 import { describe, expect, it } from "vitest";
 import {
   BotGraphFutureViewModeSchema,
+  BotGraphHiddenSummarySchema,
   BotGraphOfficePresenceSummarySchema,
+  BotGraphOutgoingSummarySchema,
   BotGraphRootTaskChoiceSchema,
   BotGraphTopologyModeSchema,
   BotGraphTopologyPayloadSchema,
   BotGraphTopologyTaskNodeSchema,
   BotGraphTopologyTruncatedSchema,
+  BotGraphUpcomingScheduleSchema,
+  isBareTopologyId,
+  isBareWorkspaceId,
   aggregateFoldedTopologyEdges,
   buildSplitTopologyEdges,
   computeTaskFlowCanvasLayout,
@@ -1829,5 +1834,43 @@ describe("shared/bot-graph-model", () => {
     expect(multiLayout.edgePaths).toHaveLength(2);
     expect(multiLayout.edgePaths[0]!.d).not.toBe(multiLayout.edgePaths[1]!.d);
     expect(multiLayout.edgePaths[0]!.midY).not.toBe(multiLayout.edgePaths[1]!.midY);
+  });
+
+  it("validates PR-A bare-ID helpers and optional corner-badge / hiddenSummary schemas", () => {
+    expect(isBareTopologyId("sch 89415736")).toBe(true);
+    expect(isBareTopologyId("task_reconcile:abc")).toBe(true);
+    expect(isBareTopologyId("guardrail:budget")).toBe(true);
+    expect(isBareTopologyId("Nightly Audit")).toBe(false);
+    expect(isBareWorkspaceId("wks_71fdb1b75a6d8425")).toBe(true);
+    expect(isBareWorkspaceId("acme-web / main")).toBe(false);
+
+    expect(
+      BotGraphUpcomingScheduleSchema.parse({
+        id: "sch_morning",
+        label: "Morning Check",
+        nextRunAt: "2026-12-31T01:00:00.000Z",
+        scheduleSummary: "0 1 * * *",
+      }),
+    ).toEqual({
+      id: "sch_morning",
+      label: "Morning Check",
+      nextRunAt: "2026-12-31T01:00:00.000Z",
+      scheduleSummary: "0 1 * * *",
+    });
+    expect(
+      BotGraphOutgoingSummarySchema.parse({
+        label: "3 工作区 · 7 代理",
+        workspaceCount: 3,
+        agentCount: 7,
+        blockedCount: 0,
+      }),
+    ).toMatchObject({ workspaceCount: 3, agentCount: 7, blockedCount: 0 });
+    expect(
+      BotGraphHiddenSummarySchema.parse({
+        omittedTriggers: 20,
+        omittedEmptyWorkspaces: 10,
+        omittedIdleBots: 2,
+      }),
+    ).toEqual({ omittedTriggers: 20, omittedEmptyWorkspaces: 10, omittedIdleBots: 2 });
   });
 });
