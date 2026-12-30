@@ -1336,18 +1336,22 @@ export default function contribute(
   const ORPHAN_DELEGATION_RECONCILE_INITIAL_DELAY_MS = 2 * 60_000;
   const RESULT_OVERFLOW_GC_INTERVAL_MS = 60 * 60_000;
   const RESULT_OVERFLOW_GC_INITIAL_DELAY_MS = 2 * 60_000;
+  const DAILY_MEMORY_FOLD_INTERVAL_MS = 6 * 60 * 60_000;
+  const DAILY_MEMORY_FOLD_INITIAL_DELAY_MS = 5 * 60_000;
   let lastStaleSweepMs = 0;
   let lastTaskCompletedSweepMs = 0;
   let lastHostArchiveSyncMs = 0;
   let lastWaitingPrReconcileMs = 0;
   let lastOrphanDelegationReconcileMs = 0;
   let lastResultOverflowGcMs = 0;
+  let lastDailyMemoryFoldMs = 0;
   let staleDelegationSweepInFlight = false;
   let taskCompletedSweepInFlight = false;
   let hostArchiveSyncInFlight = false;
   let waitingPrReconcileInFlight = false;
   let orphanDelegationReconcileInFlight = false;
   let resultOverflowGcInFlight = false;
+  let dailyMemoryFoldInFlight = false;
   botScheduler = new BotScheduler({
     botStore,
     memoryStore: botMemoryStore,
@@ -1469,6 +1473,27 @@ export default function contribute(
           console.warn("[TeamCollab] Result overflow GC failed:", err);
         } finally {
           resultOverflowGcInFlight = false;
+        }
+      }
+      const dailyMemoryFoldDue =
+        lastDailyMemoryFoldMs === 0
+          ? nowMs - daemonStartedAtMs >= DAILY_MEMORY_FOLD_INITIAL_DELAY_MS
+          : nowMs - lastDailyMemoryFoldMs >= DAILY_MEMORY_FOLD_INTERVAL_MS;
+      if (!dailyMemoryFoldInFlight && dailyMemoryFoldDue) {
+        dailyMemoryFoldInFlight = true;
+        lastDailyMemoryFoldMs = nowMs;
+        try {
+          const foldRes = botRuntime.foldExpiredDailyMemoriesForAllBots({
+            olderThanDays: 7,
+            nowMs,
+          });
+          if (foldRes.foldedFiles.length > 0) {
+            invalidateRpcReadCache(BRAIN_READ_CACHE_BUCKETS);
+          }
+        } catch (err) {
+          console.warn("[TeamCollab] Auto daily memory fold failed:", err);
+        } finally {
+          dailyMemoryFoldInFlight = false;
         }
       }
     },

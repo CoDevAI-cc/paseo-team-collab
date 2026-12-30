@@ -29,6 +29,7 @@ export const TEAM_SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 export const BOT_CORE_MEMORY_DEFAULT_MAX_BYTES = 8192 as const;
 export const BOT_CORE_MEMORY_MIN_BYTES = 1024 as const;
 export const BOT_CORE_MEMORY_MAX_BYTES = 65536 as const;
+export const BOT_SOUL_MAX_BYTES = BOT_CORE_MEMORY_DEFAULT_MAX_BYTES;
 export const BOT_AVATAR_MAX_BYTES = 256 * 1024;
 export const MAX_BOT_DELEGATION_DEPTH = 2 as const;
 export const MAX_ALLOWED_DELEGATE_BOT_IDS = 32 as const;

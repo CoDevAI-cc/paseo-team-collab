@@ -4,6 +4,7 @@ import { z } from "zod";
 import {
   BOT_AVATAR_MAX_BYTES,
   BOT_CORE_MEMORY_DEFAULT_MAX_BYTES,
+  BOT_SOUL_MAX_BYTES,
   BotDefinitionSchema,
   BotIdSchema,
   BotKnowledgeScopeEnumSchema,
@@ -288,6 +289,19 @@ function detectImageFormatFromBytes(
 export const ARCHIVE_CORE_MEMORY_WRITE_ERROR =
   'Use target="core" to write root MEMORY.md (cannot write archive copy at memory/MEMORY.md).';
 
+export function assertSoulMaxBytes(
+  markdown: string,
+  maxBytes: number = BOT_SOUL_MAX_BYTES,
+): number {
+  const bytes = Buffer.byteLength(markdown, "utf8");
+  if (bytes > maxBytes) {
+    throw new Error(
+      `SOUL.md exceeds maxBytes (${bytes} > ${maxBytes}) / SOUL.md 超出字节上限（当前 ${bytes} 字节，上限 ${maxBytes} 字节）`,
+    );
+  }
+  return bytes;
+}
+
 export function isReservedCoreMemoryArchivePath(normalizedRelPath: string): boolean {
   const posixNormalized = path.posix.normalize(normalizedRelPath.replace(/\\/g, "/")).toLowerCase();
   return posixNormalized === "memory/memory.md";
@@ -541,6 +555,12 @@ export class BotStore {
     initialAgents?: string,
   ): string {
     const botDir = this.resolveBotDir(botId);
+    const soulPath = path.join(botDir, "SOUL.md");
+    const shouldWriteInitialSoul = !fs.existsSync(soulPath);
+    if (shouldWriteInitialSoul) {
+      assertSoulMaxBytes(initialSoul);
+    }
+
     const memoryDir = this.resolveBotMemoryDir(botId);
     const knowledgeDir = this.resolveBotKnowledgeDir(botId);
     const skillsDir = this.resolveBotSkillsDir(botId);
@@ -549,8 +569,7 @@ export class BotStore {
     ensurePrivateDir(knowledgeDir);
     ensurePrivateDir(skillsDir);
 
-    const soulPath = path.join(botDir, "SOUL.md");
-    if (!fs.existsSync(soulPath)) {
+    if (shouldWriteInitialSoul) {
       writeFileAtomicSecure(soulPath, initialSoul, 0o600);
     }
 
@@ -888,7 +907,8 @@ export class BotStore {
     return this.readSoulWithMeta(botId).content;
   }
 
-  writeSoul(botId: string, markdown: string): void {
+  writeSoul(botId: string, markdown: string, maxBytes: number = BOT_SOUL_MAX_BYTES): void {
+    assertSoulMaxBytes(markdown, maxBytes);
     const botDir = this.ensureBotDir(botId);
     writeFileAtomicSecure(path.join(botDir, "SOUL.md"), markdown, 0o600);
   }
@@ -1121,6 +1141,74 @@ export class BotStore {
     }
     entries.sort((a, b) => b.date.localeCompare(a.date));
     return entries.slice(0, boundedDays);
+  }
+
+  readExpiredDailyMemories(
+    botId: string,
+    options: { olderThanDays: number; nowMs?: number },
+  ): Array<{ relPath: string; date: string; content: string; updatedAt: string }> {
+    const olderThanDays = Math.max(0, Math.floor(options.olderThanDays));
+    const now = new Date(options.nowMs ?? Date.now());
+    const todayUtcDayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const botDir = this.resolveBotDir(botId);
+    const memoryDir = this.resolveBotMemoryDir(botId);
+    const dailyDir = assertSubpathInside(memoryDir, path.join(memoryDir, "daily"));
+    let dirStat: fs.Stats;
+    try {
+      dirStat = fs.lstatSync(dailyDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return [];
+      }
+      throw err;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(`Refusing non-regular or symlink daily memory directory: ${dailyDir}`);
+    }
+
+    const dailyFileRe = /^(\d{4})-(\d{2})-(\d{2})\.md$/i;
+    const msPerDay = 86_400_000;
+    const entries: Array<{ relPath: string; date: string; content: string; updatedAt: string }> =
+      [];
+    for (const dirent of fs.readdirSync(dailyDir, { withFileTypes: true })) {
+      if (dirent.isSymbolicLink() || !dirent.isFile()) {
+        continue;
+      }
+      const match = dailyFileRe.exec(dirent.name);
+      if (!match) {
+        continue;
+      }
+      const year = Number(match[1]);
+      const month = Number(match[2]);
+      const day = Number(match[3]);
+      const fileUtcDayMs = Date.UTC(year, month - 1, day);
+      const parsed = new Date(fileUtcDayMs);
+      if (
+        parsed.getUTCFullYear() !== year ||
+        parsed.getUTCMonth() !== month - 1 ||
+        parsed.getUTCDate() !== day
+      ) {
+        continue;
+      }
+      const ageDays = (todayUtcDayMs - fileUtcDayMs) / msPerDay;
+      if (ageDays <= olderThanDays) {
+        continue;
+      }
+      const fullPath = assertSubpathInside(dailyDir, path.join(dailyDir, dirent.name));
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        continue;
+      }
+      const relPath = path.relative(botDir, fullPath).replace(/\\/g, "/");
+      entries.push({
+        relPath,
+        date: `${match[1]}-${match[2]}-${match[3]}`,
+        content: fs.readFileSync(fullPath, "utf8"),
+        updatedAt: stat.mtime.toISOString(),
+      });
+    }
+    entries.sort((a, b) => a.date.localeCompare(b.date));
+    return entries;
   }
 
   private resolveKnowledgeScope(
@@ -1518,13 +1606,20 @@ export class BotStore {
   readArchiveMemory(
     botId: string,
     relPath: string,
+    options?: { rejectSymlink?: boolean },
   ): { relPath: string; content: string; bytes: number; updatedAt: string } | null {
     const normalized = normalizeArchiveMemoryRelPath(relPath);
     const botDir = this.resolveBotDir(botId);
     const memoryDir = this.resolveBotMemoryDir(botId);
     const target = assertSubpathInside(memoryDir, path.join(botDir, normalized));
     try {
-      const stat = fs.statSync(target);
+      const stat = fs.lstatSync(target);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        if (options?.rejectSymlink) {
+          throw new Error(`Refusing non-regular or symlink archive memory file: ${target}`);
+        }
+        return null;
+      }
       const content = fs.readFileSync(target, "utf8");
       return {
         relPath: normalized,
@@ -1532,7 +1627,10 @@ export class BotStore {
         bytes: Buffer.byteLength(content, "utf8"),
         updatedAt: stat.mtime.toISOString(),
       };
-    } catch {
+    } catch (err) {
+      if (options?.rejectSymlink && (err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw err;
+      }
       return null;
     }
   }
@@ -1564,11 +1662,19 @@ export class BotStore {
     const botDir = this.resolveBotDir(botId);
     const memoryDir = this.resolveBotMemoryDir(botId);
     const target = assertSubpathInside(memoryDir, path.join(botDir, normalized));
-    if (!fs.existsSync(target)) {
-      return false;
+    try {
+      const stat = fs.lstatSync(target);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        throw new Error(`Refusing non-regular or symlink archive memory file: ${target}`);
+      }
+      fs.unlinkSync(target);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return false;
+      }
+      throw err;
     }
-    fs.rmSync(target, { force: true });
-    return true;
   }
 
   saveAvatarDataUri(botId: string, dataUri: string | null): string | null {

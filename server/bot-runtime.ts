@@ -297,6 +297,7 @@ import {
   validateBotKnowledgePolicyForWrite,
 } from "./bot-knowledge-access.js";
 import {
+  assertSoulMaxBytes,
   isReservedCoreMemoryArchivePath,
   normalizeArchiveMemoryRelPath,
   normalizeKnowledgeRelPath,
@@ -4141,6 +4142,9 @@ export class BotRuntime {
             `Batch accept containing '${existing.target}' (${resolveEvolutionRiskTier(existing.target)} risk) requires confirmHighRisk: true`,
           );
         }
+        if (existing.target === "soul") {
+          assertSoulMaxBytes(existing.proposedMarkdown);
+        }
         const cas = this.checkEvolutionApplyCas(bot, existing, {
           expectedCurrentSha256: item.expectedCurrentSha256,
         });
@@ -4697,6 +4701,9 @@ export class BotRuntime {
       const preApplyMarkdown = cas.disk.existed ? cas.disk.content : null;
       const preApplyExisted = cas.disk.existed;
       const finalMarkdown = input.editedMarkdown ?? existing.proposedMarkdown;
+      if (existing.target === "soul") {
+        assertSoulMaxBytes(finalMarkdown);
+      }
       this.applyEvolutionTargetToDisk(bot, existing, finalMarkdown, input.actorMemberId);
       const appliedContentSha256 = computeEvolutionContentSha256(finalMarkdown);
 
@@ -4803,6 +4810,11 @@ export class BotRuntime {
       throw new Error(`Bot '${input.botId}' not found`);
     }
     this.assertCanEdit(bot, input.actorMemberId);
+
+    // Validate SOUL.md size before persisting policy updates to keep saveBrain atomic.
+    if (input.soulMarkdown !== undefined) {
+      assertSoulMaxBytes(input.soulMarkdown);
+    }
 
     let updatedBot = bot;
     if (input.memoryPolicy || input.knowledgePolicy) {
@@ -10403,31 +10415,24 @@ export class BotRuntime {
     };
   }
 
-  foldDailyMemories(input: TeamCollabBotsMemoryFoldInput) {
-    const bot = this.botStore.getBot(input.botId);
-    if (!bot) {
-      throw new Error(`Bot '${input.botId}' not found`);
-    }
-    this.assertCanEdit(bot, input.actorMemberId);
-
-    const dailies = this.botStore.readRecentDailyMemories(bot.id, input.days);
-    const coreBefore = this.botStore.readCoreMemory(bot.id).content;
+  private extractNovelDailyMemoryLines(
+    coreBefore: string,
+    dailies: ReadonlyArray<{ relPath: string; date: string; content: string }>,
+  ): string[] {
     const existingSet = new Set(
       coreBefore
         .split(/\r?\n/)
         .map((line) =>
           line
             .replace(/^[-*]\s+/, "")
+            .replace(/^\[\d{4}-\d{2}-\d{2}\]\s+/, "")
             .trim()
             .toLowerCase(),
         )
         .filter((line) => line.length > 0),
     );
-
     const novelLines: string[] = [];
-    const foldedFiles: string[] = [];
     for (const daily of dailies) {
-      foldedFiles.push(daily.relPath);
       for (const rawLine of daily.content.split(/\r?\n/)) {
         const trimmed = rawLine.trim();
         if (!trimmed || trimmed.startsWith("#")) continue;
@@ -10439,6 +10444,67 @@ export class BotRuntime {
         novelLines.push(`- [${daily.date}] ${normalized}`);
       }
     }
+    return novelLines;
+  }
+
+  private archiveFoldedDailyEntries(
+    botId: string,
+    dailies: ReadonlyArray<{ relPath: string; date: string; content: string }>,
+  ): void {
+    const byMonth = new Map<string, Array<{ relPath: string; date: string; content: string }>>();
+    for (const daily of dailies) {
+      const ym = /^\d{4}-\d{2}/.test(daily.date)
+        ? daily.date.slice(0, 7)
+        : new Date().toISOString().slice(0, 7);
+      const list = byMonth.get(ym);
+      if (list) {
+        list.push(daily);
+      } else {
+        byMonth.set(ym, [daily]);
+      }
+    }
+
+    for (const [ym, monthDailies] of byMonth) {
+      const topicRel = normalizeArchiveMemoryRelPath(`memory/topics/folded-${ym}.md`);
+      const existingTopic =
+        this.botStore.readArchiveMemory(botId, topicRel, { rejectSymlink: true })?.content ?? "";
+      const newSegments: string[] = [];
+      for (const d of monthDailies) {
+        const escapedDate = d.date.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const headingRe = new RegExp(`^##\\s+${escapedDate}\\s*$`, "m");
+        if (headingRe.test(existingTopic)) {
+          continue;
+        }
+        newSegments.push(`## ${d.date}\n${d.content.trim()}`);
+      }
+      if (newSegments.length > 0) {
+        const nextTopic =
+          existingTopic.trim().length > 0
+            ? `${existingTopic.trimEnd()}\n\n${newSegments.join("\n\n")}\n`
+            : `# Folded Daily Logs (${ym})\n\n${newSegments.join("\n\n")}\n`;
+        const savedTopic = this.botStore.writeArchiveMemory(botId, topicRel, nextTopic);
+        this.memoryStore.indexMemoryDoc(botId, savedTopic.relPath, nextTopic, savedTopic.updatedAt);
+      }
+
+      for (const daily of monthDailies) {
+        if (this.botStore.deleteArchiveMemory(botId, daily.relPath)) {
+          this.memoryStore.removeMemoryDoc(botId, daily.relPath);
+        }
+      }
+    }
+  }
+
+  foldDailyMemories(input: TeamCollabBotsMemoryFoldInput) {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    this.assertCanEdit(bot, input.actorMemberId);
+
+    const dailies = this.botStore.readRecentDailyMemories(bot.id, input.days);
+    const coreBefore = this.botStore.readCoreMemory(bot.id).content;
+    const foldedFiles = dailies.map((daily) => daily.relPath);
+    const novelLines = this.extractNovelDailyMemoryLines(coreBefore, dailies);
 
     let nextCore = coreBefore;
     if (novelLines.length > 0) {
@@ -10454,22 +10520,7 @@ export class BotRuntime {
     }
 
     if (input.archiveFoldedDaily && dailies.length > 0) {
-      const ym = dailies[0]?.date.slice(0, 7) || new Date().toISOString().slice(0, 7);
-      const topicRel = normalizeArchiveMemoryRelPath(`memory/topics/folded-${ym}.md`);
-      const existingTopic = this.botStore.readArchiveMemory(bot.id, topicRel)?.content ?? "";
-      const archiveSegments = dailies.map((d) => `## ${d.date}\n${d.content.trim()}`);
-      const nextTopic =
-        existingTopic.trim().length > 0
-          ? `${existingTopic.trimEnd()}\n\n${archiveSegments.join("\n\n")}\n`
-          : `# Folded Daily Logs (${ym})\n\n${archiveSegments.join("\n\n")}\n`;
-      const savedTopic = this.botStore.writeArchiveMemory(bot.id, topicRel, nextTopic);
-      this.memoryStore.indexMemoryDoc(bot.id, savedTopic.relPath, nextTopic, savedTopic.updatedAt);
-
-      for (const daily of dailies) {
-        if (this.botStore.deleteArchiveMemory(bot.id, daily.relPath)) {
-          this.memoryStore.removeMemoryDoc(bot.id, daily.relPath);
-        }
-      }
+      this.archiveFoldedDailyEntries(bot.id, dailies);
     }
 
     const coreAfter = this.botStore.readCoreMemory(bot.id);
@@ -10485,6 +10536,70 @@ export class BotRuntime {
         allowedPrivateMemberId: memAccess.memberId,
       }),
     };
+  }
+
+  foldExpiredDailyMemoriesForAllBots(params?: { olderThanDays?: number; nowMs?: number }): {
+    botsScanned: number;
+    botsFolded: number;
+    foldedFiles: string[];
+    appendedLines: number;
+    coreSkippedOverflow: number;
+    errors: Array<{ botId: string; error: string }>;
+  } {
+    const olderThanDays = params?.olderThanDays ?? 7;
+    const nowMs = params?.nowMs ?? Date.now();
+    const bots = this.botStore.listBots();
+    const summary = {
+      botsScanned: bots.length,
+      botsFolded: 0,
+      foldedFiles: [] as string[],
+      appendedLines: 0,
+      coreSkippedOverflow: 0,
+      errors: [] as Array<{ botId: string; error: string }>,
+    };
+
+    for (const bot of bots) {
+      try {
+        const expired = this.botStore.readExpiredDailyMemories(bot.id, {
+          olderThanDays,
+          nowMs,
+        });
+        if (expired.length === 0) {
+          continue;
+        }
+        const coreBefore = this.botStore.readCoreMemory(bot.id).content;
+        const novelLines = this.extractNovelDailyMemoryLines(coreBefore, expired);
+        let appendedForBot = 0;
+        if (novelLines.length > 0) {
+          const base = coreBefore.trimEnd();
+          const block = novelLines.join("\n");
+          const nextCore =
+            base.length > 0 ? `${base}\n\n${block}\n` : `# Core Memory\n\n${block}\n`;
+          const maxBytes = bot.memoryPolicy.coreMemoryMaxBytes;
+          const nextBytes = Buffer.byteLength(nextCore, "utf8");
+          if (nextBytes <= maxBytes) {
+            const savedCore = this.botStore.writeCoreMemory(bot.id, nextCore, maxBytes);
+            this.memoryStore.indexMemoryDoc(bot.id, "MEMORY.md", nextCore, savedCore.updatedAt);
+            appendedForBot = novelLines.length;
+          } else {
+            summary.coreSkippedOverflow += 1;
+            console.warn(
+              `[TeamCollab] Auto daily memory fold skipped MEMORY.md append for bot '${bot.id}' (${nextBytes} > ${maxBytes} bytes); archiving daily files only.`,
+            );
+          }
+        }
+        this.archiveFoldedDailyEntries(bot.id, expired);
+        summary.botsFolded += 1;
+        summary.appendedLines += appendedForBot;
+        summary.foldedFiles.push(...expired.map((d) => `${bot.id}:${d.relPath}`));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        summary.errors.push({ botId: bot.id, error: message });
+        console.warn(`[TeamCollab] Auto daily memory fold failed for bot '${bot.id}':`, message);
+      }
+    }
+
+    return summary;
   }
 
   async testWebhookChannel(input: TeamCollabBotsWebhookTestInput) {
