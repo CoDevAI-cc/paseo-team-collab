@@ -18,6 +18,7 @@ import {
   type BotGraphTopologyPayload,
   type BotGraphTruncationKey,
 } from "../shared/contracts.js";
+import { BotDigitalOfficeView } from "./bot-digital-office-view.js";
 import { BotGraphDetailDrawer, type BotGraphSelection } from "./bot-graph-detail-drawer.js";
 import {
   computeLiveRunningAgentCount,
@@ -548,8 +549,10 @@ export function BotGraphScreen({
       setLoadingTopo(true);
       setErrorMsg(null);
       try {
+        const viewerHostId = resolvedHostId || host?.id || null;
         const payload = await activeHostEntry.getBotTopology({
           actorMemberId: effectiveActorMemberId,
+          viewerHostId,
           mode,
           includeHidden,
           includeHistory30d: false,
@@ -592,7 +595,14 @@ export function BotGraphScreen({
         }
       }
     },
-    [activeHostEntry, effectiveActorMemberId, includeHidden, resolvedHostId, touchRootFocusTicks],
+    [
+      activeHostEntry,
+      effectiveActorMemberId,
+      host?.id,
+      includeHidden,
+      resolvedHostId,
+      touchRootFocusTicks,
+    ],
   );
 
   const currentHistoryKey = useMemo(
@@ -642,8 +652,10 @@ export function BotGraphScreen({
       setLoadingTab(true);
       setTabErrorMsg(null);
       try {
+        const viewerHostId = resolvedHostId || host?.id || null;
         const payload = await activeHostEntry.getBotTopology({
           actorMemberId: effectiveActorMemberId,
+          viewerHostId,
           mode,
           includeHidden,
           includeHistory30d: mode === "history_30d" || mode === "archived",
@@ -669,7 +681,7 @@ export function BotGraphScreen({
         }
       }
     },
-    [activeHostEntry, effectiveActorMemberId, includeHidden, resolvedHostId],
+    [activeHostEntry, effectiveActorMemberId, host?.id, includeHidden, resolvedHostId],
   );
 
   const loadTaskFlow = useCallback(
@@ -2063,69 +2075,18 @@ export function BotGraphScreen({
           ) : null}
 
           {viewMode === "topology" && loadingTopo && !topology ? <Loading /> : null}
-          {viewMode === "topology" && futureViewMode === "office" ? (
-            <View
-              testID="bot-office-placeholder"
-              style={[
-                styles.officePlaceholderCard,
-                {
-                  backgroundColor: theme.colors.surface1,
-                  borderColor: theme.colors.border,
-                },
-              ]}
-            >
-              <View
-                style={[
-                  styles.officePlaceholderIconWrap,
-                  {
-                    backgroundColor: theme.colors.surface2,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <Icon name="Layers" size={20} color={theme.colors.foregroundMuted} />
-              </View>
-              <View style={styles.officePlaceholderTitleRow}>
-                <Text style={[styles.officePlaceholderTitle, { color: theme.colors.foreground }]}>
-                  {t("botGraph.officePlaceholderTitle")}
-                </Text>
-                <View
-                  testID="bot-office-phase3-badge"
-                  style={[
-                    styles.officePhaseBadge,
-                    {
-                      backgroundColor: theme.colors.surface2,
-                      borderColor: theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[styles.officePhaseBadgeText, { color: theme.colors.foregroundMuted }]}
-                  >
-                    {t("botGraph.officePlaceholderBadge")}
-                  </Text>
-                </View>
-              </View>
-              <Text style={[styles.officePlaceholderBody, { color: theme.colors.foregroundMuted }]}>
-                {t("botGraph.officePlaceholderBody")}
-              </Text>
-              <Pressable
-                testID="bot-office-back-btn"
-                accessibilityRole="button"
-                onPress={() => setFutureViewMode("indicator")}
-                style={[
-                  styles.officeBackBtn,
-                  {
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <Text style={[styles.officeBackBtnText, { color: theme.colors.foreground }]}>
-                  {t("botGraph.officeBackToIndicator")}
-                </Text>
-              </Pressable>
-            </View>
+          {viewMode === "topology" && futureViewMode === "office" && topology ? (
+            <BotDigitalOfficeView
+              topology={topology}
+              selectedKey={selectedKey}
+              containerWidth={
+                wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+              }
+              theme={theme}
+              onSelect={(nextSel) => setSelection(nextSel)}
+              onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
+              onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
+            />
           ) : null}
           {viewMode === "topology" && topology ? (
             <View
@@ -2237,9 +2198,7 @@ export function BotGraphScreen({
         </View>
 
         <BotGraphDetailDrawer
-          selection={
-            viewMode === "topology" && futureViewMode === "office" ? null : resolvedSelection
-          }
+          selection={resolvedSelection}
           hostId={resolvedHostId}
           actorMemberId={effectiveActorMemberId}
           topology={activeDrawerTopology}
@@ -2369,63 +2328,6 @@ const styles = StyleSheet.create({
     minHeight: 0,
     minWidth: 0,
   },
-  officePlaceholderCard: {
-    flex: 1,
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingHorizontal: 24,
-    paddingVertical: 40,
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 12,
-    minHeight: 280,
-  },
-  officePlaceholderIconWrap: {
-    width: 44,
-    height: 44,
-    borderWidth: 1,
-    borderRadius: 12,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  officePlaceholderTitleRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    flexWrap: "wrap",
-    justifyContent: "center",
-  },
-  officePlaceholderTitle: {
-    fontSize: 15,
-    fontWeight: "600",
-  },
-  officePhaseBadge: {
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-  },
-  officePhaseBadgeText: {
-    fontSize: 11,
-    fontWeight: "500",
-  },
-  officePlaceholderBody: {
-    fontSize: 12,
-    lineHeight: 18,
-    maxWidth: 340,
-    textAlign: "center",
-  },
-  officeBackBtn: {
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    marginTop: 4,
-  },
-  officeBackBtnText: {
-    fontSize: 12,
-    fontWeight: "500",
-  },
   compactTitleRow: {
     position: "relative",
     zIndex: 80,
@@ -2472,7 +2374,7 @@ const styles = StyleSheet.create({
   controlsTabsScrollContent: {
     flexDirection: "row",
     alignItems: "center",
-    paddingRight: 20,
+    paddingRight: 32,
   },
   tabsScrollFadeRight: {
     position: "absolute",
