@@ -37,6 +37,11 @@ import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotTaskDecisionsSection } from "./bot-task-decisions-section.js";
 import {
+  formatScheduleClockBadge,
+  filterCleanUpcomingSchedules,
+  sanitizeLiveText,
+} from "./bot-graph-live-model.js";
+import {
   buildMemberLifecycleSegments,
   formatTriggerDisplayTitle,
   formatWorkspaceLabel,
@@ -68,6 +73,7 @@ export type BotGraphSelection =
   | { kind: "member"; member: BotGraphTopologyMemberNode }
   | { kind: "trigger"; trigger: BotGraphTopologyTriggerNode }
   | { kind: "bot"; bot: BotGraphTopologyBotNode }
+  | { kind: "bot_schedules"; bot: BotGraphTopologyBotNode }
   | { kind: "thread"; thread: BotGraphTopologyThreadNode }
   | { kind: "topology_task"; task: BotGraphTopologyTaskNode }
   | { kind: "handoff_target"; target: BotGraphTopologyHandoffTargetNode }
@@ -94,6 +100,7 @@ export interface BotGraphDetailDrawerProps {
     rootTaskIds?: readonly string[] | null;
     nodeKey?: string | null;
   }): void;
+  onOpenTriggersTab?(): void;
   onPermissionCompleted(): void;
 }
 
@@ -164,6 +171,7 @@ export function BotGraphDetailDrawer({
   onClose,
   onOpenTaskFlow,
   onLocateInTopology,
+  onOpenTriggersTab,
   onPermissionCompleted,
 }: BotGraphDetailDrawerProps) {
   const { t } = useTeamCollabTranslation();
@@ -258,6 +266,10 @@ export function BotGraphDetailDrawer({
   let headerTitle = t("botGraph.drawerTitle");
   if (selection.kind === "bot") {
     headerTitle = selection.bot.name;
+  } else if (selection.kind === "bot_schedules") {
+    headerTitle = t("botGraph.liveSchedulesDrawerTitle", {
+      name: selection.bot.shortName?.trim() || selection.bot.name,
+    });
   } else if (selection.kind === "thread") {
     headerTitle = selection.thread.title || t("botGraph.threadNodeTitle");
   } else if (selection.kind === "topology_task") {
@@ -978,6 +990,90 @@ export function BotGraphDetailDrawer({
       );
     }
 
+    if (selection.kind === "bot_schedules") {
+      const b = selection.bot;
+      const schedules = filterCleanUpcomingSchedules(b.upcomingSchedules);
+      return (
+        <View testID={`bot-graph-schedules-drawer-${b.botId}`} style={styles.bodyStack}>
+          {schedules.length === 0 ? (
+            <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+              {t("botGraph.liveSchedulesDrawerEmpty")}
+            </Text>
+          ) : (
+            <View style={styles.sectionBlock}>
+              {schedules.map((sch) => {
+                const { hhmm, dayOffset } = formatScheduleClockBadge(
+                  sch.nextRunAt,
+                  topology?.generatedAt,
+                );
+                let whenText = hhmm;
+                if (dayOffset === 1) {
+                  whenText = t("botGraph.liveScheduleTomorrow", { time: hhmm });
+                } else if (dayOffset > 1) {
+                  whenText = t("botGraph.liveScheduleInDays", { days: dayOffset, time: hhmm });
+                }
+                return (
+                  <View
+                    key={sch.id}
+                    testID={`bot-graph-schedule-item-${sch.id}`}
+                    style={[
+                      styles.itemCard,
+                      { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                    ]}
+                  >
+                    <View style={styles.rowBetween}>
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 12,
+                          fontWeight: "600",
+                          color: theme.colors.foreground,
+                          flex: 1,
+                        }}
+                      >
+                        {sanitizeLiveText(sch.label) || sch.label}
+                      </Text>
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: "600",
+                          color: theme.colors.accent,
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {whenText}
+                      </Text>
+                    </View>
+                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                      {sch.scheduleSummary}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
+          )}
+          {onOpenTriggersTab ? (
+            <View style={styles.actionRow}>
+              <Pressable
+                testID="bot-graph-drawer-open-triggers-btn"
+                accessibilityRole="button"
+                onPress={onOpenTriggersTab}
+                style={[
+                  styles.btn,
+                  { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
+                ]}
+              >
+                <Icon name="Clock" size={12} color={accentFg} />
+                <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
+                  {t("botGraph.liveSchedulesDrawerOpenAll")}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
+      );
+    }
+
     if (selection.kind === "bot") {
       const b = selection.bot;
       const relatedRoots = (topology?.rootTaskChoices ?? []).filter(
@@ -1087,6 +1183,25 @@ export function BotGraphDetailDrawer({
               </View>
             ) : null}
           </View>
+
+          {b.outgoingSummary?.label ? (
+            <View
+              testID={`bot-graph-drawer-outgoing-${b.botId}`}
+              style={[
+                styles.itemCard,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text
+                style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foregroundMuted }}
+              >
+                {t("botGraph.liveOutgoingSection")}
+              </Text>
+              <Text style={{ fontSize: 12, color: theme.colors.foreground }}>
+                {sanitizeLiveText(b.outgoingSummary.label) || b.outgoingSummary.label}
+              </Text>
+            </View>
+          ) : null}
 
           <View style={styles.actionRow}>
             <Pressable
@@ -1549,6 +1664,22 @@ export function BotGraphDetailDrawer({
                       </Pressable>
                     ) : null}
                   </View>
+                  {ag.pendingPermissions.length > 0
+                    ? renderPermissionList(
+                        ag.agentId,
+                        ag.workspaceId,
+                        wg.ownerId
+                          ? {
+                              id: wg.ownerId,
+                              kind: wg.ownerId.startsWith("bot:") ? "bot" : "member",
+                              name: wg.ownerName ?? wg.ownerId,
+                              email: SYSTEM_BOT_DEFAULT_EMAIL,
+                              assignedAt: topology?.generatedAt ?? "",
+                            }
+                          : null,
+                        ag.pendingPermissions,
+                      )
+                    : null}
                 </View>
               ))}
             </View>

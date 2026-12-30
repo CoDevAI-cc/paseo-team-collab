@@ -331,6 +331,14 @@ interface BrowserWindowLike {
   };
 }
 
+function resolvePreviewBotGraphDensity(): "default" | "prod" {
+  const search = getBrowserWindow()?.location?.search;
+  if (search && new URLSearchParams(search).get("density") === "prod") {
+    return "prod";
+  }
+  return "default";
+}
+
 function getBrowserWindow(): BrowserWindowLike | undefined {
   return Reflect.get(globalThis, "window") as BrowserWindowLike | undefined;
 }
@@ -2512,6 +2520,7 @@ export function initShowcaseHostRegistry(): void {
           includeHistory30d: input?.includeHistory30d,
           focusRootTaskId: input?.focusRootTaskId,
           focusRootTaskIds: input?.focusRootTaskIds,
+          density: resolvePreviewBotGraphDensity(),
         }),
       getBotTaskFlow: async (input) => {
         let rootIds: string[];

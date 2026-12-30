@@ -18,16 +18,22 @@ import {
 } from "../shared/contracts.js";
 import { BotGraphDetailDrawer, type BotGraphSelection } from "./bot-graph-detail-drawer.js";
 import {
+  computeLiveRunningAgentCount,
+  extractLiveP0Items,
+  filterLiveWorkspaces,
+  isSilentIdleBot,
+} from "./bot-graph-live-model.js";
+import { BotGraphLiveView } from "./bot-graph-live-view.js";
+import {
   BotHistoryTabView,
   BotTriggersTabView,
   type BotGraphHistoryEventCategory,
   type BotGraphHistorySubTab,
 } from "./bot-graph-tabs.js";
 import { BotTaskFlowView } from "./bot-task-flow-view.js";
-import { BotTopologyView } from "./bot-topology-view.js";
+import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import {
   getTeamCollabHostEntry,
-  openHostBotWorkbench,
   subscribeBotTasksChanged,
   useTeamCollabHosts,
 } from "./host-registry.js";
@@ -174,6 +180,7 @@ function getSelectionKey(selection: BotGraphSelection | null): string | null {
   if (selection.kind === "member") return selection.member.nodeKey;
   if (selection.kind === "trigger") return selection.trigger.nodeKey;
   if (selection.kind === "bot") return selection.bot.nodeKey;
+  if (selection.kind === "bot_schedules") return `${selection.bot.nodeKey}:schedules`;
   return selection.agent.nodeKey;
 }
 
@@ -240,7 +247,7 @@ export function BotGraphScreen({
   const [maxRootsHintVisible, setMaxRootsHintVisible] = useState(false);
   const [layoutMode, setLayoutMode] = useState<BotGraphTaskFlowLayoutMode>("swimlane");
   const [focusRootTaskIds, setFocusRootTaskIds] = useState<string[]>(() => [...paramRootTaskIds]);
-  const [focusNodeKey, setFocusNodeKey] = useState<string | null>(
+  const [_focusNodeKey, setFocusNodeKey] = useState<string | null>(
     paramFocusBotId ? `bot:${paramFocusBotId}` : null,
   );
   const [pendingHighlightTaskId, setPendingHighlightTaskId] = useState<string | null>(paramTaskId);
@@ -255,6 +262,9 @@ export function BotGraphScreen({
   const [archivedTopology, setArchivedTopology] = useState<BotGraphTopologyPayload | null>(null);
   const [flow, setFlow] = useState<BotGraphTaskFlowPayload | null>(null);
   const [includeHidden, setIncludeHidden] = useState(false);
+  const [show30dOverlay, setShow30dOverlay] = useState(false);
+  const [showIdleBots, setShowIdleBots] = useState(false);
+  const [showFilterPopover, setShowFilterPopover] = useState(false);
   const [showTruncatedPopover, setShowTruncatedPopover] = useState(false);
   const [loadingTopo, setLoadingTopo] = useState(false);
   const [loadingTab, setLoadingTab] = useState(false);
@@ -380,6 +390,7 @@ export function BotGraphScreen({
     setTabErrorMsg(null);
     setLoadingTab(false);
     setShowTruncatedPopover(false);
+    setShowFilterPopover(false);
     setMaxRootsHintVisible(false);
 
     if (hostChanged) {
@@ -853,23 +864,6 @@ export function BotGraphScreen({
     [],
   );
 
-  const handleToggleTopologyFocusRoot = useCallback((rootTaskId: string) => {
-    const cleanId = rootTaskId.trim();
-    if (!cleanId) return;
-    const prev = focusRootTaskIdsRef.current;
-    let next: string[];
-    if (prev.includes(cleanId)) {
-      next = prev.filter((id) => id !== cleanId);
-    } else if (prev.length >= BOT_GRAPH_TASK_FLOW_MAX_ROOTS) {
-      next = [...prev.slice(1), cleanId];
-    } else {
-      next = [...prev, cleanId];
-    }
-    focusRootTaskIdsRef.current = next;
-    setFocusRootTaskIds(next);
-    setFocusNodeKey(null);
-  }, []);
-
   const handleCanvasLayout = useCallback((ev: LayoutChangeEvent) => {
     const nextWidth = Math.round(ev.nativeEvent.layout.width);
     if (nextWidth > 0) {
@@ -877,15 +871,79 @@ export function BotGraphScreen({
     }
   }, []);
 
-  const viewOptions = useMemo(
-    () => [
-      { value: "topology" as const, label: t("botGraph.tabTopology") },
-      { value: "task_flow" as const, label: t("botGraph.tabTaskFlow") },
-      { value: "triggers" as const, label: t("botGraph.tabTriggers") },
-      { value: "history" as const, label: t("botGraph.tabHistory") },
-    ],
-    [t],
+  const needsReplySummary = useMemo(
+    () => (topology ? computeTopologyNeedsReplySummary(topology) : null),
+    [topology],
   );
+  const liveWorkspacesResult = useMemo(
+    () =>
+      topology ? filterLiveWorkspaces(topology.workspaceGroups) : { visible: [], omittedCount: 0 },
+    [topology],
+  );
+  const liveRunningCount = useMemo(
+    () => computeLiveRunningAgentCount(liveWorkspacesResult.visible),
+    [liveWorkspacesResult.visible],
+  );
+  const liveP0Items = useMemo(() => (topology ? extractLiveP0Items(topology) : []), [topology]);
+  const liveIdleBotsCount = useMemo(
+    () =>
+      topology
+        ? topology.bots.filter((b) => isSilentIdleBot(b, liveWorkspacesResult.visible)).length
+        : 0,
+    [topology, liveWorkspacesResult.visible],
+  );
+  const activeTruncationKeys = useMemo(
+    () => getActiveTopologyTruncationKeys(topology?.truncated),
+    [topology?.truncated],
+  );
+
+  const viewOptions = useMemo(() => {
+    const pendingBadge = needsReplySummary?.threadCount ?? 0;
+    const flowBadge = topology?.rootTaskChoices.length ?? 0;
+    const triggersBadge =
+      triggersTopology?.triggers.length ??
+      (topology
+        ? Math.max(topology.hiddenSummary?.omittedTriggers ?? 0, topology.triggers.length)
+        : 0);
+    const historyBadge =
+      archivedTopology?.workspaceGroups.length ??
+      (topology
+        ? Math.max(
+            topology.hiddenSummary?.omittedEmptyWorkspaces ?? 0,
+            liveWorkspacesResult.omittedCount,
+          )
+        : 0);
+    return [
+      {
+        value: "topology" as const,
+        label: t("botGraph.tabTopology"),
+        badge: pendingBadge > 0 ? pendingBadge : undefined,
+        badgeTone: pendingBadge > 0 ? ("warning" as const) : ("default" as const),
+      },
+      {
+        value: "task_flow" as const,
+        label: t("botGraph.tabTaskFlow"),
+        badge: flowBadge > 0 ? flowBadge : undefined,
+      },
+      {
+        value: "triggers" as const,
+        label: t("botGraph.tabTriggers"),
+        badge: triggersBadge > 0 ? triggersBadge : undefined,
+      },
+      {
+        value: "history" as const,
+        label: t("botGraph.tabHistory"),
+        badge: historyBadge > 0 ? historyBadge : undefined,
+      },
+    ];
+  }, [
+    t,
+    needsReplySummary?.threadCount,
+    topology,
+    triggersTopology?.triggers.length,
+    archivedTopology?.workspaceGroups.length,
+    liveWorkspacesResult.omittedCount,
+  ]);
 
   const handleJumpFromTruncation = useCallback(
     (key: BotGraphTruncationKey) => {
@@ -931,15 +989,6 @@ export function BotGraphScreen({
     [topology, touchRootFocusTicks],
   );
 
-  const needsReplySummary = useMemo(
-    () => (topology ? computeTopologyNeedsReplySummary(topology) : null),
-    [topology],
-  );
-  const activeTruncationKeys = useMemo(
-    () => getActiveTopologyTruncationKeys(topology?.truncated),
-    [topology?.truncated],
-  );
-
   useEffect(() => {
     if (activeTruncationKeys.length === 0 && showTruncatedPopover) {
       setShowTruncatedPopover(false);
@@ -948,14 +997,18 @@ export function BotGraphScreen({
 
   useEffect(() => {
     setShowTruncatedPopover(false);
+    setShowFilterPopover(false);
   }, [viewMode]);
 
   useEffect(() => {
-    if (!showTruncatedPopover) {
+    if (!showTruncatedPopover && !showFilterPopover) {
       return;
     }
-    return subscribeWebEscapeKey(() => setShowTruncatedPopover(false));
-  }, [showTruncatedPopover]);
+    return subscribeWebEscapeKey(() => {
+      setShowTruncatedPopover(false);
+      setShowFilterPopover(false);
+    });
+  }, [showTruncatedPopover, showFilterPopover]);
 
   const activeDrawerTopology = useMemo(() => {
     if (viewMode === "triggers") return triggersTopology ?? topology;
@@ -1028,6 +1081,10 @@ export function BotGraphScreen({
     if (selection.kind === "bot") {
       const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
       return fresh ? { kind: "bot", bot: fresh } : null;
+    }
+    if (selection.kind === "bot_schedules") {
+      const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
+      return fresh ? { kind: "bot_schedules", bot: fresh } : null;
     }
     if (selection.kind === "thread") {
       const fresh = (activeDrawerTopology.threads ?? []).find(
@@ -1179,13 +1236,20 @@ export function BotGraphScreen({
 
   const renderNeedsReplyPill = () =>
     needsReplyLabel ? (
-      <View
+      <Pressable
         testID="bot-graph-needs-reply-summary"
+        accessibilityRole="button"
+        onPress={() => {
+          setViewMode("topology");
+          if (liveP0Items[0]) {
+            setSelection({ kind: "bot", bot: liveP0Items[0].bot });
+          }
+        }}
         style={[
           styles.summaryPill,
           {
-            backgroundColor: theme.colors.surface1,
-            borderColor: theme.colors.statusWarning,
+            backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.12),
+            borderColor: withColorAlpha(theme.colors.statusWarning, 0.45),
           },
         ]}
       >
@@ -1196,8 +1260,295 @@ export function BotGraphScreen({
         >
           {needsReplyLabel}
         </Text>
-      </View>
+      </Pressable>
     ) : null;
+
+  const renderRunningPill = () => (
+    <View
+      testID="bot-graph-running-summary"
+      style={[
+        styles.summaryPill,
+        {
+          backgroundColor:
+            liveRunningCount > 0
+              ? withColorAlpha(theme.colors.statusSuccess, 0.12)
+              : theme.colors.surface2,
+          borderColor:
+            liveRunningCount > 0
+              ? withColorAlpha(theme.colors.statusSuccess, 0.45)
+              : theme.colors.border,
+        },
+      ]}
+    >
+      <View
+        style={[
+          styles.summaryDot,
+          {
+            backgroundColor:
+              liveRunningCount > 0 ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
+          },
+        ]}
+      />
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.summaryPillText,
+          {
+            color: liveRunningCount > 0 ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
+          },
+        ]}
+      >
+        {t("botGraph.runningSummary", { count: liveRunningCount })}
+      </Text>
+    </View>
+  );
+
+  const renderFilterPopoverButton = (compact: boolean) => (
+    <View style={styles.filterAnchorWrap}>
+      <Pressable
+        testID="bot-graph-filter-btn"
+        accessibilityRole="button"
+        accessibilityLabel={t("botGraph.filterAction")}
+        accessibilityState={{ expanded: showFilterPopover }}
+        hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
+        onPress={() => {
+          setShowTruncatedPopover(false);
+          setShowFilterPopover((prev) => !prev);
+        }}
+        style={[
+          styles.toggleChip,
+          {
+            backgroundColor:
+              showFilterPopover || includeHidden || showHistory30d || show30dOverlay || showIdleBots
+                ? theme.colors.surface2
+                : theme.colors.surface1,
+            borderColor:
+              showFilterPopover || includeHidden || showHistory30d || show30dOverlay || showIdleBots
+                ? theme.colors.accent
+                : theme.colors.border,
+          },
+        ]}
+      >
+        <Icon
+          name="SlidersHorizontal"
+          size={12}
+          color={
+            showFilterPopover || includeHidden || showHistory30d || show30dOverlay || showIdleBots
+              ? theme.colors.accent
+              : theme.colors.foregroundMuted
+          }
+        />
+        {!compact ? (
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: 11,
+              fontWeight: showFilterPopover ? "600" : "500",
+              color: theme.colors.foreground,
+            }}
+          >
+            {t("botGraph.filterAction")}
+          </Text>
+        ) : null}
+      </Pressable>
+      {showFilterPopover ? (
+        <View
+          testID="bot-graph-filter-popover"
+          style={[
+            styles.truncatedPopover,
+            compact && styles.truncatedPopoverCompact,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <View style={styles.truncatedPopoverHeader}>
+            <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}>
+              {t("botGraph.filterPopoverTitle")}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("botGraph.closeDrawerA11y")}
+              onPress={() => setShowFilterPopover(false)}
+            >
+              <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+          <View style={styles.truncatedList}>
+            {renderHiddenToggle(compact)}
+            {renderHistoryToggle(compact)}
+            <Pressable
+              testID="bot-graph-overlay-30d-toggle"
+              accessibilityRole="button"
+              accessibilityState={{ selected: show30dOverlay }}
+              onPress={() => setShow30dOverlay((prev) => !prev)}
+              style={[
+                styles.toggleChip,
+                {
+                  backgroundColor: show30dOverlay ? theme.colors.surface2 : theme.colors.surface0,
+                  borderColor: show30dOverlay ? theme.colors.accent : theme.colors.border,
+                },
+              ]}
+            >
+              <Icon
+                name="Layers"
+                size={12}
+                color={show30dOverlay ? theme.colors.accent : theme.colors.foregroundMuted}
+              />
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 11,
+                  fontWeight: show30dOverlay ? "600" : "400",
+                  color: show30dOverlay ? theme.colors.foreground : theme.colors.foregroundMuted,
+                }}
+              >
+                {t("botGraph.liveOverlay30d")}
+              </Text>
+            </Pressable>
+            {liveIdleBotsCount > 0 ? (
+              <Pressable
+                testID="bot-graph-idle-bots-toggle"
+                accessibilityRole="button"
+                accessibilityState={{ selected: showIdleBots }}
+                onPress={() => setShowIdleBots((prev) => !prev)}
+                style={[
+                  styles.toggleChip,
+                  {
+                    backgroundColor: showIdleBots ? theme.colors.surface2 : theme.colors.surface0,
+                    borderColor: showIdleBots ? theme.colors.accent : theme.colors.border,
+                  },
+                ]}
+              >
+                <Icon
+                  name="Users"
+                  size={12}
+                  color={showIdleBots ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 11,
+                    fontWeight: showIdleBots ? "600" : "400",
+                    color: showIdleBots ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  }}
+                >
+                  {showIdleBots
+                    ? t("botGraph.liveHideIdleBots", { count: liveIdleBotsCount })
+                    : t("botGraph.liveShowIdleBots", { count: liveIdleBotsCount })}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      ) : null}
+    </View>
+  );
+
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
+  const renderP0ActionStrip = (compact: boolean) => {
+    if (liveP0Items.length === 0) {
+      return (
+        <View testID="bot-graph-p0-strip" style={styles.p0StripRow}>
+          <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusSuccess }]} />
+          <Text
+            testID="bot-graph-p0-empty"
+            numberOfLines={1}
+            style={{ fontSize: 12, fontWeight: "500", color: theme.colors.statusSuccess }}
+          >
+            {t("botGraph.p0Empty")}
+          </Text>
+        </View>
+      );
+    }
+
+    const chips = liveP0Items.map((item) => {
+      let summary = t("botGraph.p0ErrorSummary");
+      if (item.kind === "permission") {
+        summary = t(
+          item.count === 1 ? "botGraph.p0WaitingPermissionOne" : "botGraph.p0WaitingPermission",
+          { count: item.count },
+        );
+      } else if (item.kind === "reply") {
+        summary = t(item.count === 1 ? "botGraph.p0ReplyCountOne" : "botGraph.p0ReplyCount", {
+          count: item.count,
+        });
+      } else if (item.kind === "review") {
+        summary = t(item.count === 1 ? "botGraph.p0NeedsReviewOne" : "botGraph.p0NeedsReview", {
+          count: item.count,
+        });
+      }
+      return (
+        <View
+          key={item.botId}
+          testID={`bot-graph-p0-item-${item.botId}`}
+          style={[
+            styles.p0Chip,
+            {
+              backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.08),
+              borderColor: withColorAlpha(theme.colors.statusWarning, 0.42),
+            },
+          ]}
+        >
+          <Text
+            numberOfLines={1}
+            style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}
+          >
+            {item.botLabel}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={{ fontSize: 12, color: theme.colors.foregroundMuted, flexShrink: 1 }}
+          >
+            {summary}
+          </Text>
+          <Pressable
+            testID={`bot-graph-p0-action-${item.botId}`}
+            accessibilityRole="button"
+            onPress={() => setSelection({ kind: "bot", bot: item.bot })}
+            style={[styles.p0GoBtn, { backgroundColor: theme.colors.accent }]}
+          >
+            <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
+              {t("botGraph.p0GoAction")}
+            </Text>
+          </Pressable>
+        </View>
+      );
+    });
+
+    if (compact) {
+      return (
+        <View testID="bot-graph-p0-strip" style={styles.p0StripCompact}>
+          <View style={styles.p0LabelWrap}>
+            <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusWarning }]} />
+            <Text style={[styles.p0LabelText, { color: theme.colors.statusWarning }]}>
+              {t("botGraph.p0Label")}
+            </Text>
+          </View>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.p0ChipsScroll}
+          >
+            {chips}
+          </ScrollView>
+        </View>
+      );
+    }
+
+    return (
+      <View testID="bot-graph-p0-strip" style={styles.p0StripRow}>
+        <View style={styles.p0LabelWrap}>
+          <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusWarning }]} />
+          <Text style={[styles.p0LabelText, { color: theme.colors.statusWarning }]}>
+            {t("botGraph.p0Label")}
+          </Text>
+        </View>
+        <View style={styles.p0ChipsWrap}>{chips}</View>
+      </View>
+    );
+  };
 
   const renderTruncatedPopoverCard = (compact: boolean) =>
     showTruncatedPopover && activeTruncationKeys.length > 0 ? (
@@ -1382,7 +1733,7 @@ export function BotGraphScreen({
       >
         {isNarrowTopBar ? (
           <>
-            <View style={styles.compactTitleRow}>
+            <View testID="bot-graph-topbar-row-1" style={styles.compactTitleRow}>
               <View style={styles.compactTitleLeft}>
                 <BoundNavHistoryControls
                   theme={theme}
@@ -1403,6 +1754,7 @@ export function BotGraphScreen({
               </View>
               <View style={styles.compactHeaderActions}>
                 {viewMode === "topology" ? renderTruncatedPill(true) : null}
+                {viewMode === "topology" ? renderFilterPopoverButton(true) : null}
                 <ActionButton
                   accessibilityLabel={t("botGraph.refreshAction")}
                   icon="RefreshCw"
@@ -1438,7 +1790,7 @@ export function BotGraphScreen({
           </>
         ) : (
           <View style={styles.desktopTopBarStack}>
-            <View style={styles.desktopTopBarRow}>
+            <View testID="bot-graph-topbar-row-1" style={styles.desktopTopBarRow}>
               <View style={styles.titleBlock}>
                 <BoundNavHistoryControls
                   theme={theme}
@@ -1469,13 +1821,16 @@ export function BotGraphScreen({
                   theme={theme}
                   compactLayout={false}
                 />
+                {renderHostPills(false)}
               </View>
 
               <View style={styles.desktopRightCluster}>
                 {viewMode === "topology" ? (
                   <>
                     {renderNeedsReplyPill()}
+                    {renderRunningPill()}
                     {renderTruncatedPill(false)}
+                    {renderFilterPopoverButton(false)}
                   </>
                 ) : null}
                 <ActionButton
@@ -1491,30 +1846,33 @@ export function BotGraphScreen({
               </View>
             </View>
 
-            {viewMode === "topology" || selectableHostEntries.length > 1 ? (
+            {viewMode === "topology" ? (
               <View
                 testID="bot-graph-controls-row"
-                style={[styles.desktopSubRow, { borderTopColor: theme.colors.border }]}
+                style={[
+                  styles.desktopSubRow,
+                  {
+                    borderTopColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
               >
-                <View style={styles.desktopSubLeft}>{renderHostPills(false)}</View>
-                {viewMode === "topology" ? (
-                  <View style={styles.desktopSubRight}>
-                    {renderHiddenToggle(false)}
-                    {renderHistoryToggle(false)}
-                  </View>
-                ) : null}
+                {renderP0ActionStrip(false)}
               </View>
             ) : null}
           </View>
         )}
       </View>
 
-      {showTruncatedPopover && activeTruncationKeys.length > 0 ? (
+      {(showTruncatedPopover && activeTruncationKeys.length > 0) || showFilterPopover ? (
         <Pressable
           testID="bot-graph-truncated-backdrop"
           accessibilityRole="button"
           accessibilityLabel={t("botGraph.closeDrawerA11y")}
-          onPress={() => setShowTruncatedPopover(false)}
+          onPress={() => {
+            setShowTruncatedPopover(false);
+            setShowFilterPopover(false);
+          }}
           style={styles.popoverBackdrop}
         />
       ) : null}
@@ -1536,57 +1894,50 @@ export function BotGraphScreen({
       <View style={styles.mainBody}>
         <View style={styles.canvasPane}>
           {isNarrowTopBar && (selectableHostEntries.length > 1 || viewMode === "topology") ? (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              style={styles.narrowFilterStrip}
-              contentContainerStyle={styles.narrowFilterStripContent}
-            >
-              {renderHostPills(layout.compact)}
-              {viewMode === "topology" ? (
-                <>
-                  {renderNeedsReplyPill()}
-                  {renderHiddenToggle(layout.compact)}
-                  {renderHistoryToggle(layout.compact)}
-                </>
-              ) : null}
-            </ScrollView>
+            <View style={styles.narrowTopMeta}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={styles.narrowFilterStrip}
+                contentContainerStyle={styles.narrowFilterStripContent}
+              >
+                {renderHostPills(layout.compact)}
+                {viewMode === "topology" ? (
+                  <>
+                    {renderNeedsReplyPill()}
+                    {renderRunningPill()}
+                  </>
+                ) : null}
+              </ScrollView>
+              {viewMode === "topology" ? renderP0ActionStrip(true) : null}
+            </View>
           ) : null}
 
           {viewMode === "topology" && loadingTopo && !topology ? <Loading /> : null}
           {viewMode === "topology" && topology ? (
-            <BotTopologyView
+            <BotGraphLiveView
               topology={topology}
-              showHistory30d={showHistory30d}
-              focusRootTaskId={focusRootTaskIds[0] ?? null}
-              focusRootTaskIds={focusRootTaskIds}
-              focusNodeKey={focusNodeKey}
+              show30dOverlay={show30dOverlay}
+              showIdleBots={showIdleBots}
               selectedKey={selectedKey}
               containerWidth={
                 wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
               }
               theme={theme}
+              onToggle30dOverlay={() => setShow30dOverlay((prev) => !prev)}
+              onToggleIdleBots={() => setShowIdleBots((prev) => !prev)}
               onSelect={(nextSel) => setSelection(nextSel)}
-              onOpenThread={(botId, threadId, botName) => {
-                const resolvedBotName =
-                  botName?.trim() ||
-                  topology.bots.find((b) => b.botId === botId)?.name?.trim() ||
-                  undefined;
-                openHostBotWorkbench({
-                  hostId: resolvedHostId,
-                  botId,
-                  ...(resolvedBotName ? { botName: resolvedBotName } : {}),
-                  threadId,
-                  ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
-                });
+              onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
+              onOpenRootTask={(rootTaskId) => handleOpenTaskFlow(rootTaskId)}
+              onJumpToTriggers={() => {
+                setViewMode("triggers");
+                setSelection(null);
               }}
-              onClearFocus={() => {
-                setFocusRootTaskIds([]);
-                focusRootTaskIdsRef.current = [];
-                setFocusNodeKey(null);
+              onJumpToArchivedWorkspaces={() => {
+                setHistorySubTab("archived");
+                setViewMode("history");
+                setSelection(null);
               }}
-              onToggleFocusRoot={handleToggleTopologyFocusRoot}
-              onEnableHistory30d={() => updateSidebarPreferences({ botGraphShowHistory30d: true })}
             />
           ) : null}
 
@@ -1675,6 +2026,10 @@ export function BotGraphScreen({
           }}
           onOpenTaskFlow={handleOpenTaskFlow}
           onLocateInTopology={handleLocateInTopology}
+          onOpenTriggersTab={() => {
+            setViewMode("triggers");
+            setSelection(null);
+          }}
           onPermissionCompleted={refreshActiveTab}
         />
       </View>
@@ -1844,6 +2199,67 @@ const styles = StyleSheet.create({
   truncatedAnchorWrap: {
     position: "relative",
     zIndex: 85,
+  },
+  filterAnchorWrap: {
+    position: "relative",
+    zIndex: 85,
+  },
+  narrowTopMeta: {
+    gap: 6,
+    marginBottom: 8,
+  },
+  p0StripRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+    width: "100%",
+  },
+  p0StripCompact: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: 6,
+    width: "100%",
+  },
+  p0LabelWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    flexShrink: 0,
+  },
+  p0LabelText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  p0ChipsWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+    flex: 1,
+    minWidth: 0,
+  },
+  p0ChipsScroll: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  p0Chip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingLeft: 10,
+    paddingRight: 5,
+    paddingVertical: 3,
+    maxWidth: 420,
+  },
+  p0GoBtn: {
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    flexShrink: 0,
   },
   popoverBackdrop: {
     position: "absolute",
