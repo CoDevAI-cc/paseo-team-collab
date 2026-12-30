@@ -890,6 +890,7 @@ export const TeamCollabSettingsSchema = z.object({
     .record(TeamSlugSchema, TeamMetadataEntrySchema)
     .catch(() => ({}))
     .default(() => ({})),
+  prActivityWatchEnabled: z.boolean().catch(false).default(false),
 });
 export type TeamCollabSettings = z.infer<typeof TeamCollabSettingsSchema>;
 
@@ -912,6 +913,7 @@ export const DEFAULT_TEAM_COLLAB_SETTINGS: TeamCollabSettings = {
   modelRouting: cloneDefaultHostModelRoutingSettings(),
   hostAdminMemberIds: [],
   teamMetadata: {},
+  prActivityWatchEnabled: false,
 };
 
 export const teamCollabSettings = defineSettings({

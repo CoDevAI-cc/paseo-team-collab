@@ -8,6 +8,7 @@ import {
   detectLegacyLearningPromptVersion,
   formatIsoWithOffsetInTimeZone,
   getCronDatePartsInTimeZone,
+  isBotWithinQuietHours,
   isLegacyDefaultLearningPrompt,
   isProjectAllowedByGuardrails,
   isWithinQuietHours,
@@ -37,7 +38,11 @@ import {
   type BotRuntime,
 } from "./bot-runtime.js";
 import type { BotStore } from "./bot-store.js";
-import type { BotTaskService } from "./bot-task-service.js";
+import type {
+  BotTaskService,
+  PrActivityWatchWakeupOutcome,
+  PrActivityWatchWakeupParams,
+} from "./bot-task-service.js";
 import type { RoutingFailoverManager } from "./routing-failover.js";
 import type { UsageLedger } from "./usage-ledger.js";
 
@@ -1008,6 +1013,168 @@ export class BotScheduler {
     }
 
     return runs;
+  }
+
+  /**
+   * Handles a waiting PR activity watch wakeup under BotScheduler guardrails.
+   *
+   * Retry semantics:
+   * - Quiet hours, `pausedByGuardrail`, daily budget, and hourly rate limit are
+   *   checked BEFORE `claimWaitingPrWatchWakeup`, so blocked wakeups never swallow
+   *   the `pr_watch:<digest>` fingerprint and will retry on a later tick once
+   *   guardrails clear.
+   * - After claiming, in-process send failures are fail-closed (fingerprint stays
+   *   claimed) to match `claimTaskReconcileNudge` and prevent transient retry storms.
+   */
+  async wakeWaitingPrWatch(
+    params: PrActivityWatchWakeupParams,
+  ): Promise<PrActivityWatchWakeupOutcome> {
+    if (this.disposed) {
+      return { status: "blocked_paused", reason: "Scheduler disposed" };
+    }
+    const latestBot = this.botStore.getBot(params.bot.id);
+    if (!latestBot) {
+      return { status: "blocked_paused", reason: "Bot not found" };
+    }
+    const nowDate = new Date(params.nowMs);
+    const triggerId = `pr_watch:${params.task.taskId}`;
+
+    if (latestBot.guardrails.pausedByGuardrail) {
+      return { status: "blocked_paused", reason: "Bot paused by guardrail" };
+    }
+    if (isBotWithinQuietHours(latestBot, nowDate)) {
+      const rec: BotTriggerRunRecord = {
+        runId: makeRunId(),
+        botId: latestBot.id,
+        source: "event",
+        triggerId,
+        status: "skipped_quiet_hours",
+        summary: `Skipped PR watch wakeup for '${params.task.taskId}' during quiet hours`,
+        threadId: params.targetThreadId,
+        taskId: params.task.taskId,
+        createdAt: params.nowIso,
+      };
+      this.memoryStore.recordTriggerRun(rec, {
+        threadId: params.targetThreadId,
+      });
+      return { status: "skipped_quiet_hours", reason: rec.summary };
+    }
+
+    const blocked = this.checkAutoRunGuardrails(latestBot, "event", triggerId, params.nowMs);
+    if (blocked) {
+      let status: PrActivityWatchWakeupOutcome["status"] = "blocked_paused";
+      if (blocked.status === "blocked_budget") {
+        status = "blocked_budget";
+      } else if (blocked.status === "blocked_rate_limit") {
+        status = "blocked_rate_limit";
+      }
+      return { status, reason: blocked.summary };
+    }
+
+    const lockKey = `pr_watch:${latestBot.id}:${params.targetThreadId}`;
+    if (this.inFlightTriggerKeys.has(lockKey)) {
+      return { status: "skipped_duplicate", reason: "Wakeup already in flight for thread" };
+    }
+    this.inFlightTriggerKeys.add(lockKey);
+    try {
+      const claimed = this.memoryStore.deliveryGate.claimWaitingPrWatchWakeup(
+        params.task.taskId,
+        params.digest,
+        params.nowIso,
+      );
+      if (!claimed) {
+        return {
+          status: "skipped_duplicate",
+          reason: "Fingerprint already claimed or task left waiting",
+        };
+      }
+      try {
+        await this.botRuntime.sendAutomatedMessage(
+          latestBot.id,
+          params.prompt,
+          params.paseo as PaseoApi,
+          {
+            threadId: params.targetThreadId,
+            strictThreadId: true,
+            triggerSource: "background",
+          },
+        );
+        this.memoryStore.appendTaskEvent({
+          taskId: params.task.taskId,
+          eventKind: "updated",
+          actorKind: "system",
+          actorId: "pr-watch",
+          summary: `Woke bot thread for PR activity (${params.activityEvents.join(", ")})`.slice(
+            0,
+            500,
+          ),
+          detailJson: JSON.stringify({
+            kind: "pr_activity_watch_wakeup",
+            fingerprint: params.fingerprint,
+            activityEvents: params.activityEvents,
+            targetThreadId: params.targetThreadId,
+            prs: params.prSummaries.map((pr) => ({
+              canonicalKey: pr.canonicalKey,
+              canonicalWebUrl: pr.canonicalWebUrl,
+              activityEvents: pr.activityEvents,
+              failedChecks: pr.failedChecks,
+              reviewDecision: pr.reviewDecision,
+              commentCount: pr.commentCount,
+              reviewCount: pr.reviewCount,
+              latestActivityAt: pr.latestActivityAt,
+            })),
+          }),
+          createdAt: params.nowIso,
+        });
+        const runId = makeRunId();
+        const rec: BotTriggerRunRecord = {
+          runId,
+          botId: latestBot.id,
+          source: "event",
+          triggerId,
+          status: "completed",
+          summary:
+            `[audit:pr_watch] Woke thread for ${params.activityEvents.join(", ")} on ${params.prSummaries.length} PR(s)`.slice(
+              0,
+              240,
+            ),
+          threadId: params.targetThreadId,
+          taskId: params.task.taskId,
+          createdAt: params.nowIso,
+        };
+        this.memoryStore.recordTriggerRun(rec, {
+          threadId: params.targetThreadId,
+          settlementStatus: "completed",
+          settledAt: params.nowIso,
+        });
+        return { status: "woken", runId };
+      } catch (err) {
+        // Fail-closed: keep fingerprint claimed so transient send failures do not cause a retry storm.
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[TeamCollab] PR activity watch send failed (${latestBot.id}/${params.targetThreadId}): ${msg}`,
+        );
+        const rec: BotTriggerRunRecord = {
+          runId: makeRunId(),
+          botId: latestBot.id,
+          source: "event",
+          triggerId,
+          status: "failed",
+          summary: settleResultText(msg, { surface: "triggerEventSummary" }) ?? "",
+          threadId: params.targetThreadId,
+          taskId: params.task.taskId,
+          createdAt: params.nowIso,
+        };
+        this.memoryStore.recordTriggerRun(rec, {
+          threadId: params.targetThreadId,
+          settlementStatus: "failed",
+          settledAt: params.nowIso,
+        });
+        return { status: "failed", reason: msg };
+      }
+    } finally {
+      this.inFlightTriggerKeys.delete(lockKey);
+    }
   }
 
   private matchesEventSubscription(

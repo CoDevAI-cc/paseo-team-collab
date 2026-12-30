@@ -254,6 +254,7 @@ describe("persisted settings schemas & evolution guards", () => {
       modelRouting: DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
       hostAdminMemberIds: [],
       teamMetadata: {},
+      prActivityWatchEnabled: false,
     });
 
     const parsedHostBadMembers = TeamCollabSettingsSchema.parse({

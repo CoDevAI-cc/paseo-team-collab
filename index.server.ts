@@ -498,6 +498,7 @@ export default function contribute(
     getPaseo: () => latestPaseo,
     getHostTaskAutoArchiveHours: () => cachedSettings.botThreadTaskAutoArchiveHours,
     getRemoteUrlsForCwd: (cwd) => gitConfigurator.listRemoteUrls(cwd),
+    getPrActivityWatchEnabled: () => cachedSettings.prActivityWatchEnabled,
     excludeDataDir: secretStore.dataDir,
     hostSnapshotService,
   });
@@ -658,6 +659,7 @@ export default function contribute(
       "dailyMemberBudgetUsd",
       "dailyWorkspaceBudgetUsd",
       "botThreadTaskAutoArchiveHours",
+      "prActivityWatchEnabled",
     ] as const;
 
     const changes: Record<string, { from: unknown; to: unknown }> = {};
@@ -1561,6 +1563,7 @@ export default function contribute(
       }
     },
   });
+  botTaskService.setPrActivityWatchHandler((params) => botScheduler!.wakeWaitingPrWatch(params));
   botScheduler.start(() => latestPaseo);
   const decisionProxyService = new DecisionProxyService({
     botStore,
