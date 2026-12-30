@@ -5966,18 +5966,44 @@ export class BotMemoryStore {
   syncBotMemoryIndex(botId: string): void {
     if (this.closed) return;
     const existingRows = this.db
-      .prepare(`SELECT rel_path FROM bot_memory_docs WHERE bot_id = ?`)
-      .all(botId) as Array<{ rel_path: string }>;
+      .prepare(`SELECT rel_path, bytes, updated_at FROM bot_memory_docs WHERE bot_id = ?`)
+      .all(botId) as Array<{ rel_path: string; bytes: number; updated_at: string }>;
+    const existingByPath = new Map(existingRows.map((row) => [row.rel_path, row]));
+    let ftsConsistent = true;
+    if (this.ftsEnabled && existingRows.length > 0) {
+      const ftsRow = this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM bot_memory_fts WHERE bot_id = ?`)
+        .get(botId) as { cnt: number } | undefined;
+      ftsConsistent = (ftsRow?.cnt ?? 0) === existingRows.length;
+    }
     const seen = new Set<string>();
 
     const core = this.botStore.readCoreMemory(botId);
     if (core.content.length > 0) {
-      this.indexMemoryDoc(botId, "MEMORY.md", core.content, core.updatedAt);
+      const existing = existingByPath.get("MEMORY.md");
+      if (
+        !ftsConsistent ||
+        !existing ||
+        existing.bytes !== core.bytes ||
+        existing.updated_at !== core.updatedAt
+      ) {
+        this.indexMemoryDoc(botId, "MEMORY.md", core.content, core.updatedAt);
+      }
       seen.add("MEMORY.md");
     }
 
     const archives = this.botStore.listArchiveMemories(botId, { includePrivate: true });
     for (const doc of archives) {
+      const existing = existingByPath.get(doc.relPath);
+      if (
+        ftsConsistent &&
+        existing &&
+        existing.bytes === doc.bytes &&
+        existing.updated_at === doc.updatedAt
+      ) {
+        seen.add(doc.relPath);
+        continue;
+      }
       const loaded = this.botStore.readArchiveMemory(botId, doc.relPath);
       if (loaded) {
         this.indexMemoryDoc(botId, loaded.relPath, loaded.content, loaded.updatedAt);
