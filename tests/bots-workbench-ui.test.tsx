@@ -6853,7 +6853,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
     });
 
     let renderer: TestRenderer.ReactTestRenderer | null = null;
-    const mount = async (width: number) => {
+    const mount = async (width: number, compact = false) => {
       if (renderer) {
         await act(async () => renderer!.unmount());
         renderer = null;
@@ -6863,7 +6863,7 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
           React.createElement(BotWorkbenchScreen, {
             theme: TEST_THEME,
             host: { id: "m4", label: "m4" },
-            layout: { compact: false, platform: "web", width } as never,
+            layout: { compact, platform: compact ? "ios" : "web", width } as never,
             params: {
               hostId: "m4",
               botId: bot.id,
@@ -6903,6 +6903,14 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         unknown
       >;
       expect(wideHeaderStyle.flexWrap).toBe("nowrap");
+      const identityWide = renderer!.root.find(
+        (n) => n.props?.testID === "bot-workbench-header-identity",
+      );
+      const identityWideStyle = StyleSheet.flatten(identityWide.props.style as never) as Record<
+        string,
+        unknown
+      >;
+      expect(identityWideStyle.flexDirection).toBe("row");
 
       const modelPill = renderer!.root.find(
         (n) => n.type === Pressable && n.props?.testID === "bot-workbench-model-pill",
@@ -6912,8 +6920,8 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       expect(pillText).not.toContain("bots.workbenchModelBadgeLabel");
       expect(pillText).toMatch(/Gemini 4 Neon|gemini-4-neon/);
 
-      // 2. Narrow desktop wraps gracefully while keeping source pill hidden
-      await mount(1024);
+      // 2. Narrow vs desktop breakpoint boundary (1179 wraps, 1180 stays single-bar 2-line identity)
+      await mount(1179);
       expect(hasId("bot-workbench-nav-source-pill")).toBe(false);
       const headerBarNarrow = renderer!.root.find(
         (n) => n.props?.testID === "bot-workbench-header-bar",
@@ -6923,6 +6931,24 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         unknown
       >;
       expect(narrowHeaderStyle.flexWrap).toBe("wrap");
+
+      await mount(1180);
+      const headerBar1180 = renderer!.root.find(
+        (n) => n.props?.testID === "bot-workbench-header-bar",
+      );
+      const header1180Style = StyleSheet.flatten(headerBar1180.props.style as never) as Record<
+        string,
+        unknown
+      >;
+      expect(header1180Style.flexWrap).toBe("nowrap");
+      const identity1180 = renderer!.root.find(
+        (n) => n.props?.testID === "bot-workbench-header-identity",
+      );
+      const identity1180Style = StyleSheet.flatten(identity1180.props.style as never) as Record<
+        string,
+        unknown
+      >;
+      expect(identity1180Style.flexDirection).not.toBe("row");
 
       // 3. Linked-only state: single strip renders only linked tasks side
       currentTaskSummary = {
@@ -6956,7 +6982,9 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       expect(hasId("bot-workbench-status-strip")).toBe(true);
       expect(hasId("bot-workbench-linked-tasks-strip")).toBe(true);
       expect(hasId("bot-workbench-ready-to-archive-banner")).toBe(false);
+      expect(hasId("bot-workbench-tasks-drawer-header")).toBe(false);
       await pressId("bot-workbench-linked-task-tsk_hdr_1");
+      expect(hasId("bot-workbench-tasks-drawer-header")).toBe(true);
 
       // 4. Archiving-only state: single strip renders only archive side
       currentTaskSummary = {
@@ -7001,10 +7029,32 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       ).toBe(1);
       expect(hasId("bot-workbench-linked-tasks-strip")).toBe(true);
       expect(hasId("bot-workbench-ready-to-archive-banner")).toBe(true);
+      expect(hasId("bot-workbench-linked-tasks-overflow")).toBe(true);
+      // Overflow badge must sit outside horizontal ScrollView so it never clips behind divider
+      const overflowBtn = renderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-linked-tasks-overflow",
+      );
+      const ancestorHasScroll = (() => {
+        let cur = overflowBtn.parent;
+        while (cur) {
+          if (cur.props?.testID === "bot-workbench-linked-tasks-strip") return false;
+          if (cur.props?.horizontal === true) return true;
+          cur = cur.parent;
+        }
+        return true;
+      })();
+      expect(ancestorHasScroll).toBe(false);
       await pressId("bot-workbench-archive-now-btn");
       await pressId("bot-workbench-pin-keep-btn");
       expect(updateThreadCalls.some((c) => c.archived === true)).toBe(true);
       expect(updateThreadCalls.some((c) => c.pinned === true)).toBe(true);
+
+      // 6. Compact dual state prioritizes archive controls over linked tasks strip
+      await mount(390, true);
+      expect(hasId("bot-workbench-ready-to-archive-banner")).toBe(true);
+      expect(hasId("bot-workbench-archive-now-btn")).toBe(true);
+      expect(hasId("bot-workbench-pin-keep-btn")).toBe(true);
+      expect(hasId("bot-workbench-linked-tasks-strip")).toBe(false);
     } finally {
       navHistory.clear();
       if (renderer) {

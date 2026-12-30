@@ -2281,6 +2281,7 @@ export function BotWorkbenchScreen({
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
+            style={styles.linkedTasksScroll}
             contentContainerStyle={styles.linkedTasksStripContent}
           >
             {compactMode ? (
@@ -2319,24 +2320,6 @@ export function BotWorkbenchScreen({
                 </Pressable>
               );
             })}
-            {ts.directTasks.length > 4 ? (
-              <Pressable
-                testID="bot-workbench-linked-tasks-overflow"
-                accessibilityRole="button"
-                hitSlop={4}
-                onPress={() => {
-                  openTasksPane();
-                }}
-                style={[
-                  styles.linkedTaskChip,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
-              >
-                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                  {`+${ts.directTasks.length - 4}`}
-                </Text>
-              </Pressable>
-            ) : null}
             {ts.activeCount > 0 &&
             ts.directTasks.every(
               (item) => item.status === "done" || item.status === "cancelled",
@@ -2354,6 +2337,24 @@ export function BotWorkbenchScreen({
               </View>
             ) : null}
           </ScrollView>
+          {ts.directTasks.length > 4 ? (
+            <Pressable
+              testID="bot-workbench-linked-tasks-overflow"
+              accessibilityRole="button"
+              hitSlop={4}
+              onPress={() => {
+                openTasksPane();
+              }}
+              style={[
+                styles.linkedTaskChip,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                {`+${ts.directTasks.length - 4}`}
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       );
     }
@@ -2968,7 +2969,7 @@ export function BotWorkbenchScreen({
         theme={theme}
       />
       {singleLine && !compactMode ? (
-        <View style={styles.headerMetaSingleLine}>
+        <View testID="bot-workbench-header-identity" style={styles.headerMetaSingleLine}>
           <Text
             numberOfLines={1}
             style={[styles.headerNameSingleLine, { color: theme.colors.foreground }]}
@@ -2984,7 +2985,10 @@ export function BotWorkbenchScreen({
           {modelBadgeNode}
         </View>
       ) : (
-        <View style={compactMode ? styles.headerMetaCompact : styles.headerMeta}>
+        <View
+          testID="bot-workbench-header-identity"
+          style={compactMode ? styles.headerMetaCompact : styles.headerMeta}
+        >
           <View style={styles.headerNameRow}>
             <Text numberOfLines={1} style={[styles.headerName, { color: theme.colors.foreground }]}>
               {bot.name}
@@ -5344,7 +5348,13 @@ const styles = StyleSheet.create({
   linkedTasksSection: {
     flex: 1,
     minWidth: 0,
-    justifyContent: "center",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  linkedTasksScroll: {
+    flex: 1,
+    minWidth: 0,
   },
   linkedTasksStripContent: {
     flexDirection: "row",

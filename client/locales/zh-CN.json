@@ -3117,7 +3117,7 @@
     "tasksShowArchivedThreads": "显示已归档 ({{count}})",
     "tasksHideArchivedThreads": "隐藏已归档",
     "workbenchUnhideCompactAction": "显示",
-    "threadReadyCompactCountdown": "{{remaining}} 后自动归档",
+    "threadReadyCompactCountdown": "{{remaining}}后自动归档",
     "threadReadyCompactPaused": "归档已暂停（{{reason}}）",
     "threadReadyCompactManual": "可归档",
     "threadArchiveCompactAction": "归档",
