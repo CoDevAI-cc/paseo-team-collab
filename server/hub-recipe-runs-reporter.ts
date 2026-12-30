@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { normalizeHubBaseUrl } from "../shared/bots.js";
 import {
+  hasControlChar,
   isRecipeReviewOutcome,
   normalizeModelTierForStorage,
   normalizeRecipeDigestForStorage,
@@ -52,7 +53,8 @@ const FORMAL_RECIPE_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const MODEL_TIER_RE = /^[a-z0-9._-]{1,32}$/;
 const USAGE_PROVIDER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const USAGE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
-const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?$/;
+const ISO_8601_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})?$/;
 const SAFE_CODE_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 
 const SENSITIVE_TOKEN_PATTERNS: readonly RegExp[] = [
@@ -77,29 +79,8 @@ const SENSITIVE_TOKEN_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----/,
 ];
 
-function hasControlOrBidiChar(raw: string): boolean {
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    if (
-      (code >= 0 && code <= 8) ||
-      code === 11 ||
-      code === 12 ||
-      (code >= 14 && code <= 31) ||
-      (code >= 127 && code <= 159) ||
-      (code >= 0x200b && code <= 0x200f) ||
-      (code >= 0x202a && code <= 0x202e) ||
-      code === 0x2060 ||
-      (code >= 0x2066 && code <= 0x2069) ||
-      code === 0xfeff
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export function isSafeIdentifierToken(raw: string): boolean {
-  if (!raw || raw.includes("..") || raw.includes("\\") || hasControlOrBidiChar(raw)) {
+  if (!raw || raw.includes("..") || raw.includes("\\") || hasControlChar(raw)) {
     return false;
   }
   for (const pattern of SENSITIVE_TOKEN_PATTERNS) {
@@ -108,6 +89,13 @@ export function isSafeIdentifierToken(raw: string): boolean {
     }
   }
   return true;
+}
+
+function formatSafeDispatchIdForLog(raw: string): string {
+  const trimmed = raw.trim();
+  return trimmed && DISPATCH_ID_RE.test(trimmed) && isSafeIdentifierToken(trimmed)
+    ? trimmed
+    : "<invalid>";
 }
 
 function sanitizeUsageProvider(raw: string | null | undefined): string | null {
@@ -135,13 +123,44 @@ function sanitizeUsageModel(raw: string | null | undefined): string | null {
   return trimmed;
 }
 
-function sanitizeIsoTimestamp(raw: string | null | undefined): string | null {
+export function sanitizeIsoTimestamp(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 64 || !ISO_8601_RE.test(trimmed)) {
+  if (!trimmed || trimmed.length > 64) {
     return null;
   }
-  return trimmed;
+  const match = ISO_8601_RE.exec(trimmed);
+  if (!match) {
+    return null;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  // Reject calendar rollovers (e.g. 2026-02-30) that Date.parse otherwise silently shifts.
+  const checkDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const rawFraction = match[7] ? `.${match[7].slice(0, 3).padEnd(3, "0")}` : "";
+  let rawTz = match[8] ?? "Z";
+  if (/^[+-]\d{4}$/.test(rawTz)) {
+    rawTz = `${rawTz.slice(0, 3)}:${rawTz.slice(3)}`;
+  }
+  const normalized = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${rawFraction}${rawTz}`;
+  const parsedMs = Date.parse(normalized);
+  if (!Number.isFinite(parsedMs)) {
+    return null;
+  }
+  return new Date(parsedMs).toISOString();
 }
 
 function toSafeNonNegInt(
@@ -339,6 +358,9 @@ export function buildRecipeRunIngestItem(
     rawTeamSlug && TEAM_SLUG_RE.test(rawTeamSlug) && isSafeIdentifierToken(rawTeamSlug)
       ? rawTeamSlug
       : null;
+  if (botContext?.scope === "team" && safeTeamSlug === null) {
+    return { ok: false, reason: "invalid_team_slug" };
+  }
   const isTeamScope = botContext?.scope === "team" && safeTeamSlug !== null;
   const scope: "host" | "team" = isTeamScope ? "team" : "host";
 
@@ -452,6 +474,7 @@ export interface PackedIngestBatch {
   body: string;
   byteLength: number;
   fingerprints: Map<string, string>;
+  updatedAtByDispatchId: Map<string, string>;
 }
 
 export function computeIngestItemFingerprint(item: RecipeRunIngestItem): string {
@@ -464,7 +487,11 @@ export function computeIngestItemFingerprint(item: RecipeRunIngestItem): string 
  */
 export function packRecipeRunIngestBatches(
   items: readonly RecipeRunIngestItem[],
-  options?: { maxItems?: number; maxBytes?: number },
+  options?: {
+    maxItems?: number;
+    maxBytes?: number;
+    updatedAtByDispatchId?: ReadonlyMap<string, string>;
+  },
 ): {
   batches: PackedIngestBatch[];
   oversized: Array<{ dispatchId: string; fingerprint: string; byteLength: number }>;
@@ -492,6 +519,7 @@ export function packRecipeRunIngestBatches(
   let currentJsonParts: string[] = [];
   let currentBytes = envelopeOverhead;
   let currentFingerprints = new Map<string, string>();
+  let currentUpdatedAt = new Map<string, string>();
 
   const flushCurrent = () => {
     if (currentItems.length === 0) return;
@@ -501,11 +529,13 @@ export function packRecipeRunIngestBatches(
       body,
       byteLength: Buffer.byteLength(body, "utf8"),
       fingerprints: currentFingerprints,
+      updatedAtByDispatchId: currentUpdatedAt,
     });
     currentItems = [];
     currentJsonParts = [];
     currentBytes = envelopeOverhead;
     currentFingerprints = new Map<string, string>();
+    currentUpdatedAt = new Map<string, string>();
   };
 
   for (const item of items) {
@@ -529,6 +559,10 @@ export function packRecipeRunIngestBatches(
     currentJsonParts.push(serialized);
     currentBytes += nextSeparator + itemBytes;
     currentFingerprints.set(item.dispatchId, fingerprint);
+    const sampledUpdatedAt = options?.updatedAtByDispatchId?.get(item.dispatchId);
+    if (sampledUpdatedAt) {
+      currentUpdatedAt.set(item.dispatchId, sampledUpdatedAt);
+    }
   }
   flushCurrent();
 
@@ -739,9 +773,13 @@ export class HubRecipeRunsReporter {
   private activeAbort: AbortController | null = null;
   private nextAttemptAtMs = 0;
   private consecutiveFailures = 0;
-  // In-memory suppression map keyed by dispatchId -> SHA-256 fingerprint of last conflict/rejected/oversized payload.
-  // Keeps SQLite schema unchanged at v18 while preventing infinite retry loops on unchanged payloads.
-  private readonly suppressedByDispatchId = new Map<string, string>();
+  // In-memory suppression map keyed by dispatchId -> { fingerprint, updatedAt }.
+  // Keeps SQLite schema unchanged at v18, prevents retry loops on unchanged payloads,
+  // and short-circuits unchanged rows before querying usage.sqlite.
+  private readonly suppressedByDispatchId = new Map<
+    string,
+    { fingerprint: string; updatedAt: string }
+  >();
 
   constructor(options: HubRecipeRunsReporterOptions) {
     this.botStore = options.botStore;
@@ -756,7 +794,7 @@ export class HubRecipeRunsReporter {
     this.warn = options.warn ?? ((msg) => console.warn(msg));
   }
 
-  private suppress(dispatchId: string, fingerprint: string): void {
+  private suppress(dispatchId: string, fingerprint: string, updatedAt: string): void {
     if (this.suppressedByDispatchId.has(dispatchId)) {
       this.suppressedByDispatchId.delete(dispatchId);
     } else if (this.suppressedByDispatchId.size >= MAX_SUPPRESSED_ENTRIES) {
@@ -765,7 +803,7 @@ export class HubRecipeRunsReporter {
         this.suppressedByDispatchId.delete(oldestKey);
       }
     }
-    this.suppressedByDispatchId.set(dispatchId, fingerprint);
+    this.suppressedByDispatchId.set(dispatchId, { fingerprint, updatedAt });
   }
 
   private computeBackoffMs(kind: "auth" | "transient"): number {
@@ -799,10 +837,10 @@ export class HubRecipeRunsReporter {
     let skippedOversized = 0;
 
     try {
-      const pending = this.memoryStore.listPendingHubReportDispatches(this.queryLimit, {
+      const hasAnyPending = this.memoryStore.listPendingHubReportDispatches(1, {
         terminalOnly: true,
       });
-      if (pending.length === 0) {
+      if (hasAnyPending.length === 0) {
         return { status: "idle" };
       }
 
@@ -816,19 +854,43 @@ export class HubRecipeRunsReporter {
       }
       const hub = credResult.hub;
 
-      const eligible: BotDispatchRecord[] = [];
-      const botById = new Map<string, ReturnType<BotStore["getBot"]>>();
-      for (const dsp of pending) {
-        let bot = botById.get(dsp.sourceBotId);
-        if (bot === undefined) {
-          bot = this.botStore.getBot(dsp.sourceBotId);
-          botById.set(dsp.sourceBotId, bot);
+      const allBots = this.botStore.listBots();
+      const botById = new Map<string, (typeof allBots)[number]>();
+      const excludeSourceBotIds: string[] = [];
+      for (const bot of allBots) {
+        botById.set(bot.id, bot);
+        if (bot.hubBinding) {
+          if (bot.hubBinding.state === "detached" || !doesHubMatchBinding(hub, bot.hubBinding)) {
+            excludeSourceBotIds.push(bot.id);
+          }
         }
-        if (bot?.hubBinding) {
+      }
+
+      const pending = this.memoryStore.listPendingHubReportDispatches(this.queryLimit, {
+        terminalOnly: true,
+        excludeSourceBotIds,
+      });
+      if (pending.length === 0) {
+        return { status: "idle" };
+      }
+
+      const eligible: BotDispatchRecord[] = [];
+      const updatedAtByDispatchId = new Map<string, string>();
+      for (const dsp of pending) {
+        const bot = botById.get(dsp.sourceBotId);
+        // Never upload dispatches for deleted/unknown bots or detached/cross-Hub bindings.
+        if (!bot) continue;
+        if (bot.hubBinding) {
           if (bot.hubBinding.state === "detached") continue;
           if (!doesHubMatchBinding(hub, bot.hubBinding)) continue;
         }
+        // Short-circuit unchanged suppressed rows before querying usage.sqlite.
+        const suppressed = this.suppressedByDispatchId.get(dsp.dispatchId);
+        if (suppressed && suppressed.updatedAt === dsp.updatedAt) {
+          continue;
+        }
         eligible.push(dsp);
+        updatedAtByDispatchId.set(dsp.dispatchId, dsp.updatedAt);
       }
       if (eligible.length === 0) {
         return { status: "idle" };
@@ -844,29 +906,27 @@ export class HubRecipeRunsReporter {
 
       const candidateItems: RecipeRunIngestItem[] = [];
       for (const row of joinedRows) {
-        const bot = botById.get(row.dispatch.sourceBotId) ?? null;
-        const built = buildRecipeRunIngestItem(
-          row,
-          bot
-            ? {
-                scope: bot.scope,
-                ownerMemberId: bot.ownerMemberId,
-                teamSlug: bot.teamSlug,
-              }
-            : null,
-        );
+        const bot = botById.get(row.dispatch.sourceBotId)!;
+        const built = buildRecipeRunIngestItem(row, {
+          scope: bot.scope,
+          ownerMemberId: bot.ownerMemberId,
+          teamSlug: bot.teamSlug,
+        });
         if (!built.ok) {
           const skipFingerprint = `local_invalid:${built.reason}`;
-          if (this.suppressedByDispatchId.get(row.dispatch.dispatchId) !== skipFingerprint) {
-            this.suppress(row.dispatch.dispatchId, skipFingerprint);
+          const prev = this.suppressedByDispatchId.get(row.dispatch.dispatchId);
+          if (prev?.fingerprint !== skipFingerprint || prev.updatedAt !== row.dispatch.updatedAt) {
+            this.suppress(row.dispatch.dispatchId, skipFingerprint, row.dispatch.updatedAt);
             this.warn(
-              `[TeamCollab] Hub recipe runs ingest skipped dispatchId=${row.dispatch.dispatchId} reason=${built.reason}`,
+              `[TeamCollab] Hub recipe runs ingest skipped dispatchId=${formatSafeDispatchIdForLog(row.dispatch.dispatchId)} reason=${built.reason}`,
             );
           }
           continue;
         }
         const fp = computeIngestItemFingerprint(built.item);
-        if (this.suppressedByDispatchId.get(built.item.dispatchId) === fp) {
+        const prev = this.suppressedByDispatchId.get(built.item.dispatchId);
+        if (prev?.fingerprint === fp) {
+          this.suppress(built.item.dispatchId, fp, row.dispatch.updatedAt);
           continue;
         }
         candidateItems.push(built.item);
@@ -875,12 +935,16 @@ export class HubRecipeRunsReporter {
         return { status: "idle" };
       }
 
-      const packed = packRecipeRunIngestBatches(candidateItems);
+      const packed = packRecipeRunIngestBatches(candidateItems, { updatedAtByDispatchId });
       for (const over of packed.oversized) {
         skippedOversized += 1;
-        this.suppress(over.dispatchId, over.fingerprint);
+        this.suppress(
+          over.dispatchId,
+          over.fingerprint,
+          updatedAtByDispatchId.get(over.dispatchId) ?? "",
+        );
         this.warn(
-          `[TeamCollab] Hub recipe runs ingest skipped oversized dispatchId=${over.dispatchId} bytes=${over.byteLength}`,
+          `[TeamCollab] Hub recipe runs ingest skipped oversized dispatchId=${formatSafeDispatchIdForLog(over.dispatchId)} bytes=${over.byteLength}`,
         );
       }
       if (packed.batches.length === 0) {
@@ -908,6 +972,9 @@ export class HubRecipeRunsReporter {
           timeoutMs: this.timeoutMs,
           fetchImpl: this.fetchImpl,
         });
+        if (this.disposed) {
+          return { status: "disposed" };
+        }
 
         if (res.kind === "rate_limited") {
           this.nextAttemptAtMs = nowMs + res.retryAfterMs;
@@ -968,32 +1035,36 @@ export class HubRecipeRunsReporter {
 
         this.consecutiveFailures = 0;
         this.nextAttemptAtMs = 0;
-        const reportedIds: string[] = [];
+        const reportedEntries: Array<{ dispatchId: string; expectedUpdatedAt: string | null }> = [];
         for (const itemResult of res.body.results) {
           const sentFingerprint = batch.fingerprints.get(itemResult.dispatchId);
           if (!sentFingerprint) {
             continue;
           }
+          const sampledUpdatedAt = batch.updatedAtByDispatchId.get(itemResult.dispatchId) ?? null;
           if (
             itemResult.status === "inserted" ||
             itemResult.status === "updated" ||
             itemResult.status === "duplicate"
           ) {
-            reportedIds.push(itemResult.dispatchId);
+            reportedEntries.push({
+              dispatchId: itemResult.dispatchId,
+              expectedUpdatedAt: sampledUpdatedAt,
+            });
             this.suppressedByDispatchId.delete(itemResult.dispatchId);
           } else if (itemResult.status === "conflict" || itemResult.status === "rejected") {
             if (itemResult.status === "conflict") conflicts += 1;
             else rejected += 1;
-            this.suppress(itemResult.dispatchId, sentFingerprint);
+            this.suppress(itemResult.dispatchId, sentFingerprint, sampledUpdatedAt ?? "");
             const safeCode = sanitizeSafeLogCode(itemResult.code, hub.envCredential);
             this.warn(
-              `[TeamCollab] Hub recipe runs ingest item ${itemResult.status} dispatchId=${itemResult.dispatchId} code=${safeCode}`,
+              `[TeamCollab] Hub recipe runs ingest item ${itemResult.status} dispatchId=${formatSafeDispatchIdForLog(itemResult.dispatchId)} code=${safeCode}`,
             );
           }
         }
-        if (reportedIds.length > 0) {
+        if (reportedEntries.length > 0) {
           const reportedAt = new Date(nowMs).toISOString();
-          markedReported += this.memoryStore.markDispatchesHubReported(reportedIds, reportedAt);
+          markedReported += this.memoryStore.markDispatchesHubReported(reportedEntries, reportedAt);
         }
       }
 

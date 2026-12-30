@@ -18,7 +18,7 @@ const ADHOC_SHORT_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const RECIPE_VERSION_RE = /^v([1-9]\d*)$/;
 const SCORE_INT_RE = /^(?:0|[1-9]\d{0,2})$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
-function hasControlChar(raw: string): boolean {
+export function hasControlChar(raw: string): boolean {
   for (let i = 0; i < raw.length; i += 1) {
     const code = raw.charCodeAt(i);
     if (
@@ -66,6 +66,8 @@ const SENSITIVE_PATH_OR_MEMORY_PATTERNS: readonly RegExp[] = [
   /\b(?:bots|usage)\.sqlite(?:-wal|-shm)?\b/i,
   /\bsecrets\.json\b/i,
   /\bMEMORY\.md\b/i,
+  /\bUSER\.md\b/i,
+  /(?:^|[^A-Za-z0-9_-])profiles[/\\]/i,
   /\bmemory\/(?:daily|archive|private|shared)\b/i,
 ];
 

@@ -1513,11 +1513,12 @@ export default function contribute(
           : nowMs - lastRecipeRunsIngestMs >= RECIPE_RUNS_INGEST_INTERVAL_MS;
       if (recipeRunsIngestDue) {
         lastRecipeRunsIngestMs = nowMs;
-        try {
-          await hubRecipeRunsReporter.flush(nowMs);
-        } catch (err) {
-          console.warn("[TeamCollab] Hub recipe runs ingest tick failed:", err);
-        }
+        void hubRecipeRunsReporter.flush(nowMs).catch((err) => {
+          console.warn(
+            "[TeamCollab] Hub recipe runs ingest tick failed:",
+            err instanceof Error ? err.name : "unknown_error",
+          );
+        });
       }
     },
   });

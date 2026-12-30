@@ -877,7 +877,7 @@ describe("P3-1 R1 review regression guards", () => {
     mem.close();
   });
 
-  it("P3-1 R2: containsUnsafeTagContent decodes mixed literal '%' and '%2F' segments without swallowing errors", () => {
+  it("P3-1 R2: containsUnsafeTagContent decodes mixed literal '%' and '%2F' segments and blocks USER.md/profiles/", () => {
     const res = parseRecipeScoreLine(
       [
         "SCORE: sec@v1 | rework | 60 | miss=100% ok",
@@ -885,13 +885,18 @@ describe("P3-1 R1 review regression guards", () => {
         "100% %2FUsers%2Falice%2F.ssh%2Fid_rsa",
         "50%%252Fetc%252Fpasswd",
         "%C0%AF%2Fetc%2Fpasswd",
+        "USER.md",
+        "profiles/bot-cto",
+        "%55%53%45%52%2Emd",
+        "50%..profiles%2Falice",
+        "my-profiles/ok",
         "50% normal_tag",
       ].join(", "),
     );
     expect(res.ok).toBe(true);
     if (res.ok) {
-      expect(res.score.missTags).toEqual(["100% ok", "50% normal_tag"]);
-      expect(res.score.droppedUnsafeTagCount).toBe(4);
+      expect(res.score.missTags).toEqual(["100% ok", "my-profiles/ok", "50% normal_tag"]);
+      expect(res.score.droppedUnsafeTagCount).toBe(8);
     }
   });
 
