@@ -285,6 +285,14 @@ function detectImageFormatFromBytes(
   return null;
 }
 
+export const ARCHIVE_CORE_MEMORY_WRITE_ERROR =
+  'Use target="core" to write root MEMORY.md (cannot write archive copy at memory/MEMORY.md).';
+
+export function isReservedCoreMemoryArchivePath(normalizedRelPath: string): boolean {
+  const posixNormalized = path.posix.normalize(normalizedRelPath.replace(/\\/g, "/")).toLowerCase();
+  return posixNormalized === "memory/memory.md";
+}
+
 export function normalizeArchiveMemoryRelPath(rawRelPath: string): string {
   const cleaned = rawRelPath.replace(/\\/g, "/").trim().replace(/^\/+/, "").replace(/^\.\//, "");
   if (!cleaned || cleaned.includes("..") || cleaned.includes("\0")) {
@@ -1535,6 +1543,9 @@ export class BotStore {
     markdown: string,
   ): { relPath: string; bytes: number; updatedAt: string } {
     const normalized = normalizeArchiveMemoryRelPath(relPath);
+    if (isReservedCoreMemoryArchivePath(normalized)) {
+      throw new Error(ARCHIVE_CORE_MEMORY_WRITE_ERROR);
+    }
     const botDir = this.ensureBotDir(botId);
     const memoryDir = this.resolveBotMemoryDir(botId);
     const target = assertSubpathInside(memoryDir, path.join(botDir, normalized));

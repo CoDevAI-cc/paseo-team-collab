@@ -124,7 +124,12 @@ const DELEGATION_SELECT_COLS = `delegation_id, caller_agent_id, caller_workspace
                 callback_delivered, callback_delivered_at, callback_attempts, callback_last_error,
                 callback_retryability, callback_next_retry_at, sync_fallback,
                 last_notified_task_status, task_id, created_at, updated_at, completed_at`;
-import { BotStore, normalizeArchiveMemoryRelPath } from "./bot-store.js";
+import {
+  ARCHIVE_CORE_MEMORY_WRITE_ERROR,
+  BotStore,
+  isReservedCoreMemoryArchivePath,
+  normalizeArchiveMemoryRelPath,
+} from "./bot-store.js";
 
 export type BotDispatchStatus = "running" | "completed" | "failed" | "aborted" | "closed";
 
@@ -6149,7 +6154,7 @@ export class BotMemoryStore {
       name: "bot_memory_write",
       title: "Write Bot Memory",
       description:
-        "Persist durable facts to MEMORY.md (core memory), daily logs under memory/daily/YYYY-MM-DD.md, or notes under memory/topics/<topic>.md.",
+        'Persist durable facts to root MEMORY.md (must pass target="core"), daily logs under memory/daily/YYYY-MM-DD.md, or notes under memory/topics/<topic>.md. When target="archive" and relPath is omitted, content defaults to appending to memory/daily/YYYY-MM-DD.md.',
       input: z.object({
         target: z.enum(["core", "archive"]).default("archive"),
         relPath: z
@@ -6157,7 +6162,7 @@ export class BotMemoryStore {
           .trim()
           .optional()
           .describe(
-            "Relative path when target is 'archive', e.g. 'memory/daily/2026-12-16.md' or 'memory/topics/deploy.md'.",
+            "Archive path when target='archive', e.g. 'memory/daily/2026-12-16.md' or 'memory/topics/deploy.md'. Omit to append to today's memory/daily/YYYY-MM-DD.md. Never pass 'MEMORY.md' or 'memory/MEMORY.md' here; use target='core' for root MEMORY.md.",
           ),
         mode: z.enum(["append", "replace"]).default("append"),
         content: z.string().min(1).max(65536),
@@ -6183,6 +6188,12 @@ export class BotMemoryStore {
 
         const defaultDailyRel = `memory/daily/${new Date().toISOString().slice(0, 10)}.md`;
         const targetPath = normalizeArchiveMemoryRelPath(relPath?.trim() || defaultDailyRel);
+        if (isReservedCoreMemoryArchivePath(targetPath)) {
+          return {
+            isError: true,
+            text: ARCHIVE_CORE_MEMORY_WRITE_ERROR,
+          };
+        }
         const deniedMsg = checkPrivateAccess(targetPath);
         if (deniedMsg) {
           return { isError: true, text: deniedMsg };

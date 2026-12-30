@@ -3901,6 +3901,34 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       }),
     ).toThrow(/Permission denied/);
 
+    // saveBrain rejects dual memory/MEMORY.md archive writes while deleteMemory can still clean up legacy copies
+    for (const badRel of ["MEMORY.md", "memory/MEMORY.md", "memory/memory.md", "memory.md"]) {
+      expect(() =>
+        runtime.saveBrain({
+          botId: teamBot.id,
+          actorMemberId: "jerry",
+          archiveRelPath: badRel,
+          archiveContent: "dual copy",
+        }),
+      ).toThrow(/MEMORY\.md/);
+    }
+    runtime.saveBrain({
+      botId: teamBot.id,
+      actorMemberId: "jerry",
+      coreMemoryMarkdown: "# Canonical Root Core\n",
+    });
+    const legacyArchivePath = path.join(botStore.resolveBotMemoryDir(teamBot.id), "MEMORY.md");
+    fs.mkdirSync(path.dirname(legacyArchivePath), { recursive: true });
+    fs.writeFileSync(legacyArchivePath, "# Legacy Duplicate\n", "utf8");
+    const deleteLegacyRes = runtime.deleteMemory({
+      botId: teamBot.id,
+      actorMemberId: "jerry",
+      relPath: "memory/MEMORY.md",
+    });
+    expect(deleteLegacyRes.deleted).toBe(true);
+    expect(botStore.readArchiveMemory(teamBot.id, "memory/MEMORY.md")).toBeNull();
+    expect(botStore.readCoreMemory(teamBot.id).content).toBe("# Canonical Root Core\n");
+
     // Shared primary thread blocks all private/ reads, writes, and search hits
     const primaryReadPriv = await primaryTools
       .get("bot_memory_read")!
