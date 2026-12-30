@@ -4348,7 +4348,13 @@ export function refreshLegacyLearningSchedule(
 const DURABLE_PREFERENCE_REGEX =
   /(?:记住|以后都|以后请|以后不要|不要再|永远不要|默认用|默认使用|习惯用|偏好|remember\s+to|always\s+use|from\s+now\s+on|never\s+use|prefer\s+to)/i;
 
-const AUTOMATED_PROMPT_PREFIX_REGEX = /^\[(?:Scheduled:|Event:|Manual Run|dispatched by bot:)/i;
+const AUTOMATED_PROMPT_PREFIX_REGEX =
+  /^\s*(?:\[(?:Scheduled:|Event:|Manual Run|dispatched by bot:|Bot Result|Delegated by|Dispatched Agent Result|System)|<SYSTEM_MESSAGE>)/i;
+
+const QUESTION_MARK_REGEX = /[?？]/;
+
+const UNRESOLVED_QUESTION_REGEX =
+  /(?:(?:在|去|从)?哪(?:个|里|儿|张|些)[^，。；！：:\n]{0,12}(?:查|找|看|提|放|存|拿|取|问)(?=[，。；！]|$)|谁来[^\s，。；！：:\n]{1,6}(?=[，。；！]|$)|(?<!无论|不管|不论)(?:什么时候|怎么)[^\s，。；！：:\n由都先要必只就]{0,8}(?:[。！]|$))/;
 
 export function extractDurablePreferenceCandidate(
   userPrompt: string | null | undefined,
@@ -4361,6 +4367,9 @@ export function extractDurablePreferenceCandidate(
     return null;
   }
   if (cleaned.length > 400 || !DURABLE_PREFERENCE_REGEX.test(cleaned)) {
+    return null;
+  }
+  if (QUESTION_MARK_REGEX.test(cleaned) || UNRESOLVED_QUESTION_REGEX.test(cleaned)) {
     return null;
   }
   const singleLine = redactSecrets(cleaned).replace(/\s+/g, " ").trim();
