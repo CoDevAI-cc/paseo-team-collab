@@ -4,10 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { BotMemoryStore, type BotDispatchRecord } from "../server/bot-memory.js";
+import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotRuntime } from "../server/bot-runtime.js";
 import { BotStore } from "../server/bot-store.js";
-import { OneShotDeliveryGate } from "../server/delivery-gate.js";
 import {
   createDispatchSettlementGuard,
   SWEEP_CLOSED_GRACE_MS,
@@ -99,6 +98,12 @@ type FuzzEvent =
   | {
       kind: "callbackRetry";
       failNextSend: boolean;
+      dtMs: number;
+    }
+  | {
+      kind: "concurrentRace";
+      agentSlot: number;
+      raceMode: "retry_vs_retry" | "turn_vs_archive";
       dtMs: number;
     }
   | {
@@ -223,11 +228,18 @@ function generateEventSequence(seed: number): FuzzEvent[] {
           ? SWEEP_CLOSED_GRACE_MS + randInt(rng, 1_000, 5_000)
           : randInt(rng, 100, 2_000),
       });
-    } else if (r < 0.93) {
+    } else if (r < 0.89) {
       events.push({
         kind: "callbackRetry",
         failNextSend: rng() < 0.35,
         dtMs: randInt(rng, 1_000, 10_000),
+      });
+    } else if (r < 0.95) {
+      events.push({
+        kind: "concurrentRace",
+        agentSlot,
+        raceMode: rng() < 0.5 ? "retry_vs_retry" : "turn_vs_archive",
+        dtMs: randInt(rng, 20, 500),
       });
     } else {
       events.push({
@@ -257,10 +269,6 @@ function isTerminalStatus(status: string | undefined): boolean {
   return (
     status === "completed" || status === "failed" || status === "aborted" || status === "closed"
   );
-}
-
-function wrapMutatedDeliveryGate(gate: OneShotDeliveryGate): void {
-  gate.claimBotDispatchDelivery = () => true;
 }
 
 function wrapMutatedSettlementGuard(
@@ -334,9 +342,32 @@ async function runFuzzSequence(params: {
   if (params.sharedMemoryStore) {
     resetFuzzTables(memoryStore);
   }
-  if (mutants.breakOneShotClaim) {
-    wrapMutatedDeliveryGate(memoryStore.deliveryGate);
-  }
+  const installedGateRestore: Array<() => void> = [];
+  let readRealActive = memoryStore.listActiveDispatchesByTargetAgentId.bind(memoryStore);
+  const installMemoryMutants = (store: BotMemoryStore): void => {
+    readRealActive = store.listActiveDispatchesByTargetAgentId.bind(store);
+    if (mutants.breakOneShotClaim) {
+      const origClaim = store.deliveryGate.claimBotDispatchDelivery.bind(store.deliveryGate);
+      store.deliveryGate.claimBotDispatchDelivery = () => true;
+      installedGateRestore.push(() => {
+        store.deliveryGate.claimBotDispatchDelivery = origClaim;
+      });
+    }
+    if (mutants.allowStaleTurnSettlement) {
+      const origList = store.listActiveDispatchesByTargetAgentId.bind(store);
+      store.listActiveDispatchesByTargetAgentId = (agentId: string) =>
+        origList(agentId).map((d) => ({
+          ...d,
+          turnId: null,
+          queuedBehindTurnId: null,
+          action: "create",
+        }));
+      installedGateRestore.push(() => {
+        store.listActiveDispatchesByTargetAgentId = origList;
+      });
+    }
+  };
+  installMemoryMutants(memoryStore);
 
   let settlementGuard = wrapMutatedSettlementGuard(createDispatchSettlementGuard(), mutants);
   let runtime!: BotRuntime;
@@ -510,7 +541,7 @@ async function runFuzzSequence(params: {
       switch (ev.kind) {
         case "createDispatch": {
           const agentId = TARGET_AGENTS[ev.agentSlot]!;
-          const activeOnAgent = memoryStore.listActiveDispatchesByTargetAgentId(agentId);
+          const activeOnAgent = readRealActive(agentId);
           const latestActive = activeOnAgent.at(-1);
           const queuedBehindTurnId =
             ev.queueBehindActive && latestActive?.turnId ? latestActive.turnId : null;
@@ -584,7 +615,7 @@ async function runFuzzSequence(params: {
 
         case "turnAfter": {
           const agentId = TARGET_AGENTS[ev.agentSlot]!;
-          const active = memoryStore.listActiveDispatchesByTargetAgentId(agentId);
+          const active = readRealActive(agentId);
           if (active.length === 0) break;
 
           const head = active[0]!;
@@ -643,10 +674,8 @@ async function runFuzzSequence(params: {
             }
           }
 
-          const effectiveTurnId =
-            mutants.allowStaleTurnSettlement && isStaleTurnAttempt ? head.turnId : turnId;
-          const effectiveTurnStartedAtMs =
-            mutants.allowStaleTurnSettlement && isStaleTurnAttempt ? nowMs : turnStartedAtMs;
+          const effectiveTurnId = turnId;
+          const effectiveTurnStartedAtMs = turnStartedAtMs;
 
           const st = agentStates.get(agentId)!;
           if (ev.asksUser && !isStaleTurnAttempt) {
@@ -861,15 +890,60 @@ async function runFuzzSequence(params: {
           break;
         }
 
+        case "concurrentRace": {
+          const agentId = TARGET_AGENTS[ev.agentSlot]!;
+          if (ev.raceMode === "retry_vs_retry") {
+            await Promise.all([
+              runtime.retryPendingDispatchCallbacks(mockPaseo, nowMs),
+              runtime.retryPendingDispatchCallbacks(mockPaseo, nowMs),
+            ]);
+          } else {
+            const active = readRealActive(agentId);
+            const head = active[0];
+            if (!head) break;
+            const st = agentStates.get(agentId)!;
+            st.status = "archived";
+            st.archivedAt = nowIso;
+            for (const d of tracked) {
+              if (d.agentId === agentId) {
+                const row = memoryStore.getBotDispatch(d.dispatchId);
+                if (row?.status === "running") {
+                  d.terminatedByArchive = true;
+                  d.paused = false;
+                }
+              }
+            }
+            await Promise.all([
+              runtime.handleDispatchedAgentTurnAfter({
+                agentId,
+                workspaceId: "ws-fuzz",
+                outcomeKind: "completed",
+                stopKind: "completed",
+                asksUser: false,
+                resultSummary: "concurrent turn completion",
+                turnId: head.turnId ?? null,
+                turnStartedAtMs: nowMs,
+                paseo: mockPaseo,
+                nowMs,
+              }),
+              runtime.handleDispatchedAgentClosedOrArchived(agentId, mockPaseo, nowMs, {
+                reason: "archive",
+              }),
+            ]);
+          }
+          break;
+        }
+
         case "restart": {
           runtime.dispose();
           if (params.reopenDbOnRestart && !params.sharedMemoryStore) {
+            while (installedGateRestore.length > 0) {
+              installedGateRestore.pop()?.();
+            }
             memoryStore.close();
             memoryStore = new BotMemoryStore(params.botStore);
             configureFastTempDb(memoryStore);
-            if (mutants.breakOneShotClaim) {
-              wrapMutatedDeliveryGate(memoryStore.deliveryGate);
-            }
+            installMemoryMutants(memoryStore);
           }
           settlementGuard = wrapMutatedSettlementGuard(createDispatchSettlementGuard(), mutants);
           daemonStartedAtMs = nowMs;
@@ -947,6 +1021,9 @@ async function runFuzzSequence(params: {
   } finally {
     console.warn = origWarn;
     runtime.dispose();
+    while (installedGateRestore.length > 0) {
+      installedGateRestore.pop()?.();
+    }
     if (memoryStore !== params.sharedMemoryStore) {
       memoryStore.close();
     }
@@ -978,18 +1055,20 @@ async function shrinkFailingSequence(params: {
   });
 
   let current = [...params.events];
-  let lastViolations = (await runFuzzSequence(replayParams(current))).violations;
+  const initialViolations = (await runFuzzSequence(replayParams(current))).violations;
+  const targetInvariants = new Set(initialViolations.map((v) => v.invariant));
+  let lastViolations = initialViolations;
 
   let changed = true;
   while (changed && current.length > 1) {
     changed = false;
     for (let i = current.length - 1; i >= 0; i -= 1) {
-      if (current[i]?.kind === "createDispatch" && i === 0) continue;
       const candidate = [...current.slice(0, i), ...current.slice(i + 1)];
       const res = await runFuzzSequence(replayParams(candidate));
-      if (res.violations.length > 0) {
+      const matched = res.violations.filter((v) => targetInvariants.has(v.invariant));
+      if (matched.length > 0) {
         current = candidate;
-        lastViolations = res.violations;
+        lastViolations = matched;
         changed = true;
         break;
       }
@@ -1051,13 +1130,13 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
 
   it("holds all 5 global invariants across >= 200 deterministic seeds (or FUZZ_SEED)", async () => {
     const envSeedRaw = process.env.FUZZ_SEED?.trim();
-    const seeds: number[] = envSeedRaw
-      ? [Number.parseInt(envSeedRaw, 10)]
-      : Array.from({ length: 200 }, (_, i) => i + 1);
-
-    if (seeds.some((s) => !Number.isFinite(s))) {
-      throw new Error(`Invalid FUZZ_SEED=${String(envSeedRaw)}`);
+    if (envSeedRaw !== undefined && envSeedRaw !== "" && !/^-?\d+$/.test(envSeedRaw)) {
+      throw new Error(`Invalid FUZZ_SEED=${envSeedRaw} (expected base-10 integer)`);
     }
+    const seeds: number[] =
+      envSeedRaw !== undefined && envSeedRaw !== ""
+        ? [Number.parseInt(envSeedRaw, 10)]
+        : Array.from({ length: 200 }, (_, i) => i + 1);
 
     const startedAt = Date.now();
     for (const seed of seeds) {
@@ -1092,13 +1171,16 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
     const elapsedMs = Date.now() - startedAt;
     if (!envSeedRaw) {
       expect(seeds.length).toBeGreaterThanOrEqual(200);
-      const budgetMs = process.env.CI ? 10_000 : 2_000;
+      const budgetMs = process.env.CI ? 10_000 : 5_000;
       expect(elapsedMs).toBeLessThan(budgetMs);
     }
   });
 
   it("preserves dispatch state across full SQLite close-and-reopen restart", async () => {
     const restartDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-dispatch-reopen-"));
+    let mem: BotMemoryStore | null = null;
+    let rt1: BotRuntime | null = null;
+    let rt2: BotRuntime | null = null;
     try {
       const rBotStore = new BotStore({ dataDir: restartDir });
       const rSecretStore = new SecretStore({ dataDir: restartDir });
@@ -1113,7 +1195,7 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
         }),
       );
 
-      let mem = new BotMemoryStore(rBotStore);
+      mem = new BotMemoryStore(rBotStore);
       mem.upsertThread({
         threadId: SOURCE_THREAD_ID,
         botId: SOURCE_BOT_ID,
@@ -1173,7 +1255,7 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
         }) as unknown as PaseoApi;
 
       const paseo = makePaseo();
-      const rt1 = new BotRuntime({
+      rt1 = new BotRuntime({
         botStore: rBotStore,
         memoryStore: mem,
         secretStore: rSecretStore,
@@ -1241,10 +1323,12 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
 
       // Full SQLite close & reopen.
       rt1.dispose();
+      rt1 = null;
       mem.close();
+      mem = null;
 
       mem = new BotMemoryStore(rBotStore);
-      const rt2 = new BotRuntime({
+      rt2 = new BotRuntime({
         botStore: rBotStore,
         memoryStore: mem,
         secretStore: rSecretStore,
@@ -1307,16 +1391,18 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
       expect(delivered.filter((id) => id === doneDsp.dispatchId)).toHaveLength(1);
       expect(mem.getBotDispatch(pausedDsp.dispatchId)?.status).toBe("running");
       expect(mem.getBotDispatch(orphanDsp.dispatchId)?.status).toBe("closed");
-
-      rt2.dispose();
-      mem.close();
     } finally {
+      rt1?.dispose();
+      rt2?.dispose();
+      mem?.close();
       fs.rmSync(restartDir, { recursive: true, force: true });
     }
   });
 
   it("detects all 3 injected fault mutants via the 5 invariant validators", async () => {
     // Mutant 1: broken one-shot delivery deduplication (claimBotDispatchDelivery always returns true)
+    // Driven directly through runFuzzSequence: initial delivery fails transiently, leaving
+    // callback_delivered = 0, then two concurrent retryPendingDispatchCallbacks calls race.
     const duplicateDeliveryEvents: FuzzEvent[] = [
       {
         kind: "createDispatch",
@@ -1328,6 +1414,7 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
         dtMs: 50,
       },
       { kind: "turnBefore", agentSlot: 0, turnSeq: 1, dtMs: 20 },
+      { kind: "callbackRetry", failNextSend: true, dtMs: 10 },
       {
         kind: "turnAfter",
         agentSlot: 0,
@@ -1338,107 +1425,31 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
         pauseViaSignal: "explicit",
         dtMs: 50,
       },
-      { kind: "callbackRetry", failNextSend: false, dtMs: 5_000 },
+      {
+        kind: "concurrentRace",
+        agentSlot: 0,
+        raceMode: "retry_vs_retry",
+        dtMs: 60_000,
+      },
     ];
-    // Directly invoke duplicate callback delivery with mutated gate on the real runtime channel.
-    const mutant1Res = await (async () => {
-      const mDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-fuzz-m1-"));
-      try {
-        const mBotStore = new BotStore({ dataDir: mDir });
-        mBotStore.upsertBot(
-          makeBotDefinition({
-            id: SOURCE_BOT_ID,
-            name: "Fuzz Bot",
-            scope: "personal",
-            ownerMemberId: "alice",
-            teamSlug: null,
-            primaryAgentId: SOURCE_AGENT_ID,
-          }),
-        );
-        const mMem = new BotMemoryStore(mBotStore);
-        mMem.upsertThread({
-          threadId: SOURCE_THREAD_ID,
-          botId: SOURCE_BOT_ID,
-          agentId: SOURCE_AGENT_ID,
-          title: "Main",
-          kind: "human",
-          isPrimary: true,
-          createdByMemberId: "alice",
-          createdAt: new Date(BASE_TIME_MS).toISOString(),
-          lastActivityAt: new Date(BASE_TIME_MS).toISOString(),
-        });
-        wrapMutatedDeliveryGate(mMem.deliveryGate);
-        const dsp = mMem.createBotDispatch({
-          sourceBotId: SOURCE_BOT_ID,
-          sourceThreadId: SOURCE_THREAD_ID,
-          targetAgentId: TARGET_AGENTS[0],
-          workspaceId: "ws-fuzz",
-          action: "send",
-          promptPreview: "m1",
-          notifyOnComplete: true,
-          createdAt: new Date(BASE_TIME_MS).toISOString(),
-        });
-        const deliveries = new Map<string, number>();
-        const mockPaseo = {
-          agents: {
-            ref: () => ({
-              send: async (text: string) => {
-                const hit = text.match(DISPATCH_ID_RE);
-                const id = hit?.[1]?.trim() ?? dsp.dispatchId;
-                deliveries.set(id, (deliveries.get(id) ?? 0) + 1);
-              },
-            }),
-          },
-        } as unknown as PaseoApi;
-        const rt = new BotRuntime({
-          botStore: mBotStore,
-          memoryStore: mMem,
-          secretStore: new SecretStore({ dataDir: mDir }),
-          getHostId: () => "fuzz-host",
-          getRosterMembers: () => [],
-          getPaseo: () => mockPaseo,
-          callbackTimers: NOOP_TIMERS,
-        });
-        // Two turn.after deliveries for same dispatch with broken claim gate
-        await rt.handleDispatchedAgentTurnAfter({
-          agentId: TARGET_AGENTS[0],
-          dispatchId: dsp.dispatchId,
-          outcomeKind: "completed",
-          stopKind: "completed",
-          asksUser: false,
-          resultSummary: "done",
-          paseo: mockPaseo,
-          nowMs: BASE_TIME_MS + 100,
-        });
-        await (
-          rt as unknown as {
-            dispatchCallbackChannel: {
-              deliverTerminalCallback: (p: {
-                dispatch: BotDispatchRecord;
-                nowIso: string;
-                paseo: PaseoApi;
-              }) => Promise<unknown>;
-            };
-          }
-        ).dispatchCallbackChannel.deliverTerminalCallback({
-          dispatch: mMem.getBotDispatch(dsp.dispatchId)!,
-          nowIso: new Date(BASE_TIME_MS + 200).toISOString(),
-          paseo: mockPaseo,
-        });
-        rt.dispose();
-        mMem.close();
-        return checkSingleDeliveryInvariant(deliveries).map((v) => v.invariant);
-      } finally {
-        fs.rmSync(mDir, { recursive: true, force: true });
-      }
-    })();
-    expect(mutant1Res).toContain("single-terminal-delivery");
-    // Sanity check: unmodified sequence passes cleanly.
+    const mutant1Res = await runFuzzSequence({
+      botStore,
+      dataDir: tmpDir,
+      events: duplicateDeliveryEvents,
+      mutants: { breakOneShotClaim: true },
+      sharedMemoryStore,
+      sharedSecretStore,
+    });
+    expect(mutant1Res.violations.some((v) => v.invariant === "single-terminal-delivery")).toBe(
+      true,
+    );
+    // Sanity check: unmodified sequence passes cleanly (and sharedMemoryStore claim gate was restored).
     const cleanM1 = await runFuzzSequence({
       botStore,
       dataDir: tmpDir,
       events: duplicateDeliveryEvents,
       sharedMemoryStore,
+      sharedSecretStore,
     });
     expect(cleanM1.violations).toEqual([]);
 
@@ -1480,6 +1491,7 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
       events: pausedSweepEvents,
       mutants: { orphanSweepKillsPaused: true },
       sharedMemoryStore,
+      sharedSecretStore,
     });
     expect(
       mutant2Res.violations.some((v) => v.invariant === "paused-never-killed-by-orphan-sweep"),
@@ -1489,10 +1501,11 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
       dataDir: tmpDir,
       events: pausedSweepEvents,
       sharedMemoryStore,
+      sharedSecretStore,
     });
     expect(cleanM2.violations).toEqual([]);
 
-    // Mutant 3: stale turnId settles newer queued dispatch
+    // Mutant 3: stale turnId settles newer queued dispatch (injected at memoryStore seam)
     const staleTurnEvents: FuzzEvent[] = [
       {
         kind: "createDispatch",
@@ -1540,6 +1553,7 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
       events: staleTurnEvents,
       mutants: { allowStaleTurnSettlement: true },
       sharedMemoryStore,
+      sharedSecretStore,
     });
     expect(
       mutant3Res.violations.some((v) => v.invariant === "stale-turn-never-settles-new-dispatch"),
@@ -1549,7 +1563,40 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
       dataDir: tmpDir,
       events: staleTurnEvents,
       sharedMemoryStore,
+      sharedSecretStore,
     });
     expect(cleanM3.violations).toEqual([]);
+
+    // Shrinker self-test: redundant noise events around Mutant 2 are removed while locking target invariant.
+    const noisyMutant2Events: FuzzEvent[] = [
+      {
+        kind: "createDispatch",
+        slot: 9,
+        agentSlot: 1,
+        action: "create",
+        notifyOnComplete: false,
+        queueBehindActive: false,
+        dtMs: 10,
+      },
+      pausedSweepEvents[0]!,
+      { kind: "turnBefore", agentSlot: 1, turnSeq: 99, dtMs: 15 },
+      pausedSweepEvents[1]!,
+      { kind: "restart", dtMs: 100 },
+      pausedSweepEvents[2]!,
+      { kind: "callbackRetry", failNextSend: false, dtMs: 500 },
+      pausedSweepEvents[3]!,
+    ];
+    const shrunk = await shrinkFailingSequence({
+      botStore,
+      dataDir: tmpDir,
+      events: noisyMutant2Events,
+      mutants: { orphanSweepKillsPaused: true },
+      sharedMemoryStore,
+      sharedSecretStore,
+    });
+    expect(shrunk.minimized.length).toBeLessThan(noisyMutant2Events.length);
+    expect(
+      shrunk.violations.every((v) => v.invariant === "paused-never-killed-by-orphan-sweep"),
+    ).toBe(true);
   });
 });

@@ -124,7 +124,18 @@ const FORBIDDEN_HUB_STORE_MEMBERS = new Set([
   "listArchiveMemories",
   "profilesRootDir",
   "searchMemory",
+  "readRecentDailyMemories",
+  "readExpiredDailyMemories",
+  "readArchiveMemory",
+  "resolveBotMemoryDir",
+  "writeCoreMemory",
+  "writeArchiveMemory",
+  "writeProfile",
+  "writeMemberProfile",
+  "writeTeamProfile",
+  "writeUserOverride",
 ]);
+const FORBIDDEN_HUB_PATH_SEGMENTS = new Set(["profiles", "daily", "memory"]);
 const FORBIDDEN_HUB_IO_CALL_NAMES = new Set([
   "readFile",
   "readFileSync",
@@ -151,9 +162,24 @@ const FORBIDDEN_HUB_IO_CALL_NAMES = new Set([
   "fetch",
 ]);
 
+function isSafeEarlyExitStatement(stmt: ts.Statement): boolean {
+  if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) {
+    return !containsIoCall(stmt);
+  }
+  if (ts.isBlock(stmt)) {
+    return (
+      stmt.statements.length > 0 &&
+      stmt.statements.every((inner) => isSafeEarlyExitStatement(inner))
+    );
+  }
+  return false;
+}
+
 function isSafeDenylistComparisonNode(literalNode: ts.StringLiteral): boolean {
   const parent = literalNode.parent;
   if (!parent) return false;
+
+  let cmpNode: ts.Node | null = null;
   // Allow `<ident> === "<forbidden>"` (and symmetric `"<forbidden>" === <ident>`).
   if (
     ts.isBinaryExpression(parent) &&
@@ -161,7 +187,7 @@ function isSafeDenylistComparisonNode(literalNode: ts.StringLiteral): boolean {
   ) {
     const other = parent.left === literalNode ? parent.right : parent.left;
     if (ts.isIdentifier(other)) {
-      return true;
+      cmpNode = parent;
     }
   }
   // Allow `<ident>.startsWith("<forbidden>")`.
@@ -173,20 +199,31 @@ function isSafeDenylistComparisonNode(literalNode: ts.StringLiteral): boolean {
     parent.expression.name.text === "startsWith" &&
     ts.isIdentifier(parent.expression.expression)
   ) {
-    return true;
+    cmpNode = parent;
+  }
+  if (!cmpNode) {
+    return false;
+  }
+
+  // Only allow inside a pure positive `||` chain directly in `IfStatement.expression`
+  // (no `!`, no `&&`, no ternary/variable/function boundaries).
+  let current: ts.Node = cmpNode;
+  while (current.parent) {
+    const p = current.parent;
+    if (ts.isParenthesizedExpression(p)) {
+      current = p;
+      continue;
+    }
+    if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+      current = p;
+      continue;
+    }
+    if (ts.isIfStatement(p) && p.expression === current) {
+      return !p.elseStatement && isSafeEarlyExitStatement(p.thenStatement);
+    }
+    return false;
   }
   return false;
-}
-
-function getEnclosingIfStatement(node: ts.Node): ts.IfStatement | null {
-  let current: ts.Node | undefined = node.parent;
-  while (current) {
-    if (ts.isIfStatement(current)) {
-      return current;
-    }
-    current = current.parent;
-  }
-  return null;
 }
 
 function containsIoCall(node: ts.Node): boolean {
@@ -228,21 +265,51 @@ function findHubPrivacyViolations(rel: string, source: string): string[] {
   };
 
   function visit(node: ts.Node): void {
-    // 1. Direct access to BotStore/BotMemoryStore private memory/profile helpers.
+    // 1. Direct, subscript, or destructured access to BotStore/BotMemoryStore private memory/profile helpers.
     if (ts.isPropertyAccessExpression(node) && FORBIDDEN_HUB_STORE_MEMBERS.has(node.name.text)) {
       record(node, `forbidden private store member access: .${node.name.text}`);
     } else if (
       ts.isElementAccessExpression(node) &&
       node.argumentExpression &&
-      ts.isStringLiteral(node.argumentExpression) &&
+      ts.isStringLiteralLike(node.argumentExpression) &&
       FORBIDDEN_HUB_STORE_MEMBERS.has(node.argumentExpression.text)
     ) {
       record(node, `forbidden private store member access: ["${node.argumentExpression.text}"]`);
+    } else if (ts.isBindingElement(node)) {
+      const propNameNode = node.propertyName ?? node.name;
+      let propName: string | null = null;
+      if (ts.isIdentifier(propNameNode) || ts.isStringLiteralLike(propNameNode)) {
+        propName = propNameNode.text;
+      }
+      if (propName && FORBIDDEN_HUB_STORE_MEMBERS.has(propName)) {
+        record(node, `forbidden destructured private store member: ${propName}`);
+      }
     }
 
-    // 2. Multi-line or single-line path join/resolve containing adjacent "memory", "daily" args.
+    // 2. Multi-line or single-line path.join/path.resolve targeting private segments ("profiles", "daily", "memory")
+    //    or any call passing adjacent "memory", "daily" string literals.
     if (ts.isCallExpression(node)) {
       const args = node.arguments;
+      const isPathJoinOrResolve =
+        ts.isPropertyAccessExpression(node.expression) &&
+        (node.expression.name.text === "join" || node.expression.name.text === "resolve");
+      if (isPathJoinOrResolve) {
+        for (const arg of args) {
+          if (ts.isStringLiteralLike(arg)) {
+            const normalizedSeg = arg.text
+              .replace(/\\/g, "/")
+              .replace(/^\/+|\/+$/g, "")
+              .toLowerCase();
+            if (FORBIDDEN_HUB_PATH_SEGMENTS.has(normalizedSeg)) {
+              record(
+                arg,
+                `forbidden private path segment "${arg.text}" in ${node.expression.getText(sourceFile)}()`,
+              );
+              break;
+            }
+          }
+        }
+      }
       for (let i = 0; i + 1 < args.length; i += 1) {
         const a = args[i];
         const b = args[i + 1];
@@ -262,12 +329,7 @@ function findHubPrivacyViolations(rel: string, source: string): string[] {
 
     // 3. String and template literal inspection (RegExpLiteral & comments are never treated as paths).
     if (ts.isStringLiteral(node) && FORBIDDEN_HUB_PRIVACY_LITERAL_RE.test(node.text)) {
-      if (isSafeDenylistComparisonNode(node)) {
-        const enclosingIf = getEnclosingIfStatement(node);
-        if (enclosingIf && containsIoCall(enclosingIf.thenStatement)) {
-          record(node, `denylist guard body performs IO call: "${node.text}"`);
-        }
-      } else {
+      if (!isSafeDenylistComparisonNode(node)) {
         record(node, `forbidden private path reference: "${node.text}"`);
       }
     } else if (
@@ -487,6 +549,27 @@ describe("Paseo runtime safety invariants", () => {
       "memoryStore.listArchiveMemories(botId);",
       'memoryStore.searchMemory(botId, "secret");',
       "const dir = botStore.profilesRootDir;",
+      "const { readCoreMemory, profilesRootDir } = botStore;",
+      "botStore[`readCoreMemory`](botId);",
+      'const pSeg = path.join(root, "profiles");',
+      'const dSeg = path.resolve(root, "daily");',
+      'const mSeg = path.join(root, "memory");',
+      "memoryStore.readRecentDailyMemories(botId);",
+      "memoryStore.readExpiredDailyMemories(botId);",
+      "memoryStore.readArchiveMemory(botId, name);",
+      "memoryStore.resolveBotMemoryDir(botId);",
+      'botStore.writeCoreMemory(botId, "x");',
+      'memoryStore.writeArchiveMemory(botId, "x", "y");',
+      'botStore.writeProfile(botId, "x");',
+      'botStore.writeMemberProfile(memberId, "x");',
+      'botStore.writeTeamProfile(teamSlug, "x");',
+      'botStore.writeUserOverride(botId, "x");',
+      'const hit = files.find((f) => f === "MEMORY.md"); fs.readFileSync(hit, "utf8");',
+      'const leaked = files.filter((p) => p.startsWith("profiles/"));',
+      'const content = p === "MEMORY.md" ? fs.readFileSync(p, "utf8") : "";',
+      'const isMem = p === "MEMORY.md"; if (isMem) fs.readFileSync(p, "utf8");',
+      'if (!(p === "MEMORY.md")) { return; } fs.readFileSync(p, "utf8");',
+      'if (p === "MEMORY.md") {} else { fs.readFileSync(p, "utf8"); }',
     ];
     for (const sample of illegalSamples) {
       expect(
