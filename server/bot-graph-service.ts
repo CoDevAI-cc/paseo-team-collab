@@ -13,6 +13,7 @@ import {
   BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_THREADS,
   buildSplitTopologyEdges,
   computeTaskFlowDagLayers,
+  deriveBotRoomKey,
   deriveBotTaskThreadLifecycleState,
   filterTopologyEdgesByHistoryToggle,
   foldArchivedAgentsByWorkspace,
@@ -41,11 +42,15 @@ import {
   type BotGraphTopologyBotNode,
   type BotGraphTopologyHandoffTargetNode,
   type BotGraphTopologyMemberNode,
+  type BotGraphTopologyMode,
   type BotGraphTopologyPayload,
   type BotGraphTopologyTaskNode,
   type BotGraphTopologyThreadNode,
   type BotGraphTopologyThreadTriggerSource,
   type BotGraphTopologyTriggerNode,
+  type BotGraphTopologyTriggerSourceKind,
+  type BotGraphTopologyTriggerStatus,
+  type BotGraphTopologyTruncated,
   type BotRuntimeStatus,
   type BotTaskLink,
   type BotTaskRecord,
@@ -97,17 +102,37 @@ interface ResolvedWorkspaceInfo extends WorkspaceMetadataLike {
   ownerKind: WorkspaceOwnerKind | null;
 }
 
+const TOPOLOGY_TASKS_LIMIT = 500;
+const TOPOLOGY_DISPATCHES_LIMIT = 200;
+const TOPOLOGY_DELEGATIONS_LIMIT = 200;
+const TOPOLOGY_TRIGGER_RUNS_LIMIT = 500;
+const TOPOLOGY_TASK_EVENTS_LIMIT = 300;
+
+export interface BotGraphTopologyTiming {
+  hostId: string;
+  mode: BotGraphTopologyMode;
+  includeHidden: boolean;
+  hostSnapshotMs: number;
+  sqlMs: number;
+  hydrateMs: number;
+  layoutMs: number;
+  botCount: number;
+  edgeCount: number;
+}
+
 export interface BotGraphServiceOptions {
   botStore: BotStore;
   memoryStore: BotMemoryStore;
   taskService: BotTaskService;
   usageLedger?: UsageLedger | null;
   getHostId: () => string;
+  getHostName?: () => string | null;
   getRosterMembers: () => readonly TeamMemberProfile[];
   getPaseo?: () => PaseoApi | null;
   listWorkspaces?: (paseo: PaseoApi | null | undefined) => Promise<GraphWorkspaceSnapshot[]>;
   canViewTask?: (row: BotTaskDbRow, actorMemberId: string | null | undefined) => boolean;
   hostSnapshotService?: HostSnapshotService;
+  onTiming?: (timing: BotGraphTopologyTiming) => void;
 }
 
 function extractWorkspaceBotOwnerId(
@@ -186,6 +211,31 @@ function extractBotIdFromRequester(requesterId: string | null | undefined): stri
   return trimmed;
 }
 
+function pickWorkspaceProjectName(ws: GraphWorkspaceSnapshot): string | null {
+  if (typeof ws.projectDisplayName === "string" && ws.projectDisplayName.trim()) {
+    return ws.projectDisplayName.trim();
+  }
+  if (typeof ws.projectRootPath === "string" && ws.projectRootPath.trim()) {
+    const base = path.basename(ws.projectRootPath.trim());
+    return base || null;
+  }
+  return null;
+}
+
+function formatScheduleSpec(sch: {
+  kind: string;
+  intervalMinutes?: number;
+  cronExpr?: string;
+}): string | null {
+  if (sch.kind === "cron" && sch.cronExpr?.trim()) {
+    return sch.cronExpr.trim();
+  }
+  if (typeof sch.intervalMinutes === "number" && Number.isFinite(sch.intervalMinutes)) {
+    return `every ${Math.floor(sch.intervalMinutes)}m`;
+  }
+  return null;
+}
+
 function pickWorkspaceDisplayName(ws: GraphWorkspaceSnapshot): string {
   if (typeof ws.name === "string" && ws.name.trim()) return ws.name.trim();
   if (typeof ws.title === "string" && ws.title.trim()) return ws.title.trim();
@@ -204,6 +254,7 @@ export class BotGraphService {
   private readonly taskService: BotTaskService;
   private readonly usageLedger: UsageLedger | null;
   private readonly getHostId: () => string;
+  private readonly getHostName?: () => string | null;
   private readonly getRosterMembers: () => readonly TeamMemberProfile[];
   private readonly getPaseo?: () => PaseoApi | null;
   private readonly listWorkspacesFn?: (
@@ -214,6 +265,7 @@ export class BotGraphService {
     actorMemberId: string | null | undefined,
   ) => boolean;
   private readonly hostSnapshotService: HostSnapshotService;
+  private readonly onTiming?: (timing: BotGraphTopologyTiming) => void;
 
   constructor(options: BotGraphServiceOptions) {
     this.botStore = options.botStore;
@@ -221,11 +273,20 @@ export class BotGraphService {
     this.taskService = options.taskService;
     this.usageLedger = options.usageLedger ?? null;
     this.getHostId = options.getHostId;
+    this.getHostName = options.getHostName;
     this.getRosterMembers = options.getRosterMembers;
     this.getPaseo = options.getPaseo;
     this.listWorkspacesFn = options.listWorkspaces;
     this.canViewTaskFn = options.canViewTask;
     this.hostSnapshotService = options.hostSnapshotService ?? new HostSnapshotService();
+    this.onTiming = options.onTiming;
+  }
+
+  private emitTiming(timing: BotGraphTopologyTiming): void {
+    this.onTiming?.(timing);
+    console.debug(
+      `[TeamCollab][BotGraph] topology host=${timing.hostId} mode=${timing.mode} includeHidden=${timing.includeHidden} hostSnapshotMs=${timing.hostSnapshotMs} sqlMs=${timing.sqlMs} hydrateMs=${timing.hydrateMs} layoutMs=${timing.layoutMs} bots=${timing.botCount} edges=${timing.edgeCount}`,
+    );
   }
 
   private async fetchLiveAgentsMap(
@@ -276,6 +337,7 @@ export class BotGraphService {
       map.set(ws.id, {
         workspaceId: ws.id,
         name: pickWorkspaceDisplayName(ws),
+        projectName: pickWorkspaceProjectName(ws),
         branch: typeof ws.branch === "string" && ws.branch.trim() ? ws.branch.trim() : null,
         ownerId: owner?.id ?? null,
         ownerName: owner?.name ?? null,
@@ -525,12 +587,18 @@ export class BotGraphService {
   async getTopology(params: {
     actorMemberId?: string | null;
     includeHistory30d?: boolean;
+    mode?: BotGraphTopologyMode;
+    includeHidden?: boolean;
     focusRootTaskId?: string | null;
     focusRootTaskIds?: readonly string[] | null;
     paseo?: PaseoApi | null;
     nowMs?: number;
   }): Promise<BotGraphTopologyPayload> {
     const nowMs = params.nowMs ?? Date.now();
+    const hostId = this.getHostId();
+    const hostName = this.getHostName?.() ?? null;
+    const mode: BotGraphTopologyMode = params.mode ?? "full";
+    const includeHidden = params.includeHidden ?? false;
     const activePaseo = params.paseo ?? this.getPaseo?.() ?? null;
     const since30dIso = new Date(
       nowMs - BOT_GRAPH_HISTORY_WINDOW_DAYS * 24 * 60 * 60 * 1000,
@@ -546,9 +614,12 @@ export class BotGraphService {
     }
 
     const allBots = this.botStore.listBots();
-    const visibleBots = allBots.filter((bot) =>
+    const authVisibleBots = allBots.filter((bot) =>
       this.taskService.canMemberViewBotRecord(bot, params.actorMemberId),
     );
+    const visibleBots = includeHidden
+      ? authVisibleBots
+      : authVisibleBots.filter((bot) => !bot.hidden);
     const visibleBotIdSet = new Set(visibleBots.map((b) => b.id));
     const visibleBotIds = visibleBots.map((b) => b.id);
     const visibleBotMap = new Map(visibleBots.map((b) => [b.id, b]));
@@ -561,10 +632,35 @@ export class BotGraphService {
       }
     }
 
+    const emptyTruncated: BotGraphTopologyTruncated = {
+      tasks: false,
+      dispatches: false,
+      delegations: false,
+      triggerRuns: false,
+      taskEvents: false,
+    };
+
     if (visibleBotIds.length === 0) {
+      this.emitTiming({
+        hostId,
+        mode,
+        includeHidden,
+        hostSnapshotMs: 0,
+        sqlMs: 0,
+        hydrateMs: 0,
+        layoutMs: 0,
+        botCount: 0,
+        edgeCount: 0,
+      });
       return {
-        hostId: this.getHostId(),
+        hostId,
+        hostName,
         generatedAt: new Date(nowMs).toISOString(),
+        mode,
+        includeHidden,
+        needsReplyBotCount: 0,
+        needsReplyThreadCount: 0,
+        truncated: emptyTruncated,
         members: [],
         triggers: [],
         bots: [],
@@ -581,34 +677,120 @@ export class BotGraphService {
       };
     }
 
+    const snapshotStartMs = performance.now();
     const [liveMap, workspacesById] = await Promise.all([
       this.fetchLiveAgentsMap(activePaseo, nowMs),
       this.fetchWorkspacesMap(activePaseo),
     ]);
+    const hostSnapshotMs = Math.max(0, Math.round(performance.now() - snapshotStartMs));
 
-    const canViewTopologyTask = (row: BotTaskDbRow) =>
-      this.taskService.canMemberViewBotRecord(
-        this.botStore.getBot(row.ownerBotId),
-        params.actorMemberId,
-        row.requesterId,
-      ) && (this.canViewTaskFn ? this.canViewTaskFn(row, params.actorMemberId) : true);
-    const canViewThreadBot = this.taskService.createMemberThreadBotViewerForGraph(
+    const canViewTopologyTask = (row: BotTaskDbRow) => {
+      const ownerBot = this.botStore.getBot(row.ownerBotId);
+      if (!includeHidden && ownerBot?.hidden) {
+        return false;
+      }
+      return (
+        this.taskService.canMemberViewBotRecord(ownerBot, params.actorMemberId, row.requesterId) &&
+        (this.canViewTaskFn ? this.canViewTaskFn(row, params.actorMemberId) : true)
+      );
+    };
+    const baseCanViewThreadBot = this.taskService.createMemberThreadBotViewerForGraph(
       params.actorMemberId,
     );
+    const canViewThreadBot = (botId: string) =>
+      (includeHidden || visibleBotIdSet.has(botId)) && baseCanViewThreadBot(botId);
 
-    const recentTaskRows = this.memoryStore
-      .listRecentTasksForBots(visibleBotIds, since30dIso, 500)
-      .filter((row) => canViewTopologyTask(row));
-    const hydratedTasks = this.taskService.hydrateTasksForGraph({
-      rows: recentTaskRows,
+    const sqlStartMs = performance.now();
+    const rawRecentTasks = this.memoryStore.listRecentTasksForBots(
+      visibleBotIds,
+      since30dIso,
+      TOPOLOGY_TASKS_LIMIT,
+    );
+    const tasksTruncated =
+      rawRecentTasks.length >= TOPOLOGY_TASKS_LIMIT &&
+      this.memoryStore.hasMoreRecentTasksForBots(visibleBotIds, since30dIso, TOPOLOGY_TASKS_LIMIT);
+
+    const rawDispatches = this.memoryStore.listRecentDispatchesForBots(
+      visibleBotIds,
+      since30dIso,
+      TOPOLOGY_DISPATCHES_LIMIT + 1,
+    );
+    const dispatchesTruncated = rawDispatches.length > TOPOLOGY_DISPATCHES_LIMIT;
+    const boundedDispatches = dispatchesTruncated
+      ? rawDispatches.slice(0, TOPOLOGY_DISPATCHES_LIMIT)
+      : rawDispatches;
+
+    const rawDelegations = this.memoryStore.listRecentDelegationsForGraph(
+      visibleBotIds,
+      since30dIso,
+      TOPOLOGY_DELEGATIONS_LIMIT + 1,
+    );
+    const delegationsTruncated = rawDelegations.length > TOPOLOGY_DELEGATIONS_LIMIT;
+    const recentDelegations = delegationsTruncated
+      ? rawDelegations.slice(0, TOPOLOGY_DELEGATIONS_LIMIT)
+      : rawDelegations;
+
+    const rawTriggerRuns = this.memoryStore.listRecentTriggerRunsForBots(
+      visibleBotIds,
+      since30dIso,
+      TOPOLOGY_TRIGGER_RUNS_LIMIT,
+    );
+    const triggerRunsTruncated =
+      rawTriggerRuns.length >= TOPOLOGY_TRIGGER_RUNS_LIMIT &&
+      this.memoryStore.hasMoreRecentTriggerRunsForBots(
+        visibleBotIds,
+        since30dIso,
+        TOPOLOGY_TRIGGER_RUNS_LIMIT,
+      );
+    const recentTriggerRuns = rawTriggerRuns;
+
+    const skipTaskEvents = mode === "live" || mode === "triggers";
+    const rawTaskEvents = skipTaskEvents
+      ? []
+      : this.memoryStore.listRecentTaskEventsForBots(
+          visibleBotIds,
+          since30dIso,
+          TOPOLOGY_TASK_EVENTS_LIMIT + 1,
+        );
+    const taskEventsTruncated =
+      !skipTaskEvents && rawTaskEvents.length > TOPOLOGY_TASK_EVENTS_LIMIT;
+    const recentTaskEvents = taskEventsTruncated
+      ? rawTaskEvents.slice(0, TOPOLOGY_TASK_EVENTS_LIMIT)
+      : rawTaskEvents;
+
+    const truncated: BotGraphTopologyTruncated = {
+      tasks: tasksTruncated,
+      dispatches: dispatchesTruncated,
+      delegations: delegationsTruncated,
+      triggerRuns: triggerRunsTruncated,
+      taskEvents: taskEventsTruncated,
+    };
+    const sqlMs = Math.max(0, Math.round(performance.now() - sqlStartMs));
+
+    const hydrateStartMs = performance.now();
+    const visibleRecentTaskRows = rawRecentTasks.filter((row) => canViewTopologyTask(row));
+    const allHydratedTasks = this.taskService.hydrateTasksForGraph({
+      rows: visibleRecentTaskRows,
       liveMap,
       nowMs,
       canViewTask: canViewTopologyTask,
       canViewThreadBot,
     });
+    let hydratedTasks = allHydratedTasks;
+    if (mode === "live") {
+      hydratedTasks = allHydratedTasks.filter(
+        (task) =>
+          isBotTaskActiveStatus(task.status) ||
+          task.driftState === "needs_review" ||
+          task.driftState === "pending_confirm",
+      );
+    } else if (mode === "archived") {
+      hydratedTasks = allHydratedTasks.filter((task) => !isBotTaskActiveStatus(task.status));
+    }
+    const renderedTaskNodeIdSet = new Set(hydratedTasks.map((t) => t.taskId));
     const hydratedTaskById = new Map(hydratedTasks.map((t) => [t.taskId, t]));
     const visibleRawTaskCache = new Map<string, BotTaskDbRow | null>();
-    for (const row of recentTaskRows) {
+    for (const row of visibleRecentTaskRows) {
       visibleRawTaskCache.set(row.taskId, row);
     }
     const getVisibleTaskRow = (taskId: string | null | undefined): BotTaskDbRow | null => {
@@ -678,26 +860,8 @@ export class BotGraphService {
       return safeRootAliasByRootId.get(rootId) ?? rootId;
     };
 
-    const visibleDispatches = this.memoryStore.listRecentDispatchesForBots(
-      visibleBotIds,
-      since30dIso,
-      200,
-    );
-    const recentDelegations = this.memoryStore.listRecentDelegationsForGraph(
-      visibleBotIds,
-      since30dIso,
-      200,
-    );
-    const recentTriggerRuns = this.memoryStore.listRecentTriggerRunsForBots(
-      visibleBotIds,
-      since30dIso,
-      150,
-    );
-    const recentTaskEvents = this.memoryStore.listRecentTaskEventsForBots(
-      visibleBotIds,
-      since30dIso,
-      300,
-    );
+    const visibleDispatches =
+      mode === "live" ? boundedDispatches.filter((d) => d.status === "running") : boundedDispatches;
 
     const { threadAgentToBotId, invisibleAgentIds, threadsByVisibleBot } =
       this.collectInvisibleAgentIds({
@@ -725,6 +889,8 @@ export class BotGraphService {
       allActiveVisibleThreadIds.length > 0
         ? this.memoryStore.queryThreadTaskClosures(allActiveVisibleThreadIds)
         : new Map<string, { totalCount: number; allTasksTerminal: boolean }>();
+    const hydrateMs = Math.max(0, Math.round(performance.now() - hydrateStartMs));
+    const layoutStartMs = performance.now();
 
     const primaryActiveThreadIdByBot = new Map<string, string>();
     const tasksByVisibleThreadId = new Map<string, BotTaskRecord[]>();
@@ -917,6 +1083,13 @@ export class BotGraphService {
         pendingPermissions: evalState.pendingPermissions,
         pendingPermissionEntries: evalState.pendingPermissionEntries,
         relatedTaskIds: activeTasks.slice(0, 50).map((t) => t.taskId),
+        ownerMemberId: bot.ownerMemberId,
+        isPrimaryPersonalBot: Boolean(bot.isPrimaryPersonalBot),
+        allowedDelegateBotIds: (bot.allowedDelegateBotIds ?? []).filter((id) =>
+          visibleBotIdSet.has(id),
+        ),
+        hostName,
+        roomKey: deriveBotRoomKey(bot),
       });
     }
 
@@ -1016,40 +1189,82 @@ export class BotGraphService {
       {
         nodeKey: string;
         kind: "schedule" | "event";
+        sourceKind: BotGraphTopologyTriggerSourceKind;
+        triggerId: string;
+        name: string;
         label: string;
         botId: string;
+        botName: string;
+        schedule: string | null;
+        enabled: boolean;
         activeTaskIds: Set<string>;
         recentRunCount: number;
+        lastRunAt: string | null;
+        lastRunStatus: string | null;
         severity: BotGraphSeverity;
       }
     >();
-    const scheduleLabelByBotAndId = new Map<string, string>();
+    const scheduleMetaByBotAndId = new Map<
+      string,
+      { name: string; schedule: string | null; enabled: boolean }
+    >();
+    const eventSubMetaByBotAndId = new Map<string, { name: string; enabled: boolean }>();
+    const pruneZeroRunTriggers = mode === "live" || mode === "archived";
+
     for (const bot of visibleBots) {
+      const botTag = bot.shortName || bot.name;
       for (const sch of bot.schedules) {
-        scheduleLabelByBotAndId.set(`${bot.id}:${sch.id}`, sch.name || sch.id);
+        const schName = sch.name || sch.id;
+        const schSpec = formatScheduleSpec(sch);
+        scheduleMetaByBotAndId.set(`${bot.id}:${sch.id}`, {
+          name: schName,
+          schedule: schSpec,
+          enabled: sch.enabled,
+        });
         if (sch.enabled) {
           const nodeKey = `trig:schedule:${bot.id}:${sch.id}`;
           triggerAccum.set(nodeKey, {
             nodeKey,
             kind: "schedule",
-            label: `${sch.name || sch.id} (${bot.shortName || bot.name})`,
+            sourceKind: "schedule",
+            triggerId: sch.id,
+            name: schName,
+            label: `${schName} (${botTag})`,
             botId: bot.id,
+            botName: botTag,
+            schedule: schSpec,
+            enabled: true,
             activeTaskIds: new Set(),
             recentRunCount: 0,
+            lastRunAt: null,
+            lastRunStatus: null,
             severity: "normal",
           });
         }
       }
       for (const sub of bot.eventSubscriptions) {
+        const subName = sub.eventKind || sub.id;
+        eventSubMetaByBotAndId.set(`${bot.id}:${sub.id}`, {
+          name: subName,
+          enabled: sub.enabled,
+        });
         if (sub.enabled) {
           const nodeKey = `trig:event:${bot.id}:${sub.id}`;
           triggerAccum.set(nodeKey, {
             nodeKey,
             kind: "event",
-            label: `${sub.eventKind || sub.id} (${bot.shortName || bot.name})`,
+            sourceKind: "event",
+            triggerId: sub.id,
+            name: subName,
+            label: `${subName} (${botTag})`,
             botId: bot.id,
+            botName: botTag,
+            schedule: null,
+            enabled: true,
             activeTaskIds: new Set(),
             recentRunCount: 0,
+            lastRunAt: null,
+            lastRunStatus: null,
             severity: "normal",
           });
         }
@@ -1072,26 +1287,46 @@ export class BotGraphService {
       const rawTrigId = run.triggerId || run.source;
       const isTaskReconcile = run.triggerId?.startsWith("task_reconcile:") === true;
       const trigId = isTaskReconcile ? "task_reconcile" : rawTrigId;
+      const sourceKind: BotGraphTopologyTriggerSourceKind = isTaskReconcile
+        ? "task_reconcile"
+        : trigKind;
       const nodeKey = `trig:${trigKind}:${run.botId}:${trigId}`;
       const bot = visibleBotMap.get(run.botId);
       const botTag = bot?.shortName || bot?.name || run.botId;
+      const schMeta = scheduleMetaByBotAndId.get(`${run.botId}:${trigId}`);
+      const evtMeta = eventSubMetaByBotAndId.get(`${run.botId}:${trigId}`);
       let acc = triggerAccum.get(nodeKey);
       if (!acc) {
+        const rawName = isTaskReconcile
+          ? "task_reconcile"
+          : (schMeta?.name ?? evtMeta?.name ?? trigId);
         const label = isTaskReconcile
           ? `Task Reconciliation (${botTag})`
-          : `${scheduleLabelByBotAndId.get(`${run.botId}:${trigId}`) || trigId} (${botTag})`;
+          : `${rawName} (${botTag})`;
         acc = {
           nodeKey,
           kind: trigKind,
+          sourceKind,
+          triggerId: trigId,
+          name: rawName,
           label,
           botId: run.botId,
+          botName: botTag,
+          schedule: schMeta?.schedule ?? null,
+          enabled: schMeta?.enabled ?? evtMeta?.enabled ?? true,
           activeTaskIds: new Set(),
           recentRunCount: 0,
+          lastRunAt: null,
+          lastRunStatus: null,
           severity: "normal",
         };
         triggerAccum.set(nodeKey, acc);
       }
       acc.recentRunCount += 1;
+      if (!acc.lastRunAt || run.createdAt > acc.lastRunAt) {
+        acc.lastRunAt = run.createdAt;
+        acc.lastRunStatus = run.status;
+      }
       if (
         run.status === "blocked_budget" ||
         run.status === "blocked_rate_limit" ||
@@ -1128,16 +1363,25 @@ export class BotGraphService {
       const bot = visibleBotMap.get(task.ownerBotId);
       const botTag = bot?.shortName || bot?.name || task.ownerBotId;
       const nodeKey = `trig:schedule:${task.ownerBotId}:${task.sourceScheduleId}`;
+      const schMeta = scheduleMetaByBotAndId.get(`${task.ownerBotId}:${task.sourceScheduleId}`);
       let acc = triggerAccum.get(nodeKey);
       if (!acc) {
-        const schLabel = scheduleLabelByBotAndId.get(`${task.ownerBotId}:${task.sourceScheduleId}`);
+        const rawName = schMeta?.name ?? task.sourceScheduleId;
         acc = {
           nodeKey,
           kind: "schedule",
-          label: `${schLabel || task.sourceScheduleId} (${botTag})`,
+          sourceKind: "schedule",
+          triggerId: task.sourceScheduleId,
+          name: rawName,
+          label: `${rawName} (${botTag})`,
           botId: task.ownerBotId,
+          botName: botTag,
+          schedule: schMeta?.schedule ?? null,
+          enabled: schMeta?.enabled ?? true,
           activeTaskIds: new Set(),
           recentRunCount: 0,
+          lastRunAt: null,
+          lastRunStatus: null,
           severity: "normal",
         };
         triggerAccum.set(nodeKey, acc);
@@ -1166,7 +1410,12 @@ export class BotGraphService {
       });
     }
 
-    for (const acc of triggerAccum.values()) {
+    const activeTriggerEntries = Array.from(triggerAccum.values()).filter((acc) => {
+      if (!pruneZeroRunTriggers) return true;
+      return acc.recentRunCount > 0 || acc.activeTaskIds.size > 0;
+    });
+
+    for (const acc of activeTriggerEntries) {
       semanticSignals.push({
         kind: "trigger_thread",
         layer: "active",
@@ -1176,14 +1425,35 @@ export class BotGraphService {
       });
     }
 
-    const triggerNodes: BotGraphTopologyTriggerNode[] = Array.from(triggerAccum.values())
-      .map((tr) => ({
-        nodeKey: tr.nodeKey,
-        kind: tr.kind,
-        label: tr.label,
-        activeTaskCount: tr.activeTaskIds.size,
-        recentRunCount: tr.recentRunCount,
-      }))
+    const triggerNodes: BotGraphTopologyTriggerNode[] = activeTriggerEntries
+      .map((tr) => {
+        let status: BotGraphTopologyTriggerStatus = "idle";
+        if (!tr.enabled) {
+          status = "paused";
+        } else if (tr.severity === "warning" || tr.severity === "danger") {
+          status = "warning";
+        } else if (tr.activeTaskIds.size > 0 || tr.recentRunCount > 0) {
+          status = "active";
+        }
+        return {
+          nodeKey: tr.nodeKey,
+          kind: tr.kind,
+          label: tr.label,
+          activeTaskCount: tr.activeTaskIds.size,
+          recentRunCount: tr.recentRunCount,
+          triggerId: tr.triggerId,
+          botId: tr.botId,
+          botName: tr.botName,
+          sourceKind: tr.sourceKind,
+          name: tr.name,
+          schedule: tr.schedule,
+          enabled: tr.enabled,
+          status,
+          lastRunAt: tr.lastRunAt,
+          lastRunStatus: tr.lastRunStatus,
+          runs: tr.recentRunCount,
+        };
+      })
       .sort((a, b) => a.label.localeCompare(b.label));
 
     // Thread -> Task edges (`thread_task`) & first-class Task nodes
@@ -1253,7 +1523,7 @@ export class BotGraphService {
           null,
       );
       const fromKey =
-        callerTaskRow && hydratedTaskById.has(callerTaskRow.taskId)
+        callerTaskRow && renderedTaskNodeIdSet.has(callerTaskRow.taskId)
           ? `task:${callerTaskRow.taskId}`
           : resolveThreadOrBotNodeKey(del.callerBotId, del.callerThreadId);
       const toKey = resolveThreadOrBotNodeKey(del.botId, del.botThreadId);
@@ -1350,7 +1620,7 @@ export class BotGraphService {
             semanticSignals.push({
               kind: "cross_bot_task",
               layer: isTaskActive ? "active" : "history_30d",
-              fromNodeKey: hydratedTaskById.has(parent.taskId)
+              fromNodeKey: renderedTaskNodeIdSet.has(parent.taskId)
                 ? `task:${parent.taskId}`
                 : resolveThreadOrBotNodeKey(parent.ownerBotId),
               toNodeKey: `task:${task.taskId}`,
@@ -1374,7 +1644,7 @@ export class BotGraphService {
         if (!dep || dep.ownerBotId === task.ownerBotId || !visibleBotIdSet.has(dep.ownerBotId)) {
           continue;
         }
-        const fromKey = hydratedTaskById.has(dep.taskId)
+        const fromKey = renderedTaskNodeIdSet.has(dep.taskId)
           ? `task:${dep.taskId}`
           : resolveThreadOrBotNodeKey(dep.ownerBotId);
         if (isTaskActive && dep.status !== "done") {
@@ -1432,7 +1702,7 @@ export class BotGraphService {
         kind: "task_event",
         layer: isActiveTransfer ? "active" : "history_30d",
         fromNodeKey: resolveThreadOrBotNodeKey(ev.fromBotId),
-        toNodeKey: hydratedTaskById.has(evTaskRow.taskId)
+        toNodeKey: renderedTaskNodeIdSet.has(evTaskRow.taskId)
           ? `task:${evTaskRow.taskId}`
           : resolveThreadOrBotNodeKey(ev.toBotId),
         severity:
@@ -1658,6 +1928,9 @@ export class BotGraphService {
           const d =
             dispatchById.get(link.targetId) ?? this.memoryStore.getBotDispatch(link.targetId);
           if (d && visibleBotIdSet.has(d.sourceBotId)) {
+            if (mode === "live" && d.status !== "running") {
+              continue;
+            }
             if (!dispatchByTargetAgent.has(d.targetAgentId)) {
               dispatchByTargetAgent.set(d.targetAgentId, d);
             }
@@ -1710,6 +1983,8 @@ export class BotGraphService {
       }
     }
 
+    const dropArchivedAgents = mode === "live" || mode === "triggers";
+
     // Add historical/closed agents from visible dispatches or task links not present in liveMap
     for (const [agentId, dispatch] of dispatchByTargetAgent.entries()) {
       if (
@@ -1720,13 +1995,15 @@ export class BotGraphService {
         continue;
       }
       if (!visibleBotIdSet.has(dispatch.sourceBotId)) continue;
-      if (dispatch.workspaceId) referencedWorkspaceIds.add(dispatch.workspaceId);
       const isClosedOrArchived =
         liveMap !== null ||
         dispatch.status === "closed" ||
         dispatch.status === "completed" ||
         dispatch.status === "failed" ||
         dispatch.status === "aborted";
+      if (dispatch.workspaceId && (!dropArchivedAgents || !isClosedOrArchived)) {
+        referencedWorkspaceIds.add(dispatch.workspaceId);
+      }
       agentMap.set(agentId, {
         nodeKey: `agent:${agentId}`,
         agentId,
@@ -1779,8 +2056,11 @@ export class BotGraphService {
       filteredRefWsIds.add(wsId);
     }
 
+    const agentsForGrouping = dropArchivedAgents
+      ? Array.from(agentMap.values()).filter((ag) => !ag.isArchived)
+      : Array.from(agentMap.values());
     const workspaceGroups = foldArchivedAgentsByWorkspace({
-      agents: Array.from(agentMap.values()),
+      agents: agentsForGrouping,
       workspacesById,
       referencedWorkspaceIds: filteredRefWsIds,
     });
@@ -1795,7 +2075,11 @@ export class BotGraphService {
         } else if (link.kind === "dispatch") {
           const d =
             dispatchById.get(link.targetId) ?? this.memoryStore.getBotDispatch(link.targetId);
-          if (d && !agentTaskMap.has(d.targetAgentId)) {
+          if (
+            d &&
+            (mode !== "live" || d.status === "running") &&
+            !agentTaskMap.has(d.targetAgentId)
+          ) {
             agentTaskMap.set(d.targetAgentId, task);
           }
         }
@@ -1930,8 +2214,19 @@ export class BotGraphService {
       }
     }
 
-    const allSplitEdges = buildSplitTopologyEdges(semanticSignals);
-    const includeHistory30d = params.includeHistory30d === true;
+    const activeTriggerNodeKeySet = new Set(triggerNodes.map((tr) => tr.nodeKey));
+    const prunedSemanticSignals = pruneZeroRunTriggers
+      ? semanticSignals.filter(
+          (sig) => sig.kind !== "trigger_thread" || activeTriggerNodeKeySet.has(sig.fromNodeKey),
+        )
+      : semanticSignals;
+    const allSplitEdges = buildSplitTopologyEdges(prunedSemanticSignals);
+    let includeHistory30d = params.includeHistory30d === true;
+    if (mode === "live") {
+      includeHistory30d = false;
+    } else if (mode === "archived" || mode === "history_30d") {
+      includeHistory30d = true;
+    }
     const visibleEdges = filterTopologyEdgesByHistoryToggle(allSplitEdges, includeHistory30d);
     const totalHistoryEdges = allSplitEdges.filter((e) => e.layer === "history_30d").length;
     const shownHistoryEdges = visibleEdges.filter((e) => e.layer === "history_30d").length;
@@ -2092,9 +2387,30 @@ export class BotGraphService {
       return b.updatedAt.localeCompare(a.updatedAt);
     });
 
+    const needsReplyBotCount = botNodes.filter((b) => b.status === "needs_input").length;
+    const needsReplyThreadCount = botNodes.reduce((sum, b) => sum + b.needsReplyThreadCount, 0);
+    const layoutMs = Math.max(0, Math.round(performance.now() - layoutStartMs));
+    this.emitTiming({
+      hostId,
+      mode,
+      includeHidden,
+      hostSnapshotMs,
+      sqlMs,
+      hydrateMs,
+      layoutMs,
+      botCount: botNodes.length,
+      edgeCount: visibleEdges.length,
+    });
+
     return {
-      hostId: this.getHostId(),
+      hostId,
+      hostName,
       generatedAt: new Date(nowMs).toISOString(),
+      mode,
+      includeHidden,
+      needsReplyBotCount,
+      needsReplyThreadCount,
+      truncated,
       members: memberNodes,
       triggers: triggerNodes,
       bots: botNodes,

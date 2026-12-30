@@ -2,8 +2,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { BotGraphService } from "../server/bot-graph-service.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BotGraphService, type BotGraphTopologyTiming } from "../server/bot-graph-service.js";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotStore } from "../server/bot-store.js";
 import { BotTaskService } from "../server/bot-task-service.js";
@@ -1249,6 +1249,8 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       totalBots: 2,
       runningBots: 1,
       needsReplyBots: 1,
+      needsReplyBotCount: 1,
+      needsReplyThreadCount: 1,
       waitingPermissionBots: 0,
       errorBots: 0,
       pausedBots: 0,
@@ -1262,6 +1264,8 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       totalBots: 1,
       runningBots: 0,
       needsReplyBots: 0,
+      needsReplyBotCount: 0,
+      needsReplyThreadCount: 0,
       waitingPermissionBots: 0,
       errorBots: 0,
       pausedBots: 1,
@@ -1660,7 +1664,7 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     expect(botNode.threadSummaries[0]?.title).toBe("thr_many_54");
   });
 
-  it("retains hidden bots in getTopology and marks node.hidden = true", async () => {
+  it("filters hidden bots by default and retains them when includeHidden = true", async () => {
     const visibleBot = makeTeamBot("bot-topo-vis", "Visible Bot", "alice");
     const hiddenBot = makeBotDefinition({
       id: "bot-topo-hid",
@@ -1672,16 +1676,47 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     botStore.upsertBot(visibleBot);
     botStore.upsertBot(hiddenBot);
 
+    memoryStore.upsertThread({
+      threadId: "thr_hid_only",
+      botId: hiddenBot.id,
+      agentId: "ag_hid_only",
+      title: "Hidden Thread",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-20T09:00:00.000Z",
+      lastActivityAt: "2026-12-20T09:00:00.000Z",
+    });
+
     const graphSvc = new BotGraphService({
       botStore,
       memoryStore,
       taskService,
       getHostId: () => "mac-studio-01",
       getRosterMembers: () => members,
+      listWorkspaces: async () => [],
     });
-    const topo = await graphSvc.getTopology({ actorMemberId: "alice" });
-    expect(topo.bots.find((b) => b.botId === "bot-topo-vis")?.hidden).toBe(false);
-    expect(topo.bots.find((b) => b.botId === "bot-topo-hid")?.hidden).toBe(true);
+
+    const defaultTopo = await graphSvc.getTopology({ actorMemberId: "alice" });
+    expect(defaultTopo.includeHidden).toBe(false);
+    expect(defaultTopo.bots.find((b) => b.botId === "bot-topo-vis")?.hidden).toBe(false);
+    expect(defaultTopo.bots.find((b) => b.botId === "bot-topo-hid")).toBeUndefined();
+    expect(defaultTopo.threads?.some((t) => t.botId === "bot-topo-hid")).toBe(false);
+    expect(
+      defaultTopo.edges.some(
+        (e) =>
+          e.fromNodeKey.includes("bot-topo-hid") ||
+          e.toNodeKey.includes("bot-topo-hid") ||
+          e.toNodeKey.includes("thr_hid_only"),
+      ),
+    ).toBe(false);
+
+    const includedTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      includeHidden: true,
+    });
+    expect(includedTopo.includeHidden).toBe(true);
+    expect(includedTopo.bots.find((b) => b.botId === "bot-topo-vis")?.hidden).toBe(false);
+    expect(includedTopo.bots.find((b) => b.botId === "bot-topo-hid")?.hidden).toBe(true);
   });
 
   it("Batch 3.1/3.2: unifies outbound task list, deduplicates follow-ups, returns Class O1 orphans, redacts private delegations, and keeps 50 chronological events", async () => {
@@ -2419,5 +2454,857 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       .filter((e) => e.kind === "trigger_thread" && e.fromNodeKey === evtA?.nodeKey)
       .flatMap((e) => e.items);
     expect(evtAItems.map((i) => i.title)).toEqual(["event:evt_custom"]);
+  });
+
+  it("supports mode=live/full/triggers/archived/history_30d pruning, structured triggers, workspace labels, reservation fields, dual needs-reply counts, and stage timing logs", async () => {
+    const nowIso = "2026-12-20T10:00:00.000Z";
+    const nowMs = Date.parse(nowIso);
+
+    const alicePriv = makeBotDefinition({
+      id: "bot-alice-priv",
+      name: "Alice Private",
+      scope: "personal",
+      ownerMemberId: "alice",
+      isPrimaryPersonalBot: true,
+      primaryAgentId: "ag_alice_priv",
+    });
+    const bobPriv = makeBotDefinition({
+      id: "bot-bob-priv",
+      name: "Bob Secret Bot",
+      scope: "personal",
+      ownerMemberId: "bob",
+      primaryAgentId: "ag_bob_priv",
+    });
+    const teamBot = makeBotDefinition({
+      ...makeTeamBot("bot-pr1-team", "Team Ops", "alice"),
+      allowedDelegateBotIds: [alicePriv.id, bobPriv.id],
+      schedules: [
+        {
+          id: "sch_active",
+          name: "Hourly Sync",
+          kind: "interval",
+          intervalMinutes: 60,
+          prompt: "Sync",
+          enabled: true,
+        },
+        {
+          id: "sch_zero",
+          name: "Zero Run Schedule",
+          kind: "cron",
+          intervalMinutes: 60,
+          cronExpr: "0 3 * * *",
+          prompt: "Idle",
+          enabled: true,
+        },
+      ],
+      eventSubscriptions: [
+        {
+          id: "sub_zero",
+          eventKind: "turn.failed",
+          promptTemplate: "Triage",
+          enabled: true,
+        },
+      ],
+    });
+    botStore.upsertBot(alicePriv);
+    botStore.upsertBot(bobPriv);
+    botStore.upsertBot(teamBot);
+
+    memoryStore.upsertThread({
+      threadId: "thr_reply_1",
+      botId: teamBot.id,
+      agentId: "ag_reply_1",
+      title: "Reply Thread 1",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      lastTurnAsksUser: true,
+      lastTurnStopKind: "asks_user",
+      lastTurnCompletedAt: "2026-12-20T09:50:00.000Z",
+      createdAt: "2026-12-20T09:00:00.000Z",
+      lastActivityAt: "2026-12-20T09:50:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_reply_2",
+      botId: teamBot.id,
+      agentId: "ag_reply_2",
+      title: "Reply Thread 2",
+      isPrimary: false,
+      createdByMemberId: "alice",
+      lastTurnAsksUser: true,
+      lastTurnStopKind: "asks_user",
+      lastTurnCompletedAt: "2026-12-20T09:55:00.000Z",
+      createdAt: "2026-12-20T09:00:00.000Z",
+      lastActivityAt: "2026-12-20T09:55:00.000Z",
+    });
+
+    const activeTask = memoryStore.createTask({
+      ownerBotId: teamBot.id,
+      title: "Active Deploy Task",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T09:00:00.000Z",
+    });
+    const doneTask = memoryStore.createTask({
+      ownerBotId: teamBot.id,
+      title: "Done Historical Task",
+      status: "done",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-19T10:00:00.000Z",
+    });
+    memoryStore.recordTriggerRun({
+      runId: "run_sch_active_1",
+      botId: teamBot.id,
+      source: "schedule",
+      triggerId: "sch_active",
+      status: "completed",
+      summary: "Synced",
+      createdAt: "2026-12-20T09:40:00.000Z",
+    });
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_closed_1",
+      sourceBotId: teamBot.id,
+      targetAgentId: "ag_closed_1",
+      action: "create",
+      promptPreview: "Historical dispatch",
+      workspaceId: "ws_dup_111111",
+      createdAt: "2026-12-19T07:55:00.000Z",
+    });
+    memoryStore.updateBotDispatchStatus("dsp_closed_1", {
+      status: "completed",
+      completedAt: "2026-12-19T08:00:00.000Z",
+      updatedAt: "2026-12-19T08:00:00.000Z",
+    });
+    memoryStore.appendTaskEvent({
+      taskId: doneTask.taskId,
+      eventKind: "reassigned",
+      actorKind: "member",
+      actorId: "alice",
+      fromBotId: teamBot.id,
+      toBotId: alicePriv.id,
+      summary: "Moved",
+      createdAt: "2026-12-19T09:00:00.000Z",
+    });
+
+    const timings: BotGraphTopologyTiming[] = [];
+    const debugSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
+    try {
+      const graphSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getHostName: () => "Mac Studio",
+        getRosterMembers: () => members,
+        onTiming: (t) => timings.push(t),
+        listWorkspaces: async () => [
+          {
+            id: "ws_dup_111111",
+            name: "wt-a",
+            projectDisplayName: "paseo-team-collab",
+            branch: "main",
+            metadata: {
+              [TEAM_COLLAB_OWNER_META_KEY]: {
+                kind: "bot",
+                id: teamBot.id,
+                name: teamBot.name,
+                email: "team@acme.example",
+                assignedAt: "2026-12-19T00:00:00.000Z",
+              },
+            },
+          },
+          {
+            id: "ws_dup_222222",
+            name: "wt-b",
+            projectRootPath: "/repo/paseo-team-collab",
+            branch: "main",
+            metadata: {
+              [TEAM_COLLAB_OWNER_META_KEY]: {
+                kind: "bot",
+                id: teamBot.id,
+                name: teamBot.name,
+                email: "team@acme.example",
+                assignedAt: "2026-12-19T00:00:00.000Z",
+              },
+            },
+          },
+        ],
+      });
+
+      const fullTopo = await graphSvc.getTopology({ actorMemberId: "alice", nowMs });
+      expect(fullTopo.mode).toBe("full");
+      expect(fullTopo.hostName).toBe("Mac Studio");
+      expect(fullTopo.triggers.some((t) => t.triggerId === "sch_zero")).toBe(true);
+      expect(fullTopo.tasks?.some((t) => t.taskId === doneTask.taskId)).toBe(true);
+
+      // Dual needs-reply counts: 1 bot with 2 needs-reply threads
+      expect(fullTopo.needsReplyBotCount).toBe(1);
+      expect(fullTopo.needsReplyThreadCount).toBe(2);
+      const aliceMember = fullTopo.members.find((m) => m.memberId === "alice")!;
+      expect(aliceMember.lifecycleSummary.needsReplyBots).toBe(1);
+      expect(aliceMember.lifecycleSummary.needsReplyBotCount).toBe(1);
+      expect(aliceMember.lifecycleSummary.needsReplyThreadCount).toBe(2);
+
+      // Reservation fields strictly filter out invisible private delegate targets
+      const teamNode = fullTopo.bots.find((b) => b.botId === teamBot.id)!;
+      expect(teamNode.ownerMemberId).toBe("alice");
+      expect(teamNode.isPrimaryPersonalBot).toBe(false);
+      expect(teamNode.allowedDelegateBotIds).toEqual([alicePriv.id]);
+      expect(teamNode.hostName).toBe("Mac Studio");
+      expect(teamNode.roomKey).toBe("team:release");
+      const privNode = fullTopo.bots.find((b) => b.botId === alicePriv.id)!;
+      expect(privNode.isPrimaryPersonalBot).toBe(true);
+      expect(privNode.roomKey).toBe("member:alice");
+      expect(fullTopo.bots.some((b) => b.botId === bobPriv.id)).toBe(false);
+
+      // Workspace labels & duplicate short ID disambiguation
+      expect(fullTopo.workspaceGroups.map((w) => w.projectName)).toEqual([
+        "paseo-team-collab",
+        "paseo-team-collab",
+      ]);
+      expect(fullTopo.workspaceGroups.map((w) => w.displayLabel).sort()).toEqual([
+        "paseo-team-collab / main · 111111",
+        "paseo-team-collab / main · 222222",
+      ]);
+
+      // Structured trigger fields while retaining legacy label
+      const schActive = fullTopo.triggers.find((t) => t.triggerId === "sch_active")!;
+      expect(schActive.label).toBe("Hourly Sync (Team Ops)");
+      expect(schActive.sourceKind).toBe("schedule");
+      expect(schActive.name).toBe("Hourly Sync");
+      expect(schActive.schedule).toBe("every 60m");
+      expect(schActive.enabled).toBe(true);
+      expect(schActive.status).toBe("active");
+      expect(schActive.runs).toBe(1);
+      expect(schActive.lastRunAt).toBe("2026-12-20T09:40:00.000Z");
+      expect(schActive.lastRunStatus).toBe("completed");
+
+      const liveTopo = await graphSvc.getTopology({
+        actorMemberId: "alice",
+        mode: "live",
+        includeHistory30d: true,
+        nowMs,
+      });
+      expect(liveTopo.mode).toBe("live");
+      expect(liveTopo.triggers.map((t) => t.triggerId)).toEqual(["sch_active"]);
+      expect(liveTopo.tasks?.some((t) => t.taskId === activeTask.taskId)).toBe(true);
+      expect(liveTopo.tasks?.some((t) => t.taskId === doneTask.taskId)).toBe(false);
+      expect(liveTopo.edges.some((e) => e.layer === "history_30d")).toBe(false);
+      expect(liveTopo.workspaceGroups.every((w) => w.archivedAgents.length === 0)).toBe(true);
+      expect(liveTopo.truncated?.taskEvents).toBe(false);
+
+      const trigTopo = await graphSvc.getTopology({
+        actorMemberId: "alice",
+        mode: "triggers",
+        nowMs,
+      });
+      expect(trigTopo.triggers.some((t) => t.triggerId === "sch_zero")).toBe(true);
+      expect(trigTopo.workspaceGroups.every((w) => w.archivedAgents.length === 0)).toBe(true);
+
+      const archTopo = await graphSvc.getTopology({
+        actorMemberId: "alice",
+        mode: "archived",
+        nowMs,
+      });
+      expect(archTopo.triggers.some((t) => t.triggerId === "sch_zero")).toBe(false);
+      expect(archTopo.tasks?.some((t) => t.taskId === doneTask.taskId)).toBe(true);
+      expect(archTopo.tasks?.some((t) => t.taskId === activeTask.taskId)).toBe(false);
+      expect(archTopo.workspaceGroups.some((w) => w.archivedAgents.length > 0)).toBe(true);
+
+      const histTopo = await graphSvc.getTopology({
+        actorMemberId: "alice",
+        mode: "history_30d",
+        nowMs,
+      });
+      expect(histTopo.edges.some((e) => e.layer === "history_30d")).toBe(true);
+
+      // Stage timing telemetry
+      expect(timings.length).toBeGreaterThanOrEqual(5);
+      for (const timing of timings) {
+        expect(Number.isFinite(timing.hostSnapshotMs) && timing.hostSnapshotMs >= 0).toBe(true);
+        expect(Number.isFinite(timing.sqlMs) && timing.sqlMs >= 0).toBe(true);
+        expect(Number.isFinite(timing.hydrateMs) && timing.hydrateMs >= 0).toBe(true);
+        expect(Number.isFinite(timing.layoutMs) && timing.layoutMs >= 0).toBe(true);
+      }
+      expect(debugSpy).toHaveBeenCalled();
+      const firstLog = String(debugSpy.mock.calls[0]?.[0] ?? "");
+      expect(firstLog).toContain("hostSnapshotMs=");
+      expect(firstLog).toContain("sqlMs=");
+      expect(firstLog).toContain("hydrateMs=");
+      expect(firstLog).toContain("layoutMs=");
+      expect(firstLog).not.toContain("Active Deploy Task");
+      expect(firstLog).not.toContain("Bob Secret Bot");
+    } finally {
+      debugSpy.mockRestore();
+    }
+  });
+
+  it("lifts trigger-run clamp to 500 and accurately reports truncated flags across all 5 sources", async () => {
+    const bot1 = makeTeamBot("bot-trunc-1", "Trunc One", "alice");
+    const bot2 = makeTeamBot("bot-trunc-2", "Trunc Two", "alice");
+    const bot3 = makeTeamBot("bot-trunc-3", "Trunc Three", "alice");
+    botStore.upsertBot(bot1);
+    botStore.upsertBot(bot2);
+    botStore.upsertBot(bot3);
+
+    const baseMs = Date.parse("2026-12-20T00:00:00.000Z");
+    const sinceIso = "2026-12-01T00:00:00.000Z";
+
+    // First verify 120 runs are returned without the old 100 hard clamp
+    for (let i = 0; i < 120; i += 1) {
+      memoryStore.recordTriggerRun({
+        runId: `run_120_${i}`,
+        botId: bot1.id,
+        source: "schedule",
+        triggerId: "sch_bulk",
+        status: "completed",
+        summary: `Run ${i}`,
+        createdAt: new Date(baseMs + i * 1000).toISOString(),
+      });
+    }
+    const runs120 = memoryStore.listRecentTriggerRunsForBots([bot1.id], sinceIso, 500);
+    expect(runs120).toHaveLength(120);
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+    const underLimitTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      nowMs: baseMs + 600_000,
+    });
+    expect(underLimitTopo.truncated).toEqual({
+      tasks: false,
+      dispatches: false,
+      delegations: false,
+      triggerRuns: false,
+      taskEvents: false,
+    });
+
+    // Exceed triggerRuns (> 500 across 3 bots to stay under per-bot 200 retention cap)
+    for (let i = 0; i < 180; i += 1) {
+      memoryStore.recordTriggerRun({
+        runId: `run_b2_${i}`,
+        botId: bot2.id,
+        source: "schedule",
+        triggerId: "sch_bulk",
+        status: "completed",
+        summary: "Run",
+        createdAt: new Date(baseMs + i * 1000).toISOString(),
+      });
+      memoryStore.recordTriggerRun({
+        runId: `run_b3_${i}`,
+        botId: bot3.id,
+        source: "schedule",
+        triggerId: "sch_bulk",
+        status: "completed",
+        summary: "Run",
+        createdAt: new Date(baseMs + i * 1000).toISOString(),
+      });
+      if (i < 60) {
+        memoryStore.recordTriggerRun({
+          runId: `run_b1_extra_${i}`,
+          botId: bot1.id,
+          source: "schedule",
+          triggerId: "sch_bulk",
+          status: "completed",
+          summary: "Run",
+          createdAt: new Date(baseMs + 200_000 + i * 1000).toISOString(),
+        });
+      }
+    }
+
+    // Exceed tasks (505), dispatches (205), delegations (205), taskEvents (305)
+    for (let i = 0; i < 505; i += 1) {
+      memoryStore.createTask({
+        taskId: `tsk_trunc_${i}`,
+        ownerBotId: bot1.id,
+        title: `Task ${i}`,
+        status: "pending",
+        priority: "normal",
+        requesterKind: "member",
+        requesterId: "alice",
+        nowIso: new Date(baseMs + i * 10).toISOString(),
+      });
+    }
+    for (let i = 0; i < 205; i += 1) {
+      memoryStore.createBotDispatch({
+        dispatchId: `dsp_trunc_${i}`,
+        sourceBotId: bot1.id,
+        targetAgentId: `ag_trunc_${i}`,
+        action: "create",
+        promptPreview: "Work",
+        createdAt: new Date(baseMs + i * 10).toISOString(),
+      });
+      memoryStore.createDelegation({
+        delegationId: `del_trunc_${i}`,
+        callerAgentId: `ag_caller_${i}`,
+        callerWorkspaceId: null,
+        callerBotId: bot1.id,
+        callerTitle: "Trunc One",
+        botId: bot2.id,
+        botName: bot2.name,
+        botThreadId: `thr_del_${i}`,
+        botAgentId: `ag_del_${i}`,
+        actorMemberId: "alice",
+        taskSummary: "Delegate",
+        intent: "task",
+        mode: "auto",
+        status: "running",
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: new Date(baseMs + i * 10).toISOString(),
+        updatedAt: new Date(baseMs + i * 10).toISOString(),
+        completedAt: null,
+      });
+    }
+    for (let i = 0; i < 305; i += 1) {
+      memoryStore.appendTaskEvent({
+        taskId: "tsk_trunc_0",
+        eventKind: "reassigned",
+        actorKind: "member",
+        actorId: "alice",
+        fromBotId: bot1.id,
+        toBotId: bot2.id,
+        summary: "Move",
+        createdAt: new Date(baseMs + i * 10).toISOString(),
+      });
+    }
+
+    const truncTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      nowMs: baseMs + 600_000,
+    });
+    expect(truncTopo.truncated).toEqual({
+      tasks: true,
+      dispatches: true,
+      delegations: true,
+      triggerRuns: true,
+      taskEvents: true,
+    });
+  });
+
+  it("caches readAvatarDataUri by botId with filePath, mtimeMs, and size validation and invalidates on updates/deletes", () => {
+    const bot = makeTeamBot("bot-avatar-cache", "Avatar Bot", "alice");
+    botStore.upsertBot(bot);
+
+    const png1 = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const png2 = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const gif1 = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+
+    const readSpy = vi.spyOn(fs, "readFileSync");
+    try {
+      // Negative cache for missing avatar
+      expect(botStore.readAvatarDataUri(bot.id)).toBeNull();
+      expect(botStore.readAvatarDataUri(bot.id)).toBeNull();
+      expect(readSpy).toHaveBeenCalledTimes(0);
+
+      // First save invalidates negative cache
+      botStore.saveAvatarDataUri(bot.id, `data:image/png;base64,${png1.toString("base64")}`);
+      const first = botStore.readAvatarDataUri(bot.id);
+      expect(first).toBe(`data:image/png;base64,${png1.toString("base64")}`);
+      expect(readSpy).toHaveBeenCalledTimes(1);
+
+      // Second read hits cache (no extra readFileSync)
+      expect(botStore.readAvatarDataUri(bot.id)).toBe(first);
+      expect(readSpy).toHaveBeenCalledTimes(1);
+
+      // Direct file mtime change invalidates cache even with same path and size
+      const botDir = path.join(botStore.botsRootDir, bot.id);
+      const pngPath = path.join(botDir, "avatar.png");
+      fs.writeFileSync(pngPath, png2);
+      const bumped = new Date(Date.now() + 5000);
+      fs.utimesSync(pngPath, bumped, bumped);
+      const afterMtime = botStore.readAvatarDataUri(bot.id);
+      expect(afterMtime).toBe(`data:image/png;base64,${png2.toString("base64")}`);
+      expect(readSpy).toHaveBeenCalledTimes(2);
+
+      // Extension/path change invalidates cache even if mtime is matched
+      const gifPath = path.join(botDir, "avatar.gif");
+      fs.unlinkSync(pngPath);
+      fs.writeFileSync(gifPath, gif1);
+      fs.utimesSync(gifPath, bumped, bumped);
+      const afterPath = botStore.readAvatarDataUri(bot.id);
+      expect(afterPath).toBe(`data:image/gif;base64,${gif1.toString("base64")}`);
+      expect(readSpy).toHaveBeenCalledTimes(3);
+
+      // Deleting bot dir clears cache
+      botStore.deleteBotDir(bot.id);
+      expect(botStore.readAvatarDataUri(bot.id)).toBeNull();
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+
+  it("excludes hidden team bot root tasks and threads when includeHidden=false, and exposes them when includeHidden=true", async () => {
+    const hiddenRootBot = makeBotDefinition({
+      id: "bot-hid-root",
+      name: "Hidden Root Owner",
+      scope: "team",
+      ownerMemberId: "alice",
+      hidden: true,
+    });
+    const visibleChildBot = makeTeamBot("bot-vis-child", "Visible Child Bot", "alice");
+    botStore.upsertBot(hiddenRootBot);
+    botStore.upsertBot(visibleChildBot);
+
+    memoryStore.upsertThread({
+      threadId: "thr_hid_root",
+      botId: hiddenRootBot.id,
+      agentId: "ag_hid_root",
+      title: "Secret Hidden Thread",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-20T09:00:00.000Z",
+      lastActivityAt: "2026-12-20T09:00:00.000Z",
+    });
+
+    const hiddenRootTask = memoryStore.createTask({
+      taskId: "tsk_hid_root",
+      ownerBotId: hiddenRootBot.id,
+      title: "Hidden Root Task Title",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T09:00:00.000Z",
+    });
+    const visibleChildTask = memoryStore.createTask({
+      taskId: "tsk_vis_child",
+      parentTaskId: hiddenRootTask.taskId,
+      ownerBotId: visibleChildBot.id,
+      title: "Visible Child Task",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T09:05:00.000Z",
+    });
+    memoryStore.addTaskLink({
+      taskId: visibleChildTask.taskId,
+      kind: "thread",
+      targetId: "thr_hid_root",
+      targetBotId: hiddenRootBot.id,
+      relation: "observes",
+    });
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+
+    const hiddenOff = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      includeHidden: false,
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(hiddenOff.bots.some((b) => b.botId === hiddenRootBot.id)).toBe(false);
+    expect(hiddenOff.tasks?.some((t) => t.taskId === hiddenRootTask.taskId)).toBe(false);
+    expect(hiddenOff.rootTaskChoices.some((c) => c.ownerBotId === hiddenRootBot.id)).toBe(false);
+    expect(hiddenOff.rootTaskChoices.some((c) => c.ownerBotName === hiddenRootBot.name)).toBe(
+      false,
+    );
+    expect(hiddenOff.rootTaskChoices.some((c) => c.title === hiddenRootTask.title)).toBe(false);
+    expect(
+      hiddenOff.rootTaskChoices.find((c) => c.rootTaskId === visibleChildTask.taskId)?.totalTasks,
+    ).toBe(1);
+    expect(hiddenOff.threads?.some((t) => t.threadId === "thr_hid_root")).toBe(false);
+    expect(
+      hiddenOff.edges.some(
+        (e) =>
+          e.fromNodeKey.includes("thr_hid_root") ||
+          e.toNodeKey.includes("thr_hid_root") ||
+          e.fromNodeKey.includes(hiddenRootTask.taskId) ||
+          e.toNodeKey.includes(hiddenRootTask.taskId),
+      ),
+    ).toBe(false);
+
+    // Confirm linkedThreads on hydrated child task does not leak hidden thread
+    const hiddenOffTasks = taskService.hydrateTasksForGraph({
+      rows: [memoryStore.getTask(visibleChildTask.taskId)!],
+      liveMap: null,
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+      canViewTask: (row) => !botStore.getBot(row.ownerBotId)?.hidden,
+      canViewThreadBot: (botId) => !botStore.getBot(botId)?.hidden,
+    });
+    expect(
+      (hiddenOffTasks[0]?.linkedThreads ?? []).some((t) => t.threadId === "thr_hid_root"),
+    ).toBe(false);
+
+    const hiddenOn = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      includeHidden: true,
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(hiddenOn.bots.some((b) => b.botId === hiddenRootBot.id)).toBe(true);
+    expect(hiddenOn.rootTaskChoices.some((c) => c.ownerBotId === hiddenRootBot.id)).toBe(true);
+    expect(hiddenOn.rootTaskChoices.some((c) => c.title === hiddenRootTask.title)).toBe(true);
+    expect(hiddenOn.threads?.some((t) => t.threadId === "thr_hid_root")).toBe(true);
+  });
+
+  it("emits zero dangling task:* edges in live and archived modes when parent/root/dep/event tasks are pruned", async () => {
+    const botA = makeTeamBot("bot-edge-a", "Edge Bot A", "alice");
+    const botB = makeTeamBot("bot-edge-b", "Edge Bot B", "alice");
+    botStore.upsertBot(botA);
+    botStore.upsertBot(botB);
+
+    const doneRoot = memoryStore.createTask({
+      taskId: "tsk_done_root",
+      ownerBotId: botA.id,
+      title: "Done Root Task",
+      status: "done",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-19T10:00:00.000Z",
+    });
+    const activeChild = memoryStore.createTask({
+      taskId: "tsk_active_child",
+      parentTaskId: doneRoot.taskId,
+      ownerBotId: botB.id,
+      title: "Active Child Task",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T09:00:00.000Z",
+    });
+    const activeRoot = memoryStore.createTask({
+      taskId: "tsk_active_root",
+      ownerBotId: botA.id,
+      title: "Active Root Task",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T09:01:00.000Z",
+    });
+    const doneChild = memoryStore.createTask({
+      taskId: "tsk_done_child",
+      parentTaskId: activeRoot.taskId,
+      ownerBotId: botB.id,
+      title: "Done Child Task",
+      status: "done",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T09:02:00.000Z",
+    });
+
+    memoryStore.createDelegation({
+      delegationId: "del_dangling_check",
+      callerAgentId: "ag_edge_a",
+      callerWorkspaceId: null,
+      callerBotId: botA.id,
+      callerTaskId: doneRoot.taskId,
+      callerTitle: "Edge Bot A",
+      botId: botB.id,
+      botName: botB.name,
+      botThreadId: "thr_edge_b",
+      botAgentId: "ag_edge_b",
+      actorMemberId: "alice",
+      taskSummary: "Check dangling",
+      intent: "task",
+      mode: "auto",
+      status: "running",
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: "2026-12-20T09:10:00.000Z",
+      updatedAt: "2026-12-20T09:10:00.000Z",
+      completedAt: null,
+    });
+    memoryStore.appendTaskEvent({
+      taskId: activeRoot.taskId,
+      eventKind: "reassigned",
+      actorKind: "member",
+      actorId: "alice",
+      fromBotId: botA.id,
+      toBotId: botB.id,
+      summary: "Reassigned active root",
+      createdAt: "2026-12-20T09:11:00.000Z",
+    });
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+    const assertNoDanglingTaskEdges = (
+      topo: Awaited<ReturnType<BotGraphService["getTopology"]>>,
+    ) => {
+      const taskKeys = new Set((topo.tasks ?? []).map((t) => t.nodeKey));
+      for (const edge of topo.edges) {
+        if (edge.fromNodeKey.startsWith("task:")) {
+          expect(taskKeys.has(edge.fromNodeKey)).toBe(true);
+        }
+        if (edge.toNodeKey.startsWith("task:")) {
+          expect(taskKeys.has(edge.toNodeKey)).toBe(true);
+        }
+      }
+    };
+
+    const liveTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(liveTopo.tasks?.some((t) => t.taskId === activeChild.taskId)).toBe(true);
+    expect(liveTopo.tasks?.some((t) => t.taskId === doneRoot.taskId)).toBe(false);
+    assertNoDanglingTaskEdges(liveTopo);
+
+    const archTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "archived",
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(archTopo.tasks?.some((t) => t.taskId === doneChild.taskId)).toBe(true);
+    expect(archTopo.tasks?.some((t) => t.taskId === activeRoot.taskId)).toBe(false);
+    assertNoDanglingTaskEdges(archTopo);
+  });
+
+  it("does not leave empty workspace groups in live mode when an active task links to a completed dispatch", async () => {
+    const bot = makeTeamBot("bot-live-ws", "Live WS Bot", "alice");
+    botStore.upsertBot(bot);
+
+    const activeTask = memoryStore.createTask({
+      taskId: "tsk_live_ws",
+      ownerBotId: bot.id,
+      title: "Active Task With Completed Dispatch",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T09:00:00.000Z",
+    });
+    const closedDispatch = memoryStore.createBotDispatch({
+      dispatchId: "dsp_live_done_ws",
+      sourceBotId: bot.id,
+      targetAgentId: "ag_live_done_ws",
+      action: "create",
+      workspaceId: "ws_completed_only",
+      promptPreview: "Done work",
+      createdAt: "2026-12-20T08:00:00.000Z",
+    });
+    memoryStore.updateBotDispatchStatus(closedDispatch.dispatchId, {
+      status: "completed",
+      completedAt: "2026-12-20T08:10:00.000Z",
+      updatedAt: "2026-12-20T08:10:00.000Z",
+    });
+    memoryStore.addTaskLink({
+      taskId: activeTask.taskId,
+      kind: "dispatch",
+      targetId: closedDispatch.dispatchId,
+      relation: "executes",
+    });
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [{ id: "ws_completed_only", name: "old-ws", branch: "main" }],
+    });
+
+    const liveTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(liveTopo.workspaceGroups.some((w) => w.workspaceId === "ws_completed_only")).toBe(false);
+  });
+
+  it("rejects symlink avatars, falls through zero-byte extensions, avoids poisoning cache on transient read errors, and dedupes/tie-breaks trigger run queries", () => {
+    const bot = makeTeamBot("bot-avatar-harden", "Avatar Harden Bot", "alice");
+    botStore.upsertBot(bot);
+    const botDir = path.join(botStore.botsRootDir, bot.id);
+    fs.mkdirSync(botDir, { recursive: true });
+
+    const webpBuf = Buffer.from(
+      "RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+      "latin1",
+    );
+    const realOutside = path.join(tmpDir, "outside-secret.png");
+    fs.writeFileSync(realOutside, webpBuf);
+
+    // 1) Symlink avatar is rejected
+    const pngLink = path.join(botDir, "avatar.png");
+    fs.symlinkSync(realOutside, pngLink);
+    expect(botStore.readAvatarDataUri(bot.id)).toBeNull();
+
+    // 2) Zero-byte avatar.png falls through to valid avatar.webp
+    fs.unlinkSync(pngLink);
+    fs.writeFileSync(path.join(botDir, "avatar.png"), Buffer.alloc(0));
+    const webpPath = path.join(botDir, "avatar.webp");
+    fs.writeFileSync(webpPath, webpBuf);
+    expect(botStore.readAvatarDataUri(bot.id)).toBe(
+      `data:image/webp;base64,${webpBuf.toString("base64")}`,
+    );
+
+    // 3) Transient readFileSync error does not poison cache
+    const freshBot = makeTeamBot("bot-avatar-transient", "Avatar Transient", "alice");
+    botStore.upsertBot(freshBot);
+    const png1 = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    botStore.saveAvatarDataUri(freshBot.id, `data:image/png;base64,${png1.toString("base64")}`);
+    const origRead = fs.readFileSync.bind(fs);
+    const readSpy = vi.spyOn(fs, "readFileSync").mockImplementationOnce(() => {
+      throw new Error("EIO transient");
+    });
+    try {
+      expect(botStore.readAvatarDataUri(freshBot.id)).toBeNull();
+      readSpy.mockImplementation(origRead);
+      expect(botStore.readAvatarDataUri(freshBot.id)).toBe(
+        `data:image/png;base64,${png1.toString("base64")}`,
+      );
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    // 4) Trigger runs dedupe botIds and tie-break by rowid DESC on identical created_at
+    const sameTs = "2026-12-20T09:30:00.000Z";
+    memoryStore.recordTriggerRun({
+      runId: "run_tie_first",
+      botId: bot.id,
+      source: "schedule",
+      triggerId: "sch_tie",
+      status: "completed",
+      summary: "First",
+      createdAt: sameTs,
+    });
+    memoryStore.recordTriggerRun({
+      runId: "run_tie_second",
+      botId: bot.id,
+      source: "schedule",
+      triggerId: "sch_tie",
+      status: "completed",
+      summary: "Second",
+      createdAt: sameTs,
+    });
+    const tied = memoryStore.listRecentTriggerRunsForBots(
+      [bot.id, ` ${bot.id} `, ""],
+      "2026-12-20T00:00:00.000Z",
+      10,
+    );
+    expect(tied.map((r) => r.runId)).toEqual(["run_tie_second", "run_tie_first"]);
+    expect(
+      memoryStore.hasMoreRecentTriggerRunsForBots([bot.id, bot.id], "2026-12-20T00:00:00.000Z", 1),
+    ).toBe(true);
+    expect(
+      memoryStore.hasMoreRecentTriggerRunsForBots([bot.id, bot.id], "2026-12-20T00:00:00.000Z", 2),
+    ).toBe(false);
   });
 });

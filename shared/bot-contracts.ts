@@ -26,6 +26,7 @@ import {
 import {
   BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
   BotGraphTaskFlowPayloadSchema,
+  BotGraphTopologyModeSchema,
   BotGraphTopologyPayloadSchema,
 } from "./bot-graph-model.js";
 import { DelegationFooterStateSnapshotSchema } from "./delegation-card-model.js";
@@ -1398,6 +1399,8 @@ export const teamCollabBotsTopologyRpc = definePermittedRpc({
     .object({
       actorMemberId: ActorMemberIdInput,
       includeHistory30d: z.boolean().optional().default(false),
+      mode: BotGraphTopologyModeSchema.optional(),
+      includeHidden: z.boolean().optional(),
       focusRootTaskId: BotTaskIdSchema.nullable().optional(),
       focusRootTaskIds: z.array(BotTaskIdSchema).max(BOT_GRAPH_TASK_FLOW_MAX_ROOTS).optional(),
     })

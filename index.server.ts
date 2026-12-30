@@ -1188,6 +1188,7 @@ export default function contribute(
     taskService: botTaskService,
     usageLedger,
     getHostId: () => cachedHostId ?? "local",
+    getHostName: () => cachedHostLabel ?? cachedHostId ?? null,
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     getPaseo: () => latestPaseo,
     hostSnapshotService,
@@ -3530,6 +3531,8 @@ export default function contribute(
     return botGraphService.getTopology({
       actorMemberId: input.actorMemberId ?? null,
       includeHistory30d: input.includeHistory30d,
+      mode: input.mode,
+      includeHidden: input.includeHidden,
       focusRootTaskId: input.focusRootTaskId ?? null,
       focusRootTaskIds: input.focusRootTaskIds,
       paseo: servicePaseo,

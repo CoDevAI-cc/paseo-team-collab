@@ -1,18 +1,24 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
+  BotGraphFutureViewModeSchema,
+  BotGraphOfficePresenceSummarySchema,
   BotGraphRootTaskChoiceSchema,
+  BotGraphTopologyModeSchema,
   BotGraphTopologyPayloadSchema,
   BotGraphTopologyTaskNodeSchema,
+  BotGraphTopologyTruncatedSchema,
   buildSplitTopologyEdges,
   computeTaskFlowCanvasLayout,
   computeTaskFlowDagLayers,
   computeTopologyCanvasLayout,
   computeTopologyHighlightSubgraph,
+  deriveBotRoomKey,
   filterTopologyEdgesByHistoryToggle,
   filterTopologyEdgesByKind,
   foldArchivedAgentsByWorkspace,
   formatTaskDurationCompact,
+  formatWorkspaceDisplayLabel,
   mergeDynamicBotToBotEdges,
   sortBotGraphThreadSummaries,
   sortBotGraphTopologyThreads,
@@ -671,6 +677,8 @@ describe("shared/bot-graph-model", () => {
       totalBots: 7,
       runningBots: 1,
       needsReplyBots: 1,
+      needsReplyBotCount: 1,
+      needsReplyThreadCount: 0,
       waitingPermissionBots: 1,
       errorBots: 1,
       pausedBots: 1,
@@ -827,6 +835,8 @@ describe("shared/bot-graph-model", () => {
       totalBots: 0,
       runningBots: 0,
       needsReplyBots: 0,
+      needsReplyBotCount: 0,
+      needsReplyThreadCount: 0,
       waitingPermissionBots: 0,
       errorBots: 0,
       pausedBots: 0,
@@ -1277,5 +1287,100 @@ describe("shared/bot-graph-model", () => {
       BotGraphRootTaskChoiceSchema.parse({ ...baseChoice, subtreePendingRollupTasks: 2 })
         .subtreePendingRollupTasks,
     ).toBe(2);
+  });
+
+  it("derives deterministic roomKey, formats workspace labels with duplicate short IDs, splits needsReply counters, and validates Phase 1/3 contracts", () => {
+    expect(deriveBotRoomKey({ teamSlug: "Release", ownerMemberId: "alice", scope: "team" })).toBe(
+      "team:release",
+    );
+    expect(deriveBotRoomKey({ teamSlug: null, ownerMemberId: "Alice", scope: "personal" })).toBe(
+      "member:alice",
+    );
+    expect(deriveBotRoomKey({ teamSlug: "  ", ownerMemberId: "", scope: "team" })).toBe(
+      "team:default",
+    );
+
+    expect(
+      formatWorkspaceDisplayLabel({
+        projectName: "paseo-team-collab",
+        name: "worktree-a",
+        branch: "feat/live",
+        workspaceId: "ws_1234567890",
+      }),
+    ).toBe("paseo-team-collab / feat/live");
+    expect(
+      formatWorkspaceDisplayLabel({
+        projectName: null,
+        name: "worktree-a",
+        branch: null,
+        workspaceId: "ws_1234567890",
+      }),
+    ).toBe("worktree-a");
+
+    const dupWorkspaces = new Map<string, WorkspaceMetadataLike>([
+      [
+        "ws_alpha_111111",
+        {
+          workspaceId: "ws_alpha_111111",
+          name: "wt-1",
+          projectName: "acme-app",
+          branch: "main",
+        },
+      ],
+      [
+        "ws_alpha_222222",
+        {
+          workspaceId: "ws_alpha_222222",
+          name: "wt-2",
+          projectName: "acme-app",
+          branch: "main",
+        },
+      ],
+    ]);
+    const folded = foldArchivedAgentsByWorkspace({
+      agents: [],
+      workspacesById: dupWorkspaces,
+      referencedWorkspaceIds: new Set(["ws_alpha_111111", "ws_alpha_222222"]),
+    });
+    expect(folded.map((g) => g.projectName)).toEqual(["acme-app", "acme-app"]);
+    expect(folded.map((g) => g.displayLabel)).toEqual([
+      "acme-app / main · 111111",
+      "acme-app / main · 222222",
+    ]);
+
+    const lifecycle = summarizeMemberBotLifecycle([
+      { status: "needs_input", needsReplyThreadCount: 3 },
+      { status: "running", needsReplyThreadCount: 1 },
+      { status: "idle", needsReplyThreadCount: 0 },
+    ]);
+    expect(lifecycle.needsReplyBots).toBe(1);
+    expect(lifecycle.needsReplyBotCount).toBe(1);
+    expect(lifecycle.needsReplyThreadCount).toBe(4);
+
+    expect(BotGraphTopologyModeSchema.parse("live")).toBe("live");
+    expect(BotGraphFutureViewModeSchema.parse("office")).toBe("office");
+    expect(BotGraphTopologyTruncatedSchema.parse({})).toEqual({
+      tasks: false,
+      dispatches: false,
+      delegations: false,
+      triggerRuns: false,
+      taskEvents: false,
+    });
+    const presence = BotGraphOfficePresenceSummarySchema.parse({
+      roomKey: "member:bob",
+      memberDisplayName: "Bob",
+      activeCount: 2,
+      blockedCount: 1,
+      hasPendingReply: true,
+      botName: "SHOULD_BE_STRIPPED",
+      taskTitle: "SECRET_TASK",
+    });
+    expect(Object.keys(presence).sort()).toEqual([
+      "activeCount",
+      "blockedCount",
+      "hasPendingReply",
+      "memberDisplayName",
+      "roomKey",
+    ]);
   });
 });

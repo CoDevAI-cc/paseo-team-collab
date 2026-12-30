@@ -487,6 +487,18 @@ export class BotStore {
   private registryCache: CachedRegistry | null = null;
   private readonly archiveMemoryStatCache = new Map<string, CachedArchiveMemorySummary>();
   private readonly knowledgeFileStatCache = new Map<string, CachedKnowledgeFileSummary>();
+  private readonly avatarDataUriCache = new Map<
+    string,
+    {
+      filePath: string | null;
+      mtimeMs: number;
+      ctimeMs: number;
+      ino: number;
+      size: number;
+      dataUri: string | null;
+    }
+  >();
+  private static readonly AVATAR_CACHE_MAX_ENTRIES = 256;
 
   constructor(options?: { dataDir?: string }) {
     this.dataDir = normalizeBotStoreDataDir(options?.dataDir);
@@ -1727,6 +1739,7 @@ export class BotStore {
           fs.rmSync(existing, { force: true });
         }
       }
+      this.avatarDataUriCache.delete(botId);
       return null;
     }
     const match = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i.exec(
@@ -1754,24 +1767,90 @@ export class BotStore {
         fs.rmSync(existing, { force: true });
       }
     }
+    this.avatarDataUriCache.delete(botId);
     return `data:${detected.mime};base64,${rawBuf.toString("base64")}`;
   }
 
   readAvatarDataUri(botId: string): string | null {
     const botDir = this.resolveBotDir(botId);
+    let foundPath: string | null = null;
+    let foundExt: string | null = null;
+    let foundMtimeMs = -1;
+    let foundCtimeMs = -1;
+    let foundIno = -1;
+    let foundSize = -1;
+
     for (const ext of AVATAR_EXT_CANDIDATES) {
       const candidate = path.join(botDir, `avatar${ext}`);
       try {
-        if (!fs.existsSync(candidate)) continue;
-        const buf = fs.readFileSync(candidate);
-        if (buf.length === 0 || buf.length > BOT_AVATAR_MAX_BYTES) continue;
-        const mime = AVATAR_MIME_BY_EXT[ext] ?? "image/png";
-        return `data:${mime};base64,${buf.toString("base64")}`;
+        const stat = fs.lstatSync(candidate);
+        if (
+          stat.isSymbolicLink() ||
+          !stat.isFile() ||
+          stat.size === 0 ||
+          stat.size > BOT_AVATAR_MAX_BYTES
+        ) {
+          continue;
+        }
+        foundPath = candidate;
+        foundExt = ext;
+        foundMtimeMs = stat.mtimeMs;
+        foundCtimeMs = stat.ctimeMs;
+        foundIno = stat.ino;
+        foundSize = stat.size;
+        break;
       } catch {
-        // Try next candidate
+        // Missing or unreadable candidate; continue checking other extensions
       }
     }
-    return null;
+
+    const cached = this.avatarDataUriCache.get(botId);
+    if (
+      cached &&
+      cached.filePath === foundPath &&
+      cached.mtimeMs === foundMtimeMs &&
+      cached.ctimeMs === foundCtimeMs &&
+      cached.ino === foundIno &&
+      cached.size === foundSize
+    ) {
+      return cached.dataUri;
+    }
+
+    let dataUri: string | null = null;
+    if (foundPath && foundExt) {
+      try {
+        const buf = fs.readFileSync(foundPath);
+        if (buf.length === 0 || buf.length > BOT_AVATAR_MAX_BYTES) {
+          this.avatarDataUriCache.delete(botId);
+          return null;
+        }
+        const mime = AVATAR_MIME_BY_EXT[foundExt] ?? "image/png";
+        dataUri = `data:${mime};base64,${buf.toString("base64")}`;
+      } catch {
+        // Do not poison cache on transient read errors
+        this.avatarDataUriCache.delete(botId);
+        return null;
+      }
+    }
+
+    if (
+      !this.avatarDataUriCache.has(botId) &&
+      this.avatarDataUriCache.size >= BotStore.AVATAR_CACHE_MAX_ENTRIES
+    ) {
+      const oldestKey = this.avatarDataUriCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.avatarDataUriCache.delete(oldestKey);
+      }
+    }
+    this.avatarDataUriCache.set(botId, {
+      filePath: foundPath,
+      mtimeMs: foundMtimeMs,
+      ctimeMs: foundCtimeMs,
+      ino: foundIno,
+      size: foundSize,
+      dataUri,
+    });
+    return dataUri;
   }
 
   deleteBotDir(botId: string): void {
@@ -1779,6 +1858,7 @@ export class BotStore {
     if (fs.existsSync(botDir)) {
       fs.rmSync(botDir, { recursive: true, force: true });
     }
+    this.avatarDataUriCache.delete(botId);
     pruneStatCacheForDir(this.archiveMemoryStatCache, botDir);
     pruneStatCacheForDir(this.knowledgeFileStatCache, botDir);
   }
