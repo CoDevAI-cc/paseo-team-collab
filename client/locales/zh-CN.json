@@ -98,7 +98,7 @@
     "policyBotThreadTaskAutoArchiveHours": "{{hours}} 小时",
     "policyBotThreadTaskAutoArchiveDays": "{{days}} 天",
     "policyOfficeSharePresence": "共享忙碌状态",
-    "policyOfficeSharePresenceHint": "关闭后，同主机其他成员将看不到本人的闭门忙碌占位。",
+    "policyOfficeSharePresenceHint": "关闭后，同主机其他成员将看不到闭门忙碌占位。",
     "toastOfficePresenceSaved": "已更新办公室隐私设置。",
     "retentionDaysOption": "{{days}} 天",
     "policyDailyMemberBudget": "成员单日预算上限（美元）",

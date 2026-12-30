@@ -28,6 +28,7 @@ import {
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
   DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
   DEFAULT_TEAM_BOTS_OFFICE_SETTINGS,
+  DEFAULT_TEAM_BOTS_SETTINGS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   formatTeamWorkspaceLabel,
   MEMBER_ID_PATTERN,
@@ -547,6 +548,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
 
   const settings = useSettings(teamCollabSettings);
   const botsSettings = useSettings(teamBotsSettings);
+  const [pendingOfficeSaveFailureTick, setPendingOfficeSaveFailureTick] = useState(0);
+  const consumedOfficeSaveFailureTickRef = useRef(0);
   const queryRoster = useRpc(teamCollabRosterStatusRpc);
   const syncHostAccounts = useRpc(teamCollabSyncHostAccountsRpc);
   const lookupModelPricing = useRpc(teamCollabModelPricingLookupRpc);
@@ -1167,28 +1170,53 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
     }
   }, [modelsDevRefreshing, refreshModelPricing, t, toast]);
 
+  useEffect(() => {
+    if (
+      pendingOfficeSaveFailureTick === 0 ||
+      pendingOfficeSaveFailureTick === consumedOfficeSaveFailureTickRef.current ||
+      botsSettings?.saving
+    ) {
+      return;
+    }
+    consumedOfficeSaveFailureTickRef.current = pendingOfficeSaveFailureTick;
+    toast.error(
+      t("settings.toastSaveFailed", {
+        error: botsSettings?.saveError ?? t("settings.unknownError"),
+      }),
+    );
+  }, [botsSettings?.saveError, botsSettings?.saving, pendingOfficeSaveFailureTick, t, toast]);
+
   const updateOfficeSharePresence = useCallback(
     async (nextValue: boolean): Promise<boolean> => {
       if (botsSettings.status !== "ready" || botsSettings.saving) {
         return false;
       }
+      const baseBotsValues = botsSettings.values ?? DEFAULT_TEAM_BOTS_SETTINGS;
       const nextBotsValues: TeamBotsSettings = {
-        bots: Array.isArray(botsSettings.values?.bots) ? botsSettings.values.bots : [],
+        ...baseBotsValues,
+        bots: Array.isArray(baseBotsValues.bots) ? baseBotsValues.bots : [],
         office: {
-          ...(botsSettings.values?.office ?? DEFAULT_TEAM_BOTS_OFFICE_SETTINGS),
+          ...(baseBotsValues.office ?? DEFAULT_TEAM_BOTS_OFFICE_SETTINGS),
           sharePresenceSummary: nextValue,
         },
       };
-      const saved = await botsSettings.save(nextBotsValues, botsSettings.revision);
-      if (saved) {
-        notifyTeamBotsChanged();
-        toast.show(t("settings.toastOfficePresenceSaved"), { variant: "success" });
-        return true;
+      try {
+        const saved = await botsSettings.save(nextBotsValues, botsSettings.revision);
+        if (saved) {
+          notifyTeamBotsChanged();
+          toast.show(t("settings.toastOfficePresenceSaved"), { variant: "success" });
+          return true;
+        }
+        setPendingOfficeSaveFailureTick((n) => n + 1);
+        return false;
+      } catch (err) {
+        toast.error(
+          t("settings.toastSaveFailed", {
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        return false;
       }
-      if (botsSettings.saveError) {
-        toast.error(t("settings.toastSaveFailed", { error: botsSettings.saveError }));
-      }
-      return false;
     },
     [botsSettings, t, toast],
   );
@@ -3102,6 +3130,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
             <SettingsSwitch
               label={t("settings.policyOfficeSharePresence")}
               hint={t("settings.policyOfficeSharePresenceHint")}
+              error={botsSettings?.saveError ?? null}
               value={officeSharePresenceSummary}
               disabled={!officePrivacyEditable}
               onValueChange={(val) => void updateOfficeSharePresence(val)}

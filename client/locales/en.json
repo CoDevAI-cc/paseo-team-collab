@@ -98,7 +98,7 @@
     "policyBotThreadTaskAutoArchiveHours": "{{hours}}h",
     "policyBotThreadTaskAutoArchiveDays": "{{days}}d",
     "policyOfficeSharePresence": "Share busy status",
-    "policyOfficeSharePresenceHint": "When off, other members on this host will not see your private room busy placeholder.",
+    "policyOfficeSharePresenceHint": "When off, members on this host will not see each other's private room busy placeholders.",
     "toastOfficePresenceSaved": "Office privacy preference updated.",
     "retentionDaysOption": "{{days}} days",
     "policyDailyMemberBudget": "Daily member budget (USD)",

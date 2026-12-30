@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import React, { act } from "react";
+import React, { act, useSyncExternalStore } from "react";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import TestRenderer, { type ReactTestInstance } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -95,7 +95,26 @@ type PreviewHostModule = typeof import("../preview/host.js");
 const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
 hostModuleBox.current = previewHost;
 
-const stableTranslate = vi.hoisted(() => (key: string) => key);
+const botsListeners = vi.hoisted(() => new Set<() => void>());
+const setBotsSnapshot = vi.hoisted(() => (next: typeof settingsBox.botsState) => {
+  settingsBox.botsState = next;
+  for (const listener of botsListeners) {
+    listener();
+  }
+});
+const subscribeBotsSnapshot = vi.hoisted(() => (listener: () => void) => {
+  botsListeners.add(listener);
+  return () => {
+    botsListeners.delete(listener);
+  };
+});
+const translateCalls = vi.hoisted(
+  () => [] as Array<{ key: string; params?: Record<string, unknown> }>,
+);
+const stableTranslate = vi.hoisted(() => (key: string, params?: Record<string, unknown>) => {
+  translateCalls.push({ key, params });
+  return key;
+});
 const stableTranslationResult = vi.hoisted(() => ({ t: stableTranslate, locale: "en" }));
 const stableHostsResult = vi.hoisted(() => [{ serverId: "mac-studio-01", label: "mac-studio-01" }]);
 
@@ -108,8 +127,13 @@ vi.mock("@getpaseo/plugin/client", async () => {
     useTranslation: () => stableTranslationResult,
     useRpc: () => rpcMock,
     useSettings: (definition?: { id?: string }) => {
+      const botsSnap = useSyncExternalStore(
+        subscribeBotsSnapshot,
+        () => settingsBox.botsState,
+        () => settingsBox.botsState,
+      );
       if (definition?.id === "team-bots") {
-        return settingsBox.botsState;
+        return botsSnap;
       }
       return settingsBox.policyState;
     },
@@ -170,12 +194,14 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
     SettingsSwitch: ({
       label,
       hint,
+      error,
       value,
       disabled,
       onValueChange,
     }: {
       label: string;
       hint?: string;
+      error?: string | null;
       value: boolean;
       disabled?: boolean;
       onValueChange(next: boolean): void;
@@ -189,6 +215,9 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
         },
         ReactMod.createElement(RnMod.Text, null, label),
         hint ? ReactMod.createElement(RnMod.Text, null, hint) : null,
+        error
+          ? ReactMod.createElement(RnMod.Text, { testID: `settings-switch-error:${label}` }, error)
+          : null,
         ReactMod.createElement(RnMod.Pressable, {
           testID: `settings-switch-toggle:${label}`,
           accessibilityRole: "switch",
@@ -250,12 +279,19 @@ describe("PR 3-3: virtual office config UI and live linkage", () => {
     restorePlatformAndWindow(origEnv);
     resetTeamCollabHostRegistry();
     previewHost.resetPreviewHostState();
-    settingsBox.botsState.status = "ready";
-    settingsBox.botsState.saving = false;
-    settingsBox.botsState.saveError = null;
-    settingsBox.botsState.values = {
-      bots: [{ id: "release-conductor", name: "Release Conductor" }],
+    settingsBox.botsState = {
+      status: "ready",
+      revision: "rev-bots-1",
+      saving: false,
+      saveError: null,
+      values: {
+        bots: [{ id: "release-conductor", name: "Release Conductor" }],
+      },
+      save: botsSettingsSaveMock,
+      reload: async () => {},
+      reset: async () => true,
     };
+    translateCalls.length = 0;
     botsSettingsSaveMock.mockReset();
     botsSettingsSaveMock.mockResolvedValue(true);
     policySaveMock.mockReset();
@@ -420,6 +456,77 @@ describe("PR 3-3: virtual office config UI and live linkage", () => {
     act(() => renderer.unmount());
   });
 
+  it("resets officeRoom/roleLabel drafts on bot switch and locks inputs when canEdit is false", async () => {
+    const botA = makeBotSummary({ id: "bot-a", officeRoom: "North Wing", roleLabel: "Lead" });
+    const botB = makeBotSummary({ id: "bot-b", officeRoom: "South Lab", roleLabel: "QA" });
+    registerTeamCollabHost({
+      hostId: "m4",
+      latestSnapshot: null,
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({ hostId: "m4", bots: [botA, botB] }),
+      listProviders: async () => [],
+    });
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <BotGeneralSettingsPanel
+          theme={TEST_BOT_THEME}
+          actorMemberId="jerry"
+          summary={botA}
+          canEdit
+        />,
+      );
+    });
+
+    await act(async () => {
+      findByTestId(renderer.root, "bot-office-room-input").props.onChangeText("Unsaved Room");
+      findByTestId(renderer.root, "bot-role-label-input").props.onChangeText("Unsaved Role");
+    });
+
+    await act(async () => {
+      renderer.update(
+        <BotGeneralSettingsPanel
+          theme={TEST_BOT_THEME}
+          actorMemberId="jerry"
+          summary={botB}
+          canEdit
+        />,
+      );
+    });
+
+    expect(findByTestId(renderer.root, "bot-office-room-input").props.value).toBe("South Lab");
+    expect(findByTestId(renderer.root, "bot-role-label-input").props.value).toBe("QA");
+
+    await act(async () => {
+      renderer.update(
+        <BotGeneralSettingsPanel
+          theme={TEST_BOT_THEME}
+          actorMemberId="jerry"
+          summary={botB}
+          canEdit={false}
+        />,
+      );
+    });
+
+    expect(hasTestId(renderer.root, "bot-office-room-clear-btn")).toBe(false);
+    expect(hasTestId(renderer.root, "bot-role-label-clear-btn")).toBe(false);
+    expect(findByTestId(renderer.root, "bot-office-room-input").props.editable).toBe(false);
+    expect(findByTestId(renderer.root, "bot-role-label-input").props.editable).toBe(false);
+
+    act(() => renderer.unmount());
+  });
+
   it("defaults office.sharePresenceSummary to true, persists toggle off while preserving bots, and broadcasts refresh", async () => {
     const notifyListener = vi.fn();
     const unsub = subscribeTeamBotsChanged(notifyListener);
@@ -470,9 +577,16 @@ describe("PR 3-3: virtual office config UI and live linkage", () => {
       expect.objectContaining({ variant: "success" }),
     );
 
-    // Explicit failure feedback when saving privacy toggle fails.
-    botsSettingsSaveMock.mockResolvedValueOnce(false);
-    settingsBox.botsState.saveError = "write failed";
+    // Explicit failure feedback when saving privacy toggle fails (first failure starts with saveError: null).
+    expect(settingsBox.botsState.saveError).toBeNull();
+    botsSettingsSaveMock.mockImplementationOnce(async () => {
+      setBotsSnapshot({
+        ...settingsBox.botsState,
+        saving: false,
+        saveError: "write failed",
+      });
+      return false;
+    });
     await act(async () => {
       findByTestId(
         renderer.root,
@@ -482,7 +596,43 @@ describe("PR 3-3: virtual office config UI and live linkage", () => {
     await act(async () => {
       await Promise.resolve();
     });
+    expect(toastMocks.error).toHaveBeenCalledTimes(1);
     expect(toastMocks.error).toHaveBeenCalledWith("settings.toastSaveFailed");
+    expect(
+      translateCalls.some(
+        (call) => call.key === "settings.toastSaveFailed" && call.params?.error === "write failed",
+      ),
+    ).toBe(true);
+    expect(
+      findByTestId(renderer.root, "settings-switch-error:settings.policyOfficeSharePresence").props
+        .children,
+    ).toBe("write failed");
+
+    // Consecutive failure with saveError still null falls back to unknownError and fires once.
+    botsSettingsSaveMock.mockImplementationOnce(async () => {
+      setBotsSnapshot({
+        ...settingsBox.botsState,
+        saving: false,
+        saveError: null,
+      });
+      return false;
+    });
+    await act(async () => {
+      findByTestId(
+        renderer.root,
+        "settings-switch-toggle:settings.policyOfficeSharePresence",
+      ).props.onPress();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(toastMocks.error).toHaveBeenCalledTimes(2);
+    expect(
+      translateCalls.some(
+        (call) =>
+          call.key === "settings.toastSaveFailed" && call.params?.error === "settings.unknownError",
+      ),
+    ).toBe(true);
 
     unsub();
     act(() => renderer.unmount());
