@@ -33,10 +33,20 @@ const ROSTER: readonly TeamMemberProfile[] = [
   { id: "jerry", name: "Jerry", email: "jerry@example.com", teams: ["core"], enabled: true },
 ];
 
-function createFakeTimers(initialNowMs: number) {
+const TEST_BASE_ISO = "2026-12-29T00:00:00.000Z";
+const TEST_BASE_MS = Date.parse(TEST_BASE_ISO);
+
+function createFakeTimers(initialNowMs: number, options?: { syncSystemTime?: boolean }) {
   let nowMs = initialNowMs;
   let nextId = 1;
   const scheduled = new Map<number, { fireAtMs: number; delayMs: number; fn: () => void }>();
+
+  const setNow = (nextMs: number) => {
+    nowMs = nextMs;
+    if (options?.syncSystemTime) {
+      vi.setSystemTime(nowMs);
+    }
+  };
 
   const timers: CallbackTimerAdapter = {
     setTimeout(fn, delayMs) {
@@ -71,11 +81,11 @@ function createFakeTimers(initialNowMs: number) {
         }
         const [id, info] = nextEntry;
         scheduled.delete(id);
-        nowMs = Math.max(nowMs, info.fireAtMs);
+        setNow(Math.max(nowMs, info.fireAtMs));
         info.fn();
         await flushAsync();
       }
-      nowMs = targetMs;
+      setNow(targetMs);
     },
   };
 }
@@ -105,7 +115,7 @@ function seedThread(
   agentId: string,
   archivedAt: string | null = null,
 ): void {
-  const nowIso = "2026-12-29T00:00:00.000Z";
+  const nowIso = TEST_BASE_ISO;
   memoryStore.upsertThread({
     threadId,
     botId,
@@ -141,6 +151,8 @@ describe("callback reload recovery (G3-PR1)", () => {
   let secretStore: SecretStore;
 
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(TEST_BASE_MS);
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-reload-recovery-"));
     botStore = new BotStore({ dataDir: tmpDir });
     memoryStore = new BotMemoryStore(botStore);
@@ -151,6 +163,7 @@ describe("callback reload recovery (G3-PR1)", () => {
     delete process.env[DISABLE_DISPATCH_CALLBACK_RETRY_ENV];
     memoryStore.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -225,10 +238,11 @@ describe("callback reload recovery (G3-PR1)", () => {
     seedThread(memoryStore, bot.id, "thr_src_1", "ag_src_1");
     const deliveredByDispatch = new Map<string, number>();
     const unavailableCalls: string[] = [];
-    const baseMs = Date.parse("2026-12-29T02:00:00.000Z");
+    const baseMs = TEST_BASE_MS + 2 * 3_600_000;
     let currentMs = baseMs;
 
     for (let i = 1; i <= 20; i += 1) {
+      vi.setSystemTime(currentMs);
       const dispatchId = `dsp_reload_${i}`;
       const targetAgentId = `ag_target_${i}`;
       memoryStore.createBotDispatch({
@@ -243,7 +257,7 @@ describe("callback reload recovery (G3-PR1)", () => {
         createdAt: new Date(currentMs).toISOString(),
       });
 
-      const fakeClock1 = createFakeTimers(currentMs);
+      const fakeClock1 = createFakeTimers(currentMs, { syncSystemTime: true });
       const failingPaseo = makeMockPaseo(async () => {
         throw new Error("Transport closed");
       });
@@ -286,7 +300,8 @@ describe("callback reload recovery (G3-PR1)", () => {
 
       // Advance slightly and spin up reloaded instance 2 with healthy paseo
       currentMs += 1_000;
-      const fakeClock2 = createFakeTimers(currentMs);
+      vi.setSystemTime(currentMs);
+      const fakeClock2 = createFakeTimers(currentMs, { syncSystemTime: true });
       const healthyPaseo = makeMockPaseo(async (_agentId, text) => {
         const match = text.match(/Dispatch ID: (dsp_reload_\d+)/);
         if (match) {
@@ -341,7 +356,7 @@ describe("callback reload recovery (G3-PR1)", () => {
   it("stops retrying and calls onUnavailable once on 24h TTL expiry and on maxAttempts = 5 exhaustion", async () => {
     const bot = createBot(botStore);
     seedThread(memoryStore, bot.id, "thr_src_ttl", "ag_src_ttl");
-    const baseMs = Date.parse("2026-12-29T00:00:00.000Z");
+    const baseMs = TEST_BASE_MS;
     const unavailable: Array<{ id: string; reason: string }> = [];
     const sendSpy = vi.fn(async () => ({
       ok: false as const,
@@ -455,7 +470,7 @@ describe("callback reload recovery (G3-PR1)", () => {
   it("handles R1 review invariants: 5th failure during dispose, throwing onAttemptFailed, createdAt TTL fallback, and fixed 5s reload catchup deadline", async () => {
     const bot = createBot(botStore);
     seedThread(memoryStore, bot.id, "thr_r1", "ag_r1");
-    const baseMs = Date.parse("2026-12-29T05:00:00.000Z");
+    const baseMs = TEST_BASE_MS + 5 * 3_600_000;
 
     // 1. HIGH #1: disposed during the exact 5th in-flight attempt persists permanent + null nextRetryAt
     const dsp5 = memoryStore.createBotDispatch({
@@ -682,7 +697,10 @@ describe("callback reload recovery (G3-PR1)", () => {
 
   it("stops retrying immediately and calls onUnavailable when source thread is archived", async () => {
     const bot = createBot(botStore);
-    seedThread(memoryStore, bot.id, "thr_archived", "ag_arch", "2026-12-29T01:00:00.000Z");
+    const archBaseMs = TEST_BASE_MS + 3_600_000;
+    const turnNowMs = archBaseMs + 15 * 60_000;
+    vi.setSystemTime(turnNowMs);
+    seedThread(memoryStore, bot.id, "thr_archived", "ag_arch", new Date(archBaseMs).toISOString());
     const unavailable: Array<{ dispatch: BotDispatchRecord; reason: string }> = [];
     const sendSpy = vi.fn(async () => {});
     const paseo = makeMockPaseo(sendSpy);
@@ -707,7 +725,7 @@ describe("callback reload recovery (G3-PR1)", () => {
       targetAgentId: "ag_worker_arch",
       action: "send",
       notifyOnComplete: true,
-      createdAt: "2026-12-29T01:10:00.000Z",
+      createdAt: new Date(archBaseMs + 10 * 60_000).toISOString(),
     });
 
     await runtime.handleDispatchedAgentTurnAfter({
@@ -718,7 +736,7 @@ describe("callback reload recovery (G3-PR1)", () => {
       asksUser: false,
       resultSummary: "Finished",
       paseo,
-      nowMs: Date.parse("2026-12-29T01:15:00.000Z"),
+      nowMs: turnNowMs,
     });
 
     const row = memoryStore.getBotDispatch("dsp_arch");
@@ -736,7 +754,7 @@ describe("callback reload recovery (G3-PR1)", () => {
     process.env[DISABLE_DISPATCH_CALLBACK_RETRY_ENV] = "1";
     const bot = createBot(botStore);
     seedThread(memoryStore, bot.id, "thr_killswitch", "ag_ks");
-    const nowIso = "2026-12-29T02:00:00.000Z";
+    const nowIso = new Date(TEST_BASE_MS + 2 * 3_600_000).toISOString();
     const dsp = memoryStore.createBotDispatch({
       dispatchId: "dsp_ks",
       sourceBotId: bot.id,
@@ -797,6 +815,11 @@ describe("callback reload recovery (G3-PR1)", () => {
       botRuntime: runtime,
       getHostId: () => "m4",
     });
+    const delBaseMs = TEST_BASE_MS + 3 * 3_600_000;
+    const delBaseIso = new Date(delBaseMs).toISOString();
+    const delAbortMs = delBaseMs + 60_000;
+    const delAbortIso = new Date(delAbortMs).toISOString();
+    vi.setSystemTime(delBaseMs);
     const coordinator = new BotDelegationCoordinator({
       botStore,
       memoryStore,
@@ -804,7 +827,7 @@ describe("callback reload recovery (G3-PR1)", () => {
       getScheduler: () => scheduler,
       getHostId: () => "m4",
       getRosterMembers: () => ROSTER,
-      callbackTimers: createFakeTimers(Date.parse("2026-12-29T03:00:00.000Z")).timers,
+      callbackTimers: createFakeTimers(delBaseMs, { syncSystemTime: true }).timers,
     });
 
     // Replace internal adapter path via mocked paseo agents.ref
@@ -832,8 +855,8 @@ describe("callback reload recovery (G3-PR1)", () => {
       resultSummary: null,
       callbackDelivered: false,
       completedAt: null,
-      createdAt: "2026-12-29T03:00:00.000Z",
-      updatedAt: "2026-12-29T03:00:00.000Z",
+      createdAt: delBaseIso,
+      updatedAt: delBaseIso,
     });
     const waiterResolve1 = vi.fn();
     const waiters = (
@@ -861,6 +884,7 @@ describe("callback reload recovery (G3-PR1)", () => {
     expect(waiterResolve1).not.toHaveBeenCalled();
 
     // Scenario B: signal.aborted skips syncWaiter without claiming into dead sync channel, falls back to persistent async callback
+    vi.setSystemTime(delAbortMs);
     const coordinator2 = new BotDelegationCoordinator({
       botStore,
       memoryStore,
@@ -868,6 +892,7 @@ describe("callback reload recovery (G3-PR1)", () => {
       getScheduler: () => scheduler,
       getHostId: () => "m4",
       getRosterMembers: () => ROSTER,
+      callbackTimers: createFakeTimers(delAbortMs, { syncSystemTime: true }).timers,
     });
     const del2 = memoryStore.createDelegation({
       delegationId: "del_abort_2",
@@ -887,8 +912,8 @@ describe("callback reload recovery (G3-PR1)", () => {
       resultSummary: null,
       callbackDelivered: false,
       completedAt: null,
-      createdAt: "2026-12-29T03:01:00.000Z",
-      updatedAt: "2026-12-29T03:01:00.000Z",
+      createdAt: delAbortIso,
+      updatedAt: delAbortIso,
     });
     const ac = new AbortController();
     ac.abort();
@@ -941,6 +966,8 @@ describe("callback reload recovery (G3-PR1)", () => {
       const migBotStore = new BotStore({ dataDir: migDir });
       const dbPath = path.join(migBotStore.botsRootDir, "bots.sqlite");
       const raw = new DatabaseSync(dbPath);
+      const v16CreatedIso = new Date(TEST_BASE_MS - 24 * 3_600_000).toISOString();
+      const v16DoneIso = new Date(TEST_BASE_MS - 24 * 3_600_000 + 60_000).toISOString();
       raw.exec(`
         CREATE TABLE bot_dispatches (
           dispatch_id TEXT PRIMARY KEY,
@@ -970,7 +997,7 @@ describe("callback reload recovery (G3-PR1)", () => {
           'dsp_v16_row', 'worker-bot', 'thr_1', 'ag_1',
           'ws_1', 'send', 'completed', 1, 0,
           'legacy prompt', 'legacy summary', NULL, NULL, NULL,
-          '2026-12-28T00:00:00.000Z', '2026-12-28T00:01:00.000Z', '2026-12-28T00:01:00.000Z'
+          '${v16CreatedIso}', '${v16DoneIso}', '${v16DoneIso}'
         );
         PRAGMA user_version = 16;
       `);
@@ -1032,7 +1059,7 @@ describe("callback reload recovery (G3-PR1)", () => {
           'dsp_v16_rollback', 'worker-bot', 'thr_2', 'ag_2',
           'ws_2', 'create', 'running', 1, 0,
           'rollback', NULL, NULL, NULL, NULL,
-          '2026-12-29T00:00:00.000Z', '2026-12-29T00:00:00.000Z', NULL
+          '${TEST_BASE_ISO}', '${TEST_BASE_ISO}', NULL
         );
       `);
       const legacySelect = verifyDb
