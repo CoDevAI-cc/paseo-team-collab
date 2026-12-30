@@ -2,6 +2,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { PREVIEW_LUCIDE_ICONS } from "../preview/lucide-icons.js";
 
@@ -111,140 +112,178 @@ function extractStaticAndBracedIconNames(source: string): string[] {
   return names;
 }
 
-function stripCommentsPreservingStringsAndLines(source: string): string {
-  let out = "";
-  let i = 0;
-  let quote: '"' | "'" | "`" | null = null;
-  while (i < source.length) {
-    const ch = source[i] ?? "";
-    const next = source[i + 1] ?? "";
-    if (quote) {
-      out += ch;
-      if (ch === "\\" && i + 1 < source.length) {
-        out += next;
-        i += 2;
-        continue;
-      }
-      if (ch === quote) {
-        quote = null;
-      }
-      i += 1;
-      continue;
+const FORBIDDEN_HUB_PRIVACY_LITERAL_RE =
+  /(?:\bmemory\.md\b|\buser\.md\b|memory\/daily|daily\/|profiles\/)/i;
+const FORBIDDEN_HUB_STORE_MEMBERS = new Set([
+  "readCoreMemory",
+  "readUserOverride",
+  "readUserOverrideWithMeta",
+  "readProfile",
+  "readMemberProfile",
+  "readTeamProfile",
+  "listArchiveMemories",
+  "profilesRootDir",
+  "searchMemory",
+]);
+const FORBIDDEN_HUB_IO_CALL_NAMES = new Set([
+  "readFile",
+  "readFileSync",
+  "writeFile",
+  "writeFileSync",
+  "createReadStream",
+  "createWriteStream",
+  "open",
+  "openSync",
+  "stat",
+  "statSync",
+  "lstat",
+  "lstatSync",
+  "access",
+  "accessSync",
+  "readdir",
+  "readdirSync",
+  "appendFile",
+  "appendFileSync",
+  "unlink",
+  "unlinkSync",
+  "copyFile",
+  "copyFileSync",
+  "fetch",
+]);
+
+function isSafeDenylistComparisonNode(literalNode: ts.StringLiteral): boolean {
+  const parent = literalNode.parent;
+  if (!parent) return false;
+  // Allow `<ident> === "<forbidden>"` (and symmetric `"<forbidden>" === <ident>`).
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
+  ) {
+    const other = parent.left === literalNode ? parent.right : parent.left;
+    if (ts.isIdentifier(other)) {
+      return true;
     }
-    if (ch === '"' || ch === "'" || ch === "`") {
-      quote = ch;
-      out += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < source.length && source[i] !== "\n") {
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) {
-        if (source[i] === "\n") {
-          out += "\n";
-        }
-        i += 1;
-      }
-      i += 2;
-      continue;
-    }
-    out += ch;
-    i += 1;
   }
-  return out;
+  // Allow `<ident>.startsWith("<forbidden>")`.
+  if (
+    ts.isCallExpression(parent) &&
+    parent.arguments.length === 1 &&
+    parent.arguments[0] === literalNode &&
+    ts.isPropertyAccessExpression(parent.expression) &&
+    parent.expression.name.text === "startsWith" &&
+    ts.isIdentifier(parent.expression.expression)
+  ) {
+    return true;
+  }
+  return false;
 }
 
-const FORBIDDEN_HUB_PRIVACY_LITERAL_RE =
-  /(?:\bmemory\.md\b|\buser\.md\b|memory\/daily|daily\/|profiles\/)/gi;
-const SPLIT_MEMORY_DAILY_JOIN_RE = /["']memory["']\s*,\s*["']daily["']/i;
-const HUB_PRIVACY_IO_OR_PATH_CALL_RE =
-  /\b(?:readFile|readFileSync|writeFile|writeFileSync|createReadStream|createWriteStream|open|openSync|stat|statSync|lstat|lstatSync|access|accessSync|readdir|readdirSync|appendFile|appendFileSync|unlink|unlinkSync|copyFile|copyFileSync|fetch)\s*\(|\bpath\s*\.\s*(?:join|resolve|normalize)\s*\(/i;
-const SAFE_DENYLIST_CLAUSE_RE =
-  /^[a-zA-Z_$][a-zA-Z0-9_$]*\s*(?:===\s*["'](?:memory\.md|user\.md|memory\/daily|daily\/|profiles\/)["']|\.startsWith\s*\(\s*["'](?:memory\/daily|daily\/|profiles\/)["']\s*\))$/i;
+function getEnclosingIfStatement(node: ts.Node): ts.IfStatement | null {
+  let current: ts.Node | undefined = node.parent;
+  while (current) {
+    if (ts.isIfStatement(current)) {
+      return current;
+    }
+    current = current.parent;
+  }
+  return null;
+}
+
+function containsIoCall(node: ts.Node): boolean {
+  let found = false;
+  function visit(child: ts.Node): void {
+    if (found) return;
+    if (ts.isCallExpression(child)) {
+      const expr = child.expression;
+      let name: string | null = null;
+      if (ts.isIdentifier(expr)) {
+        name = expr.text;
+      } else if (ts.isPropertyAccessExpression(expr)) {
+        name = expr.name.text;
+      }
+      if (name && FORBIDDEN_HUB_IO_CALL_NAMES.has(name)) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(child, visit);
+  }
+  visit(node);
+  return found;
+}
 
 function findHubPrivacyViolations(rel: string, source: string): string[] {
-  const stripped = stripCommentsPreservingStringsAndLines(source);
-  const lines = stripped.split("\n");
+  const sourceFile = ts.createSourceFile(
+    rel,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
   const violations: string[] = [];
 
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx] ?? "";
-    const trimmed = line.trim();
-    if (!trimmed) continue;
+  const record = (node: ts.Node, message: string): void => {
+    const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
+    violations.push(`${rel}:${line + 1} ${message}`);
+  };
 
-    if (SPLIT_MEMORY_DAILY_JOIN_RE.test(line)) {
-      violations.push(`${rel}:${idx + 1} forbidden split memory/daily path literal: ${trimmed}`);
-      continue;
+  function visit(node: ts.Node): void {
+    // 1. Direct access to BotStore/BotMemoryStore private memory/profile helpers.
+    if (ts.isPropertyAccessExpression(node) && FORBIDDEN_HUB_STORE_MEMBERS.has(node.name.text)) {
+      record(node, `forbidden private store member access: .${node.name.text}`);
+    } else if (
+      ts.isElementAccessExpression(node) &&
+      node.argumentExpression &&
+      ts.isStringLiteral(node.argumentExpression) &&
+      FORBIDDEN_HUB_STORE_MEMBERS.has(node.argumentExpression.text)
+    ) {
+      record(node, `forbidden private store member access: ["${node.argumentExpression.text}"]`);
     }
 
-    const matches = [...line.matchAll(FORBIDDEN_HUB_PRIVACY_LITERAL_RE)];
-    if (matches.length === 0) continue;
-
-    // Existing hub files only reference private paths inside negative blocklists:
-    // - server/hub-skill-promoter.ts:477-480 blocks `memory.md`, `user.md`, `profiles/`
-    // - server/hub-recipe-runs-reporter.ts:197,204 blocks `memory.md` as a recipe slug
-    // Reject any line containing filesystem/path/network calls, and require every hit
-    // to sit strictly inside a bare `<ident> === "<name>"` or `<ident>.startsWith("<prefix>")`
-    // comparison clause so real reads/joins/payloads cannot slip through.
-    if (HUB_PRIVACY_IO_OR_PATH_CALL_RE.test(line)) {
-      violations.push(`${rel}:${idx + 1} forbidden private path access: ${trimmed}`);
-      continue;
-    }
-
-    let allMatchesAreSafeDenylistClauses = true;
-    for (const match of matches) {
-      const start = match.index ?? 0;
-      const end = start + match[0].length;
-      const quoteAfter = line[end];
-      if (quoteAfter !== '"' && quoteAfter !== "'") {
-        allMatchesAreSafeDenylistClauses = false;
-        break;
-      }
-      // If followed by `)` (as in `.startsWith("profiles/")`), include that closing paren.
-      const prefixBeforeQuote = line.slice(0, start);
-      const isStartsWithArg = /\.startsWith\s*\(\s*["']$/.test(prefixBeforeQuote);
-      let scanLimit = start;
-      let clauseEnd = end + 1;
-      if (isStartsWithArg) {
-        const openParenIdx = prefixBeforeQuote.lastIndexOf("(");
-        if (openParenIdx >= 0) {
-          scanLimit = Math.max(0, openParenIdx - 1);
-        }
-        const closeParenMatch = line.slice(clauseEnd).match(/^\s*\)/);
-        if (closeParenMatch) {
-          clauseEnd += closeParenMatch[0].length;
+    // 2. Multi-line or single-line path join/resolve containing adjacent "memory", "daily" args.
+    if (ts.isCallExpression(node)) {
+      const args = node.arguments;
+      for (let i = 0; i + 1 < args.length; i += 1) {
+        const a = args[i];
+        const b = args[i + 1];
+        if (
+          a &&
+          b &&
+          ts.isStringLiteralLike(a) &&
+          ts.isStringLiteralLike(b) &&
+          a.text.toLowerCase() === "memory" &&
+          b.text.toLowerCase() === "daily"
+        ) {
+          record(node, 'forbidden split "memory", "daily" path literal');
+          break;
         }
       }
-      const clauseStart = Math.max(
-        line.lastIndexOf("||", scanLimit),
-        line.lastIndexOf("&&", scanLimit),
-        line.lastIndexOf("(", scanLimit),
-        line.lastIndexOf(";", scanLimit),
-        line.lastIndexOf("{", scanLimit),
-      );
-      const beforeStart =
-        clauseStart >= 0
-          ? clauseStart + (line[clauseStart] === "|" || line[clauseStart] === "&" ? 2 : 1)
-          : 0;
-      const clause = line.slice(beforeStart, clauseEnd).trim();
-      if (!SAFE_DENYLIST_CLAUSE_RE.test(clause)) {
-        allMatchesAreSafeDenylistClauses = false;
-        break;
-      }
     }
 
-    if (!allMatchesAreSafeDenylistClauses) {
-      violations.push(`${rel}:${idx + 1} forbidden private path reference: ${trimmed}`);
+    // 3. String and template literal inspection (RegExpLiteral & comments are never treated as paths).
+    if (ts.isStringLiteral(node) && FORBIDDEN_HUB_PRIVACY_LITERAL_RE.test(node.text)) {
+      if (isSafeDenylistComparisonNode(node)) {
+        const enclosingIf = getEnclosingIfStatement(node);
+        if (enclosingIf && containsIoCall(enclosingIf.thenStatement)) {
+          record(node, `denylist guard body performs IO call: "${node.text}"`);
+        }
+      } else {
+        record(node, `forbidden private path reference: "${node.text}"`);
+      }
+    } else if (
+      (ts.isNoSubstitutionTemplateLiteral(node) ||
+        ts.isTemplateHead(node) ||
+        ts.isTemplateMiddle(node) ||
+        ts.isTemplateTail(node)) &&
+      FORBIDDEN_HUB_PRIVACY_LITERAL_RE.test(node.text)
+    ) {
+      record(node, `forbidden private path template literal: \`${node.text}\``);
     }
+
+    ts.forEachChild(node, visit);
   }
 
+  visit(sourceFile);
   return violations;
 }
 
@@ -432,11 +471,22 @@ describe("Paseo runtime safety invariants", () => {
       'const text = fs.readFileSync(path.join(botDir, "MEMORY.md"), "utf8");',
       'const daily = path.resolve(root, "memory/daily", "2026-12-30.md");',
       'const joined = path.join(root, "memory", "daily", "today.md");',
+      'const multilineJoined = path.join(\n  root,\n  "memory",\n  "daily",\n  "2026-12-30.md",\n);',
       'const rel = "daily/summary.md";',
       'const payload = { source: "USER.md" };',
       "const profilePath = `${base}/profiles/alice.md`;",
       'if (lower === "memory.md") { return fs.readFileSync(lower, "utf8"); }',
       'const tricky = `https://example.com/${"profiles/"}`;',
+      '/x\\//; fs.readFileSync("MEMORY.md", "utf8");',
+      "botStore.readCoreMemory(botId);",
+      "botStore.readProfile(botId);",
+      "botStore.readMemberProfile(memberId);",
+      "botStore.readTeamProfile(teamSlug);",
+      "botStore.readUserOverride(botId);",
+      "botStore.readUserOverrideWithMeta(botId);",
+      "memoryStore.listArchiveMemories(botId);",
+      'memoryStore.searchMemory(botId, "secret");',
+      "const dir = botStore.profilesRootDir;",
     ];
     for (const sample of illegalSamples) {
       expect(
@@ -448,8 +498,9 @@ describe("Paseo runtime safety invariants", () => {
     const allowedSamples = [
       "// Do not upload MEMORY.md, USER.md, memory/daily, daily/, or profiles/.",
       "/* Blocklist check for MEMORY.md and profiles/ lives below */",
-      'if (lower === "memory.md" || lower === "user.md" || lower.startsWith("profiles/")) {',
-      'if (!FORMAL_RECIPE_SLUG_RE.test(lower) || lower === "memory.md" || lower === "secrets.json") {',
+      "const isAbs = /\\/Users\\//i.test(input);",
+      'if (lower === "memory.md" || lower === "user.md" || lower.startsWith("profiles/")) { return null; }',
+      'if (!FORMAL_RECIPE_SLUG_RE.test(lower) || lower === "memory.md" || lower === "secrets.json") { return null; }',
     ];
     for (const sample of allowedSamples) {
       expect(

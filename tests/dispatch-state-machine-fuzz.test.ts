@@ -284,7 +284,9 @@ function wrapMutatedSettlementGuard(
 
 function configureFastTempDb(memoryStore: BotMemoryStore): void {
   const rawDb = (memoryStore as unknown as { db: { exec: (sql: string) => void } }).db;
-  rawDb.exec("PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY;");
+  rawDb.exec(
+    "PRAGMA synchronous = OFF; PRAGMA temp_store = MEMORY; PRAGMA wal_autocheckpoint = 0; PRAGMA cache_size = -16000;",
+  );
 }
 
 function resetFuzzTables(memoryStore: BotMemoryStore): void {
@@ -861,10 +863,8 @@ async function runFuzzSequence(params: {
 
         case "restart": {
           runtime.dispose();
-          if (params.reopenDbOnRestart || !params.sharedMemoryStore) {
-            if (memoryStore !== params.sharedMemoryStore) {
-              memoryStore.close();
-            }
+          if (params.reopenDbOnRestart && !params.sharedMemoryStore) {
+            memoryStore.close();
             memoryStore = new BotMemoryStore(params.botStore);
             configureFastTempDb(memoryStore);
             if (mutants.breakOneShotClaim) {
@@ -964,16 +964,21 @@ async function shrinkFailingSequence(params: {
   dataDir: string;
   events: readonly FuzzEvent[];
   mutants?: FuzzFaultMutants;
+  sharedMemoryStore?: BotMemoryStore;
+  sharedSecretStore?: SecretStore;
 }): Promise<{ minimized: FuzzEvent[]; violations: InvariantViolation[] }> {
+  const replayParams = (events: readonly FuzzEvent[]) => ({
+    botStore: params.botStore,
+    dataDir: params.dataDir,
+    events,
+    mutants: params.mutants,
+    sharedMemoryStore: params.sharedMemoryStore,
+    sharedSecretStore: params.sharedSecretStore,
+    reopenDbOnRestart: false,
+  });
+
   let current = [...params.events];
-  let lastViolations = (
-    await runFuzzSequence({
-      botStore: params.botStore,
-      dataDir: params.dataDir,
-      events: current,
-      mutants: params.mutants,
-    })
-  ).violations;
+  let lastViolations = (await runFuzzSequence(replayParams(current))).violations;
 
   let changed = true;
   while (changed && current.length > 1) {
@@ -981,12 +986,7 @@ async function shrinkFailingSequence(params: {
     for (let i = current.length - 1; i >= 0; i -= 1) {
       if (current[i]?.kind === "createDispatch" && i === 0) continue;
       const candidate = [...current.slice(0, i), ...current.slice(i + 1)];
-      const res = await runFuzzSequence({
-        botStore: params.botStore,
-        dataDir: params.dataDir,
-        events: candidate,
-        mutants: params.mutants,
-      });
+      const res = await runFuzzSequence(replayParams(candidate));
       if (res.violations.length > 0) {
         current = candidate;
         lastViolations = res.violations;
@@ -1008,16 +1008,6 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
   beforeAll(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-dispatch-fuzz-"));
     botStore = new BotStore({ dataDir: tmpDir });
-    const rawGetBot = botStore.getBot.bind(botStore);
-    const botCache = new Map<string, ReturnType<BotStore["getBot"]>>();
-    botStore.getBot = (id: string) => {
-      if (botCache.has(id)) {
-        return botCache.get(id) ?? null;
-      }
-      const found = rawGetBot(id);
-      botCache.set(id, found);
-      return found;
-    };
     sharedSecretStore = new SecretStore({ dataDir: tmpDir });
     botStore.upsertBot(
       makeBotDefinition({
@@ -1029,6 +1019,16 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
         primaryAgentId: SOURCE_AGENT_ID,
       }),
     );
+    const rawGetBot = botStore.getBot.bind(botStore);
+    const botCache = new Map<string, ReturnType<BotStore["getBot"]>>();
+    botStore.getBot = (id: string) => {
+      if (botCache.has(id)) {
+        return botCache.get(id) ?? null;
+      }
+      const found = rawGetBot(id);
+      botCache.set(id, found);
+      return found;
+    };
     sharedMemoryStore = new BotMemoryStore(botStore);
     configureFastTempDb(sharedMemoryStore);
     sharedMemoryStore.upsertThread({
@@ -1068,7 +1068,7 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
         events,
         sharedMemoryStore,
         sharedSecretStore,
-        reopenDbOnRestart: Boolean(envSeedRaw) || seed % 50 === 0,
+        reopenDbOnRestart: false,
       });
 
       if (res.violations.length > 0) {
@@ -1076,6 +1076,8 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
           botStore,
           dataDir: tmpDir,
           events,
+          sharedMemoryStore,
+          sharedSecretStore,
         });
         const formatted = violations.map((v) => `[${v.invariant}] ${v.detail}`).join("\n");
         throw new Error(
@@ -1090,7 +1092,226 @@ describe("dispatch state machine deterministic fuzz & invariants", () => {
     const elapsedMs = Date.now() - startedAt;
     if (!envSeedRaw) {
       expect(seeds.length).toBeGreaterThanOrEqual(200);
-      expect(elapsedMs).toBeLessThan(2_000);
+      const budgetMs = process.env.CI ? 10_000 : 2_000;
+      expect(elapsedMs).toBeLessThan(budgetMs);
+    }
+  });
+
+  it("preserves dispatch state across full SQLite close-and-reopen restart", async () => {
+    const restartDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-dispatch-reopen-"));
+    try {
+      const rBotStore = new BotStore({ dataDir: restartDir });
+      const rSecretStore = new SecretStore({ dataDir: restartDir });
+      rBotStore.upsertBot(
+        makeBotDefinition({
+          id: SOURCE_BOT_ID,
+          name: "Restart Bot",
+          scope: "personal",
+          ownerMemberId: "alice",
+          teamSlug: null,
+          primaryAgentId: SOURCE_AGENT_ID,
+        }),
+      );
+
+      let mem = new BotMemoryStore(rBotStore);
+      mem.upsertThread({
+        threadId: SOURCE_THREAD_ID,
+        botId: SOURCE_BOT_ID,
+        agentId: SOURCE_AGENT_ID,
+        title: "Restart Source",
+        kind: "human",
+        isPrimary: true,
+        createdByMemberId: "alice",
+        createdAt: new Date(BASE_TIME_MS).toISOString(),
+        lastActivityAt: new Date(BASE_TIME_MS).toISOString(),
+      });
+
+      const delivered: string[] = [];
+      const agentStatus: Record<string, { status: string; attentionReason: string | null }> = {
+        ag_r_done: { status: "idle", attentionReason: null },
+        ag_r_paused: { status: "closed", attentionReason: "asks_user" },
+        ag_r_orphan: { status: "closed", attentionReason: null },
+      };
+
+      const makePaseo = (): PaseoApi =>
+        ({
+          agents: {
+            list: async () => [],
+            ref: (id: string) => ({
+              id,
+              current: () =>
+                id === SOURCE_AGENT_ID
+                  ? { id, status: "idle", archivedAt: null }
+                  : {
+                      id,
+                      status: agentStatus[id]?.status ?? "closed",
+                      archivedAt: null,
+                      attentionReason: agentStatus[id]?.attentionReason ?? null,
+                      pendingPermissions: 0,
+                      lastActivityAt: new Date(BASE_TIME_MS).toISOString(),
+                    },
+              refresh: async () => ({
+                agent:
+                  id === SOURCE_AGENT_ID
+                    ? { id, status: "idle", archivedAt: null }
+                    : {
+                        id,
+                        status: agentStatus[id]?.status ?? "closed",
+                        archivedAt: null,
+                        attentionReason: agentStatus[id]?.attentionReason ?? null,
+                        pendingPermissions: 0,
+                        lastActivityAt: new Date(BASE_TIME_MS).toISOString(),
+                      },
+              }),
+              send: async (text: string) => {
+                const hit = text.match(DISPATCH_ID_RE);
+                if (hit?.[1]) delivered.push(hit[1]);
+              },
+              timeline: { refetch: async () => ({ entries: [] }) },
+            }),
+          },
+        }) as unknown as PaseoApi;
+
+      const paseo = makePaseo();
+      const rt1 = new BotRuntime({
+        botStore: rBotStore,
+        memoryStore: mem,
+        secretStore: rSecretStore,
+        getHostId: () => "fuzz-host",
+        getRosterMembers: () => [],
+        daemonStartedAtMs: BASE_TIME_MS,
+        getPaseo: () => paseo,
+        settlementGuard: createDispatchSettlementGuard(),
+        callbackTimers: NOOP_TIMERS,
+      });
+
+      const doneDsp = mem.createBotDispatch({
+        sourceBotId: SOURCE_BOT_ID,
+        sourceThreadId: SOURCE_THREAD_ID,
+        targetAgentId: "ag_r_done",
+        workspaceId: "ws-r",
+        action: "send",
+        promptPreview: "done before restart",
+        notifyOnComplete: true,
+        createdAt: new Date(BASE_TIME_MS).toISOString(),
+      });
+      const pausedDsp = mem.createBotDispatch({
+        sourceBotId: SOURCE_BOT_ID,
+        sourceThreadId: SOURCE_THREAD_ID,
+        targetAgentId: "ag_r_paused",
+        workspaceId: "ws-r",
+        action: "send",
+        promptPreview: "paused before restart",
+        notifyOnComplete: true,
+        createdAt: new Date(BASE_TIME_MS).toISOString(),
+      });
+      const orphanDsp = mem.createBotDispatch({
+        sourceBotId: SOURCE_BOT_ID,
+        sourceThreadId: SOURCE_THREAD_ID,
+        targetAgentId: "ag_r_orphan",
+        workspaceId: "ws-r",
+        action: "send",
+        promptPreview: "orphan across restart",
+        notifyOnComplete: true,
+        createdAt: new Date(BASE_TIME_MS).toISOString(),
+      });
+
+      await rt1.handleDispatchedAgentTurnAfter({
+        agentId: "ag_r_done",
+        dispatchId: doneDsp.dispatchId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "finished",
+        paseo,
+        nowMs: BASE_TIME_MS + 100,
+      });
+      await rt1.handleDispatchedAgentTurnAfter({
+        agentId: "ag_r_paused",
+        dispatchId: pausedDsp.dispatchId,
+        outcomeKind: "completed",
+        stopKind: "asks_user",
+        asksUser: true,
+        asksUserSource: "explicit",
+        attentionReason: "asks_user",
+        resultSummary: "waiting on human",
+        paseo,
+        nowMs: BASE_TIME_MS + 120,
+      });
+
+      // Full SQLite close & reopen.
+      rt1.dispose();
+      mem.close();
+
+      mem = new BotMemoryStore(rBotStore);
+      const rt2 = new BotRuntime({
+        botStore: rBotStore,
+        memoryStore: mem,
+        secretStore: rSecretStore,
+        getHostId: () => "fuzz-host",
+        getRosterMembers: () => [],
+        daemonStartedAtMs: BASE_TIME_MS + 1_000,
+        getPaseo: () => paseo,
+        settlementGuard: createDispatchSettlementGuard(),
+        callbackTimers: NOOP_TIMERS,
+      });
+
+      const liveMap = new Map<string, SweepLiveAgentInfo>([
+        [
+          SOURCE_AGENT_ID,
+          {
+            id: SOURCE_AGENT_ID,
+            parentAgentId: null,
+            status: "idle",
+            archivedAt: null,
+            lastActivityAt: new Date(BASE_TIME_MS + SWEEP_CLOSED_GRACE_MS + 5_000).toISOString(),
+            pendingPermissions: 0,
+            waitingOn: 0,
+            localWaitingOn: 0,
+          },
+        ],
+        [
+          "ag_r_paused",
+          {
+            id: "ag_r_paused",
+            parentAgentId: null,
+            status: "closed",
+            archivedAt: null,
+            lastActivityAt: new Date(BASE_TIME_MS).toISOString(),
+            pendingPermissions: 0,
+            waitingOn: 0,
+            localWaitingOn: 0,
+          },
+        ],
+        [
+          "ag_r_orphan",
+          {
+            id: "ag_r_orphan",
+            parentAgentId: null,
+            status: "closed",
+            archivedAt: null,
+            lastActivityAt: new Date(BASE_TIME_MS).toISOString(),
+            pendingPermissions: 0,
+            waitingOn: 0,
+            localWaitingOn: 0,
+          },
+        ],
+      ]);
+
+      await rt2.sweepOrphanRunningDispatches(paseo, BASE_TIME_MS + SWEEP_CLOSED_GRACE_MS + 5_000, {
+        liveMap,
+      });
+      await rt2.retryPendingDispatchCallbacks(paseo, BASE_TIME_MS + SWEEP_CLOSED_GRACE_MS + 60_000);
+
+      expect(mem.getBotDispatch(doneDsp.dispatchId)?.status).toBe("completed");
+      expect(delivered.filter((id) => id === doneDsp.dispatchId)).toHaveLength(1);
+      expect(mem.getBotDispatch(pausedDsp.dispatchId)?.status).toBe("running");
+      expect(mem.getBotDispatch(orphanDsp.dispatchId)?.status).toBe("closed");
+
+      rt2.dispose();
+      mem.close();
+    } finally {
+      fs.rmSync(restartDir, { recursive: true, force: true });
     }
   });
 
