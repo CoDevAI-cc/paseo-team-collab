@@ -10499,7 +10499,7 @@ export class BotRuntime {
       const headingEnd = (match.index ?? 0) + match[0].length;
       const bodyStart = normalizedTopic[headingEnd] === "\n" ? headingEnd + 1 : headingEnd;
       const rest = normalizedTopic.slice(bodyStart);
-      const nextHeadingOffset = rest.search(/^##\s+/m);
+      const nextHeadingOffset = rest.search(/^##\s+\d{4}-\d{2}-\d{2}\s*$/m);
       const sectionEnd =
         nextHeadingOffset >= 0 ? bodyStart + nextHeadingOffset : normalizedTopic.length;
       const sectionBody = normalizedTopic.slice(bodyStart, sectionEnd).trim();
@@ -10585,11 +10585,12 @@ export class BotRuntime {
         ? `${existingSectionTrimmed}\n${additions.join("\n\n")}`
         : additions.join("\n\n");
     const before = normalizedTopic.slice(0, lastBodyStart);
+    const beforeWithNl = before.endsWith("\n") ? before : `${before}\n`;
     const after = normalizedTopic.slice(lastSectionEnd);
     const nextTopic =
       after.length > 0
-        ? `${before}${mergedSectionBody}\n\n${after.replace(/^\n+/, "")}`
-        : `${before}${mergedSectionBody}\n`;
+        ? `${beforeWithNl}${mergedSectionBody}\n\n${after.replace(/^\n+/, "")}`
+        : `${beforeWithNl}${mergedSectionBody}\n`;
     return { topic: nextTopic, changed: true };
   }
 

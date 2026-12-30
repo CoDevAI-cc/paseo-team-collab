@@ -415,6 +415,53 @@ describe("lightweight memory hardening", () => {
         );
       }
     });
+
+    it("handles level-2 subheadings inside daily logs idempotently and inserts newline after bare date heading", () => {
+      const nowMs = Date.parse("2026-12-30T00:00:00.000Z");
+
+      // Case A: daily log contains ## subheadings (must not be treated as next date section boundary)
+      const subBot = seedBot("subheading-daily-bot");
+      const subDaily = [
+        "# 2026-12-22",
+        "",
+        "## 会话要点",
+        "- Kept SQLite schema untouched.",
+        "",
+        "## Decisions",
+        "- Stick with folded-YYYY-MM.md.",
+      ].join("\n");
+      botStore.writeArchiveMemory(subBot.id, "memory/daily/2026-12-22.md", subDaily);
+      runtime.foldExpiredDailyMemoriesForAllBots({ olderThanDays: 7, nowMs });
+
+      const firstTopic = botStore.readArchiveMemory(
+        subBot.id,
+        "memory/topics/folded-2026-12.md",
+      )!.content;
+      expect(firstTopic.match(/^## 2026-12-22$/gm)).toHaveLength(1);
+      expect(firstTopic.match(/^## 会话要点$/gm)).toHaveLength(1);
+      expect(firstTopic.match(/^## Decisions$/gm)).toHaveLength(1);
+
+      // Replay exact same daily log -> completely idempotent
+      botStore.writeArchiveMemory(subBot.id, "memory/daily/2026-12-22.md", subDaily);
+      runtime.foldExpiredDailyMemoriesForAllBots({ olderThanDays: 7, nowMs });
+      const replayTopic = botStore.readArchiveMemory(
+        subBot.id,
+        "memory/topics/folded-2026-12.md",
+      )!.content;
+      expect(replayTopic).toBe(firstTopic);
+
+      // Case B: existingTopic ends with bare "## 2026-12-22" (no trailing newline)
+      const bareBot = seedBot("bare-heading-bot");
+      botStore.writeArchiveMemory(bareBot.id, "memory/topics/folded-2026-12.md", "## 2026-12-22");
+      botStore.writeArchiveMemory(bareBot.id, "memory/daily/2026-12-22.md", "- Afternoon item");
+      runtime.foldExpiredDailyMemoriesForAllBots({ olderThanDays: 7, nowMs });
+      const bareMerged = botStore.readArchiveMemory(
+        bareBot.id,
+        "memory/topics/folded-2026-12.md",
+      )!.content;
+      expect(bareMerged).toBe("## 2026-12-22\n- Afternoon item\n");
+      expect(bareMerged).not.toContain("## 2026-12-22-");
+    });
   });
 
   describe("2. SOUL.md write byte-limit validation", () => {
