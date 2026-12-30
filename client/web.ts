@@ -5248,6 +5248,7 @@ export interface GraphSvgPathSpec {
   readonly stroke: string;
   readonly strokeWidth: number;
   readonly dashed?: boolean;
+  readonly strokeDasharray?: string;
   readonly opacity?: number;
   readonly arrowPoints?: string;
   readonly onPress?: () => void;
@@ -5259,10 +5260,12 @@ export function GraphEdgeSvgOverlay({
   width,
   height,
   paths,
+  zIndex,
 }: {
   width: number;
   height: number;
   paths: readonly GraphSvgPathSpec[];
+  zIndex?: number;
 }): React.ReactElement | null {
   if (Platform.OS !== "web" || paths.length === 0) {
     return null;
@@ -5281,6 +5284,7 @@ export function GraphEdgeSvgOverlay({
         height,
         pointerEvents: "none",
         overflow: "visible",
+        ...(zIndex !== undefined ? { zIndex } : {}),
       },
     },
     ...paths.flatMap((p) => {
@@ -5300,6 +5304,12 @@ export function GraphEdgeSvgOverlay({
           }),
         );
       }
+      let dashArray: string | undefined;
+      if (p.strokeDasharray) {
+        dashArray = p.strokeDasharray;
+      } else if (p.dashed) {
+        dashArray = "5 4";
+      }
       elements.push(
         React.createElement("path", {
           key: `path:${p.edgeKey}`,
@@ -5309,7 +5319,7 @@ export function GraphEdgeSvgOverlay({
           strokeWidth: p.strokeWidth,
           strokeLinecap: "round",
           opacity: p.opacity ?? 1,
-          ...(p.dashed ? { strokeDasharray: "5 4" } : {}),
+          ...(dashArray ? { strokeDasharray: dashArray } : {}),
         }),
       );
       if (p.arrowPoints) {

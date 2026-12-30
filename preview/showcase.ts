@@ -11,6 +11,7 @@ import {
   summarizeMemberBotLifecycle,
   TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   type BotEvolutionProposal,
+  type BotGraphOrgArchetype,
   type BotGraphTaskFlowEdge,
   type BotGraphTaskFlowLane,
   type BotGraphTaskFlowNode,
@@ -895,7 +896,7 @@ export const SHOWCASE_SAVED_VIEWS: SavedSidebarView[] = [
   },
   {
     id: "sv-p1-checkout",
-    name: "P1 Checkout",
+    name: "Checkout",
     query: "",
     quickFilter: "all",
     groupBy: "owner",
@@ -7215,9 +7216,13 @@ export function buildShowcaseBotTopology(
     focusRootTaskId?: string | null;
     focusRootTaskIds?: readonly string[];
     density?: "default" | "prod";
+    archetype?: BotGraphOrgArchetype;
   } = {},
 ): BotGraphTopologyPayload {
-  if (options.density === "prod") {
+  if (options.archetype && options.archetype !== "hub_spoke") {
+    return buildShowcaseBotTopologyArchetype(hostId, options.archetype, options);
+  }
+  if (options.density === "prod" || options.archetype === "hub_spoke") {
     return buildShowcaseBotTopologyProdDensity(hostId, options);
   }
   const effectiveHostId = hostId === "linux-runner-eu" ? "linux-runner-eu" : "mac-studio-01";
@@ -9083,7 +9088,7 @@ function buildShowcaseBotTopologyProdDensity(
     displayLabel: `${w.project} / ${w.branch}`,
     branch: w.branch,
     ownerId: "acme-owner",
-    ownerName: "Acme Owner",
+    ownerName: "Maya Lin",
     activeAgents: [],
     archivedAgents: [],
     archivedCount: 0,
@@ -9223,7 +9228,7 @@ function buildShowcaseBotTopologyProdDensity(
       {
         nodeKey: "member:acme-owner",
         memberId: "acme-owner",
-        name: "Acme Owner",
+        name: "Maya Lin",
         activeBotCount: 5,
         lifecycleSummary: {
           totalBots: 5,
@@ -9411,6 +9416,790 @@ function buildShowcaseBotTopologyProdDensity(
           omittedEmptyWorkspaces: 0,
           omittedIdleBots: 0,
         },
+  };
+}
+
+/**
+ * Fictional Acme Corp archetype fixtures for `?archetype=single|flat|hub_spoke|hybrid`.
+ * Strictly zero real hostnames, member names, or bare internal IDs.
+ */
+function buildShowcaseBotTopologyArchetype(
+  hostId: string,
+  archetype: Exclude<BotGraphOrgArchetype, "hub_spoke">,
+  options: {
+    mode?: "live" | "full" | "triggers" | "archived" | "history_30d";
+    includeHidden?: boolean;
+  } = {},
+): BotGraphTopologyPayload {
+  const effectiveHostId = hostId === "linux-runner-eu" ? "linux-runner-eu" : "mac-studio-01";
+  const effectiveMode = options.mode ?? "live";
+  const generatedAt = new Date().toISOString();
+  const baseMs = Date.parse(generatedAt);
+  const futureIso = (minutesAhead: number) =>
+    new Date(baseMs + minutesAhead * 60_000).toISOString();
+  const pastIso = (minutesAgo: number) => new Date(baseMs - minutesAgo * 60_000).toISOString();
+
+  const makeBot = (params: {
+    id: string;
+    name: string;
+    shortName: string;
+    scope: "personal" | "team";
+    ownerMemberId: string;
+    teamSlug: string | null;
+    isPrimaryPersonalBot?: boolean;
+    status: "idle" | "running" | "needs_input";
+    activeTaskCount?: number;
+    needsReplyThreadCount?: number;
+    upcomingSchedules?: BotGraphTopologyBotNode["upcomingSchedules"];
+    outgoingSummary?: BotGraphTopologyBotNode["outgoingSummary"];
+  }): BotGraphTopologyBotNode => ({
+    nodeKey: `bot:${params.id}`,
+    botId: params.id,
+    name: params.name,
+    shortName: params.shortName,
+    scope: params.scope,
+    hidden: false,
+    teamSlug: params.teamSlug,
+    avatar: { kind: "emoji", emoji: "🤖", color: "emerald" },
+    avatarDataUri: null,
+    status: params.status,
+    activeTaskCount: params.activeTaskCount ?? 1,
+    driftAlertTaskCount: 0,
+    pendingConfirmTaskCount: 0,
+    waitingPermissionCount: 0,
+    activeThreadCount: Math.max(1, params.needsReplyThreadCount ?? 0),
+    needsReplyThreadCount: params.needsReplyThreadCount ?? 0,
+    threadSummaries: [
+      {
+        threadId: `thr-${params.id}-main`,
+        botId: params.id,
+        agentId: `ag-${params.id}-main`,
+        title: `${params.shortName} main thread`,
+        kind: "human",
+        lifecycleState: "active",
+        runtimeStatus: params.status,
+        isPrimary: true,
+        needsReply: (params.needsReplyThreadCount ?? 0) > 0,
+        waitingSince: (params.needsReplyThreadCount ?? 0) > 0 ? pastIso(18) : null,
+        waitingDurationMs: (params.needsReplyThreadCount ?? 0) > 0 ? 18 * 60_000 : null,
+        lastActivityAt: pastIso(5),
+      },
+    ],
+    extraThreads: [],
+    primaryThreadId: `thr-${params.id}-main`,
+    primaryAgentId: `ag-${params.id}-main`,
+    pendingPermissions: [],
+    pendingPermissionEntries: [],
+    relatedTaskIds: [],
+    ownerMemberId: params.ownerMemberId,
+    isPrimaryPersonalBot: params.isPrimaryPersonalBot === true,
+    allowedDelegateBotIds: [],
+    hostName: "Acme Studio",
+    roomKey: params.teamSlug ? `team:${params.teamSlug}` : `member:${params.ownerMemberId}`,
+    upcomingSchedules: params.upcomingSchedules ?? [],
+    outgoingSummary: params.outgoingSummary,
+  });
+
+  const makeWs = (params: {
+    id: string;
+    project: string;
+    branch: string;
+    ownerBotId: string;
+    ownerName: string;
+    agents: Array<{ id: string; title: string; status: "running" | "idle" }>;
+    blockedCount?: number;
+  }): BotGraphTopologyPayload["workspaceGroups"][number] => ({
+    nodeKey: `ws:${params.id}`,
+    workspaceId: params.id,
+    name: params.project,
+    projectName: params.project,
+    displayLabel: `${params.project} / ${params.branch}`,
+    branch: params.branch,
+    ownerId: `bot:${params.ownerBotId}`,
+    ownerName: params.ownerName,
+    activeAgents: params.agents.map((ag) => ({
+      nodeKey: `agent:${ag.id}`,
+      agentId: ag.id,
+      title: ag.title,
+      workspaceId: params.id,
+      ownerBotId: params.ownerBotId,
+      runtimeStatus: ag.status,
+      isArchived: false,
+      pendingPermissions: [],
+      relatedTaskIds: [],
+      lastActivityAt: pastIso(8),
+    })),
+    archivedAgents: [],
+    archivedCount: 0,
+    outgoingSummary: {
+      agentCount: params.agents.length,
+      blockedCount: params.blockedCount ?? 0,
+    },
+  });
+
+  const makeRootChoice = (params: {
+    id: string;
+    title: string;
+    status: BotGraphTopologyPayload["rootTaskChoices"][number]["status"];
+    ownerBotId: string;
+    ownerBotName: string;
+    total: number;
+    done: number;
+    blocked?: number;
+    pendingConfirm?: number;
+    drift?: number;
+    activeRuns?: number;
+  }): BotGraphTopologyPayload["rootTaskChoices"][number] => ({
+    rootTaskId: params.id,
+    title: params.title,
+    status: params.status,
+    priority: "high",
+    ownerBotId: params.ownerBotId,
+    ownerBotName: params.ownerBotName,
+    totalTasks: params.total,
+    activeTasks: Math.max(0, params.total - params.done),
+    blockedTasks: params.blocked ?? 0,
+    driftAlertTasks: params.drift ?? 0,
+    pendingConfirmTasks: params.pendingConfirm ?? 0,
+    subtreePendingRollupTasks: params.pendingConfirm ?? 0,
+    updatedAt: pastIso(6),
+    progress: {
+      self: { acceptanceTotal: params.total, acceptanceDone: params.done, lastNote: null },
+      subtree: {
+        total: params.total,
+        pending: params.pendingConfirm ?? 0,
+        inProgress: Math.max(0, params.total - params.done - (params.blocked ?? 0)),
+        waiting: params.drift ?? 0,
+        blocked: params.blocked ?? 0,
+        done: params.done,
+        cancelled: 0,
+        failed: 0,
+        effectiveTotal: params.total,
+        blockedReasons: [],
+        settled: params.done >= params.total,
+        stuck: (params.blocked ?? 0) > 0,
+      },
+      execution: {
+        agentActive: params.activeRuns ?? 0,
+        agentTerminal: params.done,
+        agentFailed: 0,
+        delegationActive: 0,
+        delegationSettled: 0,
+        delegationFailed: 0,
+        handoffActive: 0,
+        handoffSettled: 0,
+        pendingPermissions: 0,
+      },
+    },
+  });
+
+  if (archetype === "single") {
+    const solo = makeBot({
+      id: "acme-solo",
+      name: "Acme Desk Assistant",
+      shortName: "Solo",
+      scope: "personal",
+      ownerMemberId: "alice",
+      teamSlug: null,
+      isPrimaryPersonalBot: true,
+      status: "running",
+      activeTaskCount: 2,
+      upcomingSchedules: [
+        {
+          id: "sch_morning_brief",
+          label: "Morning digest",
+          nextRunAt: futureIso(90),
+          scheduleSummary: "0 9 * * 1-5",
+        },
+      ],
+      outgoingSummary: { workspaceCount: 2, agentCount: 3, blockedCount: 0 },
+    });
+    const ws1 = makeWs({
+      id: "ws-acme-billing",
+      project: "acme-web",
+      branch: "feat/billing-ui",
+      ownerBotId: "acme-solo",
+      ownerName: "Acme Desk Assistant",
+      agents: [
+        { id: "ag-solo-1", title: "Billing invoice preview", status: "running" },
+        { id: "ag-solo-2", title: "Tax rounding tests", status: "idle" },
+      ],
+    });
+    const ws2 = makeWs({
+      id: "ws-acme-webhook",
+      project: "acme-api",
+      branch: "fix/webhook-retry",
+      ownerBotId: "acme-solo",
+      ownerName: "Acme Desk Assistant",
+      agents: [{ id: "ag-solo-3", title: "Retry backoff patch", status: "idle" }],
+    });
+    return {
+      hostId: effectiveHostId,
+      hostName: "Acme Studio",
+      generatedAt,
+      mode: effectiveMode,
+      includeHidden: options.includeHidden ?? false,
+      needsReplyBotCount: 0,
+      needsReplyThreadCount: 0,
+      members: [
+        {
+          nodeKey: "member:alice",
+          memberId: "alice",
+          name: "Alice",
+          activeBotCount: 1,
+          lifecycleSummary: {
+            totalBots: 1,
+            runningBots: 1,
+            needsReplyBots: 0,
+            needsReplyBotCount: 0,
+            needsReplyThreadCount: 0,
+            waitingPermissionBots: 0,
+            errorBots: 0,
+            pausedBots: 0,
+            idleBots: 0,
+          },
+        },
+      ],
+      triggers: [],
+      bots: [solo],
+      workspaceGroups: [ws1, ws2],
+      edges: [
+        {
+          edgeKey: "member_thread:active:member:alice->bot:acme-solo",
+          kind: "member_thread",
+          layer: "active",
+          fromNodeKey: "member:alice",
+          toNodeKey: "bot:acme-solo",
+          count: 2,
+          severity: "normal",
+          rootTaskIds: ["tsk_solo_billing"],
+          items: [],
+        },
+        {
+          edgeKey: "workspace_link:active:bot:acme-solo->ws:ws-acme-billing",
+          kind: "workspace_link",
+          layer: "active",
+          fromNodeKey: "bot:acme-solo",
+          toNodeKey: "ws:ws-acme-billing",
+          count: 2,
+          severity: "normal",
+          rootTaskIds: ["tsk_solo_billing"],
+          items: [],
+        },
+        {
+          edgeKey: "workspace_link:active:bot:acme-solo->ws:ws-acme-webhook",
+          kind: "workspace_link",
+          layer: "active",
+          fromNodeKey: "bot:acme-solo",
+          toNodeKey: "ws:ws-acme-webhook",
+          count: 1,
+          severity: "normal",
+          rootTaskIds: ["tsk_solo_webhook"],
+          items: [],
+        },
+      ],
+      rootTaskChoices: [
+        makeRootChoice({
+          id: "tsk_solo_billing",
+          title: "Billing page layout polish",
+          status: "in_progress",
+          ownerBotId: "acme-solo",
+          ownerBotName: "Solo",
+          total: 5,
+          done: 3,
+          activeRuns: 1,
+        }),
+        makeRootChoice({
+          id: "tsk_solo_webhook",
+          title: "Webhook retry hardening",
+          status: "done",
+          ownerBotId: "acme-solo",
+          ownerBotName: "Solo",
+          total: 3,
+          done: 3,
+        }),
+      ],
+      tasks: [],
+      handoffTargets: [],
+      hiddenSummary: { omittedTriggers: 1, omittedEmptyWorkspaces: 0, omittedIdleBots: 0 },
+    };
+  }
+
+  if (archetype === "flat") {
+    const fe = makeBot({
+      id: "acme-fe",
+      name: "Acme Frontend",
+      shortName: "FE",
+      scope: "team",
+      ownerMemberId: "alice",
+      teamSlug: "acme-product",
+      status: "running",
+      activeTaskCount: 2,
+      outgoingSummary: { workspaceCount: 1, agentCount: 2, blockedCount: 0 },
+    });
+    const be = makeBot({
+      id: "acme-be",
+      name: "Acme Backend",
+      shortName: "BE",
+      scope: "team",
+      ownerMemberId: "alice",
+      teamSlug: "acme-product",
+      status: "needs_input",
+      activeTaskCount: 1,
+      needsReplyThreadCount: 1,
+      outgoingSummary: { workspaceCount: 1, agentCount: 1, blockedCount: 1 },
+    });
+    const qa = makeBot({
+      id: "acme-qa",
+      name: "Acme QA",
+      shortName: "QA",
+      scope: "team",
+      ownerMemberId: "alice",
+      teamSlug: "acme-product",
+      status: "idle",
+      activeTaskCount: 1,
+      outgoingSummary: { workspaceCount: 1, agentCount: 1, blockedCount: 0 },
+    });
+    const wsFe = makeWs({
+      id: "ws-acme-fe-nav",
+      project: "acme-web",
+      branch: "feat/nav-refresh",
+      ownerBotId: "acme-fe",
+      ownerName: "Acme Frontend",
+      agents: [
+        { id: "ag-fe-1", title: "Sidebar spacing pass", status: "running" },
+        { id: "ag-fe-2", title: "Theme contrast check", status: "idle" },
+      ],
+    });
+    const wsBe = makeWs({
+      id: "ws-acme-be-auth",
+      project: "acme-api",
+      branch: "fix/session-timeout",
+      ownerBotId: "acme-be",
+      ownerName: "Acme Backend",
+      agents: [{ id: "ag-be-1", title: "Session rotation test", status: "idle" }],
+      blockedCount: 1,
+    });
+    const wsQa = makeWs({
+      id: "ws-acme-qa-smoke",
+      project: "acme-qa",
+      branch: "chore/smoke-matrix",
+      ownerBotId: "acme-qa",
+      ownerName: "Acme QA",
+      agents: [{ id: "ag-qa-1", title: "Nightly smoke suite", status: "idle" }],
+    });
+    return {
+      hostId: effectiveHostId,
+      hostName: "Acme Studio",
+      generatedAt,
+      mode: effectiveMode,
+      includeHidden: options.includeHidden ?? false,
+      needsReplyBotCount: 1,
+      needsReplyThreadCount: 1,
+      members: [
+        {
+          nodeKey: "member:alice",
+          memberId: "alice",
+          name: "Alice",
+          activeBotCount: 3,
+          lifecycleSummary: {
+            totalBots: 3,
+            runningBots: 1,
+            needsReplyBots: 1,
+            needsReplyBotCount: 1,
+            needsReplyThreadCount: 1,
+            waitingPermissionBots: 0,
+            errorBots: 0,
+            pausedBots: 0,
+            idleBots: 1,
+          },
+        },
+      ],
+      triggers: [],
+      bots: [fe, be, qa],
+      workspaceGroups: [wsFe, wsBe, wsQa],
+      edges: [
+        {
+          edgeKey: "member_thread:active:member:alice->bot:acme-fe",
+          kind: "member_thread",
+          layer: "active",
+          fromNodeKey: "member:alice",
+          toNodeKey: "bot:acme-fe",
+          count: 2,
+          severity: "normal",
+          rootTaskIds: ["tsk_flat_nav"],
+          items: [],
+        },
+        {
+          edgeKey: "member_thread:active:member:alice->bot:acme-be",
+          kind: "member_thread",
+          layer: "active",
+          fromNodeKey: "member:alice",
+          toNodeKey: "bot:acme-be",
+          count: 1,
+          severity: "danger",
+          rootTaskIds: ["tsk_flat_auth"],
+          items: [],
+        },
+        {
+          edgeKey: "member_thread:active:member:alice->bot:acme-qa",
+          kind: "member_thread",
+          layer: "active",
+          fromNodeKey: "member:alice",
+          toNodeKey: "bot:acme-qa",
+          count: 1,
+          severity: "normal",
+          rootTaskIds: ["tsk_flat_smoke"],
+          items: [],
+        },
+        {
+          edgeKey: "workspace_link:active:bot:acme-fe->ws:ws-acme-fe-nav",
+          kind: "workspace_link",
+          layer: "active",
+          fromNodeKey: "bot:acme-fe",
+          toNodeKey: "ws:ws-acme-fe-nav",
+          count: 2,
+          severity: "normal",
+          rootTaskIds: ["tsk_flat_nav"],
+          items: [],
+        },
+        {
+          edgeKey: "workspace_link:active:bot:acme-be->ws:ws-acme-be-auth",
+          kind: "workspace_link",
+          layer: "active",
+          fromNodeKey: "bot:acme-be",
+          toNodeKey: "ws:ws-acme-be-auth",
+          count: 1,
+          severity: "danger",
+          rootTaskIds: ["tsk_flat_auth"],
+          items: [],
+        },
+        {
+          edgeKey: "workspace_link:active:bot:acme-qa->ws:ws-acme-qa-smoke",
+          kind: "workspace_link",
+          layer: "active",
+          fromNodeKey: "bot:acme-qa",
+          toNodeKey: "ws:ws-acme-qa-smoke",
+          count: 1,
+          severity: "normal",
+          rootTaskIds: ["tsk_flat_smoke"],
+          items: [],
+        },
+      ],
+      rootTaskChoices: [
+        makeRootChoice({
+          id: "tsk_flat_auth",
+          title: "Session timeout patch",
+          status: "blocked",
+          ownerBotId: "acme-be",
+          ownerBotName: "BE",
+          total: 4,
+          done: 2,
+          blocked: 1,
+        }),
+        makeRootChoice({
+          id: "tsk_flat_nav",
+          title: "Navigation layout refresh",
+          status: "in_progress",
+          ownerBotId: "acme-fe",
+          ownerBotName: "FE",
+          total: 6,
+          done: 4,
+          activeRuns: 1,
+        }),
+        makeRootChoice({
+          id: "tsk_flat_smoke",
+          title: "Smoke test matrix",
+          status: "in_progress",
+          ownerBotId: "acme-qa",
+          ownerBotName: "QA",
+          total: 4,
+          done: 3,
+          drift: 1,
+        }),
+      ],
+      tasks: [
+        {
+          nodeKey: "task:tsk_flat_auth_sub",
+          taskId: "tsk_flat_auth_sub",
+          rootTaskId: "tsk_flat_auth",
+          threadId: "thr-acme-be-main",
+          ownerBotId: "acme-be",
+          title: "Waiting for staging certificate renewal",
+          status: "blocked",
+          driftState: "none",
+          executorKind: "self",
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 0,
+          reopenCount: 0,
+          isExpanded: true,
+        },
+      ],
+      handoffTargets: [],
+      hiddenSummary: { omittedTriggers: 2, omittedEmptyWorkspaces: 1, omittedIdleBots: 0 },
+    };
+  }
+
+  // Hybrid: personal + shared-team groups with a 4-hop chain covering all 4 edge semantics
+  const personal = makeBot({
+    id: "acme-personal",
+    name: "Alice Personal",
+    shortName: "Alice Desk",
+    scope: "personal",
+    ownerMemberId: "alice",
+    teamSlug: null,
+    isPrimaryPersonalBot: true,
+    status: "running",
+    activeTaskCount: 1,
+    upcomingSchedules: [
+      {
+        id: "sch_hyb_sync",
+        label: "Daily sync note",
+        nextRunAt: futureIso(45),
+        scheduleSummary: "0 10 * * 1-5",
+      },
+    ],
+    outgoingSummary: { activeTaskCount: 2, workspaceCount: 0, agentCount: 0, blockedCount: 0 },
+  });
+  const teamLead = makeBot({
+    id: "acme-lead",
+    name: "Core Lead",
+    shortName: "Lead",
+    scope: "team",
+    ownerMemberId: "bob",
+    teamSlug: "acme-core",
+    status: "needs_input",
+    activeTaskCount: 2,
+    needsReplyThreadCount: 1,
+    outgoingSummary: { activeTaskCount: 3, workspaceCount: 0, agentCount: 0, blockedCount: 1 },
+  });
+  const teamApi = makeBot({
+    id: "acme-api",
+    name: "Core API",
+    shortName: "API",
+    scope: "team",
+    ownerMemberId: "bob",
+    teamSlug: "acme-core",
+    status: "running",
+    activeTaskCount: 2,
+    outgoingSummary: { workspaceCount: 1, agentCount: 2, blockedCount: 0 },
+  });
+  const teamWeb = makeBot({
+    id: "acme-web",
+    name: "Core Web",
+    shortName: "Web",
+    scope: "team",
+    ownerMemberId: "bob",
+    teamSlug: "acme-core",
+    status: "idle",
+    activeTaskCount: 1,
+    outgoingSummary: { workspaceCount: 1, agentCount: 1, blockedCount: 0 },
+  });
+
+  const wsCheckout = makeWs({
+    id: "ws-acme-checkout",
+    project: "acme-web",
+    branch: "feat/checkout-steps",
+    ownerBotId: "acme-web",
+    ownerName: "Core Web",
+    agents: [{ id: "ag-hyb-web-1", title: "Step bar accessibility fix", status: "idle" }],
+  });
+  const wsOrders = makeWs({
+    id: "ws-acme-orders",
+    project: "acme-api",
+    branch: "feat/orders-v2",
+    ownerBotId: "acme-api",
+    ownerName: "Core API",
+    agents: [
+      { id: "ag-hyb-api-1", title: "Idempotency key check", status: "running" },
+      { id: "ag-hyb-api-2", title: "Migration dry run", status: "idle" },
+    ],
+  });
+
+  return {
+    hostId: effectiveHostId,
+    hostName: "Acme Studio",
+    generatedAt,
+    mode: effectiveMode,
+    includeHidden: options.includeHidden ?? false,
+    needsReplyBotCount: 1,
+    needsReplyThreadCount: 1,
+    members: [
+      {
+        nodeKey: "member:alice",
+        memberId: "alice",
+        name: "Alice",
+        activeBotCount: 1,
+        lifecycleSummary: {
+          totalBots: 1,
+          runningBots: 1,
+          needsReplyBots: 0,
+          needsReplyBotCount: 0,
+          needsReplyThreadCount: 0,
+          waitingPermissionBots: 0,
+          errorBots: 0,
+          pausedBots: 0,
+          idleBots: 0,
+        },
+      },
+      {
+        nodeKey: "member:bob",
+        memberId: "bob",
+        name: "Bob",
+        activeBotCount: 3,
+        lifecycleSummary: {
+          totalBots: 3,
+          runningBots: 1,
+          needsReplyBots: 1,
+          needsReplyBotCount: 1,
+          needsReplyThreadCount: 1,
+          waitingPermissionBots: 0,
+          errorBots: 0,
+          pausedBots: 0,
+          idleBots: 1,
+        },
+      },
+    ],
+    triggers: [],
+    bots: [personal, teamLead, teamApi, teamWeb],
+    workspaceGroups: [wsOrders, wsCheckout],
+    edges: [
+      {
+        edgeKey: "member_thread:active:member:alice->bot:acme-personal",
+        kind: "member_thread",
+        layer: "active",
+        fromNodeKey: "member:alice",
+        toNodeKey: "bot:acme-personal",
+        count: 1,
+        severity: "normal",
+        rootTaskIds: ["tsk_hyb_checkout"],
+        items: [],
+      },
+      {
+        edgeKey: "delegation:active:bot:acme-personal->bot:acme-lead",
+        kind: "delegation",
+        layer: "active",
+        fromNodeKey: "bot:acme-personal",
+        toNodeKey: "bot:acme-lead",
+        count: 2,
+        severity: "normal",
+        rootTaskIds: ["tsk_hyb_checkout"],
+        items: [],
+      },
+      {
+        edgeKey: "handoff:active:bot:acme-lead->bot:acme-api",
+        kind: "handoff",
+        layer: "active",
+        fromNodeKey: "bot:acme-lead",
+        toNodeKey: "bot:acme-api",
+        count: 1,
+        severity: "warning",
+        rootTaskIds: ["tsk_hyb_checkout"],
+        items: [],
+      },
+      {
+        edgeKey: "cross_bot_task:active:bot:acme-api->bot:acme-web",
+        kind: "cross_bot_task",
+        layer: "active",
+        fromNodeKey: "bot:acme-api",
+        toNodeKey: "bot:acme-web",
+        count: 1,
+        severity: "danger",
+        rootTaskIds: ["tsk_hyb_checkout"],
+        items: [],
+      },
+      {
+        edgeKey: "workspace_link:active:bot:acme-api->ws:ws-acme-orders",
+        kind: "workspace_link",
+        layer: "active",
+        fromNodeKey: "bot:acme-api",
+        toNodeKey: "ws:ws-acme-orders",
+        count: 2,
+        severity: "normal",
+        rootTaskIds: ["tsk_hyb_orders"],
+        items: [],
+      },
+      {
+        edgeKey: "workspace_link:active:bot:acme-web->ws:ws-acme-checkout",
+        kind: "workspace_link",
+        layer: "active",
+        fromNodeKey: "bot:acme-web",
+        toNodeKey: "ws:ws-acme-checkout",
+        count: 1,
+        severity: "normal",
+        rootTaskIds: ["tsk_hyb_checkout"],
+        items: [],
+      },
+    ],
+    rootTaskChoices: [
+      makeRootChoice({
+        id: "tsk_hyb_checkout",
+        title: "Checkout step handoff blocked on API",
+        status: "blocked",
+        ownerBotId: "acme-lead",
+        ownerBotName: "Lead",
+        total: 6,
+        done: 3,
+        blocked: 1,
+      }),
+      makeRootChoice({
+        id: "tsk_hyb_orders",
+        title: "Orders v2 migration prep",
+        status: "in_progress",
+        ownerBotId: "acme-api",
+        ownerBotName: "API",
+        total: 4,
+        done: 2,
+        activeRuns: 1,
+      }),
+      makeRootChoice({
+        id: "tsk_hyb_confirm",
+        title: "Quarterly release checklist",
+        status: "pending",
+        ownerBotId: "acme-personal",
+        ownerBotName: "Alice Desk",
+        total: 3,
+        done: 0,
+        pendingConfirm: 1,
+      }),
+    ],
+    tasks: [
+      {
+        nodeKey: "task:tsk_hyb_blocker",
+        taskId: "tsk_hyb_blocker",
+        rootTaskId: "tsk_hyb_checkout",
+        threadId: "thr-acme-lead-main",
+        ownerBotId: "acme-lead",
+        title: "Awaiting contract sign-off for orders response",
+        status: "blocked",
+        driftState: "none",
+        executorKind: "bot",
+        delegationDepth: 1,
+        delegationDepthLimitReached: false,
+        delegationRunCount: 1,
+        reopenCount: 0,
+        isExpanded: true,
+      },
+      {
+        nodeKey: "task:tsk_hyb_api_blocker",
+        taskId: "tsk_hyb_api_blocker",
+        rootTaskId: "tsk_hyb_checkout",
+        threadId: "thr-acme-api-main",
+        ownerBotId: "acme-api",
+        title: "Order discount edge-case schema pending",
+        status: "blocked",
+        driftState: "none",
+        executorKind: "self",
+        delegationDepth: 1,
+        delegationDepthLimitReached: false,
+        delegationRunCount: 0,
+        reopenCount: 0,
+        isExpanded: true,
+      },
+    ],
+    handoffTargets: [],
+    hiddenSummary: { omittedTriggers: 3, omittedEmptyWorkspaces: 2, omittedIdleBots: 0 },
   };
 }
 

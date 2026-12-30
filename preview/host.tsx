@@ -339,6 +339,16 @@ function resolvePreviewBotGraphDensity(): "default" | "prod" {
   return "default";
 }
 
+function resolvePreviewBotGraphArchetype(): "single" | "flat" | "hub_spoke" | "hybrid" | undefined {
+  const search = getBrowserWindow()?.location?.search;
+  if (!search) return undefined;
+  const raw = new URLSearchParams(search).get("archetype")?.trim();
+  if (raw === "single" || raw === "flat" || raw === "hub_spoke" || raw === "hybrid") {
+    return raw;
+  }
+  return undefined;
+}
+
 const PROD_OUTGOING_LABEL_EN_MAP: Readonly<Record<string, string>> = {
   合入与巡检队列: "Merge & patrol queue",
   "3 组待收口": "3 groups to settle",
@@ -2557,6 +2567,7 @@ export function initShowcaseHostRegistry(): void {
       },
       getBotTopology: async (input) => {
         const density = resolvePreviewBotGraphDensity();
+        const archetype = resolvePreviewBotGraphArchetype();
         const payload = buildShowcaseBotTopology(hostId, {
           mode: input?.mode,
           includeHidden: input?.includeHidden,
@@ -2564,8 +2575,11 @@ export function initShowcaseHostRegistry(): void {
           focusRootTaskId: input?.focusRootTaskId,
           focusRootTaskIds: input?.focusRootTaskIds,
           density,
+          archetype,
         });
-        return density === "prod" ? localizePreviewTopologyLabels(payload) : payload;
+        return density === "prod" || archetype === "hub_spoke"
+          ? localizePreviewTopologyLabels(payload)
+          : payload;
       },
       getBotTaskFlow: async (input) => {
         let rootIds: string[];

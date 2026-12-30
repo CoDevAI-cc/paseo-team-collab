@@ -1369,7 +1369,13 @@ export function BotGraphDetailDrawer({
 
           {(() => {
             const cleanOutgoing = formatOutgoingSummaryLabel(b.outgoingSummary, {
-              wsAgents: (ws, agents) => t("botGraph.liveOutSummaryWsAgents", { ws, agents }),
+              wsAgents: (ws, agents) =>
+                t(
+                  agents === 1
+                    ? "botGraph.liveOutSummaryWsAgentsOne"
+                    : "botGraph.liveOutSummaryWsAgents",
+                  { ws, agents },
+                ),
               agents: (agents) =>
                 translateCount(
                   t,
@@ -1493,8 +1499,14 @@ export function BotGraphDetailDrawer({
 
           {(() => {
             const allBotThreads = [...(b.threadSummaries ?? []), ...(b.extraThreads ?? [])];
-            const threadSectionCount = Math.max(b.activeThreadCount ?? 0, allBotThreads.length);
-            const truncatedCount = Math.max(0, threadSectionCount - allBotThreads.length);
+            const hasLoadedThreads = allBotThreads.length > 0;
+            // Never pair "Active Threads (N)" with "No active threads" / "0 / N".
+            const threadSectionCount = hasLoadedThreads
+              ? Math.max(b.activeThreadCount ?? 0, allBotThreads.length)
+              : 0;
+            const truncatedCount = hasLoadedThreads
+              ? Math.max(0, threadSectionCount - allBotThreads.length)
+              : 0;
             return (
               <View testID="bot-graph-drawer-bot-threads" style={styles.sectionBlock}>
                 <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>

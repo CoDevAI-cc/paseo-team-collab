@@ -558,16 +558,41 @@ describe("shared/bot-graph-archetype", () => {
       }
     });
 
-    it("places bots in coordinator column when isPrimaryPersonalBot is true or active outgoing bot edge exists, ignoring history_30d", () => {
+    it("places bots in coordinator column when hub_spoke has isPrimaryPersonalBot or active outgoing bot edge, omitting it for flat or history_30d", () => {
       const botA = makeLiveBotNode("alpha", { isPrimaryPersonalBot: true });
       const botB = makeLiveBotNode("beta");
-      const primaryLayout = computeLiveGraphLayout({
+      // Without collaboration edges, archetype is flat -> omits coordinator column
+      const flatPrimaryLayout = computeLiveGraphLayout({
         topology: makeLivePayload([botA, botB], []),
         visibleBots: [botA, botB],
         visibleWorkspaces: [],
         show30dOverlay: false,
         width: 960,
       });
+      expect(flatPrimaryLayout.archetype).toBe("flat");
+      expect(flatPrimaryLayout.columnCount).toBe(3);
+      expect(flatPrimaryLayout.columns.map((c) => c.role)).toEqual(["owner", "exec", "ws"]);
+
+      // With active collaboration edge + isPrimaryPersonalBot, archetype is hub_spoke -> 4 columns
+      const primaryHubEdge: BotGraphTopologyEdge = {
+        edgeKey: "delegation:active:bot:alpha->bot:beta",
+        kind: "delegation",
+        layer: "active",
+        fromNodeKey: "bot:alpha",
+        toNodeKey: "bot:beta",
+        count: 1,
+        severity: "normal",
+        rootTaskIds: [],
+        items: [],
+      };
+      const primaryLayout = computeLiveGraphLayout({
+        topology: makeLivePayload([botA, botB], [primaryHubEdge]),
+        visibleBots: [botA, botB],
+        visibleWorkspaces: [],
+        show30dOverlay: false,
+        width: 960,
+      });
+      expect(primaryLayout.archetype).toBe("hub_spoke");
       expect(primaryLayout.columnCount).toBe(4);
       expect(primaryLayout.columns.map((c) => c.role)).toEqual(["owner", "coord", "exec", "ws"]);
 
