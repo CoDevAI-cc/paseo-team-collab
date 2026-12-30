@@ -5,11 +5,15 @@ import { Icon, Loading } from "@getpaseo/plugin/client/ui";
 import {
   BOT_GRAPH_TASK_FLOW_DEFAULT_ROOTS,
   BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
+  aggregateFoldedTopologyEdges,
+  computeTopologyNeedsReplySummary,
+  getActiveTopologyTruncationKeys,
   isBotTaskActiveStatus,
   type BotGraphRootTaskChoice,
   type BotGraphTaskFlowLayoutMode,
   type BotGraphTaskFlowPayload,
   type BotGraphTopologyPayload,
+  type BotGraphTruncationKey,
   type BotGraphViewMode,
 } from "../shared/contracts.js";
 import { BotGraphDetailDrawer, type BotGraphSelection } from "./bot-graph-detail-drawer.js";
@@ -26,6 +30,7 @@ import { BoundNavHistoryControls } from "./nav-history-controls.js";
 import { ActionButton, SegmentedTabs } from "./ui-primitives.js";
 import {
   getSidebarPreferences,
+  subscribeWebEscapeKey,
   updateSidebarPreferences,
   useDefaultMemberId,
   useSidebarPreferences,
@@ -33,9 +38,27 @@ import {
 
 const COMPACT_HOST_PILL_HIT_SLOP = { top: 10, bottom: 10, left: 4, right: 4 } as const;
 const COMPACT_TOGGLE_CHIP_HIT_SLOP = { top: 9, bottom: 9, left: 4, right: 4 } as const;
+const BOT_GRAPH_REFRESH_DEBOUNCE_MS = 400;
+
+const TRUNCATION_LABEL_KEYS: Readonly<
+  Record<
+    BotGraphTruncationKey,
+    | "botGraph.truncatedTasks"
+    | "botGraph.truncatedDispatches"
+    | "botGraph.truncatedDelegations"
+    | "botGraph.truncatedTriggerRuns"
+    | "botGraph.truncatedTaskEvents"
+  >
+> = {
+  tasks: "botGraph.truncatedTasks",
+  dispatches: "botGraph.truncatedDispatches",
+  delegations: "botGraph.truncatedDelegations",
+  triggerRuns: "botGraph.truncatedTriggerRuns",
+  taskEvents: "botGraph.truncatedTaskEvents",
+};
 
 function parseInitialViewMode(raw: unknown): BotGraphViewMode {
-  return raw === "topology" ? "topology" : "task_flow";
+  return raw === "task_flow" ? "task_flow" : "topology";
 }
 
 function normalizeRootIdList(
@@ -201,6 +224,8 @@ export function BotGraphScreen({
 
   const [topology, setTopology] = useState<BotGraphTopologyPayload | null>(null);
   const [flow, setFlow] = useState<BotGraphTaskFlowPayload | null>(null);
+  const [includeHidden, setIncludeHidden] = useState(false);
+  const [showTruncatedPopover, setShowTruncatedPopover] = useState(false);
   const [loadingTopo, setLoadingTopo] = useState(false);
   const [loadingFlow, setLoadingFlow] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -209,6 +234,7 @@ export function BotGraphScreen({
   const mountedRef = useRef(true);
   const topoSeqRef = useRef(0);
   const flowSeqRef = useRef(0);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rootFocusTickRef = useRef(100);
   const rootFocusTickByIdRef = useRef<Map<string, number>>(new Map());
   const userTouchedRootsRef = useRef(paramRootTaskIds.length > 0);
@@ -262,6 +288,10 @@ export function BotGraphScreen({
     }
     return () => {
       mountedRef.current = false;
+      if (refreshTimerRef.current !== null) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -321,6 +351,7 @@ export function BotGraphScreen({
     setFlow(null);
     setTopology(null);
     setErrorMsg(null);
+    setShowTruncatedPopover(false);
     setMaxRootsHintVisible(false);
     setSelectedRootTaskIds(nextSelected);
     selectedRootTaskIdsRef.current = nextSelected;
@@ -422,6 +453,8 @@ export function BotGraphScreen({
     try {
       const payload = await activeHostEntry.getBotTopology({
         actorMemberId: effectiveActorMemberId,
+        mode: showHistory30d ? "history_30d" : "live",
+        includeHidden,
         includeHistory30d: showHistory30d,
         ...(curFocusRoots.length > 0
           ? { focusRootTaskId: curFocusRoots[0], focusRootTaskIds: [...curFocusRoots] }
@@ -456,6 +489,7 @@ export function BotGraphScreen({
   }, [
     activeHostEntry,
     effectiveActorMemberId,
+    includeHidden,
     showHistory30d,
     resolvedHostId,
     touchRootFocusTicks,
@@ -514,12 +548,26 @@ export function BotGraphScreen({
   }, [viewMode, pendingHighlightTaskId, flow]);
 
   useEffect(() => {
-    return subscribeBotTasksChanged(() => {
-      void loadTopology();
-      if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
-        void loadTaskFlow(selectedRootTaskIdsRef.current);
+    const unsubscribe = subscribeBotTasksChanged(() => {
+      if (refreshTimerRef.current !== null) {
+        clearTimeout(refreshTimerRef.current);
       }
+      refreshTimerRef.current = setTimeout(() => {
+        refreshTimerRef.current = null;
+        if (!mountedRef.current) return;
+        void loadTopology();
+        if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
+          void loadTaskFlow(selectedRootTaskIdsRef.current);
+        }
+      }, BOT_GRAPH_REFRESH_DEBOUNCE_MS);
     });
+    return () => {
+      unsubscribe();
+      if (refreshTimerRef.current !== null) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+    };
   }, [loadTopology, loadTaskFlow, viewMode]);
 
   const handleToggleRootTask = useCallback(
@@ -650,11 +698,37 @@ export function BotGraphScreen({
 
   const viewOptions = useMemo(
     () => [
-      { value: "task_flow" as const, label: t("botGraph.tabTaskFlow") },
       { value: "topology" as const, label: t("botGraph.tabTopology") },
+      { value: "task_flow" as const, label: t("botGraph.tabTaskFlow") },
     ],
     [t],
   );
+
+  const needsReplySummary = useMemo(
+    () => (topology ? computeTopologyNeedsReplySummary(topology) : null),
+    [topology],
+  );
+  const activeTruncationKeys = useMemo(
+    () => getActiveTopologyTruncationKeys(topology?.truncated),
+    [topology?.truncated],
+  );
+
+  useEffect(() => {
+    if (activeTruncationKeys.length === 0 && showTruncatedPopover) {
+      setShowTruncatedPopover(false);
+    }
+  }, [activeTruncationKeys.length, showTruncatedPopover]);
+
+  useEffect(() => {
+    setShowTruncatedPopover(false);
+  }, [viewMode]);
+
+  useEffect(() => {
+    if (!showTruncatedPopover) {
+      return;
+    }
+    return subscribeWebEscapeKey(() => setShowTruncatedPopover(false));
+  }, [showTruncatedPopover]);
 
   const resolvedSelection = useMemo<BotGraphSelection | null>(() => {
     if (!selection) return null;
@@ -732,10 +806,51 @@ export function BotGraphScreen({
       return fresh ? { kind: selection.kind, workspace: fresh } : null;
     }
     const fresh = topology.edges.find((e) => e.edgeKey === selection.edge.edgeKey);
+    if (selection.sourceEdges && selection.sourceEdges.length > 0) {
+      const freshSources = selection.sourceEdges
+        .map((se) => topology.edges.find((e) => e.edgeKey === se.edgeKey))
+        .filter((e): e is NonNullable<typeof e> => Boolean(e));
+      if (freshSources.length === 0) return null;
+      if (freshSources.length === 1) {
+        return {
+          kind: "edge",
+          edge: freshSources[0]!,
+          sourceEdges: freshSources,
+        };
+      }
+      const recomputed = aggregateFoldedTopologyEdges(freshSources, (nodeKey) => {
+        if (
+          selection.sourceEdges?.some((se) => se.fromNodeKey === nodeKey) &&
+          selection.edge.fromNodeKey !== nodeKey
+        ) {
+          return selection.edge.fromNodeKey;
+        }
+        if (
+          selection.sourceEdges?.some((se) => se.toNodeKey === nodeKey) &&
+          selection.edge.toNodeKey !== nodeKey
+        ) {
+          return selection.edge.toNodeKey;
+        }
+        return nodeKey;
+      });
+      const merged = recomputed[0];
+      if (!merged) return null;
+      return {
+        kind: "edge",
+        edge: {
+          ...merged,
+          edgeKey: selection.edge.edgeKey,
+          fromNodeKey: selection.edge.fromNodeKey,
+          toNodeKey: selection.edge.toNodeKey,
+        },
+        sourceEdges: freshSources,
+      };
+    }
     return fresh ? { kind: "edge", edge: fresh } : null;
   }, [selection, topology, flow, viewMode]);
 
   const wideDesktop = containerWidth >= 1100;
+  const isNarrowTopBar = layout.compact || containerWidth < 760;
   const selectedKey = getSelectionKey(resolvedSelection);
   const selectableHostEntries = useMemo(
     () =>
@@ -801,6 +916,181 @@ export function BotGraphScreen({
     );
   };
 
+  const needsReplyLabel =
+    needsReplySummary && (needsReplySummary.botCount > 0 || needsReplySummary.threadCount > 0)
+      ? t(
+          needsReplySummary.botCount === 1
+            ? "botGraph.needsReplySummaryOneBot"
+            : "botGraph.needsReplySummary",
+          {
+            bots: needsReplySummary.botCount,
+            threads: needsReplySummary.threadCount,
+          },
+        )
+      : null;
+
+  const renderNeedsReplyPill = () =>
+    needsReplyLabel ? (
+      <View
+        testID="bot-graph-needs-reply-summary"
+        style={[
+          styles.summaryPill,
+          {
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.statusWarning,
+          },
+        ]}
+      >
+        <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusWarning }]} />
+        <Text
+          numberOfLines={1}
+          style={[styles.summaryPillText, { color: theme.colors.statusWarning }]}
+        >
+          {needsReplyLabel}
+        </Text>
+      </View>
+    ) : null;
+
+  const renderTruncatedPopoverCard = (compact: boolean) =>
+    showTruncatedPopover && activeTruncationKeys.length > 0 ? (
+      <View
+        testID="bot-graph-truncated-popover"
+        style={[
+          styles.truncatedPopover,
+          compact && styles.truncatedPopoverCompact,
+          {
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        <View style={styles.truncatedPopoverHeader}>
+          <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}>
+            {t("botGraph.truncatedPopoverTitle")}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("botGraph.closeDrawerA11y")}
+            onPress={() => setShowTruncatedPopover(false)}
+          >
+            <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        </View>
+        <View style={styles.truncatedChipsRow}>
+          {activeTruncationKeys.map((key) => (
+            <View
+              key={key}
+              style={[
+                styles.truncatedItemChip,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.statusWarning,
+                },
+              ]}
+            >
+              <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.statusWarning }}>
+                {t(TRUNCATION_LABEL_KEYS[key])}
+              </Text>
+            </View>
+          ))}
+        </View>
+      </View>
+    ) : null;
+
+  const renderTruncatedPill = (compact: boolean = false) =>
+    activeTruncationKeys.length > 0 ? (
+      <View style={styles.truncatedAnchorWrap}>
+        <Pressable
+          testID="bot-graph-truncated-pill"
+          accessibilityRole="button"
+          accessibilityState={{ expanded: showTruncatedPopover }}
+          onPress={() => setShowTruncatedPopover((prev) => !prev)}
+          style={[
+            styles.summaryPill,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.statusWarning,
+            },
+          ]}
+        >
+          <Icon name="AlertCircle" size={11} color={theme.colors.statusWarning} />
+          <Text
+            numberOfLines={1}
+            style={[styles.summaryPillText, { color: theme.colors.statusWarning }]}
+          >
+            {t("botGraph.truncatedPillLabel", { count: activeTruncationKeys.length })}
+          </Text>
+        </Pressable>
+        {renderTruncatedPopoverCard(compact)}
+      </View>
+    ) : null;
+
+  const renderHiddenToggle = (compact: boolean) => (
+    <Pressable
+      testID="bot-graph-hidden-toggle"
+      accessibilityRole="button"
+      accessibilityState={{ selected: includeHidden }}
+      hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
+      onPress={() => setIncludeHidden((prev) => !prev)}
+      style={[
+        styles.toggleChip,
+        {
+          backgroundColor: includeHidden ? theme.colors.surface2 : theme.colors.surface1,
+          borderColor: includeHidden ? theme.colors.accent : theme.colors.border,
+        },
+      ]}
+    >
+      <Icon
+        name="EyeOff"
+        size={12}
+        color={includeHidden ? theme.colors.accent : theme.colors.foregroundMuted}
+      />
+      <Text
+        numberOfLines={1}
+        style={{
+          fontSize: 11,
+          fontWeight: includeHidden ? "600" : "400",
+          color: includeHidden ? theme.colors.foreground : theme.colors.foregroundMuted,
+        }}
+      >
+        {t("botGraph.includeHiddenToggle")}
+      </Text>
+    </Pressable>
+  );
+
+  const renderHistoryToggle = (compact: boolean) => (
+    <Pressable
+      testID="bot-graph-history-toggle"
+      accessibilityRole="button"
+      accessibilityState={{ selected: showHistory30d }}
+      hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
+      onPress={() => updateSidebarPreferences({ botGraphShowHistory30d: !showHistory30d })}
+      style={[
+        styles.toggleChip,
+        {
+          backgroundColor: showHistory30d ? theme.colors.surface2 : theme.colors.surface1,
+          borderColor: showHistory30d ? theme.colors.accent : theme.colors.border,
+        },
+      ]}
+    >
+      <Icon
+        name="Clock"
+        size={12}
+        color={showHistory30d ? theme.colors.accent : theme.colors.foregroundMuted}
+      />
+      <Text
+        numberOfLines={1}
+        style={{
+          fontSize: 11,
+          fontWeight: showHistory30d ? "600" : "400",
+          color: showHistory30d ? theme.colors.foreground : theme.colors.foregroundMuted,
+        }}
+      >
+        {t("botGraph.historyToggleLabel")}
+      </Text>
+    </Pressable>
+  );
+
   return (
     <View
       testID="bot-graph-screen"
@@ -811,14 +1101,17 @@ export function BotGraphScreen({
         testID="bot-graph-topbar"
         style={[
           styles.topBar,
-          layout.compact && styles.topBarCompact,
-          { borderBottomColor: theme.colors.border },
+          isNarrowTopBar && styles.topBarCompact,
+          {
+            borderBottomColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+          },
         ]}
       >
-        {layout.compact ? (
+        {isNarrowTopBar ? (
           <>
             <View style={styles.compactTitleRow}>
-              <View style={styles.titleBlock}>
+              <View style={styles.compactTitleLeft}>
                 <BoundNavHistoryControls
                   theme={theme}
                   compact
@@ -831,7 +1124,7 @@ export function BotGraphScreen({
                 <Icon name="GitMerge" size={16} color={theme.colors.accent} />
                 <Text
                   numberOfLines={1}
-                  style={[styles.screenTitleText, { color: theme.colors.foreground }]}
+                  style={[styles.compactScreenTitleText, { color: theme.colors.foreground }]}
                 >
                   {t("botGraph.screenTitle")}
                 </Text>
@@ -841,7 +1134,7 @@ export function BotGraphScreen({
                 icon="RefreshCw"
                 variant="outline"
                 compactSize
-                hitSlop={5}
+                hitSlop={layout.compact ? 5 : undefined}
                 theme={theme}
                 compactLayout
                 style={styles.compactRefreshBtn}
@@ -853,7 +1146,7 @@ export function BotGraphScreen({
                 }}
               />
             </View>
-            {renderHostPills(true)}
+            {renderHostPills(layout.compact)}
             <View
               testID="bot-graph-controls-row"
               style={[styles.controlsRow, styles.controlsRowCompact]}
@@ -870,137 +1163,106 @@ export function BotGraphScreen({
                 compactLayout
               />
               {viewMode === "topology" ? (
-                <Pressable
-                  testID="bot-graph-history-toggle"
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: showHistory30d }}
-                  hitSlop={COMPACT_TOGGLE_CHIP_HIT_SLOP}
-                  onPress={() =>
-                    updateSidebarPreferences({ botGraphShowHistory30d: !showHistory30d })
-                  }
-                  style={[
-                    styles.toggleChip,
-                    {
-                      backgroundColor: showHistory30d
-                        ? theme.colors.surface2
-                        : theme.colors.surface1,
-                      borderColor: showHistory30d ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Icon
-                    name="Clock"
-                    size={12}
-                    color={showHistory30d ? theme.colors.accent : theme.colors.foregroundMuted}
-                  />
-                  <Text
-                    style={{
-                      fontSize: 11,
-                      fontWeight: showHistory30d ? "600" : "400",
-                      color: showHistory30d
-                        ? theme.colors.foreground
-                        : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {t("botGraph.historyToggleLabel")}
-                  </Text>
-                </Pressable>
+                <View style={styles.compactToggleGroup}>
+                  {renderHiddenToggle(layout.compact)}
+                  {renderHistoryToggle(layout.compact)}
+                </View>
               ) : null}
             </View>
+            {viewMode === "topology" && (needsReplyLabel || activeTruncationKeys.length > 0) ? (
+              <View style={styles.compactSummaryRow}>
+                {renderNeedsReplyPill()}
+                {renderTruncatedPill(true)}
+              </View>
+            ) : null}
           </>
         ) : (
-          <>
-            <View style={styles.titleBlock}>
-              <BoundNavHistoryControls
-                theme={theme}
-                compact={false}
-                showSourcePill={false}
-                showHistoryMenu
-                currentHostId={resolvedHostId || host.id}
-                currentHostLabel={host.label}
-                testIDPrefix="bot-graph-nav"
-                navigation={navigation}
-                openScreen={effectiveOpenScreen}
-              />
-              <Icon name="GitMerge" size={16} color={theme.colors.accent} />
-              <Text
-                numberOfLines={1}
-                style={[styles.screenTitleText, { color: theme.colors.foreground }]}
-              >
-                {t("botGraph.screenTitle")}
-              </Text>
-              {renderHostPills(false)}
-            </View>
-
-            <View testID="bot-graph-controls-row" style={styles.controlsRow}>
-              <SegmentedTabs<BotGraphViewMode>
-                options={viewOptions}
-                value={viewMode}
-                onChange={(next) => {
-                  setViewMode(next);
-                  setSelection(null);
-                  setPendingHighlightTaskId(null);
-                }}
-                theme={theme}
-                compactLayout={false}
-              />
-
-              {viewMode === "topology" ? (
-                <Pressable
-                  testID="bot-graph-history-toggle"
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: showHistory30d }}
-                  onPress={() =>
-                    updateSidebarPreferences({ botGraphShowHistory30d: !showHistory30d })
-                  }
-                  style={[
-                    styles.toggleChip,
-                    {
-                      backgroundColor: showHistory30d
-                        ? theme.colors.surface2
-                        : theme.colors.surface1,
-                      borderColor: showHistory30d ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
+          <View style={styles.desktopTopBarStack}>
+            <View style={styles.desktopTopBarRow}>
+              <View style={styles.titleBlock}>
+                <BoundNavHistoryControls
+                  theme={theme}
+                  compact={false}
+                  showSourcePill={false}
+                  showHistoryMenu
+                  currentHostId={resolvedHostId || host.id}
+                  currentHostLabel={host.label}
+                  testIDPrefix="bot-graph-nav"
+                  navigation={navigation}
+                  openScreen={effectiveOpenScreen}
+                />
+                <Icon name="GitMerge" size={16} color={theme.colors.accent} />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.screenTitleText, { color: theme.colors.foreground }]}
                 >
-                  <Icon
-                    name="Clock"
-                    size={12}
-                    color={showHistory30d ? theme.colors.accent : theme.colors.foregroundMuted}
-                  />
-                  <Text
-                    style={{
-                      fontSize: 11,
-                      fontWeight: showHistory30d ? "600" : "400",
-                      color: showHistory30d
-                        ? theme.colors.foreground
-                        : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {t("botGraph.historyToggleLabel")}
-                  </Text>
-                </Pressable>
-              ) : null}
+                  {t("botGraph.screenTitle")}
+                </Text>
+                <SegmentedTabs<BotGraphViewMode>
+                  options={viewOptions}
+                  value={viewMode}
+                  onChange={(next) => {
+                    setViewMode(next);
+                    setSelection(null);
+                    setPendingHighlightTaskId(null);
+                  }}
+                  theme={theme}
+                  compactLayout={false}
+                />
+              </View>
 
-              <ActionButton
-                accessibilityLabel={t("botGraph.refreshAction")}
-                label={t("botGraph.refreshAction")}
-                icon="RefreshCw"
-                variant="outline"
-                compactSize
-                theme={theme}
-                compactLayout={false}
-                onPress={() => {
-                  void loadTopology();
-                  if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
-                    void loadTaskFlow(selectedRootTaskIdsRef.current);
-                  }
-                }}
-              />
+              <View style={styles.desktopRightCluster}>
+                {viewMode === "topology" ? (
+                  <>
+                    {renderNeedsReplyPill()}
+                    {renderTruncatedPill(false)}
+                  </>
+                ) : null}
+                <ActionButton
+                  accessibilityLabel={t("botGraph.refreshAction")}
+                  label={t("botGraph.refreshAction")}
+                  icon="RefreshCw"
+                  variant="outline"
+                  compactSize
+                  theme={theme}
+                  compactLayout={false}
+                  onPress={() => {
+                    void loadTopology();
+                    if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
+                      void loadTaskFlow(selectedRootTaskIdsRef.current);
+                    }
+                  }}
+                />
+              </View>
             </View>
-          </>
+
+            {viewMode === "topology" || selectableHostEntries.length > 1 ? (
+              <View
+                testID="bot-graph-controls-row"
+                style={[styles.desktopSubRow, { borderTopColor: theme.colors.border }]}
+              >
+                <View style={styles.desktopSubLeft}>{renderHostPills(false)}</View>
+                {viewMode === "topology" ? (
+                  <View style={styles.desktopSubRight}>
+                    {renderHiddenToggle(false)}
+                    {renderHistoryToggle(false)}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
         )}
       </View>
+
+      {showTruncatedPopover && activeTruncationKeys.length > 0 ? (
+        <Pressable
+          testID="bot-graph-truncated-backdrop"
+          accessibilityRole="button"
+          accessibilityLabel={t("botGraph.closeDrawerA11y")}
+          onPress={() => setShowTruncatedPopover(false)}
+          style={styles.popoverBackdrop}
+        />
+      ) : null}
 
       {errorMsg ? (
         <View
@@ -1110,17 +1372,11 @@ export function BotGraphScreen({
 const styles = StyleSheet.create({
   screen: {
     flex: 1,
+    position: "relative",
   },
   topBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    flexWrap: "wrap",
-    gap: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
     borderBottomWidth: 1,
-    zIndex: 30,
+    zIndex: 50,
   },
   topBarCompact: {
     flexDirection: "column",
@@ -1129,12 +1385,88 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
   },
+  desktopTopBarStack: {
+    flexDirection: "column",
+  },
+  desktopTopBarRow: {
+    position: "relative",
+    zIndex: 80,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    minHeight: 48,
+  },
+  desktopRightCluster: {
+    position: "relative",
+    zIndex: 85,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flexShrink: 0,
+  },
+  desktopSubRow: {
+    position: "relative",
+    zIndex: 30,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 6,
+    borderTopWidth: 1,
+    maxWidth: "100%",
+    flexShrink: 1,
+  },
+  desktopSubLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  desktopSubRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flexShrink: 0,
+  },
   compactTitleRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
     width: "100%",
+  },
+  compactTitleLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  compactScreenTitleText: {
+    fontSize: 14,
+    fontWeight: "600",
+    flexShrink: 0,
+  },
+  compactSummaryRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+    width: "100%",
+    zIndex: 60,
+  },
+  compactToggleGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
   },
   compactRefreshBtn: {
     minWidth: 34,
@@ -1152,9 +1484,76 @@ const styles = StyleSheet.create({
     zIndex: 40,
   },
   screenTitleText: {
-    fontSize: 15,
-    fontWeight: "700",
+    fontSize: 14,
+    fontWeight: "600",
     flexShrink: 1,
+  },
+  summaryPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    flexShrink: 0,
+  },
+  summaryDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  summaryPillText: {
+    fontSize: 11,
+    fontWeight: "500",
+    fontVariant: ["tabular-nums"],
+  },
+  truncatedAnchorWrap: {
+    position: "relative",
+    zIndex: 85,
+  },
+  popoverBackdrop: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 40,
+  },
+  truncatedPopover: {
+    position: "absolute",
+    top: "100%",
+    right: 0,
+    marginTop: 6,
+    minWidth: 232,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 8,
+    zIndex: 90,
+  },
+  truncatedPopoverCompact: {
+    right: undefined,
+    left: 0,
+    minWidth: 210,
+  },
+  truncatedPopoverHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  truncatedChipsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  truncatedItemChip: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
   },
   hostPills: {
     flexDirection: "row",

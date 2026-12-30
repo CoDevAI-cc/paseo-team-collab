@@ -1032,6 +1032,218 @@ export function filterTopologyEdgesByKind(
   return edges.filter((e) => e.kind === filter);
 }
 
+export interface BotGraphAggregatedTopologyEdge extends BotGraphTopologyEdge {
+  readonly primaryKind: BotGraphEdgeKind;
+  readonly sourceEdges: readonly BotGraphTopologyEdge[];
+}
+
+export function aggregateFoldedTopologyEdges(
+  edges: readonly BotGraphTopologyEdge[],
+  resolveVisibleNodeKey: (nodeKey: string) => string | undefined,
+): BotGraphAggregatedTopologyEdge[] {
+  const buckets = new Map<
+    string,
+    {
+      sourceVisibleId: string;
+      targetVisibleId: string;
+      primaryKind: BotGraphEdgeKind;
+      layer: BotGraphEdgeLayer;
+      severity: BotGraphSeverity;
+      count: number;
+      rootTaskIds: Set<string>;
+      itemsByKey: Map<string, BotGraphEdgeItemSummary>;
+      sourceEdges: BotGraphTopologyEdge[];
+    }
+  >();
+
+  for (const edge of edges) {
+    const sourceVisibleId = resolveVisibleNodeKey(edge.fromNodeKey);
+    const targetVisibleId = resolveVisibleNodeKey(edge.toNodeKey);
+    if (!sourceVisibleId || !targetVisibleId || sourceVisibleId === targetVisibleId) {
+      continue;
+    }
+    const primaryKind = edge.kind;
+    const layer: BotGraphEdgeLayer =
+      edge.layer === "history_30d" || edge.kind === "bot_bot_history_30d"
+        ? "history_30d"
+        : "active";
+    const bucketKey = `${sourceVisibleId}->${targetVisibleId}:${primaryKind}:${layer}`;
+    let bucket = buckets.get(bucketKey);
+    if (!bucket) {
+      bucket = {
+        sourceVisibleId,
+        targetVisibleId,
+        primaryKind,
+        layer,
+        severity: layer === "active" ? edge.severity : "normal",
+        count: 0,
+        rootTaskIds: new Set<string>(),
+        itemsByKey: new Map<string, BotGraphEdgeItemSummary>(),
+        sourceEdges: [],
+      };
+      buckets.set(bucketKey, bucket);
+    }
+    bucket.count += Math.max(1, edge.count);
+    bucket.sourceEdges.push(edge);
+    if (layer === "active" && severityRank(edge.severity) > severityRank(bucket.severity)) {
+      bucket.severity = edge.severity;
+    }
+    for (const rootId of edge.rootTaskIds) {
+      if (rootId) bucket.rootTaskIds.add(rootId);
+    }
+    for (const item of edge.items) {
+      const itemKey = `${item.kind}:${item.id}`;
+      if (!bucket.itemsByKey.has(itemKey)) {
+        bucket.itemsByKey.set(itemKey, item);
+      }
+    }
+  }
+
+  const out: BotGraphAggregatedTopologyEdge[] = [];
+  for (const bucket of buckets.values()) {
+    const items = Array.from(bucket.itemsByKey.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt),
+    );
+    if (bucket.sourceEdges.length === 1) {
+      const only = bucket.sourceEdges[0]!;
+      out.push({
+        ...only,
+        fromNodeKey: bucket.sourceVisibleId,
+        toNodeKey: bucket.targetVisibleId,
+        layer: bucket.layer,
+        primaryKind: bucket.primaryKind,
+        sourceEdges: bucket.sourceEdges,
+      });
+      continue;
+    }
+    out.push({
+      edgeKey: `agg:${bucket.primaryKind}:${bucket.layer}:${bucket.sourceVisibleId}->${bucket.targetVisibleId}`,
+      kind: bucket.primaryKind,
+      layer: bucket.layer,
+      fromNodeKey: bucket.sourceVisibleId,
+      toNodeKey: bucket.targetVisibleId,
+      count: bucket.count,
+      severity: bucket.severity,
+      rootTaskIds: Array.from(bucket.rootTaskIds),
+      items,
+      primaryKind: bucket.primaryKind,
+      sourceEdges: bucket.sourceEdges,
+    });
+  }
+
+  out.sort((a, b) => {
+    const layerA = a.layer ?? "active";
+    const layerB = b.layer ?? "active";
+    if (layerA !== layerB) {
+      return layerA === "active" ? -1 : 1;
+    }
+    return a.edgeKey.localeCompare(b.edgeKey);
+  });
+  return out;
+}
+
+export function formatCronHumanReadable(
+  schedule: string | null | undefined,
+  locale: "zh" | "en",
+): string | null {
+  const raw = schedule?.trim();
+  if (!raw) return null;
+  const parts = raw.split(/\s+/);
+  if (parts.length !== 5) {
+    return raw;
+  }
+  const [min, hour, dom, mon, dow] = parts;
+  const isZh = locale === "zh";
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+
+  // Every N minutes: */N * * * *
+  if (min!.startsWith("*/") && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
+    const step = Number(min!.slice(2));
+    if (Number.isInteger(step) && step > 0) {
+      return isZh ? `每 ${step} 分钟` : `Every ${step} min`;
+    }
+  }
+  // Every N hours: 0 */N * * *
+  if (min === "0" && hour!.startsWith("*/") && dom === "*" && mon === "*" && dow === "*") {
+    const step = Number(hour!.slice(2));
+    if (Number.isInteger(step) && step > 0) {
+      return isZh ? `每 ${step} 小时` : `Every ${step} hr`;
+    }
+  }
+  if (/^\d+$/.test(min!) && /^\d+$/.test(hour!) && dom === "*" && mon === "*") {
+    const h = Number(hour);
+    const m = Number(min);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      const hhmm = `${pad2(h)}:${pad2(m)}`;
+      if (dow === "*") {
+        return isZh ? `每天 ${hhmm}` : `Daily ${hhmm}`;
+      }
+      if (dow === "1-5") {
+        return isZh ? `工作日 ${hhmm}` : `Weekdays ${hhmm}`;
+      }
+      if (dow === "0,6" || dow === "6,0" || dow === "6-7") {
+        return isZh ? `周末 ${hhmm}` : `Weekends ${hhmm}`;
+      }
+      const singleDay = /^[0-7]$/.test(dow!) ? Number(dow) % 7 : -1;
+      if (singleDay >= 0) {
+        const zhDays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+        const enDays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        return isZh ? `每${zhDays[singleDay]} ${hhmm}` : `${enDays[singleDay]} ${hhmm}`;
+      }
+    }
+  }
+  return raw;
+}
+
+export function computeTopologyNeedsReplySummary(
+  topology: Pick<
+    BotGraphTopologyPayload,
+    "needsReplyBotCount" | "needsReplyThreadCount" | "members" | "bots"
+  >,
+): { botCount: number; threadCount: number } {
+  let botNeedsInputCount = 0;
+  let threadSum = 0;
+  for (const b of topology.bots) {
+    if (b.status === "needs_input") {
+      botNeedsInputCount += 1;
+    }
+    threadSum += Math.max(0, b.needsReplyThreadCount ?? 0);
+  }
+  const botCount =
+    typeof topology.needsReplyBotCount === "number" && Number.isFinite(topology.needsReplyBotCount)
+      ? Math.max(0, Math.floor(topology.needsReplyBotCount))
+      : botNeedsInputCount;
+  const threadCount =
+    typeof topology.needsReplyThreadCount === "number" &&
+    Number.isFinite(topology.needsReplyThreadCount)
+      ? Math.max(0, Math.floor(topology.needsReplyThreadCount))
+      : threadSum;
+  return { botCount, threadCount };
+}
+
+export type BotGraphTruncationKey = keyof BotGraphTopologyTruncated;
+
+const BOT_GRAPH_TRUNCATION_KEYS: readonly BotGraphTruncationKey[] = [
+  "tasks",
+  "dispatches",
+  "delegations",
+  "triggerRuns",
+  "taskEvents",
+];
+
+export function getActiveTopologyTruncationKeys(
+  truncated: BotGraphTopologyTruncated | null | undefined,
+): BotGraphTruncationKey[] {
+  if (!truncated) return [];
+  return BOT_GRAPH_TRUNCATION_KEYS.filter((key) => truncated[key] === true);
+}
+
+export function hasAnyTopologyTruncation(
+  truncated: BotGraphTopologyTruncated | null | undefined,
+): boolean {
+  return getActiveTopologyTruncationKeys(truncated).length > 0;
+}
+
 export interface TopologyHighlightResult {
   readonly active: boolean;
   readonly highlightedNodeKeys: ReadonlySet<string>;
@@ -1205,6 +1417,7 @@ export interface TopologyGroupLayout {
 
 export interface TopologyCanvasEdgePath {
   readonly edge: BotGraphTopologyEdge;
+  readonly sourceEdges?: readonly BotGraphTopologyEdge[];
   readonly d: string;
   readonly startX: number;
   readonly startY: number;
@@ -1365,7 +1578,7 @@ export function computeTopologyCanvasLayout(
       x: tier0X,
       y: y0,
       width: tier0W,
-      height: 54,
+      height: 64,
     };
     triggerRects.push(rect);
     rectByKey.set(rect.nodeKey, rect);
@@ -1562,39 +1775,62 @@ export function computeTopologyCanvasLayout(
     return undefined;
   };
 
+  const aggregatedEdges = aggregateFoldedTopologyEdges(
+    visibleEdges,
+    (nodeKey) => resolveRectWithFallback(nodeKey)?.nodeKey,
+  );
+
   const edgePaths: TopologyCanvasEdgePath[] = [];
-  let botArcIndex = 0;
+
+  // Deterministic spread offset when multiple primaryKind edges share (fromNodeKey, toNodeKey, layer)
+  const parallelGroupCounts = new Map<string, number>();
+  const parallelGroupSeen = new Map<string, number>();
+  for (const edge of aggregatedEdges) {
+    const layer =
+      edge.layer === "history_30d" || edge.kind === "bot_bot_history_30d"
+        ? "history_30d"
+        : "active";
+    const groupKey = `${edge.fromNodeKey}->${edge.toNodeKey}:${layer}`;
+    parallelGroupCounts.set(groupKey, (parallelGroupCounts.get(groupKey) ?? 0) + 1);
+  }
 
   const getAnchorY = (rect: TopologyNodeRect): number =>
     rect.tier === 1 && rect.nodeKey.startsWith("bot:")
       ? rect.y + Math.min(rect.height / 2, BOT_GRAPH_TOPOLOGY_BOT_CARD_COLLAPSED_HEIGHT / 2)
       : rect.y + rect.height / 2;
 
-  for (const edge of visibleEdges) {
-    const fromRect = resolveRectWithFallback(edge.fromNodeKey);
-    const toRect = resolveRectWithFallback(edge.toNodeKey);
+  for (const edge of aggregatedEdges) {
+    const fromRect = rectByKey.get(edge.fromNodeKey);
+    const toRect = rectByKey.get(edge.toNodeKey);
     if (!fromRect || !toRect || fromRect.nodeKey === toRect.nodeKey) continue;
 
     const isDashed = edge.layer === "history_30d" || edge.kind === "bot_bot_history_30d";
+    const layerKey = isDashed ? "history_30d" : "active";
+    const pairKey = `${edge.fromNodeKey}->${edge.toNodeKey}:${layerKey}`;
+    const groupTotal = parallelGroupCounts.get(pairKey) ?? 1;
+    const groupIndex = parallelGroupSeen.get(pairKey) ?? 0;
+    parallelGroupSeen.set(pairKey, groupIndex + 1);
+    const kindSpreadOffset = groupTotal > 1 ? (groupIndex - (groupTotal - 1) / 2) * 18 : 0;
     const isSameTierArc =
       fromRect.tier === toRect.tier ||
       edge.kind === "bot_bot_active" ||
       edge.kind === "bot_bot_history_30d";
 
     if (isSameTierArc) {
-      const slot = botArcIndex;
-      botArcIndex += 1;
-      const laneOffset = 34 + (slot % 4) * 26;
       const startX = fromRect.x + fromRect.width;
-      const startY = getAnchorY(fromRect) + (isDashed ? 8 : -8);
+      const startY = getAnchorY(fromRect) + (isDashed ? 10 : -10) + kindSpreadOffset * 0.4;
       const endX = toRect.x + toRect.width;
-      const endY = getAnchorY(toRect) + (isDashed ? 8 : -8);
+      const endY = getAnchorY(toRect) + (isDashed ? 10 : -10) + kindSpreadOffset * 0.4;
+      const vertDist = Math.abs(endY - startY);
+      const laneOffset =
+        Math.min(86, 40 + vertDist * 0.2) + (isDashed ? 22 : 0) + Math.abs(kindSpreadOffset);
       const ctrlX = Math.max(startX, endX) + laneOffset;
       const d = `M ${startX} ${startY} C ${ctrlX} ${startY}, ${ctrlX} ${endY}, ${endX} ${endY}`;
       const midX = 0.125 * startX + 0.75 * ctrlX + 0.125 * endX;
-      const midY = (startY + endY) / 2 + (isDashed ? 11 : -11);
+      const midY = (startY + endY) / 2 + (isDashed ? 12 : -12);
       edgePaths.push({
         edge,
+        sourceEdges: edge.sourceEdges,
         d,
         startX,
         startY,
@@ -1610,24 +1846,25 @@ export function computeTopologyCanvasLayout(
 
     const forward = fromRect.x < toRect.x;
     const startX = forward ? fromRect.x + fromRect.width : fromRect.x;
-    const startY = getAnchorY(fromRect);
+    const startY = getAnchorY(fromRect) + kindSpreadOffset * 0.45;
     const endX = forward ? toRect.x : toRect.x + toRect.width;
-    const endY = getAnchorY(toRect);
+    const endY = getAnchorY(toRect) + kindSpreadOffset * 0.45;
     const dx = Math.abs(endX - startX);
     const dir = forward ? 1 : -1;
     let c1x = startX + dir * Math.max(36, dx * 0.45);
     let c2x = endX - dir * Math.max(36, dx * 0.45);
     let midX = (startX + endX) / 2;
-    let midY = (startY + endY) / 2;
+    let midY = (startY + endY) / 2 + kindSpreadOffset;
     if (toRect.tier === targetTier && forward) {
       c1x = startX + Math.max(54, dx * 0.56);
       c2x = endX - Math.max(32, dx * 0.28);
       midX = startX + (endX - startX) * 0.78;
-      midY = startY + (endY - startY) * 0.78;
+      midY = startY + (endY - startY) * 0.78 + kindSpreadOffset * 0.6;
     }
     const d = `M ${startX} ${startY} C ${c1x} ${startY}, ${c2x} ${endY}, ${endX} ${endY}`;
     edgePaths.push({
       edge,
+      sourceEdges: edge.sourceEdges,
       d,
       startX,
       startY,

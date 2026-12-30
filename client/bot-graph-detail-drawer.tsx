@@ -38,9 +38,13 @@ import { BotAvatar } from "./bot-avatars.js";
 import { BotTaskDecisionsSection } from "./bot-task-decisions-section.js";
 import {
   buildMemberLifecycleSegments,
+  formatTriggerDisplayTitle,
+  formatWorkspaceLabel,
   getGraphThreadKindLabelKey,
   getGraphThreadLifecycleLabelKey,
   getTopologyEdgeKindLabelKey,
+  getTriggerSourceKindLabelKey,
+  getTriggerStatusLabelKey,
 } from "./bot-topology-view.js";
 import {
   getAgentRuntimeStatusLabelKey,
@@ -70,7 +74,7 @@ export type BotGraphSelection =
   | { kind: "workspace"; workspace: BotGraphTopologyWorkspaceGroup }
   | { kind: "agent"; agent: BotGraphTopologyAgentSummary }
   | { kind: "archived_agents"; workspace: BotGraphTopologyWorkspaceGroup }
-  | { kind: "edge"; edge: BotGraphTopologyEdge }
+  | { kind: "edge"; edge: BotGraphTopologyEdge; sourceEdges?: readonly BotGraphTopologyEdge[] }
   | { kind: "task_node"; task: BotGraphTaskFlowNode };
 
 export interface BotGraphDetailDrawerProps {
@@ -263,13 +267,13 @@ export function BotGraphDetailDrawer({
   } else if (selection.kind === "member") {
     headerTitle = selection.member.name;
   } else if (selection.kind === "trigger") {
-    headerTitle = selection.trigger.label;
+    headerTitle = formatTriggerDisplayTitle(selection.trigger, t);
   } else if (selection.kind === "workspace") {
-    headerTitle = selection.workspace.name;
+    headerTitle = formatWorkspaceLabel(selection.workspace);
   } else if (selection.kind === "agent") {
     headerTitle = selection.agent.title;
   } else if (selection.kind === "archived_agents") {
-    headerTitle = `${selection.workspace.name} (+${selection.workspace.archivedCount})`;
+    headerTitle = `${formatWorkspaceLabel(selection.workspace)} (+${selection.workspace.archivedCount})`;
   } else if (selection.kind === "edge") {
     const isHistEdge =
       selection.edge.layer === "history_30d" || selection.edge.kind === "bot_bot_history_30d";
@@ -349,7 +353,7 @@ export function BotGraphDetailDrawer({
     const matchedHandoff = (topology?.handoffTargets ?? []).find((ht) => ht.nodeKey === nodeKey);
     if (matchedHandoff) return matchedHandoff.label;
     for (const wg of topology?.workspaceGroups ?? []) {
-      if (wg.nodeKey === nodeKey) return wg.name;
+      if (wg.nodeKey === nodeKey) return formatWorkspaceLabel(wg);
       const activeAg = wg.activeAgents.find((ag) => ag.nodeKey === nodeKey);
       if (activeAg) return activeAg.title;
       const archivedAg = wg.archivedAgents.find((ag) => ag.nodeKey === nodeKey);
@@ -358,7 +362,7 @@ export function BotGraphDetailDrawer({
     const matchedMember = topology?.members.find((m) => m.nodeKey === nodeKey);
     if (matchedMember) return matchedMember.name;
     const matchedTrigger = topology?.triggers.find((tr) => tr.nodeKey === nodeKey);
-    if (matchedTrigger) return matchedTrigger.label;
+    if (matchedTrigger) return formatTriggerDisplayTitle(matchedTrigger, t);
     return nodeKey;
   };
 
@@ -894,6 +898,7 @@ export function BotGraphDetailDrawer({
 
     if (selection.kind === "trigger") {
       const tr = selection.trigger;
+      const runCount = tr.runs ?? tr.recentRunCount;
       return (
         <View style={styles.bodyStack}>
           <View style={styles.metaChips}>
@@ -904,11 +909,21 @@ export function BotGraphDetailDrawer({
               ]}
             >
               <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                {tr.kind === "schedule"
-                  ? t("botGraph.triggerScheduleKind")
-                  : t("botGraph.triggerEventKind")}
+                {t(getTriggerSourceKindLabelKey(tr))}
               </Text>
             </View>
+            {tr.status ? (
+              <View
+                style={[
+                  styles.pill,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                  {t(getTriggerStatusLabelKey(tr.status))}
+                </Text>
+              </View>
+            ) : null}
             <View
               style={[
                 styles.pill,
@@ -918,7 +933,7 @@ export function BotGraphDetailDrawer({
               <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
                 {translateCount(
                   t,
-                  tr.recentRunCount,
+                  runCount,
                   "botGraph.recentRunsCountOne",
                   "botGraph.recentRunsCount",
                 )}
@@ -940,6 +955,25 @@ export function BotGraphDetailDrawer({
               </Text>
             </View>
           </View>
+          {tr.botName || tr.schedule || tr.lastRunAt ? (
+            <View style={styles.sectionBlock}>
+              {tr.botName ? (
+                <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+                  {`${t("botGraph.triggerBotLabel")}: ${tr.botName}`}
+                </Text>
+              ) : null}
+              {tr.schedule ? (
+                <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+                  {`${t("botGraph.triggerScheduleLabel")}: ${tr.schedule}`}
+                </Text>
+              ) : null}
+              {tr.lastRunAt ? (
+                <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+                  {`${t("botGraph.triggerLastRunLabel")}: ${tr.lastRunAt}${tr.lastRunStatus ? ` · ${formatStatusText(tr.lastRunStatus)}` : ""}`}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
         </View>
       );
     }
@@ -1444,7 +1478,7 @@ export function BotGraphDetailDrawer({
       const showingArchivedFirst = selection.kind === "archived_agents";
       return (
         <View style={styles.bodyStack}>
-          {wg.branch ? (
+          {wg.branch && !wg.displayLabel?.includes(wg.branch) ? (
             <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{wg.branch}</Text>
           ) : null}
           {wg.workspaceId && navigation?.openWorkspace ? (
@@ -2242,9 +2276,9 @@ export function BotGraphDetailDrawer({
                         numberOfLines={1}
                         style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}
                       >
-                        {wg.name}
+                        {formatWorkspaceLabel(wg)}
                       </Text>
-                      {wg.branch ? (
+                      {wg.branch && !wg.displayLabel?.includes(wg.branch) ? (
                         <Text
                           numberOfLines={1}
                           style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
@@ -2289,7 +2323,97 @@ export function BotGraphDetailDrawer({
 
     if (selection.kind === "edge") {
       const edge = selection.edge;
+      const sourceEdges = selection.sourceEdges;
       const isHist = edge.layer === "history_30d" || edge.kind === "bot_bot_history_30d";
+      let edgeBody: React.ReactNode;
+      if (edge.items.length > 0) {
+        edgeBody = (
+          <View style={styles.sectionBlock}>
+            {edge.items.map((item) => (
+              <View
+                key={`${item.kind}:${item.id}`}
+                style={[
+                  styles.itemCard,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Text style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}>
+                  {item.title}
+                </Text>
+                <View style={styles.rowBetween}>
+                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                    {t(getGraphEdgeItemKindLabelKey(item.kind))} · {formatStatusText(item.status)}
+                  </Text>
+                  {item.rootTaskId ? (
+                    <Pressable
+                      testID={`bot-graph-edge-item-flow-${item.rootTaskId}`}
+                      accessibilityRole="button"
+                      onPress={() =>
+                        onOpenTaskFlow(item.rootTaskId!, item.kind === "task" ? item.id : null)
+                      }
+                      style={[
+                        styles.smallBtn,
+                        {
+                          borderColor: theme.colors.accent,
+                          backgroundColor: theme.colors.surface1,
+                        },
+                      ]}
+                    >
+                      <Icon name="GitBranch" size={11} color={theme.colors.accent} />
+                      <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accent }}>
+                        {t("botGraph.viewTaskFlowAction")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+            ))}
+            {edge.count > edge.items.length ? (
+              <Text
+                testID="bot-graph-drawer-edge-partial-note"
+                style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
+              >
+                {t("botGraph.edgeItemsPartialNote", {
+                  shown: edge.items.length,
+                  total: edge.count,
+                })}
+              </Text>
+            ) : null}
+          </View>
+        );
+      } else if (sourceEdges && sourceEdges.length > 1) {
+        edgeBody = (
+          <View style={styles.sectionBlock}>
+            {sourceEdges.map((se) => (
+              <View
+                key={se.edgeKey}
+                style={[
+                  styles.itemCard,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Text style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}>
+                  {t(getTopologyEdgeKindLabelKey(se.kind))}
+                </Text>
+                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                  {translateCount(
+                    t,
+                    se.count,
+                    "botGraph.edgeItemsCountOne",
+                    "botGraph.edgeItemsCount",
+                  )}
+                </Text>
+              </View>
+            ))}
+          </View>
+        );
+      } else {
+        edgeBody = (
+          <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+            {t("botGraph.edgeStructuralNote")}
+          </Text>
+        );
+      }
       return (
         <View style={styles.bodyStack}>
           <View style={styles.metaChips}>
@@ -2338,57 +2462,22 @@ export function BotGraphDetailDrawer({
                 )}
               </Text>
             </View>
+            {sourceEdges && sourceEdges.length > 1 ? (
+              <View
+                testID="bot-graph-drawer-edge-merged-pill"
+                style={[
+                  styles.pill,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                  {t("botGraph.aggregatedEdgeSummary", { count: sourceEdges.length })}
+                </Text>
+              </View>
+            ) : null}
           </View>
 
-          {edge.items.length === 0 ? (
-            <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
-              {t("botGraph.edgeStructuralNote")}
-            </Text>
-          ) : (
-            <View style={styles.sectionBlock}>
-              {edge.items.map((item) => (
-                <View
-                  key={`${item.kind}:${item.id}`}
-                  style={[
-                    styles.itemCard,
-                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                  ]}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}>
-                    {item.title}
-                  </Text>
-                  <View style={styles.rowBetween}>
-                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                      {t(getGraphEdgeItemKindLabelKey(item.kind))} · {formatStatusText(item.status)}
-                    </Text>
-                    {item.rootTaskId ? (
-                      <Pressable
-                        testID={`bot-graph-edge-item-flow-${item.rootTaskId}`}
-                        accessibilityRole="button"
-                        onPress={() =>
-                          onOpenTaskFlow(item.rootTaskId!, item.kind === "task" ? item.id : null)
-                        }
-                        style={[
-                          styles.smallBtn,
-                          {
-                            borderColor: theme.colors.accent,
-                            backgroundColor: theme.colors.surface1,
-                          },
-                        ]}
-                      >
-                        <Icon name="GitBranch" size={11} color={theme.colors.accent} />
-                        <Text
-                          style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accent }}
-                        >
-                          {t("botGraph.viewTaskFlowAction")}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                </View>
-              ))}
-            </View>
-          )}
+          {edgeBody}
         </View>
       );
     }

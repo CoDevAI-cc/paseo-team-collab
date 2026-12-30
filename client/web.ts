@@ -5250,6 +5250,9 @@ export interface GraphSvgPathSpec {
   readonly dashed?: boolean;
   readonly opacity?: number;
   readonly arrowPoints?: string;
+  readonly onPress?: () => void;
+  readonly onHoverIn?: () => void;
+  readonly onHoverOut?: () => void;
 }
 
 export function GraphEdgeSvgOverlay({
@@ -5281,7 +5284,23 @@ export function GraphEdgeSvgOverlay({
       },
     },
     ...paths.flatMap((p) => {
-      const elements: React.ReactElement[] = [
+      const elements: React.ReactElement[] = [];
+      if (p.onPress || p.onHoverIn || p.onHoverOut) {
+        elements.push(
+          React.createElement("path", {
+            key: `hit:${p.edgeKey}`,
+            d: p.d,
+            fill: "none",
+            stroke: "transparent",
+            strokeWidth: 14,
+            style: { pointerEvents: "stroke", cursor: p.onPress ? "pointer" : "default" },
+            ...(p.onPress ? { onClick: p.onPress } : {}),
+            ...(p.onHoverIn ? { onMouseEnter: p.onHoverIn } : {}),
+            ...(p.onHoverOut ? { onMouseLeave: p.onHoverOut } : {}),
+          }),
+        );
+      }
+      elements.push(
         React.createElement("path", {
           key: `path:${p.edgeKey}`,
           d: p.d,
@@ -5292,7 +5311,7 @@ export function GraphEdgeSvgOverlay({
           opacity: p.opacity ?? 1,
           ...(p.dashed ? { strokeDasharray: "5 4" } : {}),
         }),
-      ];
+      );
       if (p.arrowPoints) {
         elements.push(
           React.createElement("polygon", {
@@ -5306,6 +5325,28 @@ export function GraphEdgeSvgOverlay({
       return elements;
     }),
   );
+}
+
+export function subscribeWebEscapeKey(onEscape: () => void): () => void {
+  if (Platform.OS !== "web") {
+    return () => {};
+  }
+  const win = globalThis as {
+    addEventListener?: (type: string, listener: (ev: { key?: string }) => void) => void;
+    removeEventListener?: (type: string, listener: (ev: { key?: string }) => void) => void;
+  };
+  if (typeof win.addEventListener !== "function" || typeof win.removeEventListener !== "function") {
+    return () => {};
+  }
+  const handleKeyDown = (ev: { key?: string }) => {
+    if (ev.key === "Escape") {
+      onEscape();
+    }
+  };
+  win.addEventListener("keydown", handleKeyDown);
+  return () => {
+    win.removeEventListener?.("keydown", handleKeyDown);
+  };
 }
 
 export function setWebElementTitle(node: unknown, title?: string): void {

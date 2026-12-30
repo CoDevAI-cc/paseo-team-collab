@@ -7209,13 +7209,22 @@ export function buildShowcaseHubPromoteResult(
 export function buildShowcaseBotTopology(
   hostId: string = "mac-studio-01",
   options: {
+    mode?: "live" | "full" | "triggers" | "archived" | "history_30d";
+    includeHidden?: boolean;
     includeHistory30d?: boolean;
     focusRootTaskId?: string | null;
     focusRootTaskIds?: readonly string[];
   } = {},
 ): BotGraphTopologyPayload {
   const effectiveHostId = hostId === "linux-runner-eu" ? "linux-runner-eu" : "mac-studio-01";
-  const includeHistory30d = options.includeHistory30d === true;
+  const effectiveMode = options.mode ?? "full";
+  const includeHidden = options.includeHidden ?? true;
+  let includeHistory30d = options.includeHistory30d === true;
+  if (effectiveMode === "live") {
+    includeHistory30d = false;
+  } else if (effectiveMode === "history_30d") {
+    includeHistory30d = true;
+  }
   const conductor = SHOWCASE_BOTS.find((b) => b.bot.id === "release-conductor")!;
   const qaBot = SHOWCASE_BOTS.find((b) => b.bot.id === "qa-triage")!;
   const messenger = SHOWCASE_BOTS.find((b) => b.bot.id === "alice-messenger")!;
@@ -7418,6 +7427,22 @@ export function buildShowcaseBotTopology(
           status: "needs_input",
           rootTaskId: "tsk_checkout_cutover",
           createdAt: agoIso(9),
+        },
+        {
+          kind: "delegation",
+          id: "del_announce_attempt_2",
+          title: "Draft rollout summary with QA sign-off (attempt #2)",
+          status: "completed",
+          rootTaskId: "tsk_checkout_cutover",
+          createdAt: agoIso(28),
+        },
+        {
+          kind: "delegation",
+          id: "del_announce_attempt_1",
+          title: "Initial #release-announce checklist draft (attempt #1)",
+          status: "completed",
+          rootTaskId: "tsk_checkout_cutover",
+          createdAt: agoIso(51),
         },
       ],
     },
@@ -8116,17 +8141,33 @@ export function buildShowcaseBotTopology(
       relatedTaskIds: [],
     },
   ];
-  const aliceBots = botNodes.filter(
+  const visibleBotNodes = includeHidden ? botNodes : botNodes.filter((b) => !b.hidden);
+  const visibleBotIdSet = new Set(visibleBotNodes.map((b) => b.botId));
+  const visibleThreads = threads.filter((thr) => visibleBotIdSet.has(thr.botId));
+  const aliceBots = visibleBotNodes.filter(
     (b) =>
       b.botId === "release-conductor" ||
       b.botId === "alice-messenger" ||
       b.botId === "nightly-curator",
   );
-  const bobBots = botNodes.filter((b) => b.botId === "qa-triage");
+  const bobBots = visibleBotNodes.filter((b) => b.botId === "qa-triage");
+  const needsReplyBotCount = visibleBotNodes.filter((b) => b.status === "needs_input").length;
+  const needsReplyThreadCount = visibleThreads.filter((thr) => thr.needsReply).length;
 
   return {
     hostId: effectiveHostId,
     generatedAt: agoIso(0),
+    mode: effectiveMode,
+    includeHidden,
+    needsReplyBotCount,
+    needsReplyThreadCount,
+    truncated: {
+      tasks: false,
+      dispatches: false,
+      delegations: false,
+      triggerRuns: effectiveHostId === "mac-studio-01",
+      taskEvents: false,
+    },
     members: [
       {
         nodeKey: "member:alice",
@@ -8148,12 +8189,23 @@ export function buildShowcaseBotTopology(
         nodeKey: "trig:schedule:release-conductor:morning-release-check",
         kind: "schedule",
         label: "Morning Release Check (Conductor)",
+        triggerId: "morning-release-check",
+        botId: conductor.bot.id,
+        botName: conductor.bot.shortName ?? conductor.bot.name,
+        sourceKind: "schedule",
+        name: "Morning Release Check",
+        schedule: "0 9 * * 1-5",
+        enabled: true,
+        status: "active",
+        lastRunAt: agoIso(10),
+        lastRunStatus: "completed",
+        runs: 14,
         activeTaskCount: 1,
         recentRunCount: 14,
       },
     ],
-    bots: botNodes,
-    threads,
+    bots: visibleBotNodes,
+    threads: visibleThreads,
     tasks,
     handoffTargets,
     autoFolded: false,
@@ -8165,6 +8217,8 @@ export function buildShowcaseBotTopology(
         nodeKey: "ws:ws-apple-pay",
         workspaceId: "ws-apple-pay",
         name: "apple-pay-checkout",
+        projectName: "storefront",
+        displayLabel: "storefront / feat/v2.4-cutover",
         branch: "feat/v2.4-cutover",
         ownerId: "bot:release-conductor",
         ownerName: "Release Conductor",
@@ -8238,6 +8292,8 @@ export function buildShowcaseBotTopology(
         nodeKey: "ws:ws-release-checklist",
         workspaceId: "ws-release-checklist",
         name: "release-checklist",
+        projectName: "release-ops",
+        displayLabel: "release-ops / main",
         branch: "main",
         ownerId: "member:alice",
         ownerName: "Alice Chen",

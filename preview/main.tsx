@@ -98,7 +98,7 @@ const tasksDirectionParam: BotTaskListDirection | undefined =
     ? tasksDirectionRaw
     : undefined;
 const graphTabParam: BotGraphViewMode =
-  search.get("tab")?.trim() === "topology" ? "topology" : "task_flow";
+  search.get("tab")?.trim() === "task_flow" ? "task_flow" : "topology";
 const graphRootTaskParam = search.get("rootTaskId")?.trim() || null;
 const graphRootTaskIdsRaw = search.get("rootTaskIds")?.trim() || "";
 const graphRootTaskIdsParam = graphRootTaskIdsRaw
