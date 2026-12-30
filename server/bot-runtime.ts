@@ -152,6 +152,7 @@ import {
   BOT_ID_PATTERN,
   BOT_LEARNING_PROMPT_VERSION,
   BOT_PERIODIC_LEARNING_SCHEDULE_ID,
+  BotQuickActionsInputSchema,
   buildDefaultLearningSchedule,
   canMemberEditBot,
   canMemberViewBot,
@@ -2556,6 +2557,11 @@ export class BotRuntime {
       ownerMemberId: actorMemberId,
     });
 
+    const nextQuickActions =
+      input.quickActions !== undefined
+        ? BotQuickActionsInputSchema.parse(input.quickActions)
+        : undefined;
+
     const template = getBotStarterTemplate(input.templateId);
     const now = new Date().toISOString();
     const avatar: BotAvatar = input.avatar ?? buildStarterAvatar(input.templateId);
@@ -2625,6 +2631,7 @@ export class BotRuntime {
       isPrimaryPersonalBot: nextIsPrimaryPersonalBot,
       allowedDelegateBotIds: sanitizeAllowedDelegateBotIds(input.allowedDelegateBotIds, botId),
       ...(input.routingPolicy ? { routingPolicy: input.routingPolicy } : {}),
+      quickActions: nextQuickActions ?? [],
       createdAt: now,
       updatedAt: now,
     };
@@ -2727,6 +2734,13 @@ export class BotRuntime {
       existingScope: existing.scope,
       ownerMemberId: existing.ownerMemberId,
     });
+
+    let nextQuickActions = existing.quickActions ?? [];
+    if (input.quickActions === null) {
+      nextQuickActions = [];
+    } else if (input.quickActions !== undefined) {
+      nextQuickActions = BotQuickActionsInputSchema.parse(input.quickActions);
+    }
 
     this.saveBotSecretsMap(input.inlineSecretValues, `bot:${existing.id}:`);
 
@@ -2873,6 +2887,7 @@ export class BotRuntime {
       isPrimaryPersonalBot: nextIsPrimaryPersonalBot,
       allowedDelegateBotIds: nextAllowedDelegateBotIds,
       ...(nextRoutingPolicy !== undefined ? { routingPolicy: nextRoutingPolicy } : {}),
+      quickActions: nextQuickActions,
       updatedAt: new Date().toISOString(),
     };
 

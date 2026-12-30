@@ -58,6 +58,7 @@ import {
   BotMcpServerEntrySchema,
   BotMcpTransportSchema,
   BotMemoryDocSummarySchema,
+  BotQuickActionsInputSchema,
   BotMemoryPolicySchema,
   BotProfileScopeSchema,
   BotRuntimeSummarySchema,
@@ -174,6 +175,7 @@ export const TeamCollabBotsCreateInputSchema = z.object({
   isPrimaryPersonalBot: z.boolean().optional(),
   allowedDelegateBotIds: z.array(BotIdSchema).max(32).optional(),
   routingPolicy: BotRoutingPolicySchema.optional(),
+  quickActions: BotQuickActionsInputSchema.optional(),
   inlineSecretValues: SecretValuesMapInput,
 });
 
@@ -222,6 +224,7 @@ export const teamCollabBotsUpdateRpc = definePermittedRpc({
     isPrimaryPersonalBot: z.boolean().optional(),
     allowedDelegateBotIds: z.array(BotIdSchema).max(32).optional(),
     routingPolicy: BotRoutingPolicySchema.nullable().optional(),
+    quickActions: BotQuickActionsInputSchema.nullable().optional(),
     inlineSecretValues: SecretValuesMapInput,
   }),
   output: z.object({

@@ -2676,6 +2676,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
         },
         planGateEnabled: true,
         hidden: false,
+        quickActions: [],
         createdAt: "2026-12-15T01:00:00.000Z",
         updatedAt: "2026-12-15T01:00:00.000Z",
       },

@@ -35,6 +35,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 
 import {
   BotWorkbenchQuickActions,
+  mergeQuickActionsForBar,
   QUICK_PROMPT_TEMPLATES,
 } from "../client/bot-workbench-quick-actions.js";
 import { BotWorkbenchScreen } from "../client/bot-workbench-screen.js";
@@ -871,6 +872,194 @@ describe("BotWorkbenchQuickActions", () => {
     const archivedRenderer = await renderWorkbench("team", "thr-archived");
     expect(hasTestId(archivedRenderer.root, "bot-workbench-quick-actions")).toBe(false);
     archivedRenderer.unmount();
+  });
+
+  it("merges custom quickActions before built-ins, deduplicates by id, and enforces scope routing", async () => {
+    const merged = mergeQuickActionsForBar([
+      { id: "release-check", label: "Release", prompt: "Check release", kind: "prompt" },
+      { id: "progress", label: "My Progress", prompt: "Custom progress prompt", kind: "prompt" },
+      { id: "progress", label: "Duplicate", prompt: "Ignored duplicate", kind: "prompt" },
+    ]);
+    expect(merged.map((item) => `${item.source}:${item.id}`)).toEqual([
+      "custom:release-check",
+      "custom:progress",
+      "builtin:readonly_check",
+      "builtin:plan_review",
+    ]);
+
+    const onPrefillDraft = vi.fn();
+    const onConfirmSend = vi.fn(async () => true);
+    const onManageQuickActions = vi.fn();
+    const customActions = [
+      { id: "release-check", label: "Release", prompt: "Check release", kind: "prompt" as const },
+      { id: "progress", label: "My Progress", prompt: "Custom progress", kind: "prompt" as const },
+    ];
+
+    // Team scope: prefill draft, never auto-send.
+    let teamRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      teamRenderer = TestRenderer.create(
+        <BotWorkbenchQuickActions
+          theme={TEST_BOT_THEME}
+          bot={{ ...makeBot("team"), quickActions: customActions }}
+          hostId="m4"
+          hostEntry={makeHostEntry()}
+          actorMemberId="alice"
+          skills={SAMPLE_SKILLS}
+          sending={false}
+          onPrefillDraft={onPrefillDraft}
+          onConfirmSend={onConfirmSend}
+          onSwitchBot={vi.fn(() => true)}
+          onManageQuickActions={onManageQuickActions}
+        />,
+      );
+    });
+    expect(hasTestId(teamRenderer.root, "bot-quick-action-custom-release-check")).toBe(true);
+    expect(hasTestId(teamRenderer.root, "bot-quick-action-custom-progress")).toBe(true);
+    expect(hasTestId(teamRenderer.root, "bot-quick-action-template-progress")).toBe(false);
+    expect(hasTestId(teamRenderer.root, "bot-quick-action-template-readonly_check")).toBe(true);
+
+    await act(async () => {
+      findByTestId(teamRenderer.root, "bot-quick-action-custom-release-check").props.onPress();
+    });
+    expect(onPrefillDraft).toHaveBeenCalledWith("Check release");
+    expect(onConfirmSend).not.toHaveBeenCalled();
+
+    await act(async () => {
+      findByTestId(teamRenderer.root, "bot-quick-action-manage").props.onPress();
+    });
+    expect(onManageQuickActions).toHaveBeenCalledTimes(1);
+    teamRenderer.unmount();
+
+    // Personal scope: opens confirm modal, never single-click sends.
+    let personalRenderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      personalRenderer = TestRenderer.create(
+        <BotWorkbenchQuickActions
+          theme={TEST_BOT_THEME}
+          bot={{ ...makeBot("personal"), quickActions: customActions }}
+          hostId="m4"
+          hostEntry={makeHostEntry()}
+          actorMemberId="alice"
+          skills={SAMPLE_SKILLS}
+          sending={false}
+          onPrefillDraft={onPrefillDraft}
+          onConfirmSend={onConfirmSend}
+          onSwitchBot={vi.fn(() => true)}
+        />,
+      );
+    });
+    expect(hasTestId(personalRenderer.root, "bot-quick-action-manage")).toBe(false);
+    await act(async () => {
+      findByTestId(personalRenderer.root, "bot-quick-action-custom-release-check").props.onPress();
+    });
+    expect(hasTestId(personalRenderer.root, "bot-quick-confirm-modal")).toBe(true);
+    expect(onConfirmSend).not.toHaveBeenCalled();
+    expect(findByTestId(personalRenderer.root, "bot-quick-confirm-input").props.value).toBe(
+      "Check release",
+    );
+    await act(async () => {
+      findByTestId(personalRenderer.root, "bot-quick-confirm-submit").props.onPress();
+    });
+    await flushMicrotasks();
+    expect(onConfirmSend).toHaveBeenCalledWith("Check release");
+    personalRenderer.unmount();
+  });
+
+  it("navigates from workbench + button to General quick actions section and hides + when read-only", async () => {
+    const activeThread: BotThreadSummary = {
+      ...SAMPLE_BOT_SUMMARY.threads[0]!,
+      threadId: "thr-active-manage",
+      botId: "bot-wb-manage",
+      agentId: "ag-active-manage",
+      title: "Active Thread",
+      isPrimary: true,
+    };
+
+    const renderWithEdit = async (canEdit: boolean) => {
+      resetTeamCollabHostRegistry();
+      const summary: BotRuntimeSummary = {
+        ...SAMPLE_BOT_SUMMARY,
+        bot: {
+          ...SAMPLE_BOT_SUMMARY.bot,
+          id: "bot-wb-manage",
+          name: "Manageable Bot",
+          scope: "team",
+          primaryAgentId: activeThread.agentId,
+          quickActions: [{ id: "qa-1", label: "Check", prompt: "Run check", kind: "prompt" }],
+        },
+        threads: [activeThread],
+      };
+      registerTeamCollabHost({
+        ...makeHostEntry(),
+        getBot: async () => ({ found: true, summary }),
+        readBotBrain: async () => ({ ...makeBrain(summary), canEdit }),
+        listBotTasks: async () => ({
+          hostId: "m4",
+          tasks: [],
+          counts: {
+            total: 0,
+            active: 0,
+            pending: 0,
+            inProgress: 0,
+            waiting: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            driftAlert: 0,
+            pendingConfirm: 0,
+            waitingPermission: 0,
+          },
+          nextCursor: null,
+        }),
+      });
+      let renderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotWorkbenchScreen
+            theme={TEST_BOT_THEME}
+            host={{ id: "m4", label: "M4" }}
+            layout={{ compact: false, platform: "web" }}
+            params={{
+              hostId: "m4",
+              botId: "bot-wb-manage",
+              actorMemberId: "alice",
+            }}
+          />,
+        );
+      });
+      await flushMicrotasks(8);
+      return renderer;
+    };
+
+    const editable = await renderWithEdit(true);
+    expect(hasTestId(editable.root, "bot-quick-action-manage")).toBe(true);
+    await act(async () => {
+      findByTestId(editable.root, "bot-quick-action-manage").props.onPress();
+    });
+    await flushMicrotasks(4);
+    expect(hasTestId(editable.root, "bot-general-settings-panel")).toBe(true);
+    expect(hasTestId(editable.root, "bot-general-quick-actions-section")).toBe(true);
+
+    // Flipping from desktop nav (initial null width) to compact nav (390px) must keep
+    // BotGeneralSettingsPanel mounted so unsaved drafts and pending focus survive.
+    expect(hasTestId(editable.root, "bot-workbench-settings-nav")).toBe(true);
+    await act(async () => {
+      findByTestId(editable.root, "bot-quick-actions-add-btn").props.onPress();
+    });
+    expect(hasTestId(editable.root, "bot-quick-action-item-1")).toBe(true);
+    await act(async () => {
+      findByTestId(editable.root, "bot-workbench-settings-view").props.onLayout({
+        nativeEvent: { layout: { width: 390 } },
+      });
+    });
+    expect(hasTestId(editable.root, "bot-workbench-settings-mobile-nav")).toBe(true);
+    expect(hasTestId(editable.root, "bot-quick-action-item-1")).toBe(true);
+    editable.unmount();
+
+    const readOnly = await renderWithEdit(false);
+    expect(hasTestId(readOnly.root, "bot-quick-action-manage")).toBe(false);
+    readOnly.unmount();
   });
 
   it("keeps client/bot-workbench-quick-actions.tsx free of for/for-of/for-in loops (Hermes safety)", () => {
