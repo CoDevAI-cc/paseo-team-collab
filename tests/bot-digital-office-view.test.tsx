@@ -45,7 +45,7 @@ vi.mock("../client/messages.js", () => ({
 }));
 
 import { BotDigitalOfficeView } from "../client/bot-digital-office-view.js";
-import { BotGraphScreen } from "../client/bot-graph-screen.js";
+import { BotGraphScreen, buildTabCacheKey } from "../client/bot-graph-screen.js";
 import { registerTeamCollabHost } from "../client/host-registry.js";
 import enLocale from "../client/locales/en.json" with { type: "json" };
 import zhLocale from "../client/locales/zh-CN.json" with { type: "json" };
@@ -406,5 +406,324 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     expect(zhBg.officeGroupByTeam).toBe("按团队");
     expect(zhBg.officeGroupByMember).toBe("按成员");
     expect(zhBg.officeGroupByHost).toBe("按主机");
+    expect(enBg.officeRoomMembersCountOne).toBe("1 assistant");
+    expect(enBg.officeRoomSubagentsCountOne).toBe("1 subagent");
+    expect(enBg.officeSummaryRoomsOne).toBe("1 room");
+    expect(enBg.officeSummarySubagentsCountOne).toBe("1 subagent");
+    expect(enBg).not.toHaveProperty("officeGroupByLabel");
+    expect(enBg).not.toHaveProperty("officeRoomDutyLounge");
+    expect(enBg).not.toHaveProperty("officeSummaryIdle");
+  });
+
+  it("never leaks remote hostId as viewerHostId across host switches, refresh, and tabs; isolates cache by viewerHostId", async () => {
+    expect(buildTabCacheKey("host-beta", "host-alpha", "alice", "live", false)).not.toBe(
+      buildTabCacheKey("host-beta", "host-gamma", "alice", "live", false),
+    );
+    expect(buildTabCacheKey("host-beta", null, "alice", "live", false)).not.toBe(
+      buildTabCacheKey("host-beta", "host-alpha", "alice", "live", false),
+    );
+
+    const alphaCalls: Array<Record<string, unknown>> = [];
+    const betaCalls: Array<Record<string, unknown>> = [];
+    const alphaPayload = buildShowcaseOfficeScenario("host-alpha", "presence");
+    const betaPayload = buildShowcaseOfficeScenario("host-beta", "hub_spoke");
+
+    const regAlpha = registerTeamCollabHost({
+      hostId: "host-alpha",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: vi.fn(async (input?: unknown) => {
+        alphaCalls.push((input ?? {}) as Record<string, unknown>);
+        return alphaPayload;
+      }),
+    });
+    const regBeta = registerTeamCollabHost({
+      hostId: "host-beta",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: vi.fn(async (input?: unknown) => {
+        betaCalls.push((input ?? {}) as Record<string, unknown>);
+        return betaPayload;
+      }),
+    });
+
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "host-alpha", label: "Alpha Local" } as never}
+            layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+            params={{ hostId: "host-alpha", actorMemberId: "alice", viewMode: "office" }}
+          />,
+        );
+        await flush();
+      });
+
+      expect(alphaCalls.length).toBeGreaterThan(0);
+      expect(alphaCalls[0]!.viewerHostId).toBe("host-alpha");
+
+      // Switch to remote host-beta -> viewerHostId MUST remain local host-alpha
+      await act(async () => {
+        const pill = findByTestIdUnique(tree.root, "bot-graph-host-pill-host-beta");
+        (pill.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      expect(betaCalls.length).toBeGreaterThan(0);
+      betaCalls.forEach((call) => {
+        expect(call.viewerHostId).toBe("host-alpha");
+        expect(call.viewerHostId).not.toBe("host-beta");
+      });
+
+      // Switch to triggers tab on host-beta -> viewerHostId MUST remain host-alpha
+      await act(async () => {
+        const tabs = tree.root.findAll((n) => typeof n.props?.onPress === "function");
+        const trigBtn = tabs.find((n) =>
+          collectTextContent(n).join(" ").includes("botGraph.tabTriggers"),
+        );
+        expect(trigBtn).toBeDefined();
+        (trigBtn!.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      expect(betaCalls.some((c) => c.mode === "triggers" && c.viewerHostId === "host-alpha")).toBe(
+        true,
+      );
+
+      // Switch to history tab on host-beta -> viewerHostId MUST remain host-alpha
+      await act(async () => {
+        const tabs = tree.root.findAll((n) => typeof n.props?.onPress === "function");
+        const histBtn = tabs.find((n) =>
+          collectTextContent(n).join(" ").includes("botGraph.tabHistory"),
+        );
+        expect(histBtn).toBeDefined();
+        (histBtn!.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      expect(
+        betaCalls.some((c) => c.mode === "history_30d" && c.viewerHostId === "host-alpha"),
+      ).toBe(true);
+
+      // Manual refresh -> viewerHostId MUST remain host-alpha
+      const prevCount = betaCalls.length;
+      await act(async () => {
+        const refreshBtn = tree.root.findAll(
+          (n) => n.props?.accessibilityLabel === "botGraph.refreshAction",
+        )[0]!;
+        (refreshBtn.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      expect(betaCalls.length).toBeGreaterThan(prevCount);
+      betaCalls.forEach((call) => {
+        expect(call.viewerHostId).toBe("host-alpha");
+      });
+
+      await act(async () => tree.unmount());
+    } finally {
+      regAlpha.dispose();
+      regBeta.dispose();
+    }
+  });
+
+  it("supports keyboard activation, sibling non-bubbling badges, overflow selection, doorway states, and fallback tab selection", async () => {
+    const hub = buildShowcaseOfficeScenario("mac-studio-01", "hub_spoke");
+    const onSelect = vi.fn();
+    const onOpenBotSchedules = vi.fn();
+    const onOpenBotBlockedTasks = vi.fn();
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      tree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={hub}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={onSelect}
+          onOpenBotSchedules={onOpenBotSchedules}
+          onOpenBotBlockedTasks={onOpenBotBlockedTasks}
+        />,
+      );
+    });
+
+    // 1. Unified label overlay renders after geometry
+    const overlay = tree.root.findAll((n) => n.props?.["data-testid"] === "office-label-overlay");
+    expect(overlay).toHaveLength(1);
+
+    // 2. Desk keyboard Enter / Space activation
+    const desk = tree.root.findAll(
+      (n) => n.props?.["data-testid"] === "office-bot-desk-office-coord",
+    )[0]!;
+    const prevDef = vi.fn();
+    act(() => {
+      (
+        desk.props as { onKeyDown: (ev: { key: string; preventDefault: () => void }) => void }
+      ).onKeyDown({
+        key: "Enter",
+        preventDefault: prevDef,
+      });
+      (
+        desk.props as { onKeyDown: (ev: { key: string; preventDefault: () => void }) => void }
+      ).onKeyDown({
+        key: " ",
+        preventDefault: prevDef,
+      });
+    });
+    expect(onSelect).toHaveBeenCalledTimes(2);
+    expect(prevDef).toHaveBeenCalledTimes(2);
+
+    // 3. Clickable schedule & blocked badges are siblings (NOT nested inside desk role="button")
+    const schedBadge = tree.root.findAll(
+      (n) => n.props?.["data-testid"] === "office-badge-schedule-office-coord",
+    )[0]!;
+    expect(schedBadge.props.role).toBe("button");
+    expect(
+      desk.findAll((n) => n.props?.["data-testid"] === "office-badge-schedule-office-coord"),
+    ).toHaveLength(0);
+    onSelect.mockClear();
+    const stopProp = vi.fn();
+    act(() => {
+      (schedBadge.props as { onClick: (ev: { stopPropagation: () => void }) => void }).onClick({
+        stopPropagation: stopProp,
+      });
+      (
+        schedBadge.props as { onKeyDown: (ev: { key: string; preventDefault: () => void }) => void }
+      ).onKeyDown({
+        key: "Enter",
+        preventDefault: vi.fn(),
+      });
+    });
+    expect(stopProp).toHaveBeenCalledTimes(1);
+    expect(onOpenBotSchedules).toHaveBeenCalledTimes(2);
+    expect(onSelect).not.toHaveBeenCalled();
+
+    const blockedHub = {
+      ...hub,
+      bots: hub.bots.map((b) =>
+        b.botId === "office-ops"
+          ? { ...b, outgoingSummary: { workspaceCount: 0, agentCount: 0, blockedCount: 2 } }
+          : b,
+      ),
+    };
+    act(() => {
+      tree.update(
+        <BotDigitalOfficeView
+          topology={blockedHub}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={onSelect}
+          onOpenBotSchedules={onOpenBotSchedules}
+          onOpenBotBlockedTasks={onOpenBotBlockedTasks}
+        />,
+      );
+    });
+    const blockedBadge = tree.root.findAll(
+      (n) => n.props?.["data-testid"] === "office-badge-outgoing-office-ops",
+    )[0]!;
+    expect(blockedBadge.props.role).toBe("button");
+    const opsDesk = tree.root.findAll(
+      (n) => n.props?.["data-testid"] === "office-bot-desk-office-ops",
+    )[0]!;
+    expect(
+      opsDesk.findAll((n) => n.props?.["data-testid"] === "office-badge-outgoing-office-ops"),
+    ).toHaveLength(0);
+    act(() => {
+      (blockedBadge.props as { onClick: (ev: { stopPropagation: () => void }) => void }).onClick({
+        stopPropagation: vi.fn(),
+      });
+      (
+        blockedBadge.props as {
+          onKeyDown: (ev: { key: string; preventDefault: () => void }) => void;
+        }
+      ).onKeyDown({
+        key: " ",
+        preventDefault: vi.fn(),
+      });
+    });
+    expect(onOpenBotBlockedTasks).toHaveBeenCalledTimes(2);
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // 4. Open doorway renders threshold strip
+    const openDoors = tree.root.findAll(
+      (n) =>
+        typeof n.props?.["data-testid"] === "string" &&
+        n.props["data-testid"].startsWith("office-door-open-"),
+    );
+    expect(openDoors.length).toBeGreaterThanOrEqual(1);
+    act(() => tree.unmount());
+
+    // 5. Closed frosted doorway renders closed door leaf for presence scenario
+    const presence = buildShowcaseOfficeScenario("mac-studio-01", "presence");
+    act(() => {
+      tree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={presence}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    const closedDoor = tree.root.findAll(
+      (n) => n.props?.["data-testid"] === "office-door-closed-member:lin",
+    );
+    expect(closedDoor).toHaveLength(1);
+    act(() => tree.unmount());
+
+    // 6. Overflow desk click selects first folded item
+    const overflow = buildShowcaseOfficeScenario("mac-studio-01", "overflow");
+    const onOverflowSelect = vi.fn();
+    act(() => {
+      tree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={overflow}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={onOverflowSelect}
+        />,
+      );
+    });
+    const overflowDesk = tree.root.findAll(
+      (n) =>
+        typeof n.props?.["data-testid"] === "string" &&
+        n.props["data-testid"].startsWith("office-slot-duty_lounge_overflow-"),
+    )[0]!;
+    act(() => {
+      (overflowDesk.props as { onClick: () => void }).onClick();
+    });
+    expect(onOverflowSelect).toHaveBeenCalledTimes(1);
+    expect(onOverflowSelect.mock.calls[0]![0].kind).toBe("bot");
+    act(() => tree.unmount());
+
+    // 7. hiddenDimensions fallback sets accessibilityState.selected === true on effective tab
+    const singleHost = buildShowcaseOfficeScenario("mac-studio-01", "flat");
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={singleHost}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          initialGroupBy="host"
+          onSelect={vi.fn()}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      (
+        findByTestIdUnique(tree.root, "office-groupby-team").props as {
+          accessibilityState?: { selected?: boolean };
+        }
+      ).accessibilityState?.selected,
+    ).toBe(true);
+    act(() => tree.unmount());
   });
 });

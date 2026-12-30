@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useId, useMemo, useState, useEffect } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
@@ -21,7 +21,12 @@ import {
   resolveIdentityForeground,
   type IdentityColorName,
 } from "../shared/identity-palette.js";
-import { computeContrastRatio, pickReadableForeground, withColorAlpha } from "./appearance.js";
+import {
+  computeContrastRatio,
+  ensureContrastColor,
+  pickReadableForeground,
+  withColorAlpha,
+} from "./appearance.js";
 import type { BotGraphSelection } from "./bot-graph-detail-drawer.js";
 import {
   computeHistoryCountsByBot,
@@ -37,15 +42,16 @@ import {
 } from "./messages.js";
 
 const OFFICE_NARROW_BREAKPOINT = 390;
-const ISO_KX = 0.62;
-const ISO_KY = 0.31;
+const ISO_KX = 0.64;
+const ISO_KY = 0.32;
 const ISO_WALL_HEIGHT = 44;
 const ISO_GLASS_SOLID_RATIO = 0.38;
 const ISO_FROSTED_WALL_HEIGHT = 46;
 const ISO_SLAB_DEPTH = 14;
-const ISO_PAD_X = 64;
-const ISO_PAD_TOP = 84;
-const ISO_PAD_BOTTOM = 52;
+const ISO_PAD_X = 68;
+const ISO_PAD_TOP = 64;
+const ISO_PAD_BOTTOM = 56;
+const OVERLAY_GAP = 4;
 
 const BARE_OFFICE_ID_RE = /^(?:wks|bot|srv|thr|ag|mem)[-_][0-9a-zA-Z_-]{3,}$/i;
 
@@ -79,13 +85,16 @@ interface IsoPalette {
   readonly frostedFloor: string;
   readonly frostedPane: string;
   readonly frostedFrame: string;
+  readonly frostedDash: string;
   readonly frostedHatch: string;
   readonly wallBase: string;
   readonly wallBaseFrosted: string;
   readonly glassPane: string;
   readonly glassMullion: string;
   readonly glassRail: string;
+  readonly doorThreshold: string;
   readonly signBg: string;
+  readonly signBgOpaque: string;
   readonly signBorder: string;
   readonly signTitle: string;
   readonly signSub: string;
@@ -112,6 +121,25 @@ interface IsoPalette {
   readonly shelfRight: string;
 }
 
+interface OverlayBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface OverlayItem {
+  readonly key: string;
+  readonly priority: number;
+  readonly element: (box: OverlayBox) => React.ReactElement;
+  readonly baseX: number;
+  readonly baseY: number;
+  readonly width: number;
+  readonly height: number;
+  readonly fixed?: boolean;
+  readonly candidateOffsets?: readonly (readonly [number, number])[];
+}
+
 function isDarkTheme(theme: PluginHostProps["theme"]): boolean {
   const ratio = computeContrastRatio(theme.colors.surface0, "#000000");
   return ratio !== null && ratio < 4.5;
@@ -123,29 +151,32 @@ function buildIsoPalette(theme: PluginHostProps["theme"]): IsoPalette {
     return {
       isDark: true,
       ink: "#0f172a",
-      inkSoft: "rgba(148, 163, 184, 0.36)",
+      inkSoft: "rgba(148, 163, 184, 0.42)",
       stageBg: theme.colors.surface0,
       slabTop: "#1f2937",
       slabLeft: "#111827",
       slabRight: "#172030",
       slabGrid: "rgba(148, 163, 184, 0.09)",
       corridorTop: "#273244",
-      corridorStripe: "rgba(148, 163, 184, 0.16)",
+      corridorStripe: "rgba(148, 163, 184, 0.18)",
       hubFloor: "#332a20",
       pantryFloor: "#1f3028",
       loungeFloor: "#242c38",
       activeFloorBase: "#202a3a",
-      frostedFloor: "#26303d",
-      frostedPane: "rgba(186, 204, 224, 0.34)",
-      frostedFrame: "#64748b",
-      frostedHatch: "rgba(226, 232, 240, 0.22)",
+      frostedFloor: "#273242",
+      frostedPane: "rgba(186, 204, 224, 0.36)",
+      frostedFrame: "#94a3b8",
+      frostedDash: "#cbd5e1",
+      frostedHatch: "rgba(226, 232, 240, 0.24)",
       wallBase: "#374151",
-      wallBaseFrosted: "#3b4756",
+      wallBaseFrosted: "#414f62",
       glassPane: "rgba(125, 175, 220, 0.22)",
       glassMullion: "#64748b",
       glassRail: "#94a3b8",
-      signBg: "rgba(15, 23, 42, 0.92)",
-      signBorder: "rgba(148, 163, 184, 0.35)",
+      doorThreshold: "rgba(148, 163, 184, 0.45)",
+      signBg: "rgba(15, 23, 42, 0.94)",
+      signBgOpaque: "#0f172a",
+      signBorder: "rgba(148, 163, 184, 0.42)",
       signTitle: "#f1f5f9",
       signSub: "#cbd5e1",
       deskTop: "#52493f",
@@ -174,7 +205,7 @@ function buildIsoPalette(theme: PluginHostProps["theme"]): IsoPalette {
   return {
     isDark: false,
     ink: "#334155",
-    inkSoft: "rgba(71, 85, 105, 0.26)",
+    inkSoft: "rgba(71, 85, 105, 0.28)",
     stageBg: theme.colors.surface0,
     slabTop: "#e6ecf3",
     slabLeft: "#c7d2df",
@@ -187,18 +218,21 @@ function buildIsoPalette(theme: PluginHostProps["theme"]): IsoPalette {
     loungeFloor: "#e7ecf3",
     activeFloorBase: "#edf2f7",
     frostedFloor: "#e8edf3",
-    frostedPane: "rgba(226, 236, 246, 0.72)",
-    frostedFrame: "#7c8ea3",
-    frostedHatch: "rgba(100, 116, 139, 0.18)",
+    frostedPane: "rgba(226, 236, 246, 0.76)",
+    frostedFrame: "#64748b",
+    frostedDash: "#475569",
+    frostedHatch: "rgba(100, 116, 139, 0.2)",
     wallBase: "#d9d2c5",
     wallBaseFrosted: "#cfd7e2",
     glassPane: "rgba(173, 206, 234, 0.42)",
     glassMullion: "#6b7f96",
     glassRail: "#7f92a6",
-    signBg: "rgba(255, 255, 255, 0.96)",
-    signBorder: "rgba(100, 116, 139, 0.35)",
+    doorThreshold: "rgba(71, 85, 105, 0.35)",
+    signBg: theme.colors.surface1,
+    signBgOpaque: theme.colors.surface1,
+    signBorder: "rgba(100, 116, 139, 0.38)",
     signTitle: "#0f172a",
-    signSub: "#475569",
+    signSub: "#334155",
     deskTop: "#e9dec9",
     deskLeft: "#cbbba0",
     deskRight: "#d9cab0",
@@ -235,7 +269,7 @@ function estimateTextWidth(text: string, size: number = 10): number {
   let width = 0;
   chars.forEach((ch) => {
     const code = ch.charCodeAt(0);
-    width += code > 127 ? size * 1.02 : size * 0.58;
+    width += code > 127 ? size * 1.06 : size * 0.6;
   });
   return width;
 }
@@ -253,6 +287,138 @@ function truncateLabel(text: string, maxUnits: number): string {
   });
   if (cut >= chars.length) return text;
   return `${chars.slice(0, Math.max(1, cut - 1)).join("")}…`;
+}
+
+function wrapTextToLines(text: string, maxLineWidth: number, fontSize: number = 10): string[] {
+  const clean = text.trim();
+  if (!clean) return [];
+  if (estimateTextWidth(clean, fontSize) <= maxLineWidth) {
+    return [clean];
+  }
+  const hasSpaces = clean.includes(" ");
+  if (hasSpaces) {
+    const words = clean.split(/\s+/);
+    const lines: string[] = [];
+    let current = "";
+    words.forEach((word) => {
+      const next = current ? `${current} ${word}` : word;
+      if (current && estimateTextWidth(next, fontSize) > maxLineWidth) {
+        lines.push(current);
+        current = word;
+      } else {
+        current = next;
+      }
+    });
+    if (current) lines.push(current);
+    return lines.slice(0, 2);
+  }
+  const chars = Array.from(clean);
+  const lines: string[] = [];
+  let current = "";
+  chars.forEach((ch) => {
+    const next = current + ch;
+    if (current && estimateTextWidth(next, fontSize) > maxLineWidth) {
+      lines.push(current);
+      current = ch;
+    } else {
+      current = next;
+    }
+  });
+  if (current) lines.push(current);
+  return lines.slice(0, 2);
+}
+
+function boxesOverlap(a: OverlayBox, b: OverlayBox, gap: number = OVERLAY_GAP): boolean {
+  return (
+    a.x < b.x + b.width + gap &&
+    a.x + a.width + gap > b.x &&
+    a.y < b.y + b.height + gap &&
+    a.y + a.height + gap > b.y
+  );
+}
+
+function overlapArea(a: OverlayBox, b: OverlayBox): number {
+  const ox = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
+  const oy = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+  return ox * oy;
+}
+
+const DEFAULT_NUDGE_OFFSETS: readonly (readonly [number, number])[] = [
+  [0, 0],
+  [0, -18],
+  [0, 18],
+  [-24, 0],
+  [24, 0],
+  [0, -36],
+  [0, 36],
+  [-48, -18],
+  [48, -18],
+  [-48, 18],
+  [48, 18],
+  [-72, 0],
+  [72, 0],
+  [0, -56],
+  [0, 56],
+  [-96, -24],
+  [96, -24],
+  [-96, 24],
+  [96, 24],
+  [0, -80],
+  [0, 80],
+  [-128, -32],
+  [128, -32],
+  [-128, 32],
+  [128, 32],
+];
+
+function placeOverlayItems(items: readonly OverlayItem[]): Map<string, OverlayBox> {
+  const placed = new Map<string, OverlayBox>();
+  const placedList: OverlayBox[] = [];
+  const ordered = [...items].sort((a, b) => a.priority - b.priority);
+
+  ordered.forEach((item) => {
+    const baseBox: OverlayBox = {
+      x: item.baseX,
+      y: item.baseY,
+      width: item.width,
+      height: item.height,
+    };
+    if (item.fixed) {
+      placed.set(item.key, baseBox);
+      placedList.push(baseBox);
+      return;
+    }
+    const offsets = item.candidateOffsets ?? DEFAULT_NUDGE_OFFSETS;
+    let bestBox = baseBox;
+    let bestScore = Number.POSITIVE_INFINITY;
+    offsets.forEach(([dx, dy]) => {
+      if (bestScore === 0) return;
+      const candidate: OverlayBox = {
+        x: item.baseX + dx,
+        y: item.baseY + dy,
+        width: item.width,
+        height: item.height,
+      };
+      const hit = placedList.some((other) => boxesOverlap(candidate, other));
+      if (!hit) {
+        bestBox = candidate;
+        bestScore = 0;
+        return;
+      }
+      let score = 0;
+      placedList.forEach((other) => {
+        score += overlapArea(candidate, other);
+      });
+      if (score < bestScore) {
+        bestScore = score;
+        bestBox = candidate;
+      }
+    });
+    placed.set(item.key, bestBox);
+    placedList.push(bestBox);
+  });
+
+  return placed;
 }
 
 function resolveRoomDisplayTitle(
@@ -289,14 +455,26 @@ function resolveRoomSubtitle(room: OfficeRoomLayout, t: TeamCollabTranslateFn): 
     return t("botGraph.officeRoomPrivateSubtitle");
   }
   if (room.roomKind === "pantry") {
-    return t("botGraph.officeRoomMembersCount", { count: room.botCount });
+    return translateCount(
+      t,
+      room.botCount,
+      "botGraph.officeRoomMembersCountOne",
+      "botGraph.officeRoomMembersCount",
+    );
   }
   if (room.roomKind === "duty_lounge") {
-    return t("botGraph.officeOverflowSummaryNote", { count: room.botOverflowCount });
+    return "";
   }
   const parts: string[] = [];
   if (room.botCount > 0) {
-    parts.push(t("botGraph.officeRoomMembersCount", { count: room.botCount }));
+    parts.push(
+      translateCount(
+        t,
+        room.botCount,
+        "botGraph.officeRoomMembersCountOne",
+        "botGraph.officeRoomMembersCount",
+      ),
+    );
   }
   if (room.subagentCount > 0) {
     if (room.subagentOverflowCount > 0) {
@@ -307,7 +485,14 @@ function resolveRoomSubtitle(room: OfficeRoomLayout, t: TeamCollabTranslateFn): 
         }),
       );
     } else {
-      parts.push(t("botGraph.officeRoomSubagentsCount", { count: room.subagentCount }));
+      parts.push(
+        translateCount(
+          t,
+          room.subagentCount,
+          "botGraph.officeRoomSubagentsCountOne",
+          "botGraph.officeRoomSubagentsCount",
+        ),
+      );
     }
   }
   return parts.join(" · ");
@@ -355,7 +540,6 @@ function resolveStatusLabel(status: string | null | undefined, t: TeamCollabTran
 
 function resolveDeskStatusTone(
   status: string | null | undefined,
-  theme: PluginHostProps["theme"],
 ): "blocked" | "pending" | "running" | "idle" {
   const normalized = (status ?? "idle").trim().toLowerCase();
   if (
@@ -368,7 +552,6 @@ function resolveDeskStatusTone(
   }
   if (normalized === "needs_input") return "pending";
   if (normalized === "running") return "running";
-  void theme;
   return "idle";
 }
 
@@ -484,6 +667,7 @@ function renderPartitionWall(
   palette: IsoPalette,
   accentHex: string,
   frontFacing: boolean,
+  hatchPatternId: string,
 ): React.ReactElement {
   const isFrosted = seg.material === "frosted_glass";
   const wallH = isFrosted ? ISO_FROSTED_WALL_HEIGHT : ISO_WALL_HEIGHT;
@@ -525,7 +709,7 @@ function renderPartitionWall(
     paneOpacity = 0.92;
   }
   const baseFill = isFrosted ? palette.wallBaseFrosted : palette.wallBase;
-  const glassFill = isFrosted ? "url(#office-frosted-hatch)" : palette.glassPane;
+  const glassFill = isFrosted ? `url(#${hatchPatternId})` : palette.glassPane;
 
   return React.createElement(
     "g",
@@ -537,15 +721,15 @@ function renderPartitionWall(
     React.createElement("polygon", {
       points: iso.points([b1, b2, m2, m1]),
       fill: baseFill,
-      stroke: palette.inkSoft,
+      stroke: isFrosted ? palette.frostedDash : palette.inkSoft,
       strokeWidth: 0.95,
       strokeLinejoin: "round",
     }),
     React.createElement("polygon", {
       points: iso.points([m1, m2, t2, t1]),
       fill: glassFill,
-      stroke: isFrosted ? palette.frostedFrame : palette.glassMullion,
-      strokeWidth: 0.9,
+      stroke: isFrosted ? palette.frostedDash : palette.glassMullion,
+      strokeWidth: isFrosted ? 1.05 : 0.9,
       strokeLinejoin: "round",
     }),
     ...mullions,
@@ -554,7 +738,7 @@ function renderPartitionWall(
       y1: t1[1],
       x2: t2[0],
       y2: t2[1],
-      stroke: isFrosted ? palette.frostedFrame : palette.glassRail,
+      stroke: isFrosted ? palette.frostedDash : palette.glassRail,
       strokeWidth: frontFacing ? 2 : 2.5,
       strokeLinecap: "round",
     }),
@@ -570,6 +754,88 @@ function renderPartitionWall(
         })
       : null,
   );
+}
+
+function renderDoorway(
+  room: OfficeRoomLayout,
+  iso: ReturnType<typeof buildIsoProjector>,
+  palette: IsoPalette,
+  accentHex: string,
+  hatchPatternId: string,
+): React.ReactElement {
+  const dw = room.doorway;
+  const horizontal = dw.side === "top" || dw.side === "bottom";
+  const x1 = dw.x;
+  const y1 = dw.y;
+  const x2 = horizontal ? dw.x + dw.width : dw.x;
+  const y2 = horizontal ? dw.y : dw.y + dw.width;
+
+  if (!dw.open) {
+    // Closed frosted door leaf + frame + handle
+    const doorH = ISO_FROSTED_WALL_HEIGHT * 0.86;
+    const b1 = iso.project(x1, y1, 0);
+    const b2 = iso.project(x2, y2, 0);
+    const t1 = iso.project(x1, y1, doorH);
+    const t2 = iso.project(x2, y2, doorH);
+    const hx = (x1 + x2) * 0.5 + (horizontal ? dw.width * 0.2 : 0);
+    const hy = (y1 + y2) * 0.5 + (horizontal ? 0 : dw.width * 0.2);
+    const [handleX, handleY] = iso.project(hx, hy, doorH * 0.48);
+
+    return React.createElement(
+      "g",
+      {
+        key: `${room.roomId}:door-closed`,
+        "data-testid": `office-door-closed-${room.roomKey}`,
+        "aria-disabled": "true",
+        style: { pointerEvents: "none" },
+      },
+      React.createElement("polygon", {
+        points: iso.points([b1, b2, t2, t1]),
+        fill: `url(#${hatchPatternId})`,
+        stroke: palette.frostedDash,
+        strokeWidth: 1.5,
+        strokeLinejoin: "round",
+      }),
+      React.createElement("line", {
+        x1: t1[0],
+        y1: t1[1],
+        x2: t2[0],
+        y2: t2[1],
+        stroke: palette.frostedDash,
+        strokeWidth: 2.2,
+      }),
+      React.createElement("circle", {
+        cx: handleX,
+        cy: handleY,
+        r: 2.2,
+        fill: palette.frostedDash,
+      }),
+    );
+  }
+
+  // Open doorway threshold strip on floor
+  const depth = 6;
+  const p0 = iso.project(x1, y1 - (horizontal ? depth * 0.5 : 0), 0.7);
+  const p1 = iso.project(x2, y2 - (horizontal ? depth * 0.5 : 0), 0.7);
+  const p2 = iso.project(
+    x2 + (horizontal ? 0 : depth * 0.5),
+    y2 + (horizontal ? depth * 0.5 : 0),
+    0.7,
+  );
+  const p3 = iso.project(
+    x1 + (horizontal ? 0 : depth * 0.5),
+    y1 + (horizontal ? depth * 0.5 : 0),
+    0.7,
+  );
+  return React.createElement("polygon", {
+    key: `${room.roomId}:door-open`,
+    "data-testid": `office-door-open-${room.roomId}`,
+    points: iso.points([p0, p1, p2, p3]),
+    fill: withColorAlpha(accentHex, palette.isDark ? 0.3 : 0.18),
+    stroke: palette.doorThreshold,
+    strokeWidth: 0.75,
+    style: { pointerEvents: "none" },
+  });
 }
 
 function renderPottedPlant(
@@ -653,7 +919,6 @@ function renderRoomFurniture(
     props.push(
       renderPottedPlant(`${room.roomId}:plant`, iso, palette, b.x + b.width - 14, b.y + 18),
     );
-    // Crisp whiteboard on upper edge
     const wb1 = iso.project(b.x + b.width * 0.34, b.y + 2, 16);
     const wb2 = iso.project(b.x + b.width * 0.72, b.y + 2, 16);
     const wb3 = iso.project(b.x + b.width * 0.72, b.y + 2, 33);
@@ -790,206 +1055,6 @@ function renderRoomFurniture(
   );
 }
 
-function renderRoomSign(
-  room: OfficeRoomLayout,
-  archetype: BotGraphOrgArchetype,
-  iso: ReturnType<typeof buildIsoProjector>,
-  palette: IsoPalette,
-  theme: PluginHostProps["theme"],
-  t: TeamCollabTranslateFn,
-): React.ReactElement {
-  const b = room.bounds;
-  const title = resolveRoomDisplayTitle(room, archetype, t);
-  const subtitle = resolveRoomSubtitle(room, t);
-  const isFrosted = room.frosted || room.roomKind === "private_frosted";
-  const accentHex = isFrosted
-    ? palette.frostedFrame
-    : resolveAccentHex(room.accentColor, palette.isDark, theme.colors.accent);
-
-  const [sx, sy] = iso.project(b.x + b.width * 0.52, b.y + 2, ISO_WALL_HEIGHT + 18);
-  const displayTitle = truncateLabel(title, 28);
-  const displaySub = subtitle && !isFrosted ? truncateLabel(subtitle, 34) : "";
-  const maxW = Math.max(
-    estimateTextWidth(displayTitle, 10.5),
-    displaySub ? estimateTextWidth(displaySub, 10) : 0,
-  );
-  const pillW = Math.min(256, Math.max(84, maxW + 22));
-  const pillH = displaySub ? 31 : 21;
-
-  return React.createElement(
-    "g",
-    {
-      key: `${room.roomId}:sign`,
-      transform: `translate(${sx.toFixed(1)}, ${sy.toFixed(1)})`,
-      style: { pointerEvents: "none" },
-    },
-    React.createElement("rect", {
-      x: -pillW / 2,
-      y: -pillH / 2,
-      width: pillW,
-      height: pillH,
-      rx: 6,
-      fill: palette.signBg,
-      stroke: isFrosted ? palette.frostedFrame : accentHex,
-      strokeWidth: 1.15,
-    }),
-    React.createElement("rect", {
-      x: -pillW / 2,
-      y: -pillH / 2,
-      width: 3.5,
-      height: pillH,
-      rx: 2,
-      fill: accentHex,
-    }),
-    React.createElement(
-      "text",
-      {
-        x: -pillW / 2 + 10,
-        y: displaySub ? -2 : 3.5,
-        fontSize: 10.5,
-        fontWeight: 600,
-        fill: palette.signTitle,
-        textAnchor: "start",
-      },
-      displayTitle,
-    ),
-    displaySub
-      ? React.createElement(
-          "text",
-          {
-            x: -pillW / 2 + 10,
-            y: 10.5,
-            fontSize: 10,
-            fontWeight: 400,
-            fill: palette.signSub,
-            textAnchor: "start",
-          },
-          displaySub,
-        )
-      : null,
-  );
-}
-
-function renderFrostedRoomOverlay(
-  room: OfficeRoomLayout,
-  iso: ReturnType<typeof buildIsoProjector>,
-  palette: IsoPalette,
-  theme: PluginHostProps["theme"],
-  t: TeamCollabTranslateFn,
-): React.ReactElement {
-  const b = room.bounds;
-  const safe = resolveStrictPresenceFields(room.presence);
-  const [cx, cy] = iso.project(b.x + b.width * 0.5, b.y + b.height * 0.52, 8);
-
-  const statusParts: string[] = [];
-  if (safe.activeCount > 0) {
-    statusParts.push(t("botGraph.officeRoomPrivateActive", { count: safe.activeCount }));
-  }
-  if (safe.blockedCount > 0) {
-    statusParts.push(t("botGraph.officeRoomPrivateBlocked", { count: safe.blockedCount }));
-  }
-  if (safe.hasPendingReply) {
-    statusParts.push(t("botGraph.officeRoomPrivatePendingReply"));
-  }
-  const summaryLine =
-    statusParts.length > 0 ? statusParts.join(" · ") : t("botGraph.officeRoomPrivateIdle");
-  const displaySummary = truncateLabel(summaryLine, 38);
-  const subtitleText = truncateLabel(t("botGraph.officeRoomPrivateSubtitle"), 38);
-  const titleText = truncateLabel(safe.memberDisplayName || t("botGraph.officeRoomPrivate"), 22);
-  const cardW = Math.min(
-    260,
-    Math.max(
-      148,
-      estimateTextWidth(displaySummary, 10) + 22,
-      estimateTextWidth(subtitleText, 10) + 22,
-      estimateTextWidth(titleText, 10) + 36,
-    ),
-  );
-  const cardH = safe.memberDisplayName ? 54 : 52;
-  let summaryFill = palette.signSub;
-  if (safe.blockedCount > 0) {
-    summaryFill = theme.colors.statusDanger;
-  } else if (safe.hasPendingReply) {
-    summaryFill = theme.colors.statusWarning;
-  }
-
-  return React.createElement(
-    "g",
-    {
-      key: `${room.roomId}:presence-overlay`,
-      "data-testid": `office-private-room-${room.roomKey}`,
-      "aria-disabled": "true",
-      role: "group",
-      "aria-label":
-        `${t("botGraph.officeRoomPrivate")} ${safe.memberDisplayName} ${summaryLine}`.trim(),
-      transform: `translate(${cx.toFixed(1)}, ${cy.toFixed(1)})`,
-      style: { pointerEvents: "none" },
-    },
-    React.createElement("rect", {
-      x: -cardW / 2,
-      y: -cardH / 2,
-      width: cardW,
-      height: cardH,
-      rx: 8,
-      fill: palette.signBg,
-      stroke: palette.frostedFrame,
-      strokeWidth: 1,
-      strokeDasharray: "3 2",
-      opacity: 0.94,
-    }),
-    // Crisp lock glyph
-    React.createElement("rect", {
-      x: -cardW / 2 + 10,
-      y: -cardH / 2 + 11,
-      width: 9,
-      height: 7,
-      rx: 1.5,
-      fill: "none",
-      stroke: palette.frostedFrame,
-      strokeWidth: 1.2,
-    }),
-    React.createElement("path", {
-      d: `M${-cardW / 2 + 12} ${-cardH / 2 + 11} v-2.5 a2.5 2.5 0 0 1 5 0 v2.5`,
-      fill: "none",
-      stroke: palette.frostedFrame,
-      strokeWidth: 1.2,
-    }),
-    React.createElement(
-      "text",
-      {
-        x: -cardW / 2 + 24,
-        y: -cardH / 2 + 17.5,
-        fontSize: 10,
-        fontWeight: 600,
-        fill: palette.signTitle,
-      },
-      titleText,
-    ),
-    React.createElement(
-      "text",
-      {
-        x: -cardW / 2 + 10,
-        y: -cardH / 2 + 32,
-        fontSize: 10,
-        fontWeight: 500,
-        fill: summaryFill,
-      },
-      displaySummary,
-    ),
-    React.createElement(
-      "text",
-      {
-        x: -cardW / 2 + 10,
-        y: -cardH / 2 + 45,
-        fontSize: 10,
-        fontWeight: 400,
-        fill: palette.signSub,
-      },
-      subtitleText,
-    ),
-  );
-}
-
 function OfficeIsometricSvg({
   layout,
   topology,
@@ -1019,9 +1084,10 @@ function OfficeIsometricSvg({
   onOpenBotSchedules?(bot: BotGraphTopologyBotNode): void;
   onOpenBotBlockedTasks?(bot: BotGraphTopologyBotNode): void;
 }): React.ReactElement {
+  const rawPatternId = useId();
+  const hatchPatternId = `office-hatch-${rawPatternId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const palette = useMemo(() => buildIsoPalette(theme), [theme]);
   const iso = useMemo(() => buildIsoProjector(layout.floor), [layout.floor]);
-  const vb = iso.viewBox;
 
   const f = layout.floor;
   const slabTop = [
@@ -1086,7 +1152,13 @@ function OfficeIsometricSvg({
     (a, b) => a.bounds.x + a.bounds.y - (b.bounds.x + b.bounds.y),
   );
 
-  const renderDeskSlot = (room: OfficeRoomLayout, slot: OfficeDeskSlot): React.ReactElement => {
+  // Collect ALL labels, badges, room signs, and frosted privacy cards into a single top-level overlay
+  const overlayItems: OverlayItem[] = [];
+
+  const renderDeskGeometryAndCollectOverlay = (
+    room: OfficeRoomLayout,
+    slot: OfficeDeskSlot,
+  ): React.ReactElement => {
     const isSelected = Boolean(
       selectedKey &&
       ((slot.botId && selectedKey === `bot:${slot.botId}`) ||
@@ -1099,7 +1171,7 @@ function OfficeIsometricSvg({
       palette.isDark,
       room.accentHex || theme.colors.accent,
     );
-    const tone = resolveDeskStatusTone(slot.status, theme);
+    const tone = resolveDeskStatusTone(slot.status);
     let screenColor = palette.isDark ? "#475569" : "#a8bed6";
     if (tone === "running") screenColor = theme.colors.statusSuccess;
     else if (tone === "blocked") screenColor = theme.colors.statusDanger;
@@ -1133,7 +1205,48 @@ function OfficeIsometricSvg({
       } else if (room.roomKind === "pantry") {
         badgeLabel = t("botGraph.officeRoomPantryOverflow", { count: slot.overflowCount });
       }
-      const bw = Math.min(138, Math.max(84, estimateTextWidth(badgeLabel, 10) + 18));
+      const bw = Math.min(144, Math.max(88, estimateTextWidth(badgeLabel, 10) + 18));
+
+      overlayItems.push({
+        key: `${slot.slotId}:overflow-pill`,
+        priority: 10,
+        baseX: cx - bw / 2,
+        baseY: cy - 22,
+        width: bw,
+        height: 21,
+        element: (box) =>
+          React.createElement(
+            "g",
+            {
+              key: `${slot.slotId}:overflow-pill`,
+              transform: `translate(${box.x.toFixed(1)}, ${box.y.toFixed(1)})`,
+              style: { pointerEvents: "none" },
+            },
+            React.createElement("rect", {
+              x: 0,
+              y: 0,
+              width: box.width,
+              height: box.height,
+              rx: 10.5,
+              fill: palette.signBgOpaque,
+              stroke: accentHex,
+              strokeWidth: 1.2,
+            }),
+            React.createElement(
+              "text",
+              {
+                x: box.width / 2,
+                y: 14,
+                textAnchor: "middle",
+                fontSize: 10,
+                fontWeight: 600,
+                fill: palette.signTitle,
+              },
+              badgeLabel,
+            ),
+          ),
+      });
+
       return React.createElement(
         "g",
         {
@@ -1161,32 +1274,6 @@ function OfficeIsometricSvg({
           isSelected ? theme.colors.accent : palette.ink,
           isSelected ? 1.8 : 0.9,
         ),
-        React.createElement(
-          "g",
-          { transform: `translate(${cx.toFixed(1)}, ${(cy - 12).toFixed(1)})` },
-          React.createElement("rect", {
-            x: -bw / 2,
-            y: -11,
-            width: bw,
-            height: 21,
-            rx: 10,
-            fill: palette.signBg,
-            stroke: accentHex,
-            strokeWidth: 1.2,
-          }),
-          React.createElement(
-            "text",
-            {
-              x: 0,
-              y: 3,
-              textAnchor: "middle",
-              fontSize: 10,
-              fontWeight: 600,
-              fill: palette.signTitle,
-            },
-            truncateLabel(badgeLabel, 18),
-          ),
-        ),
       );
     }
 
@@ -1206,7 +1293,49 @@ function OfficeIsometricSvg({
       isSubagent ? t("botGraph.liveFallbackWorkspace") : t("botGraph.liveFallbackBot"),
     );
     const displayLabel = truncateLabel(rawLabel, isSubagent ? 16 : 14);
-    const labelW = Math.min(126, Math.max(44, estimateTextWidth(displayLabel, 10) + 14));
+    const labelW = Math.min(130, Math.max(46, estimateTextWidth(displayLabel, 10) + 14));
+
+    // Locked desk nameplate pill on top overlay
+    overlayItems.push({
+      key: `${slot.slotId}:pill`,
+      priority: 1,
+      fixed: true,
+      baseX: px - labelW / 2,
+      baseY: py + 4,
+      width: labelW,
+      height: 16,
+      element: (box) =>
+        React.createElement(
+          "g",
+          {
+            key: `${slot.slotId}:pill`,
+            transform: `translate(${box.x.toFixed(1)}, ${box.y.toFixed(1)})`,
+            style: { pointerEvents: "none" },
+          },
+          React.createElement("rect", {
+            x: 0,
+            y: 0,
+            width: box.width,
+            height: box.height,
+            rx: 8,
+            fill: palette.signBgOpaque,
+            stroke: isSelected ? theme.colors.accent : accentHex,
+            strokeWidth: isSelected ? 1.5 : 1,
+          }),
+          React.createElement(
+            "text",
+            {
+              x: box.width / 2,
+              y: 11.4,
+              textAnchor: "middle",
+              fontSize: 10,
+              fontWeight: 600,
+              fill: palette.signTitle,
+            },
+            displayLabel,
+          ),
+        ),
+    });
 
     const badges =
       slot.kind === "bot" && bot
@@ -1247,15 +1376,16 @@ function OfficeIsometricSvg({
         ? resolveOutgoingSummaryKind(bot.outgoingSummary)
         : null;
 
-    const statusBadgeText = (() => {
-      if (badges?.status.kind === "blocked") return `!${badges.status.count}`;
-      if (badges?.status.kind === "pending") {
-        return t("botGraph.officeBadgePendingShort", { count: badges.status.count });
-      }
-      if (tone === "blocked") return "!";
-      if (tone === "pending") return "?";
-      return null;
-    })();
+    let statusBadgeText: string | null = null;
+    if (badges?.status.kind === "blocked") {
+      statusBadgeText = `!${badges.status.count}`;
+    } else if (badges?.status.kind === "pending") {
+      statusBadgeText = t("botGraph.officeBadgePendingShort", { count: badges.status.count });
+    } else if (tone === "blocked") {
+      statusBadgeText = "!";
+    } else if (tone === "pending") {
+      statusBadgeText = "?";
+    }
 
     let statusBadgeColor = theme.colors.statusSuccess;
     if (tone === "blocked" || badges?.status.kind === "blocked") {
@@ -1263,11 +1393,6 @@ function OfficeIsometricSvg({
     } else if (tone === "pending" || badges?.status.kind === "pending") {
       statusBadgeColor = theme.colors.statusWarning;
     }
-
-    const screenP0 = iso.project(deskX + deskW * 0.3, deskY + 8, 17);
-    const screenP1 = iso.project(deskX + deskW * 0.72, deskY + 8, 17);
-    const screenP2 = iso.project(deskX + deskW * 0.72, deskY + 8, 28);
-    const screenP3 = iso.project(deskX + deskW * 0.3, deskY + 8, 28);
 
     let scheduleText: string | null = null;
     if (badges?.firstScheduleTime) {
@@ -1277,54 +1402,219 @@ function OfficeIsometricSvg({
           : badges.firstScheduleTime;
     }
 
-    let statusBadgeEl: React.ReactElement | null = null;
+    // Status badge (priority 2): anchored cleanly above right shoulder
     if (statusBadgeText) {
-      const badgeW = Math.max(18, estimateTextWidth(statusBadgeText, 10) + 10);
-      statusBadgeEl = React.createElement(
-        "g",
-        {
-          "data-testid": `office-badge-status-${slot.botId ?? slot.agentId ?? slot.slotIndex}`,
-          transform: `translate(${(dxCenter + 16).toFixed(1)}, ${(dyCenter - 25).toFixed(1)})`,
-        },
-        React.createElement("rect", {
-          x: -badgeW / 2,
-          y: -9,
-          width: badgeW,
-          height: 17,
-          rx: 8.5,
-          fill: statusBadgeColor,
-          stroke: palette.signBg,
-          strokeWidth: 1.1,
-        }),
-        React.createElement(
-          "text",
-          {
-            x: 0,
-            y: 3,
-            textAnchor: "middle",
-            fontSize: 10,
-            fontWeight: 600,
-            fill: pickReadableForeground(statusBadgeColor, theme.colors.accentForeground),
-          },
-          statusBadgeText,
-        ),
-      );
+      const badgeW = Math.max(20, estimateTextWidth(statusBadgeText, 10) + 12);
+      const badgeFg = pickReadableForeground(statusBadgeColor, theme.colors.accentForeground);
+      overlayItems.push({
+        key: `${slot.slotId}:status`,
+        priority: 2,
+        baseX: dxCenter + 10,
+        baseY: dyCenter - 36,
+        width: badgeW,
+        height: 17,
+        element: (box) =>
+          React.createElement(
+            "g",
+            {
+              key: `${slot.slotId}:status`,
+              "data-testid": `office-badge-status-${slot.botId ?? slot.agentId ?? slot.slotIndex}`,
+              transform: `translate(${box.x.toFixed(1)}, ${box.y.toFixed(1)})`,
+              style: { pointerEvents: "none" },
+            },
+            React.createElement("rect", {
+              x: 0,
+              y: 0,
+              width: box.width,
+              height: box.height,
+              rx: 8.5,
+              fill: statusBadgeColor,
+              stroke: palette.signBgOpaque,
+              strokeWidth: 1.1,
+            }),
+            React.createElement(
+              "text",
+              {
+                x: box.width / 2,
+                y: 12,
+                textAnchor: "middle",
+                fontSize: 10,
+                fontWeight: 600,
+                fill: badgeFg,
+              },
+              statusBadgeText,
+            ),
+          ),
+      });
     } else if (tone === "running") {
-      statusBadgeEl = React.createElement("circle", {
-        cx: px + 8,
-        cy: py - (isSubagent ? 26 : 30),
-        r: 3.6,
-        fill: theme.colors.statusSuccess,
-        stroke: palette.signBg,
-        strokeWidth: 1.2,
+      overlayItems.push({
+        key: `${slot.slotId}:running-dot`,
+        priority: 3,
+        fixed: true,
+        baseX: px + 6,
+        baseY: py - (isSubagent ? 29 : 34),
+        width: 8,
+        height: 8,
+        element: (box) =>
+          React.createElement("circle", {
+            key: `${slot.slotId}:running-dot`,
+            cx: box.x + 4,
+            cy: box.y + 4,
+            r: 3.6,
+            fill: theme.colors.statusSuccess,
+            stroke: palette.signBgOpaque,
+            strokeWidth: 1.2,
+            style: { pointerEvents: "none" },
+          }),
       });
     }
 
-    const schedulePillW = scheduleText ? Math.max(40, estimateTextWidth(scheduleText, 10) + 12) : 0;
-    const displayOutgoing = outgoingText ? truncateLabel(outgoingText, 18) : null;
-    const outgoingPillW = displayOutgoing
-      ? Math.min(122, Math.max(44, estimateTextWidth(displayOutgoing, 10) + 12))
-      : 0;
+    // Sibling clickable schedule badge (priority 3) — strictly outside parent <g role="button">
+    if (scheduleText && bot) {
+      const schedulePillW = Math.max(40, estimateTextWidth(scheduleText, 10) + 12);
+      const triggerSchedules = () => {
+        onOpenBotSchedules?.(bot);
+      };
+      const scheduleKeyDown = (ev: { key?: string; preventDefault?: () => void }) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault?.();
+          triggerSchedules();
+        }
+      };
+      overlayItems.push({
+        key: `${slot.slotId}:schedule`,
+        priority: 3,
+        baseX: dxCenter - schedulePillW - 2,
+        baseY: dyCenter - 36,
+        width: schedulePillW,
+        height: 16.5,
+        candidateOffsets: [
+          [0, 0],
+          [-10, 0],
+          [-22, 0],
+          [0, -18],
+          [-14, -18],
+          [0, 18],
+        ],
+        element: (box) =>
+          React.createElement(
+            "g",
+            {
+              key: `${slot.slotId}:schedule`,
+              "data-testid": `office-badge-schedule-${slot.botId}`,
+              role: onOpenBotSchedules ? "button" : undefined,
+              tabIndex: onOpenBotSchedules ? 0 : undefined,
+              "aria-label": `${rawLabel} · ${scheduleText}`,
+              transform: `translate(${box.x.toFixed(1)}, ${box.y.toFixed(1)})`,
+              onClick: onOpenBotSchedules
+                ? (ev: { stopPropagation?: () => void }) => {
+                    ev.stopPropagation?.();
+                    triggerSchedules();
+                  }
+                : undefined,
+              onKeyDown: onOpenBotSchedules ? scheduleKeyDown : undefined,
+              style: { cursor: onOpenBotSchedules ? "pointer" : "default" },
+            },
+            React.createElement("rect", {
+              x: 0,
+              y: 0,
+              width: box.width,
+              height: box.height,
+              rx: 8,
+              fill: palette.signBgOpaque,
+              stroke: palette.signBorder,
+              strokeWidth: 0.95,
+            }),
+            React.createElement(
+              "text",
+              {
+                x: box.width / 2,
+                y: 11.6,
+                textAnchor: "middle",
+                fontSize: 10,
+                fontWeight: 500,
+                fill: palette.signSub,
+              },
+              scheduleText,
+            ),
+          ),
+      });
+    }
+
+    // Sibling outgoing / blocked badge (priority 4) — anchored cleanly BELOW nameplate pill
+    if (outgoingText && bot) {
+      const displayOutgoing = truncateLabel(outgoingText, 18);
+      const outgoingPillW = Math.min(
+        126,
+        Math.max(44, estimateTextWidth(displayOutgoing, 10) + 12),
+      );
+      const isBlockedOut = outgoingKind === "blocked";
+      const outColor = isBlockedOut
+        ? ensureContrastColor(theme.colors.statusDanger, palette.signBgOpaque, 4.5)
+        : palette.signSub;
+      const triggerBlocked = () => {
+        if (isBlockedOut) onOpenBotBlockedTasks?.(bot);
+      };
+      const blockedKeyDown = (ev: { key?: string; preventDefault?: () => void }) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault?.();
+          triggerBlocked();
+        }
+      };
+      overlayItems.push({
+        key: `${slot.slotId}:outgoing`,
+        priority: 4,
+        baseX: px - outgoingPillW / 2,
+        baseY: py + 23,
+        width: outgoingPillW,
+        height: 15.5,
+        element: (box) =>
+          React.createElement(
+            "g",
+            {
+              key: `${slot.slotId}:outgoing`,
+              "data-testid": `office-badge-outgoing-${slot.botId}`,
+              role: isBlockedOut && onOpenBotBlockedTasks ? "button" : undefined,
+              tabIndex: isBlockedOut && onOpenBotBlockedTasks ? 0 : undefined,
+              "aria-label": `${rawLabel} · ${displayOutgoing}`,
+              transform: `translate(${box.x.toFixed(1)}, ${box.y.toFixed(1)})`,
+              onClick:
+                isBlockedOut && onOpenBotBlockedTasks
+                  ? (ev: { stopPropagation?: () => void }) => {
+                      ev.stopPropagation?.();
+                      triggerBlocked();
+                    }
+                  : undefined,
+              onKeyDown: isBlockedOut && onOpenBotBlockedTasks ? blockedKeyDown : undefined,
+              style: {
+                cursor: isBlockedOut && onOpenBotBlockedTasks ? "pointer" : "default",
+              },
+            },
+            React.createElement("rect", {
+              x: 0,
+              y: 0,
+              width: box.width,
+              height: box.height,
+              rx: 7.5,
+              fill: palette.signBgOpaque,
+              stroke: isBlockedOut ? outColor : palette.signBorder,
+              strokeWidth: 0.95,
+            }),
+            React.createElement(
+              "text",
+              {
+                x: box.width / 2,
+                y: 11.2,
+                textAnchor: "middle",
+                fontSize: 10,
+                fontWeight: 500,
+                fill: outColor,
+              },
+              displayOutgoing,
+            ),
+          ),
+      });
+    }
 
     return React.createElement(
       "g",
@@ -1341,7 +1631,6 @@ function OfficeIsometricSvg({
         onKeyDown: handleKeyDown,
         style: { cursor: "pointer" },
       },
-      // Selection floor halo
       isSelected
         ? React.createElement("polygon", {
             points: iso.points([
@@ -1355,7 +1644,6 @@ function OfficeIsometricSvg({
             strokeWidth: 1.5,
           })
         : null,
-      // Shadow under desk
       React.createElement("polygon", {
         points: iso.points([
           iso.project(deskX + 2, deskY + 2, 0),
@@ -1365,7 +1653,6 @@ function OfficeIsometricSvg({
         ]),
         fill: palette.shadow,
       }),
-      // Desk body + legs
       renderIsoBox(
         `${slot.slotId}:desk-top`,
         iso,
@@ -1396,7 +1683,6 @@ function OfficeIsometricSvg({
         palette.ink,
         0.65,
       ),
-      // Monitor frame + status screen
       renderIsoBox(
         `${slot.slotId}:mon`,
         iso,
@@ -1413,12 +1699,16 @@ function OfficeIsometricSvg({
         0.7,
       ),
       React.createElement("polygon", {
-        points: iso.points([screenP0, screenP1, screenP2, screenP3]),
+        points: iso.points([
+          iso.project(deskX + deskW * 0.3, deskY + 8, 17),
+          iso.project(deskX + deskW * 0.72, deskY + 8, 17),
+          iso.project(deskX + deskW * 0.72, deskY + 8, 28),
+          iso.project(deskX + deskW * 0.3, deskY + 8, 28),
+        ]),
         fill: screenColor,
         stroke: palette.ink,
         strokeWidth: 0.65,
       }),
-      // Chair cushion tinted by avatar.color
       renderIsoBox(
         `${slot.slotId}:chair`,
         iso,
@@ -1434,7 +1724,6 @@ function OfficeIsometricSvg({
         palette.ink,
         0.7,
       ),
-      // Little character tinted by avatar.color
       React.createElement("ellipse", {
         cx: px,
         cy: py + 1.5,
@@ -1460,130 +1749,330 @@ function OfficeIsometricSvg({
         stroke: palette.ink,
         strokeWidth: 0.85,
       }),
-      // Nameplate pill
-      React.createElement(
-        "g",
-        { transform: `translate(${px.toFixed(1)}, ${(py + 12).toFixed(1)})` },
-        React.createElement("rect", {
-          x: -labelW / 2,
-          y: -8,
-          width: labelW,
-          height: 16,
-          rx: 8,
-          fill: palette.signBg,
-          stroke: isSelected ? theme.colors.accent : accentHex,
-          strokeWidth: isSelected ? 1.5 : 1,
-        }),
-        React.createElement(
-          "text",
-          {
-            x: 0,
-            y: 3.2,
-            textAnchor: "middle",
-            fontSize: 10,
-            fontWeight: 600,
-            fill: palette.signTitle,
-          },
-          displayLabel,
-        ),
-      ),
-      // Top-left corner badge: upcoming schedule time
-      scheduleText
-        ? React.createElement(
-            "g",
-            {
-              "data-testid": `office-badge-schedule-${slot.botId}`,
-              transform: `translate(${(dxCenter - 26).toFixed(1)}, ${(dyCenter - 24).toFixed(1)})`,
-              onClick: (ev: { stopPropagation?: () => void }) => {
-                if (bot && onOpenBotSchedules) {
-                  ev.stopPropagation?.();
-                  onOpenBotSchedules(bot);
-                }
-              },
-              style: { cursor: onOpenBotSchedules ? "pointer" : "default" },
-            },
-            React.createElement("rect", {
-              x: -schedulePillW / 2,
-              y: -8.5,
-              width: schedulePillW,
-              height: 16,
-              rx: 8,
-              fill: palette.signBg,
-              stroke: theme.colors.border,
-              strokeWidth: 0.9,
-            }),
-            React.createElement(
-              "text",
-              {
-                x: 0,
-                y: 3,
-                textAnchor: "middle",
-                fontSize: 10,
-                fontWeight: 500,
-                fill: palette.signSub,
-              },
-              scheduleText,
-            ),
-          )
-        : null,
-      // Top-right corner badge: blocked / pending / running status
-      statusBadgeEl,
-      // Bottom-right corner badge: outgoing / blocked summary
-      displayOutgoing
-        ? React.createElement(
-            "g",
-            {
-              "data-testid": `office-badge-outgoing-${slot.botId}`,
-              transform: `translate(${(dxCenter + 22).toFixed(1)}, ${(dyCenter + 19).toFixed(1)})`,
-              onClick: (ev: { stopPropagation?: () => void }) => {
-                if (outgoingKind === "blocked" && bot && onOpenBotBlockedTasks) {
-                  ev.stopPropagation?.();
-                  onOpenBotBlockedTasks(bot);
-                }
-              },
-              style: {
-                cursor: outgoingKind === "blocked" && onOpenBotBlockedTasks ? "pointer" : "default",
-              },
-            },
-            React.createElement("rect", {
-              x: -outgoingPillW / 2,
-              y: -8,
-              width: outgoingPillW,
-              height: 15.5,
-              rx: 7.5,
-              fill: palette.signBg,
-              stroke: outgoingKind === "blocked" ? theme.colors.statusDanger : theme.colors.border,
-              strokeWidth: 0.9,
-            }),
-            React.createElement(
-              "text",
-              {
-                x: 0,
-                y: 3,
-                textAnchor: "middle",
-                fontSize: 10,
-                fontWeight: 500,
-                fill: outgoingKind === "blocked" ? theme.colors.statusDanger : palette.signSub,
-              },
-              displayOutgoing,
-            ),
-          )
-        : null,
     );
   };
+
+  // Render all rooms back-to-front (geometry only) and register room signs / frosted cards in overlay
+  const roomElements = sortedRooms.map((room) => {
+    const b = room.bounds;
+    const isFrosted = room.frosted || room.roomKind === "private_frosted";
+    const accentHex = isFrosted
+      ? palette.frostedFrame
+      : resolveAccentHex(room.accentColor, palette.isDark, theme.colors.accent);
+    let floorFill = palette.activeFloorBase;
+    if (isFrosted) floorFill = palette.frostedFloor;
+    else if (room.roomKind === "hub") floorFill = palette.hubFloor;
+    else if (room.roomKind === "pantry") floorFill = palette.pantryFloor;
+    else if (room.roomKind === "duty_lounge") floorFill = palette.loungeFloor;
+    else floorFill = withColorAlpha(accentHex, palette.isDark ? 0.16 : 0.11);
+
+    const backWalls = room.partitions.filter((w) => w.side === "top" || w.side === "left");
+    const frontWalls = room.partitions.filter((w) => w.side === "bottom" || w.side === "right");
+    const doorIsBack = room.doorway.side === "top" || room.doorway.side === "left";
+    const sortedDesks = [...room.desks].sort((a, bSlot) => a.x + a.y - (bSlot.x + bSlot.y));
+
+    if (isFrosted) {
+      const safe = resolveStrictPresenceFields(room.presence);
+      const statusParts: string[] = [];
+      if (safe.activeCount > 0) {
+        statusParts.push(t("botGraph.officeRoomPrivateActive", { count: safe.activeCount }));
+      }
+      if (safe.blockedCount > 0) {
+        statusParts.push(t("botGraph.officeRoomPrivateBlocked", { count: safe.blockedCount }));
+      }
+      if (safe.hasPendingReply) {
+        statusParts.push(t("botGraph.officeRoomPrivatePendingReply"));
+      }
+      const summaryLine =
+        statusParts.length > 0 ? statusParts.join(" · ") : t("botGraph.officeRoomPrivateIdle");
+      const titleLine = safe.memberDisplayName
+        ? `${t("botGraph.officeRoomPrivate")} · ${safe.memberDisplayName}`
+        : t("botGraph.officeRoomPrivate");
+      const subtitleLines = wrapTextToLines(t("botGraph.officeRoomPrivateSubtitle"), 220, 10);
+      const maxSubW = subtitleLines.reduce(
+        (max, line) => Math.max(max, estimateTextWidth(line, 10)),
+        0,
+      );
+      const cardW = Math.max(
+        160,
+        estimateTextWidth(titleLine, 10) + 34,
+        estimateTextWidth(summaryLine, 10) + 22,
+        maxSubW + 22,
+      );
+      const cardH = 38 + subtitleLines.length * 13;
+      const [cx, cy] = iso.project(b.x + b.width * 0.5, b.y + b.height * 0.62, 0);
+
+      let summaryFill = palette.signSub;
+      if (safe.blockedCount > 0) {
+        summaryFill = ensureContrastColor(theme.colors.statusDanger, palette.signBgOpaque, 4.5);
+      } else if (safe.hasPendingReply) {
+        summaryFill = ensureContrastColor(theme.colors.statusWarning, palette.signBgOpaque, 4.5);
+      }
+
+      overlayItems.push({
+        key: `${room.roomId}:presence-overlay`,
+        priority: 5,
+        baseX: cx - cardW / 2,
+        baseY: cy - cardH / 2 + 8,
+        width: cardW,
+        height: cardH,
+        candidateOffsets: [
+          [0, 0],
+          [-28, 22],
+          [28, 22],
+          [0, 36],
+          [-48, 36],
+          [48, 36],
+          [0, -24],
+        ],
+        element: (box) =>
+          React.createElement(
+            "g",
+            {
+              key: `${room.roomId}:presence-overlay`,
+              "data-testid": `office-private-room-${room.roomKey}`,
+              "aria-disabled": "true",
+              role: "group",
+              "aria-label": `${titleLine} ${summaryLine}`.trim(),
+              transform: `translate(${box.x.toFixed(1)}, ${box.y.toFixed(1)})`,
+              style: { pointerEvents: "none" },
+            },
+            React.createElement("rect", {
+              x: 0,
+              y: 0,
+              width: box.width,
+              height: box.height,
+              rx: 8,
+              fill: palette.signBgOpaque,
+              stroke: palette.frostedDash,
+              strokeWidth: 1.15,
+              strokeDasharray: "4 2.5",
+            }),
+            React.createElement("rect", {
+              x: 10,
+              y: 10,
+              width: 9,
+              height: 7,
+              rx: 1.5,
+              fill: "none",
+              stroke: palette.frostedFrame,
+              strokeWidth: 1.2,
+            }),
+            React.createElement("path", {
+              d: "M12 10 v-2.5 a2.5 2.5 0 0 1 5 0 v2.5",
+              fill: "none",
+              stroke: palette.frostedFrame,
+              strokeWidth: 1.2,
+            }),
+            React.createElement(
+              "text",
+              {
+                x: 24,
+                y: 17,
+                fontSize: 10,
+                fontWeight: 600,
+                fill: palette.signTitle,
+              },
+              titleLine,
+            ),
+            React.createElement(
+              "text",
+              {
+                x: 10,
+                y: 31,
+                fontSize: 10,
+                fontWeight: 500,
+                fill: summaryFill,
+              },
+              summaryLine,
+            ),
+            ...subtitleLines.map((line, idx) =>
+              React.createElement(
+                "text",
+                {
+                  key: `sub:${idx}`,
+                  x: 10,
+                  y: 44 + idx * 13,
+                  fontSize: 10,
+                  fontWeight: 400,
+                  fill: palette.signSub,
+                },
+                line,
+              ),
+            ),
+          ),
+      });
+    } else {
+      // Non-frosted room sign anchored near exterior edge to avoid crossing upper corridors
+      const title = resolveRoomDisplayTitle(room, layout.archetype, t);
+      const subtitle = resolveRoomSubtitle(room, t);
+      const isCompactSign = room.roomKind === "duty_lounge";
+      const subLines = !isCompactSign && subtitle ? wrapTextToLines(subtitle, 240, 10) : [];
+      const maxW = Math.max(
+        estimateTextWidth(title, 10.5),
+        subLines.reduce((max, line) => Math.max(max, estimateTextWidth(line, 10)), 0),
+      );
+      const pillW = Math.max(84, maxW + 22);
+      const pillH = subLines.length > 0 ? 19 + subLines.length * 13 : 21;
+
+      let anchorPt: readonly [number, number];
+      let offsets: readonly (readonly [number, number])[];
+      if (room.roomKind === "pantry" || room.roomKind === "duty_lounge") {
+        anchorPt = iso.project(b.x + 16, b.y + b.height - 4, 0);
+        offsets = [
+          [-pillW * 0.6, 12],
+          [-pillW * 0.35, 24],
+          [-pillW * 0.85, 0],
+          [0, 28],
+          [-pillW, 20],
+          [-pillW * 0.5, -20],
+        ];
+      } else if (room.isHubRoom) {
+        anchorPt = iso.project(b.x + b.width * 0.68, b.y - 6, ISO_WALL_HEIGHT + 2);
+        offsets = [
+          [0, 0],
+          [28, -14],
+          [0, -24],
+          [-32, -18],
+          [56, 0],
+        ];
+      } else {
+        anchorPt = iso.project(b.x + b.width * 0.86, b.y + 8, ISO_WALL_HEIGHT - 8);
+        offsets = [
+          [0, 0],
+          [32, 0],
+          [36, -18],
+          [0, -24],
+          [64, 16],
+          [-24, -28],
+        ];
+      }
+
+      overlayItems.push({
+        key: `${room.roomId}:sign`,
+        priority: 6,
+        baseX: anchorPt[0] - pillW * 0.35,
+        baseY: anchorPt[1] - pillH * 0.5,
+        width: pillW,
+        height: pillH,
+        candidateOffsets: offsets,
+        element: (box) =>
+          React.createElement(
+            "g",
+            {
+              key: `${room.roomId}:sign`,
+              "data-testid": `office-room-sign-${room.roomId}`,
+              transform: `translate(${box.x.toFixed(1)}, ${box.y.toFixed(1)})`,
+              style: { pointerEvents: "none" },
+            },
+            React.createElement("rect", {
+              x: 0,
+              y: 0,
+              width: box.width,
+              height: box.height,
+              rx: 6,
+              fill: palette.signBgOpaque,
+              stroke: accentHex,
+              strokeWidth: 1.15,
+            }),
+            React.createElement("rect", {
+              x: 0,
+              y: 0,
+              width: 3.5,
+              height: box.height,
+              rx: 2,
+              fill: accentHex,
+            }),
+            React.createElement(
+              "text",
+              {
+                x: 10,
+                y: subLines.length > 0 ? 14 : 14,
+                fontSize: 10.5,
+                fontWeight: 600,
+                fill: palette.signTitle,
+              },
+              title,
+            ),
+            ...subLines.map((line, idx) =>
+              React.createElement(
+                "text",
+                {
+                  key: `sub:${idx}`,
+                  x: 10,
+                  y: 27 + idx * 13,
+                  fontSize: 10,
+                  fontWeight: 400,
+                  fill: palette.signSub,
+                },
+                line,
+              ),
+            ),
+          ),
+      });
+    }
+
+    return React.createElement(
+      "g",
+      {
+        key: room.roomId,
+        "data-testid": isFrosted
+          ? `office-room-frosted-${room.roomKey}`
+          : `office-room-${room.roomId}`,
+        ...(isFrosted ? { "aria-disabled": "true" } : {}),
+      },
+      React.createElement("polygon", {
+        points: iso.points([
+          iso.project(b.x, b.y, 0.4),
+          iso.project(b.x + b.width, b.y, 0.4),
+          iso.project(b.x + b.width, b.y + b.height, 0.4),
+          iso.project(b.x, b.y + b.height, 0.4),
+        ]),
+        fill: floorFill,
+        stroke: isFrosted ? palette.frostedDash : withColorAlpha(accentHex, 0.35),
+        strokeWidth: isFrosted ? 1.35 : 0.9,
+        strokeDasharray: isFrosted ? "5 3" : undefined,
+      }),
+      ...backWalls.map((seg) =>
+        renderPartitionWall(seg, iso, palette, accentHex, false, hatchPatternId),
+      ),
+      doorIsBack ? renderDoorway(room, iso, palette, accentHex, hatchPatternId) : null,
+      renderRoomFurniture(room, iso, palette, theme),
+      ...sortedDesks.map((slot) => renderDeskGeometryAndCollectOverlay(room, slot)),
+      ...frontWalls.map((seg) =>
+        renderPartitionWall(seg, iso, palette, accentHex, true, hatchPatternId),
+      ),
+      !doorIsBack ? renderDoorway(room, iso, palette, accentHex, hatchPatternId) : null,
+    );
+  });
+
+  // Resolve deterministic non-overlapping overlay positions and expand viewBox to fit all items
+  const placedBoxes = placeOverlayItems(overlayItems);
+  let minX = iso.viewBox.x;
+  let minY = iso.viewBox.y;
+  let maxX = iso.viewBox.x + iso.viewBox.width;
+  let maxY = iso.viewBox.y + iso.viewBox.height;
+  placedBoxes.forEach((box) => {
+    minX = Math.min(minX, box.x - 16);
+    minY = Math.min(minY, box.y - 16);
+    maxX = Math.max(maxX, box.x + box.width + 16);
+    maxY = Math.max(maxY, box.y + box.height + 16);
+  });
+  const vbWidth = Math.max(320, maxX - minX);
+  const vbHeight = Math.max(220, maxY - minY);
 
   return React.createElement(
     "svg",
     {
       "data-testid": "office-iso-svg",
       width: "100%",
-      viewBox: `${vb.x.toFixed(1)} ${vb.y.toFixed(1)} ${vb.width.toFixed(1)} ${vb.height.toFixed(1)}`,
+      viewBox: `${minX.toFixed(1)} ${minY.toFixed(1)} ${vbWidth.toFixed(1)} ${vbHeight.toFixed(1)}`,
       preserveAspectRatio: "xMidYMid meet",
       style: {
         display: "block",
         width: "100%",
         height: "auto",
-        maxHeight: 640,
+        maxHeight: 680,
         backgroundColor: palette.stageBg,
       },
     },
@@ -1593,7 +2082,7 @@ function OfficeIsometricSvg({
       React.createElement(
         "pattern",
         {
-          id: "office-frosted-hatch",
+          id: hatchPatternId,
           width: 8,
           height: 8,
           patternUnits: "userSpaceOnUse",
@@ -1614,7 +2103,6 @@ function OfficeIsometricSvg({
         }),
       ),
     ),
-    // Elevated 3D floorplate slab
     React.createElement("polygon", {
       points: iso.points(slabLeft),
       fill: palette.slabLeft,
@@ -1633,9 +2121,7 @@ function OfficeIsometricSvg({
       stroke: palette.inkSoft,
       strokeWidth: 1,
     }),
-    // Parametric isometric grid lines
     ...gridLines,
-    // Corridors between bands
     ...layout.corridors.map((c) =>
       React.createElement(
         "g",
@@ -1662,54 +2148,23 @@ function OfficeIsometricSvg({
         }),
       ),
     ),
-    // Room floors, back walls, furniture, desks, front glass walls
-    ...sortedRooms.map((room) => {
-      const b = room.bounds;
-      const isFrosted = room.frosted || room.roomKind === "private_frosted";
-      const accentHex = isFrosted
-        ? palette.frostedFrame
-        : resolveAccentHex(room.accentColor, palette.isDark, theme.colors.accent);
-      let floorFill = palette.activeFloorBase;
-      if (isFrosted) floorFill = palette.frostedFloor;
-      else if (room.roomKind === "hub") floorFill = palette.hubFloor;
-      else if (room.roomKind === "pantry") floorFill = palette.pantryFloor;
-      else if (room.roomKind === "duty_lounge") floorFill = palette.loungeFloor;
-      else floorFill = withColorAlpha(accentHex, palette.isDark ? 0.16 : 0.11);
-
-      const backWalls = room.partitions.filter((w) => w.side === "top" || w.side === "left");
-      const frontWalls = room.partitions.filter((w) => w.side === "bottom" || w.side === "right");
-      const sortedDesks = [...room.desks].sort((a, bSlot) => a.x + a.y - (bSlot.x + bSlot.y));
-
-      return React.createElement(
-        "g",
-        {
-          key: room.roomId,
-          "data-testid": isFrosted
-            ? `office-room-frosted-${room.roomKey}`
-            : `office-room-${room.roomId}`,
-          ...(isFrosted ? { "aria-disabled": "true" } : {}),
-        },
-        React.createElement("polygon", {
-          points: iso.points([
-            iso.project(b.x, b.y, 0.4),
-            iso.project(b.x + b.width, b.y, 0.4),
-            iso.project(b.x + b.width, b.y + b.height, 0.4),
-            iso.project(b.x, b.y + b.height, 0.4),
-          ]),
-          fill: floorFill,
-          stroke: isFrosted ? palette.frostedFrame : withColorAlpha(accentHex, 0.35),
-          strokeWidth: isFrosted ? 1.1 : 0.9,
-          strokeDasharray: isFrosted ? "4 3" : undefined,
-        }),
-        ...backWalls.map((seg) => renderPartitionWall(seg, iso, palette, accentHex, false)),
-        renderRoomFurniture(room, iso, palette, theme),
-        ...sortedDesks.map((slot) => renderDeskSlot(room, slot)),
-        ...frontWalls.map((seg) => renderPartitionWall(seg, iso, palette, accentHex, true)),
-        isFrosted ? renderFrostedRoomOverlay(room, iso, palette, theme, t) : null,
-      );
-    }),
-    // Room sign badges rendered cleanly above walls
-    ...sortedRooms.map((room) => renderRoomSign(room, layout.archetype, iso, palette, theme, t)),
+    ...roomElements,
+    // Unified top-level overlay: zero occlusion by monitors, walls, or foreground rooms
+    React.createElement(
+      "g",
+      {
+        "data-testid": "office-label-overlay",
+      },
+      ...overlayItems.map((item) => {
+        const box = placedBoxes.get(item.key) ?? {
+          x: item.baseX,
+          y: item.baseY,
+          width: item.width,
+          height: item.height,
+        };
+        return item.element(box);
+      }),
+    ),
   );
 }
 
@@ -1769,36 +2224,48 @@ function OfficeFallbackList({
           );
         }
         if (safe.blockedCount > 0) {
+          const dangerBg = withColorAlpha(theme.colors.statusDanger, isDark ? 0.2 : 0.12);
+          const dangerFg = ensureContrastColor(
+            theme.colors.statusDanger,
+            theme.colors.surface1,
+            4.5,
+          );
           pills.push(
             <View
               key="blocked"
               style={[
                 styles.fallbackMetaPill,
                 {
-                  backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.12),
-                  borderColor: withColorAlpha(theme.colors.statusDanger, 0.38),
+                  backgroundColor: dangerBg,
+                  borderColor: withColorAlpha(dangerFg, 0.45),
                 },
               ]}
             >
-              <Text style={[styles.fallbackMetaText, { color: theme.colors.statusDanger }]}>
+              <Text style={[styles.fallbackMetaText, { color: dangerFg }]}>
                 {t("botGraph.officeRoomPrivateBlocked", { count: safe.blockedCount })}
               </Text>
             </View>,
           );
         }
         if (safe.hasPendingReply) {
+          const warnBg = withColorAlpha(theme.colors.statusWarning, isDark ? 0.2 : 0.14);
+          const warnFg = ensureContrastColor(
+            theme.colors.statusWarning,
+            theme.colors.surface1,
+            4.5,
+          );
           pills.push(
             <View
               key="reply"
               style={[
                 styles.fallbackMetaPill,
                 {
-                  backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.12),
-                  borderColor: withColorAlpha(theme.colors.statusWarning, 0.38),
+                  backgroundColor: warnBg,
+                  borderColor: withColorAlpha(warnFg, 0.45),
                 },
               ]}
             >
-              <Text style={[styles.fallbackMetaText, { color: theme.colors.statusWarning }]}>
+              <Text style={[styles.fallbackMetaText, { color: warnFg }]}>
                 {t("botGraph.officeRoomPrivatePendingReply")}
               </Text>
             </View>,
@@ -1823,7 +2290,6 @@ function OfficeFallbackList({
           );
         }
 
-        // Strictly non-interactive frosted placeholder card (no Pressable, no onPress).
         return (
           <View
             key={room.roomId}
@@ -1834,8 +2300,8 @@ function OfficeFallbackList({
               styles.roomCard,
               styles.roomCardFrosted,
               {
-                backgroundColor: withColorAlpha(theme.colors.surface2, 0.72),
-                borderColor: theme.colors.border,
+                backgroundColor: withColorAlpha(theme.colors.surface2, isDark ? 0.8 : 0.72),
+                borderColor: isDark ? "#94a3b8" : theme.colors.border,
               },
             ]}
           >
@@ -1897,7 +2363,7 @@ function OfficeFallbackList({
                 ((slot.botId && selectedKey === `bot:${slot.botId}`) ||
                   (slot.agentId && selectedKey === `agent:${slot.agentId}`)),
               );
-              const tone = resolveDeskStatusTone(slot.status, theme);
+              const tone = resolveDeskStatusTone(slot.status);
               const slotAccent = resolveAccentHex(slot.avatarColor, isDark, accentHex);
               const isOverflow =
                 slot.kind === "subagent_overflow" || slot.kind === "duty_lounge_overflow";
@@ -2082,7 +2548,6 @@ export function BotDigitalOfficeView({
     });
   }, [topology, groupBy, memberLabels, t]);
 
-  // Keep local state aligned if the selected dimension becomes hidden (e.g. single host switch)
   useEffect(() => {
     if (officeLayout.groupBy.effective !== groupBy) {
       setGroupBy(officeLayout.groupBy.effective);
@@ -2114,7 +2579,6 @@ export function BotDigitalOfficeView({
 
   return (
     <View testID="bot-digital-office-view" style={styles.root}>
-      {/* Controls & summary bar */}
       <View
         testID="office-toolbar"
         style={[
@@ -2190,14 +2654,24 @@ export function BotDigitalOfficeView({
 
         <View style={styles.toolbarRight}>
           <Text style={[styles.summaryStat, { color: theme.colors.foregroundMuted }]}>
-            {t("botGraph.officeSummaryRooms", { count: officeLayout.totals.rooms })}
+            {translateCount(
+              t,
+              officeLayout.totals.rooms,
+              "botGraph.officeSummaryRoomsOne",
+              "botGraph.officeSummaryRooms",
+            )}
           </Text>
           <Text style={[styles.summaryStat, { color: theme.colors.foregroundMuted }]}>
             {t("botGraph.officeSummaryActive", { count: officeLayout.totals.activeBots })}
           </Text>
           {officeLayout.totals.subagents > 0 ? (
             <Text style={[styles.summaryStat, { color: theme.colors.foregroundMuted }]}>
-              {t("botGraph.officeSummarySubagents", { count: officeLayout.totals.subagents })}
+              {translateCount(
+                t,
+                officeLayout.totals.subagents,
+                "botGraph.officeSummarySubagentsCountOne",
+                "botGraph.officeSummarySubagents",
+              )}
             </Text>
           ) : null}
           {officeLayout.totals.privateRooms > 0 ? (
@@ -2208,7 +2682,6 @@ export function BotDigitalOfficeView({
         </View>
       </View>
 
-      {/* Main viewport: Web 2.5D isometric SVG or narrow/native fallback cards */}
       {isEmpty ? (
         <View
           testID="office-empty-state"
@@ -2234,6 +2707,12 @@ export function BotDigitalOfficeView({
           style={styles.fallbackScroll}
           contentContainerStyle={styles.fallbackScrollContent}
         >
+          <Text
+            testID="office-fallback-hint"
+            style={[styles.fallbackHintBar, { color: theme.colors.foregroundMuted }]}
+          >
+            {t("botGraph.officeFallbackHint")}
+          </Text>
           <OfficeFallbackList
             layout={officeLayout}
             botById={botById}
@@ -2245,9 +2724,6 @@ export function BotDigitalOfficeView({
             onSelectAgent={(agent) => onSelect({ kind: "agent", agent })}
             onSelectOverflow={handleSelectOverflow}
           />
-          <Text style={[styles.hintText, { color: theme.colors.foregroundMuted }]}>
-            {t("botGraph.officeFallbackHint")}
-          </Text>
         </ScrollView>
       ) : null}
       {!isEmpty && !useFallbackList ? (
@@ -2408,6 +2884,10 @@ const styles = StyleSheet.create({
     fontSize: 11,
     paddingTop: 2,
   },
+  fallbackHintBar: {
+    fontSize: 11,
+    paddingHorizontal: 2,
+  },
   emptyCard: {
     flex: 1,
     borderWidth: 1,
@@ -2432,7 +2912,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   fallbackScrollContent: {
-    gap: 10,
+    gap: 8,
     paddingBottom: 12,
   },
   fallbackList: {

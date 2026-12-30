@@ -10346,7 +10346,7 @@ export function buildShowcaseOfficeScenario(
     );
     return {
       hostId: effectiveHostId,
-      hostName: "mac-studio-01",
+      hostName: effectiveHostId,
       generatedAt,
       mode: effectiveMode,
       includeHidden: options.includeHidden ?? false,

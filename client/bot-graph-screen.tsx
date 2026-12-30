@@ -81,13 +81,14 @@ function parseInitialViewMode(raw: unknown): BotGraphScreenTab {
   return "topology";
 }
 
-function buildTabCacheKey(
+export function buildTabCacheKey(
   hostId: string,
+  viewerHostId: string | null,
   actorMemberId: string | null,
   mode: BotGraphTopologyMode,
   includeHidden: boolean,
 ): string {
-  return `${hostId}\0${actorMemberId ?? ""}\0${mode}\0${includeHidden ? "1" : "0"}`;
+  return `${hostId}\0${viewerHostId ?? ""}\0${actorMemberId ?? ""}\0${mode}\0${includeHidden ? "1" : "0"}`;
 }
 
 function normalizeRootIdList(
@@ -366,9 +367,10 @@ export function BotGraphScreen({
     [resolvedHostId],
   );
 
+  const viewerHostId = useMemo(() => host?.id?.trim() || null, [host?.id]);
   const prevHostIdRef = useRef<string>(resolvedHostId);
   const prevActorMemberIdRef = useRef<string | null>(effectiveActorMemberId);
-  const identityKey = `${resolvedHostId}\0${effectiveActorMemberId ?? ""}`;
+  const identityKey = `${resolvedHostId}\0${viewerHostId ?? ""}\0${effectiveActorMemberId ?? ""}`;
   const prevIdentityKeyRef = useRef<string>(identityKey);
   useEffect(() => {
     if (prevIdentityKeyRef.current === identityKey) {
@@ -527,6 +529,7 @@ export function BotGraphScreen({
       const curFocusRoots = focusRootTaskIdsRef.current;
       const cacheKey = buildTabCacheKey(
         resolvedHostId,
+        viewerHostId,
         effectiveActorMemberId,
         mode,
         includeHidden,
@@ -549,7 +552,6 @@ export function BotGraphScreen({
       setLoadingTopo(true);
       setErrorMsg(null);
       try {
-        const viewerHostId = resolvedHostId || host?.id || null;
         const payload = await activeHostEntry.getBotTopology({
           actorMemberId: effectiveActorMemberId,
           viewerHostId,
@@ -598,16 +600,23 @@ export function BotGraphScreen({
     [
       activeHostEntry,
       effectiveActorMemberId,
-      host?.id,
       includeHidden,
       resolvedHostId,
       touchRootFocusTicks,
+      viewerHostId,
     ],
   );
 
   const currentHistoryKey = useMemo(
-    () => buildTabCacheKey(resolvedHostId, effectiveActorMemberId, "history_30d", includeHidden),
-    [resolvedHostId, effectiveActorMemberId, includeHidden],
+    () =>
+      buildTabCacheKey(
+        resolvedHostId,
+        viewerHostId,
+        effectiveActorMemberId,
+        "history_30d",
+        includeHidden,
+      ),
+    [resolvedHostId, viewerHostId, effectiveActorMemberId, includeHidden],
   );
   const historyEventsTopology =
     historyEventsState?.key === currentHistoryKey ? historyEventsState.payload : null;
@@ -617,6 +626,7 @@ export function BotGraphScreen({
       const seq = ++tabSeqRef.current;
       const cacheKey = buildTabCacheKey(
         resolvedHostId,
+        viewerHostId,
         effectiveActorMemberId,
         mode,
         includeHidden,
@@ -652,7 +662,6 @@ export function BotGraphScreen({
       setLoadingTab(true);
       setTabErrorMsg(null);
       try {
-        const viewerHostId = resolvedHostId || host?.id || null;
         const payload = await activeHostEntry.getBotTopology({
           actorMemberId: effectiveActorMemberId,
           viewerHostId,
@@ -681,7 +690,7 @@ export function BotGraphScreen({
         }
       }
     },
-    [activeHostEntry, effectiveActorMemberId, host?.id, includeHidden, resolvedHostId],
+    [activeHostEntry, effectiveActorMemberId, includeHidden, resolvedHostId, viewerHostId],
   );
 
   const loadTaskFlow = useCallback(
