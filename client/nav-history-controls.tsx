@@ -178,6 +178,7 @@ const NavHistoryIconButton = memo(function NavHistoryIconButton({
   disabled = false,
   active = false,
   expanded,
+  grouped = false,
   isWeb,
   webNoOutlineStyle,
   theme,
@@ -189,6 +190,7 @@ const NavHistoryIconButton = memo(function NavHistoryIconButton({
   disabled?: boolean;
   active?: boolean;
   expanded?: boolean;
+  grouped?: boolean;
   isWeb: boolean;
   webNoOutlineStyle: ViewStyle | undefined;
   theme: PluginTheme;
@@ -219,15 +221,18 @@ const NavHistoryIconButton = memo(function NavHistoryIconButton({
       onPress={onPress}
       style={({ pressed }) => {
         let opacity = 1;
-        if (disabled) opacity = 0.4;
+        if (disabled) opacity = 0.36;
         else if (pressed) opacity = 0.72;
+        const highlighted = active || (hovered && !disabled);
+        let bgColor = theme.colors.surface0;
+        if (highlighted) bgColor = theme.colors.surface2;
+        else if (grouped) bgColor = "transparent";
         return [
-          styles.iconBtn,
+          grouped ? styles.groupedIconBtn : styles.iconBtn,
           webNoOutlineStyle,
           {
-            backgroundColor:
-              active || (hovered && !disabled) ? theme.colors.surface2 : theme.colors.surface0,
-            borderColor: theme.colors.border,
+            backgroundColor: bgColor,
+            borderColor: grouped ? "transparent" : theme.colors.border,
             opacity,
           },
         ];
@@ -634,43 +639,58 @@ export const NavHistoryControls = memo(function NavHistoryControls({
       testID={`${testIDPrefix}-controls`}
       style={[styles.root, menuOpen && isWeb ? styles.rootElevated : undefined]}
     >
-      <NavHistoryIconButton
-        testID={`${testIDPrefix}-back-btn`}
-        icon="ArrowLeft"
-        label={backLabel}
-        disabled={!canGoBack}
-        isWeb={isWeb}
-        webNoOutlineStyle={webNoOutlineStyle}
-        theme={theme}
-        onPress={onBack}
-      />
+      <View
+        style={[
+          styles.navGroup,
+          {
+            backgroundColor: theme.colors.surface0,
+            borderColor: theme.colors.border,
+          },
+        ]}
+      >
+        {!compact || canGoBack ? (
+          <NavHistoryIconButton
+            testID={`${testIDPrefix}-back-btn`}
+            icon="ArrowLeft"
+            label={backLabel}
+            disabled={!canGoBack}
+            grouped
+            isWeb={isWeb}
+            webNoOutlineStyle={webNoOutlineStyle}
+            theme={theme}
+            onPress={onBack}
+          />
+        ) : null}
 
-      {!compact || canGoForward ? (
-        <NavHistoryIconButton
-          testID={`${testIDPrefix}-forward-btn`}
-          icon="ArrowRight"
-          label={forwardLabel}
-          disabled={!canGoForward}
-          isWeb={isWeb}
-          webNoOutlineStyle={webNoOutlineStyle}
-          theme={theme}
-          onPress={onForward}
-        />
-      ) : null}
+        {!compact || canGoForward ? (
+          <NavHistoryIconButton
+            testID={`${testIDPrefix}-forward-btn`}
+            icon="ArrowRight"
+            label={forwardLabel}
+            disabled={!canGoForward}
+            grouped
+            isWeb={isWeb}
+            webNoOutlineStyle={webNoOutlineStyle}
+            theme={theme}
+            onPress={onForward}
+          />
+        ) : null}
 
-      {canShowMenu ? (
-        <NavHistoryIconButton
-          testID={`${testIDPrefix}-menu-btn`}
-          icon="Clock"
-          label={t("sidebarView.navHistoryListLabel")}
-          active={menuOpen}
-          expanded={menuOpen}
-          isWeb={isWeb}
-          webNoOutlineStyle={webNoOutlineStyle}
-          theme={theme}
-          onPress={() => setMenuOpen((prev) => !prev)}
-        />
-      ) : null}
+        {canShowMenu ? (
+          <NavHistoryIconButton
+            testID={`${testIDPrefix}-menu-btn`}
+            icon="Clock"
+            label={t("sidebarView.navHistoryListLabel")}
+            active={menuOpen}
+            expanded={menuOpen}
+            grouped
+            isWeb={isWeb}
+            webNoOutlineStyle={webNoOutlineStyle}
+            theme={theme}
+            onPress={() => setMenuOpen((prev) => !prev)}
+          />
+        ) : null}
+      </View>
 
       {showSourcePill && !compact && canGoBack && backTargetLabel ? (
         <NavHistorySourcePill
@@ -846,12 +866,29 @@ const styles = StyleSheet.create({
   root: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
+    gap: 6,
     flexShrink: 0,
     position: "relative",
   },
   rootElevated: {
     zIndex: 40,
+  },
+  navGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    height: 28,
+    padding: 1,
+    gap: 2,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
+  groupedIconBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 5,
+    borderWidth: 0,
+    alignItems: "center",
+    justifyContent: "center",
   },
   iconBtn: {
     width: 28,
