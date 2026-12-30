@@ -6968,11 +6968,19 @@ export class BotMemoryStore {
     if (this.closed || taskIds.length === 0) return [];
     const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
     if (unique.length === 0) return [];
-    const placeholders = unique.map(() => "?").join(", ");
-    const rows = this.db
-      .prepare(`SELECT * FROM bot_tasks WHERE task_id IN (${placeholders})`)
-      .all(...unique) as Record<string, unknown>[];
-    return rows.map((r) => this.mapBotTaskRow(r));
+    const out: BotTaskDbRow[] = [];
+    const chunkSize = 400;
+    for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const chunk = unique.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(`SELECT * FROM bot_tasks WHERE task_id IN (${placeholders})`)
+        .all(...chunk) as Record<string, unknown>[];
+      for (const r of rows) {
+        out.push(this.mapBotTaskRow(r));
+      }
+    }
+    return out;
   }
 
   listChildTasks(parentTaskId: string): BotTaskDbRow[] {
@@ -7809,17 +7817,21 @@ export class BotMemoryStore {
     if (this.closed || taskIds.length === 0) return out;
     const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
     if (unique.length === 0) return out;
-    const placeholders = unique.map(() => "?").join(", ");
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM bot_task_links WHERE task_id IN (${placeholders}) ORDER BY created_at ASC`,
-      )
-      .all(...unique) as Record<string, unknown>[];
-    for (const row of rows) {
-      const link = this.mapTaskLinkRow(row);
-      const list = out.get(link.taskId) ?? [];
-      list.push(link);
-      out.set(link.taskId, list);
+    const chunkSize = 400;
+    for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const chunk = unique.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM bot_task_links WHERE task_id IN (${placeholders}) ORDER BY created_at ASC`,
+        )
+        .all(...chunk) as Record<string, unknown>[];
+      for (const row of rows) {
+        const link = this.mapTaskLinkRow(row);
+        const list = out.get(link.taskId) ?? [];
+        list.push(link);
+        out.set(link.taskId, list);
+      }
     }
     return out;
   }
@@ -7952,7 +7964,8 @@ export class BotMemoryStore {
     if (this.closed || taskIds.length === 0) return out;
     const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
     if (unique.length === 0) return out;
-    const bounded = Math.max(1, Math.min(200, Math.floor(limitPerTask)));
+    const rawLimit = Number.isFinite(limitPerTask) ? limitPerTask : 200;
+    const bounded = Math.max(1, Math.min(200, Math.floor(rawLimit)));
     const chunkSize = 400;
     for (let offset = 0; offset < unique.length; offset += chunkSize) {
       const chunk = unique.slice(offset, offset + chunkSize);
@@ -7962,7 +7975,7 @@ export class BotMemoryStore {
           `SELECT task_id, COUNT(*) AS reopen_count
            FROM (
              SELECT task_id, event_kind, from_status, to_status,
-                    ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at DESC) AS __rn
+                    ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at DESC, rowid DESC) AS __rn
              FROM bot_task_events
              WHERE task_id IN (${placeholders})
            )

@@ -3729,4 +3729,215 @@ describe("Team Bots Phase 3: BotGraphService", () => {
 
     listTasksCountSpy.mockRestore();
   });
+
+  it("chunks >400 IDs in getTasksByIds/listTaskLinksForTasks, handles countReopensForTasks tie-break and non-finite limits, and isolates botStore/actor/param changes during inflight dedup", async () => {
+    const teamBot = makeTeamBot("bot-chunk-team", "Chunk Team Bot", "alice");
+    const extraBot = makeTeamBot("bot-chunk-extra", "Chunk Extra Bot", "alice");
+    botStore.upsertBot(teamBot);
+    botStore.upsertBot(extraBot);
+
+    // 1) >400 chunking for getTasksByIds & listTaskLinksForTasks
+    const manyTaskIds: string[] = [];
+    for (let i = 0; i < 450; i += 1) {
+      const tid = `tsk_chunk_${String(i).padStart(3, "0")}`;
+      manyTaskIds.push(tid);
+      memoryStore.createTask({
+        taskId: tid,
+        ownerBotId: teamBot.id,
+        title: `Chunk task ${i}`,
+        status: "in_progress",
+        requesterKind: "member",
+        requesterId: "alice",
+        nowIso: "2026-12-20T08:00:00.000Z",
+      });
+      memoryStore.addTaskLink({
+        taskId: tid,
+        kind: "workspace",
+        targetId: `ws_chunk_${i}`,
+        relation: "observes",
+        nowIso: "2026-12-20T08:00:00.000Z",
+      });
+    }
+    const fetchedManyTasks = memoryStore.getTasksByIds(manyTaskIds);
+    expect(fetchedManyTasks).toHaveLength(450);
+    const fetchedManyLinks = memoryStore.listTaskLinksForTasks(manyTaskIds);
+    expect(fetchedManyLinks.size).toBe(450);
+    expect(fetchedManyLinks.get("tsk_chunk_449")?.[0]?.targetId).toBe("ws_chunk_449");
+
+    // 2) countReopensForTasks same-ms rowid tie-break and NaN/Infinity fallback
+    const tieTaskId = "tsk_chunk_000";
+    const sameTs = "2026-12-20T09:00:00.000Z";
+    memoryStore.appendTaskEvent({
+      taskId: tieTaskId,
+      eventKind: "status_changed",
+      actorKind: "member",
+      actorId: "alice",
+      fromStatus: "in_progress",
+      toStatus: "blocked",
+      summary: "older same-ms non-reopen",
+      createdAt: sameTs,
+    });
+    memoryStore.appendTaskEvent({
+      taskId: tieTaskId,
+      eventKind: "status_changed",
+      actorKind: "member",
+      actorId: "alice",
+      fromStatus: "done",
+      toStatus: "in_progress",
+      summary: "newer same-ms reopen",
+      createdAt: sameTs,
+    });
+    expect(memoryStore.countReopensForTasks([tieTaskId], 1).get(tieTaskId)).toBe(1);
+    expect(memoryStore.countReopensForTasks([tieTaskId], Number.NaN).get(tieTaskId)).toBe(1);
+    expect(
+      memoryStore.countReopensForTasks([tieTaskId], Number.POSITIVE_INFINITY).get(tieTaskId),
+    ).toBe(1);
+
+    // 3) botStore mutation during inflight window (hidden: true / scope change) must NOT reuse stale flight
+    let listWorkspacesCalls = 0;
+    let releaseGate!: () => void;
+    let gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "host-iso",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => {
+        listWorkspacesCalls += 1;
+        await gate;
+        return [];
+      },
+    });
+
+    const pBeforeHide = graphSvc.getTopology({
+      actorMemberId: "bob",
+      mode: "live",
+      includeHidden: false,
+    });
+    botStore.upsertBot({ ...extraBot, hidden: true });
+    const pAfterHide = graphSvc.getTopology({
+      actorMemberId: "bob",
+      mode: "live",
+      includeHidden: false,
+    });
+    botStore.upsertBot({
+      ...extraBot,
+      hidden: false,
+      scope: "personal",
+      ownerMemberId: "alice",
+    });
+    const pAfterPrivate = graphSvc.getTopology({
+      actorMemberId: "bob",
+      mode: "live",
+      includeHidden: false,
+    });
+    botStore.upsertBot({
+      ...extraBot,
+      hidden: false,
+      scope: "team",
+      teamSlug: "alpha-only",
+      ownerMemberId: "alice",
+      maintainerMemberIds: [],
+    });
+    const pAfterTeamRestricted = graphSvc.getTopology({
+      actorMemberId: "bob",
+      mode: "live",
+      includeHidden: false,
+    });
+    botStore.upsertBot({
+      ...extraBot,
+      hidden: false,
+      scope: "team",
+      teamSlug: "alpha-only",
+      ownerMemberId: "alice",
+      maintainerMemberIds: ["bob"],
+    });
+    const pAfterGrantMaintainer = graphSvc.getTopology({
+      actorMemberId: "bob",
+      mode: "live",
+      includeHidden: false,
+    });
+    releaseGate();
+    const [rBeforeHide, rAfterHide, rAfterPrivate, rAfterTeamRestricted, rAfterGrantMaintainer] =
+      await Promise.all([
+        pBeforeHide,
+        pAfterHide,
+        pAfterPrivate,
+        pAfterTeamRestricted,
+        pAfterGrantMaintainer,
+      ]);
+    expect(listWorkspacesCalls).toBe(5);
+    expect(rBeforeHide.bots.some((b) => b.botId === extraBot.id)).toBe(true);
+    expect(rAfterHide.bots.some((b) => b.botId === extraBot.id)).toBe(false);
+    expect(rAfterPrivate.bots.some((b) => b.botId === extraBot.id)).toBe(false);
+    expect(rAfterTeamRestricted.bots.some((b) => b.botId === extraBot.id)).toBe(false);
+    expect(rAfterGrantMaintainer.bots.some((b) => b.botId === extraBot.id)).toBe(true);
+
+    // 4) actorMemberId whitespace normalization coalesces cleanly
+    listWorkspacesCalls = 0;
+    gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const pTrim1 = graphSvc.getTopology({ actorMemberId: " alice ", mode: "live" });
+    const pTrim2 = graphSvc.getTopology({ actorMemberId: "alice", mode: "live" });
+    releaseGate();
+    const [rTrim1, rTrim2] = await Promise.all([pTrim1, pTrim2]);
+    expect(listWorkspacesCalls).toBe(1);
+    expect(rTrim2).toBe(rTrim1);
+    expect(rTrim1.bots.some((b) => b.botId === extraBot.id)).toBe(true);
+
+    // 5) focusRootTaskIds, includeHistory30d, explicit nowMs, and distinct paseo instances do not share flights
+    listWorkspacesCalls = 0;
+    gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const paseoA = { workspaces: { list: async () => ({ entries: [] }) } };
+    const paseoB = { workspaces: { list: async () => ({ entries: [] }) } };
+    const pBase = graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "full",
+      includeHistory30d: false,
+      focusRootTaskIds: ["tsk_chunk_000"],
+      nowMs: 1_000,
+      paseo: paseoA,
+    });
+    const pDiffFocus = graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "full",
+      includeHistory30d: false,
+      focusRootTaskIds: ["tsk_chunk_001"],
+      nowMs: 1_000,
+      paseo: paseoA,
+    });
+    const pDiffHistory = graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "full",
+      includeHistory30d: true,
+      focusRootTaskIds: ["tsk_chunk_000"],
+      nowMs: 1_000,
+      paseo: paseoA,
+    });
+    const pDiffNow = graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "full",
+      includeHistory30d: false,
+      focusRootTaskIds: ["tsk_chunk_000"],
+      nowMs: 2_000,
+      paseo: paseoA,
+    });
+    const pDiffPaseo = graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "full",
+      includeHistory30d: false,
+      focusRootTaskIds: ["tsk_chunk_000"],
+      nowMs: 1_000,
+      paseo: paseoB,
+    });
+    releaseGate();
+    await Promise.all([pBase, pDiffFocus, pDiffHistory, pDiffNow, pDiffPaseo]);
+    expect(listWorkspacesCalls).toBe(5);
+  });
 });

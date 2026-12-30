@@ -602,6 +602,7 @@ export class BotGraphService {
     hostName: string | null;
     actorMemberId: string | null;
     roster: readonly TeamMemberProfile[];
+    allBots: readonly BotDefinition[];
     mode: BotGraphTopologyMode;
     includeHidden: boolean;
     includeHistory30d: boolean;
@@ -619,11 +620,38 @@ export class BotGraphService {
     const actorFingerprint = actorProfile
       ? `${actorProfile.enabled !== false ? "1" : "0"}:${actorTeams.join(",")}`
       : "none";
+    const botsFingerprint = params.allBots
+      .map((bot) =>
+        JSON.stringify([
+          bot.id,
+          bot.hidden ? 1 : 0,
+          bot.scope,
+          bot.ownerMemberId ?? "",
+          bot.teamSlug ?? "",
+          [...(bot.maintainerMemberIds ?? [])].sort(),
+          bot.updatedAt ?? "",
+          bot.name,
+          bot.shortName ?? "",
+          bot.allowedDelegateBotIds ?? [],
+          (bot.schedules ?? []).map((s) => [
+            s.id,
+            s.enabled ? 1 : 0,
+            s.kind,
+            s.cronExpr ?? "",
+            s.intervalMinutes ?? 0,
+            s.name,
+          ]),
+          (bot.eventSubscriptions ?? []).map((e) => [e.id, e.enabled ? 1 : 0, e.eventKind]),
+        ]),
+      )
+      .sort()
+      .join("|");
     return JSON.stringify([
       params.hostId,
       params.hostName ?? "",
       params.actorMemberId ?? "",
       actorFingerprint,
+      botsFingerprint,
       params.mode,
       params.includeHidden ? 1 : 0,
       params.includeHistory30d ? 1 : 0,
@@ -662,6 +690,7 @@ export class BotGraphService {
     }
     const focusRootIds = Array.from(focusRootSet).sort();
     const roster = this.getRosterMembers();
+    const allBots = this.botStore.listBots();
     const taskWriteGen =
       typeof this.memoryStore.getTaskWriteGeneration === "function"
         ? this.memoryStore.getTaskWriteGeneration()
@@ -671,6 +700,7 @@ export class BotGraphService {
       hostName,
       actorMemberId,
       roster,
+      allBots,
       mode,
       includeHidden,
       includeHistory30d,
@@ -686,6 +716,7 @@ export class BotGraphService {
 
     const promise = this.computeTopology({
       ...params,
+      actorMemberId,
       hostId,
       hostName,
       mode,
@@ -693,6 +724,7 @@ export class BotGraphService {
       activePaseo,
       focusRootSet,
       roster,
+      allBots,
     }).finally(() => {
       if (this.topologyInFlight.get(flightKey) === promise) {
         this.topologyInFlight.delete(flightKey);
@@ -703,7 +735,7 @@ export class BotGraphService {
   }
 
   private async computeTopology(params: {
-    actorMemberId?: string | null;
+    actorMemberId: string | null;
     includeHistory30d?: boolean;
     mode: BotGraphTopologyMode;
     includeHidden: boolean;
@@ -716,14 +748,15 @@ export class BotGraphService {
     activePaseo: PaseoApi | null;
     focusRootSet: Set<string>;
     roster: readonly TeamMemberProfile[];
+    allBots: readonly BotDefinition[];
   }): Promise<BotGraphTopologyPayload> {
     const nowMs = params.nowMs ?? Date.now();
-    const { hostId, hostName, mode, includeHidden, activePaseo, focusRootSet, roster } = params;
+    const { hostId, hostName, mode, includeHidden, activePaseo, focusRootSet, roster, allBots } =
+      params;
     const since30dIso = new Date(
       nowMs - BOT_GRAPH_HISTORY_WINDOW_DAYS * 24 * 60 * 60 * 1000,
     ).toISOString();
 
-    const allBots = this.botStore.listBots();
     const allBotMap = new Map(allBots.map((b) => [b.id, b]));
     const authVisibleBots = allBots.filter((bot) =>
       this.taskService.canMemberViewBotRecord(bot, params.actorMemberId),
