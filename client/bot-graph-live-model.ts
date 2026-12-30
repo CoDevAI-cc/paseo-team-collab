@@ -214,7 +214,7 @@ export function computeP1ScrollHintInfo(params: {
   fallbackVisibleCount?: number;
 }): { shown: number; total: number } | null {
   const { total, containerHeight, contentHeight } = params;
-  if (total <= 0) return null;
+  if (total <= 1) return null;
   const avgCardHeight = params.avgCardHeight ?? 76;
   const fallbackVisibleCount = params.fallbackVisibleCount ?? 4;
   if (containerHeight > 0 && contentHeight > 0) {

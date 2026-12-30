@@ -116,13 +116,16 @@ export function ensureContrastColor(
   if (contrastRatioFromRgb(fgRgb, bgRgb) >= minRatio) {
     return color;
   }
-  const targetRgb: RgbTuple = relativeLuminance(bgRgb) < 0.5 ? LIGHT_FG_RGB : DARK_FG_RGB;
+  const targetRgb: RgbTuple =
+    contrastRatioFromRgb(LIGHT_FG_RGB, bgRgb) >= contrastRatioFromRgb(DARK_FG_RGB, bgRgb)
+      ? LIGHT_FG_RGB
+      : DARK_FG_RGB;
   for (let step = 1; step <= 20; step += 1) {
     const t = step / 20;
     const blended: RgbTuple = [
-      fgRgb[0] + (targetRgb[0] - fgRgb[0]) * t,
-      fgRgb[1] + (targetRgb[1] - fgRgb[1]) * t,
-      fgRgb[2] + (targetRgb[2] - fgRgb[2]) * t,
+      Math.min(255, Math.max(0, Math.round(fgRgb[0] + (targetRgb[0] - fgRgb[0]) * t))),
+      Math.min(255, Math.max(0, Math.round(fgRgb[1] + (targetRgb[1] - fgRgb[1]) * t))),
+      Math.min(255, Math.max(0, Math.round(fgRgb[2] + (targetRgb[2] - fgRgb[2]) * t))),
     ];
     if (contrastRatioFromRgb(blended, bgRgb) >= minRatio) {
       return rgbToHex(blended);

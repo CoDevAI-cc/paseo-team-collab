@@ -925,6 +925,19 @@ describe("PR-B Live Redesign", () => {
       botCount: 1,
       threadCount: 5,
     });
+    // Also catches partial stale undercount (e.g. payloadBotCount: 1 when 2 bots have pending threads)
+    expect(
+      computeTopologyNeedsReplySummary({
+        ...prodLive,
+        needsReplyBotCount: 1,
+        needsReplyThreadCount: 3,
+        bots: prodLive.bots.map((b) =>
+          b.botId === "acme-ops" || b.botId === "acme-coord"
+            ? { ...b, status: "running" as const, needsReplyThreadCount: 1 }
+            : { ...b, status: "idle" as const, needsReplyThreadCount: 0 },
+        ),
+      }),
+    ).toEqual({ botCount: 2, threadCount: 3 });
 
     // 2. EN activeTaskCount formats without CJK (both structured and legacy fallback)
     const enFmt = {
@@ -977,8 +990,16 @@ describe("PR-B Live Redesign", () => {
     expect(zhBotGraph.liveP1ScrollHint).toBeDefined();
     expect(enBotGraph.runningSummary).toContain("bots");
     expect(enBotGraph.runningSummary).toContain("agents");
+    expect(zhBotGraph.liveRunsEmpty).toBe("执行 —");
+    expect(zhBotGraph.liveTasksProgress).toBe("任务 {{done}}/{{total}}");
+    expect(zhBotGraph.liveTasksEmpty).toBe("任务 —");
+    expect(zhBotGraph.liveWsAgentsAllIdleOne).toContain("全空闲");
+    expect(zhBotGraph.liveWsAgentsAllIdle).toContain("全空闲");
 
     // 5. P1 scroll hint helper
+    expect(
+      computeP1ScrollHintInfo({ total: 1, containerHeight: 50, contentHeight: 200 }),
+    ).toBeNull();
     expect(computeP1ScrollHintInfo({ total: 3, containerHeight: 0, contentHeight: 0 })).toBeNull();
     expect(computeP1ScrollHintInfo({ total: 13, containerHeight: 0, contentHeight: 0 })).toEqual({
       shown: 4,
@@ -991,11 +1012,15 @@ describe("PR-B Live Redesign", () => {
       computeP1ScrollHintInfo({ total: 13, containerHeight: 1000, contentHeight: 980 }),
     ).toBeNull();
 
-    // 6. WCAG AA contrast boost for dim green accent on dark and light surfaces
+    // 6. WCAG AA contrast boost for dim green accent on dark, light, and mid-gray surfaces (with rounding check)
     const boostedDark = ensureContrastColor("#16a34a", "#181a1b", 4.5);
     expect(computeContrastRatio(boostedDark, "#181a1b")).toBeGreaterThanOrEqual(4.5);
     const boostedLight = ensureContrastColor("#22c55e", "#ffffff", 4.5);
     expect(computeContrastRatio(boostedLight, "#ffffff")).toBeGreaterThanOrEqual(4.5);
+    const boostedMidGray = ensureContrastColor("#777777", "#999999", 4.5);
+    expect(computeContrastRatio(boostedMidGray, "#999999")).toBeGreaterThanOrEqual(4.5);
+    const boostedMidDarkBg = ensureContrastColor("#555555", "#767676", 4.5);
+    expect(computeContrastRatio(boostedMidDarkBg, "#767676")).toBeGreaterThanOrEqual(4.5);
 
     // 7. Adjacent sibling edge capsules stagger horizontally & clear node borders
     const dualFanPayload: BotGraphTopologyPayload = {
@@ -1101,9 +1126,49 @@ describe("PR-B Live Redesign", () => {
           reopenCount: 0,
           isExpanded: true,
         },
+        {
+          nodeKey: "task:tsk_ops_dup_child",
+          taskId: "tsk_ops_dup_child",
+          rootTaskId: "tsk_ops_dup_root",
+          threadId: null,
+          ownerBotId: "acme-ops",
+          title: "OPS child task under own root",
+          status: "blocked",
+          driftState: "none",
+          executorKind: "self",
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 0,
+          reopenCount: 0,
+          isExpanded: true,
+        },
       ],
       rootTaskChoices: [
         ...prodLive.rootTaskChoices,
+        {
+          ...prodLive.rootTaskChoices[0]!,
+          rootTaskId: "tsk_ops_own_zero_count",
+          ownerBotId: "acme-ops",
+          title: "OPS own blocked root (zero count)",
+          status: "blocked",
+          blockedTasks: 0,
+        },
+        {
+          ...prodLive.rootTaskChoices[0]!,
+          rootTaskId: "tsk_ops_own_counted",
+          ownerBotId: "acme-ops",
+          title: "OPS own blocked root (2 blocked)",
+          status: "blocked",
+          blockedTasks: 2,
+        },
+        {
+          ...prodLive.rootTaskChoices[0]!,
+          rootTaskId: "tsk_ops_dup_root",
+          ownerBotId: "acme-ops",
+          title: "OPS duplicate root should be hidden",
+          status: "blocked",
+          blockedTasks: 1,
+        },
         { ...prodLive.rootTaskChoices[0]!, rootTaskId: "tsk_extra_4", title: "Extra task 4" },
         { ...prodLive.rootTaskChoices[0]!, rootTaskId: "tsk_extra_5", title: "Extra task 5" },
       ],
@@ -1180,7 +1245,28 @@ describe("PR-B Live Redesign", () => {
         await flush();
       });
       const blockedDrawer = findByTestIdUnique(tree.root, "bot-graph-blocked-drawer-acme-ops");
-      expect(collectTextContent(blockedDrawer).join(" ")).toContain("Fix blocked deploy token");
+      const blockedDrawerText = collectTextContent(blockedDrawer).join(" ");
+      expect(blockedDrawerText).toContain("Fix blocked deploy token");
+      // Cross-bot parent root (acme-eng's tsk_acme_funnel) must NOT leak into OPS's blocked drawer
+      expect(blockedDrawerText).not.toContain("Acme Web checkout funnel migration");
+      expect(
+        blockedDrawer.findAll((n) => n.props?.testID === "bot-graph-blocked-root-tsk_acme_funnel"),
+      ).toHaveLength(0);
+      // Own root whose blocked child task is already shown must be deduplicated
+      expect(
+        blockedDrawer.findAll((n) => n.props?.testID === "bot-graph-blocked-root-tsk_ops_dup_root"),
+      ).toHaveLength(0);
+      // Own root with blockedTasks === 0 must not render bare "· 0"
+      const zeroRootText = collectTextContent(
+        findByTestIdUnique(blockedDrawer, "bot-graph-blocked-root-tsk_ops_own_zero_count"),
+      ).join(" ");
+      expect(zeroRootText).not.toContain("· 0");
+      // Own root with blockedTasks > 0 renders localized unit
+      const countedRootText = collectTextContent(
+        findByTestIdUnique(blockedDrawer, "bot-graph-blocked-root-tsk_ops_own_counted"),
+      ).join(" ");
+      expect(countedRootText).toContain("liveOutSummaryBlocked");
+      expect(countedRootText).toContain('"count":2');
 
       await act(async () => tree.unmount());
     } finally {

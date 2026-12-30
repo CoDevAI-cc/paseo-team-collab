@@ -1133,8 +1133,9 @@ export function BotGraphDetailDrawer({
       const blockedRootIdsFromTasks = new Set(blockedTasks.map((tk) => tk.rootTaskId));
       const blockedRoots = (topology?.rootTaskChoices ?? []).filter(
         (rc) =>
-          (rc.ownerBotId === b.botId && (rc.status === "blocked" || rc.blockedTasks > 0)) ||
-          blockedRootIdsFromTasks.has(rc.rootTaskId),
+          rc.ownerBotId === b.botId &&
+          (rc.status === "blocked" || rc.blockedTasks > 0) &&
+          !blockedRootIdsFromTasks.has(rc.rootTaskId),
       );
       return (
         <View testID={`bot-graph-blocked-drawer-${b.botId}`} style={styles.bodyStack}>
@@ -1203,7 +1204,9 @@ export function BotGraphDetailDrawer({
                 </Text>
                 <View style={styles.rowBetween}>
                   <Text style={{ fontSize: 11, color: theme.colors.statusDanger }}>
-                    {`${t(getBotTaskStatusLabelKey(rc.status))} · ${rc.blockedTasks}`}
+                    {rc.blockedTasks > 0
+                      ? `${t(getBotTaskStatusLabelKey(rc.status))} · ${t("botGraph.liveOutSummaryBlocked", { count: rc.blockedTasks })}`
+                      : t(getBotTaskStatusLabelKey(rc.status))}
                   </Text>
                   <Pressable
                     testID={`bot-graph-blocked-root-flow-${rc.rootTaskId}`}

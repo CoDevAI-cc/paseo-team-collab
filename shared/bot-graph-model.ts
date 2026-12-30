@@ -1261,8 +1261,7 @@ export function computeTopologyNeedsReplySummary(
     typeof topology.needsReplyBotCount === "number" && Number.isFinite(topology.needsReplyBotCount)
       ? Math.max(0, Math.floor(topology.needsReplyBotCount))
       : botNeedsInputCount;
-  const botCount =
-    payloadBotCount === 0 && botNeedsInputCount > 0 ? botNeedsInputCount : payloadBotCount;
+  const botCount = Math.max(payloadBotCount, botNeedsInputCount);
   const threadCount =
     typeof topology.needsReplyThreadCount === "number" &&
     Number.isFinite(topology.needsReplyThreadCount)
