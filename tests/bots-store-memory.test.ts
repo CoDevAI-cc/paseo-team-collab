@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotStore, normalizeArchiveMemoryRelPath } from "../server/bot-store.js";
 import { BotThreadSummarySchema, DEFAULT_BOT_MEMORY_POLICY } from "../shared/contracts.js";
@@ -3787,5 +3787,131 @@ describe("BotStore and BotMemoryStore", () => {
     // Tool description clarifies target="core" vs default archive daily append
     expect(writeTool.description).toContain('target="core"');
     expect(writeTool.description).toContain("memory/daily/YYYY-MM-DD.md");
+  });
+
+  it("skips unchanged docs in syncBotMemoryIndex while syncing adds, updates, deletes, and missing FTS rows", () => {
+    const botId = "sync-skip-bot";
+    store.ensureBotDir(botId, "# Soul", "Core anchor token: core_keep_v1.");
+    store.writeArchiveMemory(
+      botId,
+      "memory/topics/alpha.md",
+      "Alpha original token: alpha_old_token.",
+    );
+    store.writeArchiveMemory(botId, "memory/topics/beta.md", "Beta steady token: beta_keep_token.");
+
+    const dbPath = path.join(store.botsRootDir, "bots.sqlite");
+    const inspectDb = new DatabaseSync(dbPath);
+    try {
+      // Initial sync populates both tables.
+      memoryStore.syncBotMemoryIndex(botId);
+
+      const docsCount = (
+        inspectDb
+          .prepare(`SELECT COUNT(*) AS cnt FROM bot_memory_docs WHERE bot_id = ?`)
+          .get(botId) as { cnt: number }
+      ).cnt;
+      const ftsCount = (
+        inspectDb
+          .prepare(`SELECT COUNT(*) AS cnt FROM bot_memory_fts WHERE bot_id = ?`)
+          .get(botId) as { cnt: number }
+      ).cnt;
+      expect(docsCount).toBe(3);
+      expect(ftsCount).toBe(3);
+
+      // Steady-state resync must skip re-indexing and archive file reads.
+      const indexSpy = vi.spyOn(memoryStore, "indexMemoryDoc");
+      const readArchiveSpy = vi.spyOn(store, "readArchiveMemory");
+      memoryStore.syncBotMemoryIndex(botId);
+      expect(indexSpy).toHaveBeenCalledTimes(0);
+      expect(readArchiveSpy).toHaveBeenCalledTimes(0);
+
+      // 1) New document is indexed immediately and searchable.
+      store.writeArchiveMemory(
+        botId,
+        "memory/topics/gamma.md",
+        "Gamma fresh token: gamma_new_token.",
+      );
+      const gammaHits = memoryStore.searchMemory(botId, "gamma_new_token", 10);
+      expect(gammaHits.map((h) => h.relPath)).toEqual(["memory/topics/gamma.md"]);
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(indexSpy).toHaveBeenCalledWith(
+        botId,
+        "memory/topics/gamma.md",
+        expect.stringContaining("gamma_new_token"),
+        expect.any(String),
+      );
+      indexSpy.mockClear();
+
+      // 2) Modified document (changed content and bytes) updates index: new term hits, old term misses.
+      store.writeArchiveMemory(
+        botId,
+        "memory/topics/alpha.md",
+        "Alpha updated content with much longer phrase: alpha_v2_token.",
+      );
+      expect(memoryStore.searchMemory(botId, "alpha_v2_token", 10).map((h) => h.relPath)).toEqual([
+        "memory/topics/alpha.md",
+      ]);
+      expect(memoryStore.searchMemory(botId, "alpha_old_token", 10)).toEqual([]);
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      indexSpy.mockClear();
+
+      // 2b) Same-byte overwrite with bumped mtime also updates index.
+      const betaPath = path.join(store.resolveBotDir(botId), "memory/topics/beta.md");
+      const prevBetaStat = fs.statSync(betaPath);
+      const replacementBeta = "Beta steady token: beta_v2xy_token.";
+      expect(Buffer.byteLength(replacementBeta, "utf8")).toBe(
+        Buffer.byteLength("Beta steady token: beta_keep_token.", "utf8"),
+      );
+      fs.writeFileSync(betaPath, replacementBeta, "utf8");
+      const nextTime = new Date(prevBetaStat.mtimeMs + 100);
+      fs.utimesSync(betaPath, nextTime, nextTime);
+      expect(memoryStore.searchMemory(botId, "beta_v2xy_token", 10).map((h) => h.relPath)).toEqual([
+        "memory/topics/beta.md",
+      ]);
+      expect(memoryStore.searchMemory(botId, "beta_keep_token", 10)).toEqual([]);
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      indexSpy.mockClear();
+
+      // 3) Deleted document is removed from both bot_memory_docs and bot_memory_fts.
+      store.deleteArchiveMemory(botId, "memory/topics/gamma.md");
+      memoryStore.syncBotMemoryIndex(botId);
+      expect(memoryStore.searchMemory(botId, "gamma_new_token", 10)).toEqual([]);
+      expect(
+        inspectDb
+          .prepare(`SELECT 1 FROM bot_memory_docs WHERE bot_id = ? AND rel_path = ?`)
+          .get(botId, "memory/topics/gamma.md"),
+      ).toBeUndefined();
+      expect(
+        inspectDb
+          .prepare(`SELECT 1 FROM bot_memory_fts WHERE bot_id = ? AND rel_path = ?`)
+          .get(botId, "memory/topics/gamma.md"),
+      ).toBeUndefined();
+      expect(indexSpy).toHaveBeenCalledTimes(0);
+
+      // 4) Missing row in bot_memory_fts triggers repair on sync.
+      inspectDb
+        .prepare(`DELETE FROM bot_memory_fts WHERE bot_id = ? AND rel_path = ?`)
+        .run(botId, "memory/topics/alpha.md");
+      const repairedHits = memoryStore.searchMemory(botId, "alpha_v2_token", 10);
+      expect(repairedHits.map((h) => h.relPath)).toEqual(["memory/topics/alpha.md"]);
+      const repairedFtsCount = (
+        inspectDb
+          .prepare(`SELECT COUNT(*) AS cnt FROM bot_memory_fts WHERE bot_id = ?`)
+          .get(botId) as { cnt: number }
+      ).cnt;
+      expect(repairedFtsCount).toBe(3);
+
+      // After repair, steady-state sync skips everything again.
+      indexSpy.mockClear();
+      readArchiveSpy.mockClear();
+      memoryStore.syncBotMemoryIndex(botId);
+      expect(indexSpy).toHaveBeenCalledTimes(0);
+      expect(readArchiveSpy).toHaveBeenCalledTimes(0);
+
+      indexSpy.mockRestore();
+      readArchiveSpy.mockRestore();
+    } finally {
+      inspectDb.close();
+    }
   });
 });
