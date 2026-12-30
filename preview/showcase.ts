@@ -7428,6 +7428,22 @@ export function buildShowcaseBotTopology(
           rootTaskId: "tsk_checkout_cutover",
           createdAt: agoIso(9),
         },
+        {
+          kind: "delegation",
+          id: "del_announce_attempt_2",
+          title: "Draft rollout summary with QA sign-off (attempt #2)",
+          status: "completed",
+          rootTaskId: "tsk_checkout_cutover",
+          createdAt: agoIso(28),
+        },
+        {
+          kind: "delegation",
+          id: "del_announce_attempt_1",
+          title: "Initial #release-announce checklist draft (attempt #1)",
+          status: "completed",
+          rootTaskId: "tsk_checkout_cutover",
+          createdAt: agoIso(51),
+        },
       ],
     },
     {
@@ -8135,7 +8151,9 @@ export function buildShowcaseBotTopology(
       b.botId === "nightly-curator",
   );
   const bobBots = visibleBotNodes.filter((b) => b.botId === "qa-triage");
-  const needsReplyBotCount = visibleBotNodes.filter((b) => b.status === "needs_input").length;
+  const needsReplyBotCount = visibleBotNodes.filter(
+    (b) => b.status === "needs_input" || (b.needsReplyThreadCount ?? 0) > 0,
+  ).length;
   const needsReplyThreadCount = visibleThreads.filter((thr) => thr.needsReply).length;
 
   return {

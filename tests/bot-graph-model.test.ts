@@ -19,6 +19,7 @@ import {
   filterTopologyEdgesByHistoryToggle,
   filterTopologyEdgesByKind,
   foldArchivedAgentsByWorkspace,
+  formatCronHumanReadable,
   formatTaskDurationCompact,
   formatWorkspaceDisplayLabel,
   getActiveTopologyTruncationKeys,
@@ -1697,5 +1698,134 @@ describe("shared/bot-graph-model", () => {
         taskEvents: false,
       }),
     ).toEqual(["dispatches", "triggerRuns"]);
+  });
+
+  it("formats common cron expressions cleanly, spreads parallel kinds on the same pair, and counts needs_input bots on fallback", () => {
+    expect(formatCronHumanReadable("0 9 * * 1-5", "zh")).toBe("工作日 09:00");
+    expect(formatCronHumanReadable("0 9 * * 1-5", "en")).toBe("Weekdays 09:00");
+    expect(formatCronHumanReadable("30 8 * * *", "zh")).toBe("每天 08:30");
+    expect(formatCronHumanReadable("*/15 * * * *", "en")).toBe("Every 15 min");
+    expect(formatCronHumanReadable("0 */2 * * *", "zh")).toBe("每 2 小时");
+    expect(formatCronHumanReadable("0 10 * * 0,6", "zh")).toBe("周末 10:00");
+    expect(formatCronHumanReadable("0 8 * * 1", "zh")).toBe("每周一 08:00");
+    expect(formatCronHumanReadable("0 8 1 * *", "en")).toBe("0 8 1 * *");
+    expect(formatCronHumanReadable(null, "zh")).toBeNull();
+
+    // C3: fallback counts visible topology.bots with status === "needs_input" even if member summary differs
+    const botFallbackSummary = computeTopologyNeedsReplySummary({
+      members: [
+        {
+          nodeKey: "member:alice",
+          memberId: "alice",
+          name: "Alice",
+          activeBotCount: 1,
+          lifecycleSummary: {
+            totalBots: 1,
+            runningBots: 0,
+            needsReplyBots: 9,
+            waitingPermissionBots: 0,
+            errorBots: 0,
+            pausedBots: 0,
+            idleBots: 0,
+          },
+        },
+      ],
+      bots: [
+        { status: "needs_input", needsReplyThreadCount: 2 } as BotGraphTopologyPayload["bots"][0],
+        { status: "running", needsReplyThreadCount: 1 } as BotGraphTopologyPayload["bots"][0],
+      ],
+    });
+    expect(botFallbackSummary).toEqual({ botCount: 1, threadCount: 3 });
+
+    // C1: two different primaryKind edges sharing (bot:a, bot:b, active) spread deterministically
+    const multiKindPayload: BotGraphTopologyPayload = {
+      hostId: "h1",
+      generatedAt: "2026-12-20T10:00:00.000Z",
+      members: [],
+      triggers: [],
+      bots: [
+        {
+          nodeKey: "bot:a",
+          botId: "a",
+          name: "Bot A",
+          shortName: "A",
+          scope: "team",
+          hidden: false,
+          teamSlug: null,
+          avatar: { kind: "preset", presetId: "conductor", color: "indigo" },
+          avatarDataUri: null,
+          status: "running",
+          activeTaskCount: 0,
+          driftAlertTaskCount: 0,
+          waitingPermissionCount: 0,
+          activeThreadCount: 0,
+          needsReplyThreadCount: 0,
+          threadSummaries: [],
+          extraThreads: [],
+          primaryThreadId: null,
+          primaryAgentId: null,
+          pendingPermissions: [],
+          pendingPermissionEntries: [],
+          relatedTaskIds: [],
+        },
+        {
+          nodeKey: "bot:b",
+          botId: "b",
+          name: "Bot B",
+          shortName: "B",
+          scope: "team",
+          hidden: false,
+          teamSlug: null,
+          avatar: { kind: "preset", presetId: "ops", color: "emerald" },
+          avatarDataUri: null,
+          status: "running",
+          activeTaskCount: 0,
+          driftAlertTaskCount: 0,
+          waitingPermissionCount: 0,
+          activeThreadCount: 0,
+          needsReplyThreadCount: 0,
+          threadSummaries: [],
+          extraThreads: [],
+          primaryThreadId: null,
+          primaryAgentId: null,
+          pendingPermissions: [],
+          pendingPermissionEntries: [],
+          relatedTaskIds: [],
+        },
+      ],
+      workspaceGroups: [],
+      edges: [
+        {
+          edgeKey: "e_del",
+          kind: "delegation",
+          layer: "active",
+          fromNodeKey: "bot:a",
+          toNodeKey: "bot:b",
+          count: 2,
+          severity: "normal",
+          rootTaskIds: [],
+          items: [],
+        },
+        {
+          edgeKey: "e_evt",
+          kind: "task_event",
+          layer: "active",
+          fromNodeKey: "bot:a",
+          toNodeKey: "bot:b",
+          count: 1,
+          severity: "warning",
+          rootTaskIds: [],
+          items: [],
+        },
+      ],
+      rootTaskChoices: [],
+    };
+    const multiLayout = computeTopologyCanvasLayout(multiKindPayload, {
+      width: 1040,
+      showHistory30d: false,
+    });
+    expect(multiLayout.edgePaths).toHaveLength(2);
+    expect(multiLayout.edgePaths[0]!.d).not.toBe(multiLayout.edgePaths[1]!.d);
+    expect(multiLayout.edgePaths[0]!.midY).not.toBe(multiLayout.edgePaths[1]!.midY);
   });
 });

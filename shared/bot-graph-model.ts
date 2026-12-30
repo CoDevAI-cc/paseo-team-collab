@@ -1142,21 +1142,65 @@ export function aggregateFoldedTopologyEdges(
   return out;
 }
 
+export function formatCronHumanReadable(
+  schedule: string | null | undefined,
+  locale: "zh" | "en",
+): string | null {
+  const raw = schedule?.trim();
+  if (!raw) return null;
+  const parts = raw.split(/\s+/);
+  if (parts.length !== 5) {
+    return raw;
+  }
+  const [min, hour, dom, mon, dow] = parts;
+  const isZh = locale === "zh";
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+
+  // Every N minutes: */N * * * *
+  if (min!.startsWith("*/") && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
+    const step = Number(min!.slice(2));
+    if (Number.isInteger(step) && step > 0) {
+      return isZh ? `每 ${step} 分钟` : `Every ${step} min`;
+    }
+  }
+  // Every N hours: 0 */N * * *
+  if (/^\d+$/.test(min!) && hour!.startsWith("*/") && dom === "*" && mon === "*" && dow === "*") {
+    const step = Number(hour!.slice(2));
+    if (Number.isInteger(step) && step > 0) {
+      return isZh ? `每 ${step} 小时` : `Every ${step} hr`;
+    }
+  }
+  if (/^\d+$/.test(min!) && /^\d+$/.test(hour!) && dom === "*" && mon === "*") {
+    const h = Number(hour);
+    const m = Number(min);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      const hhmm = `${pad2(h)}:${pad2(m)}`;
+      if (dow === "*") {
+        return isZh ? `每天 ${hhmm}` : `Daily ${hhmm}`;
+      }
+      if (dow === "1-5") {
+        return isZh ? `工作日 ${hhmm}` : `Weekdays ${hhmm}`;
+      }
+      if (dow === "0,6" || dow === "6,0" || dow === "6-7") {
+        return isZh ? `周末 ${hhmm}` : `Weekends ${hhmm}`;
+      }
+      const singleDay = /^[0-7]$/.test(dow!) ? Number(dow) % 7 : -1;
+      if (singleDay >= 0) {
+        const zhDays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+        const enDays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        return isZh ? `每${zhDays[singleDay]} ${hhmm}` : `${enDays[singleDay]} ${hhmm}`;
+      }
+    }
+  }
+  return raw;
+}
+
 export function computeTopologyNeedsReplySummary(
   topology: Pick<
     BotGraphTopologyPayload,
     "needsReplyBotCount" | "needsReplyThreadCount" | "members" | "bots"
   >,
 ): { botCount: number; threadCount: number } {
-  let fallbackBotCount = 0;
-  let memberBotSum = 0;
-  let hasMemberSummary = false;
-  for (const m of topology.members) {
-    if (m.lifecycleSummary) {
-      hasMemberSummary = true;
-      memberBotSum += Math.max(0, m.lifecycleSummary.needsReplyBots ?? 0);
-    }
-  }
   let botNeedsInputCount = 0;
   let threadSum = 0;
   for (const b of topology.bots) {
@@ -1165,11 +1209,10 @@ export function computeTopologyNeedsReplySummary(
     }
     threadSum += Math.max(0, b.needsReplyThreadCount ?? 0);
   }
-  fallbackBotCount = hasMemberSummary ? memberBotSum : botNeedsInputCount;
   const botCount =
     typeof topology.needsReplyBotCount === "number" && Number.isFinite(topology.needsReplyBotCount)
       ? Math.max(0, Math.floor(topology.needsReplyBotCount))
-      : fallbackBotCount;
+      : botNeedsInputCount;
   const threadCount =
     typeof topology.needsReplyThreadCount === "number" &&
     Number.isFinite(topology.needsReplyThreadCount)
@@ -1535,7 +1578,7 @@ export function computeTopologyCanvasLayout(
       x: tier0X,
       y: y0,
       width: tier0W,
-      height: 54,
+      height: 64,
     };
     triggerRects.push(rect);
     rectByKey.set(rect.nodeKey, rect);
@@ -1739,6 +1782,18 @@ export function computeTopologyCanvasLayout(
 
   const edgePaths: TopologyCanvasEdgePath[] = [];
 
+  // Deterministic spread offset when multiple primaryKind edges share (fromNodeKey, toNodeKey, layer)
+  const parallelGroupCounts = new Map<string, number>();
+  const parallelGroupSeen = new Map<string, number>();
+  for (const edge of aggregatedEdges) {
+    const layer =
+      edge.layer === "history_30d" || edge.kind === "bot_bot_history_30d"
+        ? "history_30d"
+        : "active";
+    const groupKey = `${edge.fromNodeKey}->${edge.toNodeKey}:${layer}`;
+    parallelGroupCounts.set(groupKey, (parallelGroupCounts.get(groupKey) ?? 0) + 1);
+  }
+
   const getAnchorY = (rect: TopologyNodeRect): number =>
     rect.tier === 1 && rect.nodeKey.startsWith("bot:")
       ? rect.y + Math.min(rect.height / 2, BOT_GRAPH_TOPOLOGY_BOT_CARD_COLLAPSED_HEIGHT / 2)
@@ -1750,6 +1805,12 @@ export function computeTopologyCanvasLayout(
     if (!fromRect || !toRect || fromRect.nodeKey === toRect.nodeKey) continue;
 
     const isDashed = edge.layer === "history_30d" || edge.kind === "bot_bot_history_30d";
+    const layerKey = isDashed ? "history_30d" : "active";
+    const pairKey = `${edge.fromNodeKey}->${edge.toNodeKey}:${layerKey}`;
+    const groupTotal = parallelGroupCounts.get(pairKey) ?? 1;
+    const groupIndex = parallelGroupSeen.get(pairKey) ?? 0;
+    parallelGroupSeen.set(pairKey, groupIndex + 1);
+    const kindSpreadOffset = groupTotal > 1 ? (groupIndex - (groupTotal - 1) / 2) * 18 : 0;
     const isSameTierArc =
       fromRect.tier === toRect.tier ||
       edge.kind === "bot_bot_active" ||
@@ -1757,11 +1818,12 @@ export function computeTopologyCanvasLayout(
 
     if (isSameTierArc) {
       const startX = fromRect.x + fromRect.width;
-      const startY = getAnchorY(fromRect) + (isDashed ? 10 : -10);
+      const startY = getAnchorY(fromRect) + (isDashed ? 10 : -10) + kindSpreadOffset * 0.4;
       const endX = toRect.x + toRect.width;
-      const endY = getAnchorY(toRect) + (isDashed ? 10 : -10);
+      const endY = getAnchorY(toRect) + (isDashed ? 10 : -10) + kindSpreadOffset * 0.4;
       const vertDist = Math.abs(endY - startY);
-      const laneOffset = Math.min(86, 40 + vertDist * 0.2) + (isDashed ? 22 : 0);
+      const laneOffset =
+        Math.min(86, 40 + vertDist * 0.2) + (isDashed ? 22 : 0) + Math.abs(kindSpreadOffset);
       const ctrlX = Math.max(startX, endX) + laneOffset;
       const d = `M ${startX} ${startY} C ${ctrlX} ${startY}, ${ctrlX} ${endY}, ${endX} ${endY}`;
       const midX = 0.125 * startX + 0.75 * ctrlX + 0.125 * endX;
@@ -1784,20 +1846,20 @@ export function computeTopologyCanvasLayout(
 
     const forward = fromRect.x < toRect.x;
     const startX = forward ? fromRect.x + fromRect.width : fromRect.x;
-    const startY = getAnchorY(fromRect);
+    const startY = getAnchorY(fromRect) + kindSpreadOffset * 0.45;
     const endX = forward ? toRect.x : toRect.x + toRect.width;
-    const endY = getAnchorY(toRect);
+    const endY = getAnchorY(toRect) + kindSpreadOffset * 0.45;
     const dx = Math.abs(endX - startX);
     const dir = forward ? 1 : -1;
     let c1x = startX + dir * Math.max(36, dx * 0.45);
     let c2x = endX - dir * Math.max(36, dx * 0.45);
     let midX = (startX + endX) / 2;
-    let midY = (startY + endY) / 2;
+    let midY = (startY + endY) / 2 + kindSpreadOffset;
     if (toRect.tier === targetTier && forward) {
       c1x = startX + Math.max(54, dx * 0.56);
       c2x = endX - Math.max(32, dx * 0.28);
       midX = startX + (endX - startX) * 0.78;
-      midY = startY + (endY - startY) * 0.78;
+      midY = startY + (endY - startY) * 0.78 + kindSpreadOffset * 0.6;
     }
     const d = `M ${startX} ${startY} C ${c1x} ${startY}, ${c2x} ${endY}, ${endX} ${endY}`;
     edgePaths.push({

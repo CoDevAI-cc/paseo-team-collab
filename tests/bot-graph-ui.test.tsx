@@ -3654,6 +3654,10 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     const adjCapsuleStyle = StyleSheet.flatten(
       findByTestIdUnique(wideTree.root, "graph-edge-adj_edge").props.style as never,
     ) as { opacity?: number };
+    // count===1 edge stays invisible (no pill text) at rest / hover on unrelated node
+    expect(
+      collectTextContent(findByTestIdUnique(wideTree.root, "graph-edge-other_edge")).join(""),
+    ).toBe("");
     expect(otherCapsuleStyle.opacity).toBe(0.12);
     expect(adjCapsuleStyle.opacity).toBe(1);
 
@@ -4567,6 +4571,17 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
         await flush();
       });
 
+      // Give the screen desktop width >= 1360 so wide canvas remains active alongside the 396px drawer
+      const pr2ScreenRoot = findByTestIdUnique(tree.root, "bot-graph-screen");
+      await act(async () => {
+        (
+          pr2ScreenRoot.props as {
+            onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+          }
+        ).onLayout({ nativeEvent: { layout: { width: 1360, height: 820 } } });
+        await flush();
+      });
+
       // Resolve initial load
       expect(calls).toHaveLength(1);
       expect(calls[0]).toMatchObject({ mode: "live", includeHidden: false });
@@ -4623,6 +4638,26 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       const drawerText = collectTextContent(drawer).join(" ");
       expect(drawerText).toContain("Folded Delegation A");
       expect(drawerText).toContain("Folded Delegation B");
+
+      // Wait: also confirm clicking aggregated edge (agg:...) marks it as selectedEdgeKey (NOT unknown node dimming!)
+      const aggEdgeOpacity = (
+        StyleSheet.flatten(
+          findByTestIdUnique(
+            tree.root,
+            "graph-edge-agg:delegation:active:bot:release-conductor->bot:qa-triage",
+          ).props.style as never,
+        ) as { opacity?: number }
+      ).opacity;
+      expect(aggEdgeOpacity).toBe(1);
+      const msgWrapperAfterAggSelect = tree.root.find((n) =>
+        n.children.some(
+          (c) => typeof c !== "string" && c.props?.testID === "graph-node-bot:alice-messenger",
+        ),
+      );
+      expect(
+        (StyleSheet.flatten(msgWrapperAfterAggSelect.props.style as never) as { opacity?: number })
+          .opacity,
+      ).toBe(1);
 
       // Selecting release-conductor keeps direct neighbor qa-triage at 1 and dims unrelated messenger to 0.5
       await act(async () => {
@@ -4690,6 +4725,54 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       expect(tCalls.some((c) => c.params?.bots === 1 && c.params?.threads === 1)).toBe(false);
       expect(findByTestIdUnique(tree.root, "bot-graph-needs-reply-summary")).toBeDefined();
 
+      // A3: background refresh while aggregated edge drawer is open recomputes edge count & items from fresh sources
+      await act(async () => {
+        (
+          findByTestIdUnique(
+            tree.root,
+            "graph-edge-agg:delegation:active:bot:release-conductor->bot:qa-triage",
+          ).props as { onPress: () => void }
+        ).onPress();
+        await flush();
+      });
+      const refreshBtnForAgg = tree.root.find(
+        (n) => n.type === Pressable && n.props?.accessibilityLabel === "botGraph.refreshAction",
+      );
+      await act(async () => {
+        (refreshBtnForAgg.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      const refreshedTopo = {
+        ...pr2Topo,
+        edges: pr2Topo.edges.map((e) =>
+          e.edgeKey === "del_fold_2"
+            ? {
+                ...e,
+                count: 6,
+                items: [
+                  {
+                    kind: "delegation" as const,
+                    id: "del_f2_fresh",
+                    title: "Fresh Aggregated Item",
+                    status: "running",
+                    rootTaskId: "tsk_jwks_rollover_audit",
+                    createdAt: "2026-12-30T11:00:00.000Z",
+                  },
+                ],
+              }
+            : e,
+        ),
+      };
+      await act(async () => {
+        calls[calls.length - 1]!.resolve(refreshedTopo);
+        await flush();
+      });
+      const refreshedDrawerText = collectTextContent(
+        findByTestIdUnique(tree.root, "bot-graph-detail-drawer"),
+      ).join(" ");
+      expect(refreshedDrawerText).toContain("Fresh Aggregated Item");
+      expect(refreshedDrawerText).not.toContain("Folded Delegation B");
+
       // Debounce: 3 rapid task change notifications coalesce into 1 fetch after 400ms
       vi.useFakeTimers();
       try {
@@ -4721,6 +4804,228 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       } finally {
         vi.useRealTimers();
       }
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("handles R2 regressions: focus highlight on aggregated sourceEdges, narrow fallback folding, partial edge item note, popover close on backdrop/tab, and narrow filter fade hint", async () => {
+    setPlatformOs("web");
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01", {
+      mode: "live",
+      includeHidden: false,
+    });
+    const r2Topo = {
+      ...baseTopo,
+      threads: [],
+      tasks: [],
+      edges: [
+        {
+          edgeKey: "del_focus_1",
+          kind: "delegation" as const,
+          layer: "active" as const,
+          fromNodeKey: "thread:thr-conductor-apple-pay",
+          toNodeKey: "thread:thr-qa-pay-del",
+          count: 1,
+          severity: "normal" as const,
+          rootTaskIds: ["tsk_checkout_cutover"],
+          items: [],
+        },
+        {
+          edgeKey: "del_focus_2",
+          kind: "delegation" as const,
+          layer: "active" as const,
+          fromNodeKey: "thread:thr-conductor-main",
+          toNodeKey: "thread:thr-qa-main",
+          count: 2,
+          severity: "warning" as const,
+          rootTaskIds: ["tsk_jwks_rollover_audit"],
+          items: [],
+        },
+      ],
+    };
+
+    // 1) Wide mode focus highlights aggregated edge via sourceEdges
+    let focusTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      focusTree = TestRenderer.create(
+        <BotTopologyView
+          topology={r2Topo}
+          showHistory30d={false}
+          focusRootTaskId="tsk_checkout_cutover"
+          focusRootTaskIds={["tsk_checkout_cutover"]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const focusedAggEdge = findByTestIdUnique(
+      focusTree.root,
+      "graph-edge-agg:delegation:active:bot:release-conductor->bot:qa-triage",
+    );
+    expect(
+      (StyleSheet.flatten(focusedAggEdge.props.style as never) as { opacity?: number }).opacity,
+    ).toBe(1);
+    await act(async () => focusTree.unmount());
+
+    // 2) Narrow mode folds unexpanded thread edges onto owning bot card and shows filter fade hint
+    let narrowTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      narrowTree = TestRenderer.create(
+        <BotTopologyView
+          topology={r2Topo}
+          showHistory30d={false}
+          focusRootTaskId={null}
+          focusRootTaskIds={[]}
+          focusNodeKey={null}
+          selectedKey={null}
+          containerWidth={390}
+          theme={TEST_THEME}
+          onSelect={() => {}}
+          onClearFocus={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const narrowAgg = findByTestIdUnique(
+      narrowTree.root,
+      "graph-edge-agg:delegation:active:bot:release-conductor->bot:qa-triage",
+    );
+    expect(collectTextContent(narrowAgg).join(" ")).toContain("(3)");
+    expect(findByTestIdUnique(narrowTree.root, "bot-topology-filter-fade-hint")).toBeDefined();
+    await act(async () => narrowTree.unmount());
+
+    // 3) Drawer partial edge items note when count > items.length & displayLabel on handoff related workspace
+    let partialDrawer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      partialDrawer = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{
+            kind: "edge",
+            edge: {
+              edgeKey: "e_partial",
+              kind: "delegation",
+              layer: "active",
+              fromNodeKey: "bot:release-conductor",
+              toNodeKey: "bot:qa-triage",
+              count: 3,
+              severity: "warning",
+              rootTaskIds: [],
+              items: [
+                {
+                  kind: "delegation",
+                  id: "d_only",
+                  title: "Only Loaded Item",
+                  status: "completed",
+                  rootTaskId: null,
+                  createdAt: "2026-12-30T10:00:00.000Z",
+                },
+              ],
+            },
+          }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={r2Topo}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "web", width: 1280, height: 820 } as never}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      findByTestIdUnique(partialDrawer.root, "bot-graph-drawer-edge-partial-note"),
+    ).toBeDefined();
+    await act(async () => partialDrawer.unmount());
+
+    // 4) Truncated popover closes on backdrop press and tab switch
+    const reg = registerTeamCollabHost({
+      hostId: "pop-host",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => ({
+        ...r2Topo,
+        hostId: "pop-host",
+        truncated: {
+          tasks: true,
+          dispatches: false,
+          delegations: false,
+          triggerRuns: false,
+          taskEvents: false,
+        },
+      }),
+    });
+    try {
+      let popTree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        popTree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "pop-host", label: "Pop Host" } as never}
+            layout={{ compact: false, platform: "web", width: 1280, height: 820 } as never}
+            params={{ hostId: "pop-host", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+      await act(async () => {
+        (
+          findByTestIdUnique(popTree.root, "bot-graph-truncated-pill").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+      expect(findByTestIdUnique(popTree.root, "bot-graph-truncated-popover")).toBeDefined();
+      await act(async () => {
+        (
+          findByTestIdUnique(popTree.root, "bot-graph-truncated-backdrop").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+      expect(
+        popTree.root.findAll((n) => n.props?.testID === "bot-graph-truncated-popover"),
+      ).toHaveLength(0);
+
+      // Re-open then switch tab to task_flow -> popover closes automatically and pill hidden in task_flow
+      await act(async () => {
+        (
+          findByTestIdUnique(popTree.root, "bot-graph-truncated-pill").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+      const flowTab = popTree.root.find(
+        (n) =>
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          "botGraph.tabTaskFlow",
+      );
+      await act(async () => {
+        (flowTab.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      expect(
+        popTree.root.findAll((n) => n.props?.testID === "bot-graph-truncated-popover"),
+      ).toHaveLength(0);
+      expect(
+        popTree.root.findAll((n) => n.props?.testID === "bot-graph-truncated-pill"),
+      ).toHaveLength(0);
+      await act(async () => popTree.unmount());
     } finally {
       reg.dispose();
     }

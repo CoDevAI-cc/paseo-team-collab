@@ -353,7 +353,7 @@ export function BotGraphDetailDrawer({
     const matchedHandoff = (topology?.handoffTargets ?? []).find((ht) => ht.nodeKey === nodeKey);
     if (matchedHandoff) return matchedHandoff.label;
     for (const wg of topology?.workspaceGroups ?? []) {
-      if (wg.nodeKey === nodeKey) return wg.name;
+      if (wg.nodeKey === nodeKey) return formatWorkspaceLabel(wg);
       const activeAg = wg.activeAgents.find((ag) => ag.nodeKey === nodeKey);
       if (activeAg) return activeAg.title;
       const archivedAg = wg.archivedAgents.find((ag) => ag.nodeKey === nodeKey);
@@ -362,7 +362,7 @@ export function BotGraphDetailDrawer({
     const matchedMember = topology?.members.find((m) => m.nodeKey === nodeKey);
     if (matchedMember) return matchedMember.name;
     const matchedTrigger = topology?.triggers.find((tr) => tr.nodeKey === nodeKey);
-    if (matchedTrigger) return matchedTrigger.label;
+    if (matchedTrigger) return formatTriggerDisplayTitle(matchedTrigger, t);
     return nodeKey;
   };
 
@@ -2276,9 +2276,9 @@ export function BotGraphDetailDrawer({
                         numberOfLines={1}
                         style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}
                       >
-                        {wg.name}
+                        {formatWorkspaceLabel(wg)}
                       </Text>
-                      {wg.branch ? (
+                      {wg.branch && !wg.displayLabel?.includes(wg.branch) ? (
                         <Text
                           numberOfLines={1}
                           style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
@@ -2368,6 +2368,17 @@ export function BotGraphDetailDrawer({
                 </View>
               </View>
             ))}
+            {edge.count > edge.items.length ? (
+              <Text
+                testID="bot-graph-drawer-edge-partial-note"
+                style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
+              >
+                {t("botGraph.edgeItemsPartialNote", {
+                  shown: edge.items.length,
+                  total: edge.count,
+                })}
+              </Text>
+            ) : null}
           </View>
         );
       } else if (sourceEdges && sourceEdges.length > 1) {

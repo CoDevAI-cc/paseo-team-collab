@@ -13,6 +13,7 @@ import {
   computeTopologyHighlightSubgraph,
   filterTopologyEdgesByHistoryToggle,
   filterTopologyEdgesByKind,
+  formatCronHumanReadable,
   formatTaskDurationCompact,
   resolveThreadWaitingDurationMs,
   type BotGraphBotThreadSummary,
@@ -33,6 +34,7 @@ import {
   type BotTaskExecutorKind,
 } from "../shared/contracts.js";
 import { BotAvatar } from "./bot-avatars.js";
+import { withColorAlpha } from "./appearance.js";
 import type { BotGraphSelection } from "./bot-graph-detail-drawer.js";
 import {
   getAgentRuntimeStatusLabelKey,
@@ -519,13 +521,15 @@ export function BotTopologyView({
   onToggleFocusRoot,
   onEnableHistory30d,
 }: BotTopologyViewProps) {
-  const { t } = useTeamCollabTranslation();
+  const { t, locale } = useTeamCollabTranslation();
+  const isZhLocale = locale.toLowerCase().startsWith("zh");
   const [tier0Open, setTier0Open] = useState(true);
   const [tier1Open, setTier1Open] = useState(true);
   const [tierTasksOpen, setTierTasksOpen] = useState(true);
   const [tier2Open, setTier2Open] = useState(true);
   const [edgeFilter, setEdgeFilter] = useState<BotGraphTopologyEdgeFilter>("all");
   const [hoveredNodeKey, setHoveredNodeKey] = useState<string | null>(null);
+  const [hoveredEdgeKey, setHoveredEdgeKey] = useState<string | null>(null);
   const [zoomMode, setZoomMode] = useState<"fit" | "custom">("fit");
   const [customScale, setCustomScale] = useState<number>(1);
   const [expandedScopedKeys, setExpandedScopedKeys] = useState<ReadonlySet<string>>(
@@ -885,11 +889,6 @@ export function BotTopologyView({
     [effectiveTopology.handoffTargets],
   );
 
-  const edgeKeySet = useMemo(
-    () => new Set<string>(filteredEdges.map((edge) => edge.edgeKey)),
-    [filteredEdges],
-  );
-
   const ownerBotKeyByNodeKey = useMemo(() => {
     const map = new Map<string, string>();
     (effectiveTopology.threads ?? []).forEach((thr) => {
@@ -922,6 +921,51 @@ export function BotTopologyView({
     return map;
   }, [topology.workspaceGroups]);
 
+  const visibleNarrowNodeKeySet = useMemo(() => {
+    const set = new Set<string>();
+    topology.members.forEach((m) => set.add(m.nodeKey));
+    topology.triggers.forEach((tr) => set.add(tr.nodeKey));
+    topology.bots.forEach((b) => set.add(b.nodeKey));
+    (effectiveTopology.threads ?? []).forEach((thr) => {
+      if (thr.isExpanded) set.add(thr.nodeKey);
+    });
+    (effectiveTopology.tasks ?? []).forEach((tk) => {
+      if (tk.isExpanded) set.add(tk.nodeKey);
+    });
+    topology.workspaceGroups.forEach((wg) => {
+      set.add(wg.nodeKey);
+      wg.activeAgents.forEach((ag) => set.add(ag.nodeKey));
+    });
+    (effectiveTopology.handoffTargets ?? []).forEach((ht) => set.add(ht.nodeKey));
+    return set;
+  }, [
+    topology.members,
+    topology.triggers,
+    topology.bots,
+    topology.workspaceGroups,
+    effectiveTopology.threads,
+    effectiveTopology.tasks,
+    effectiveTopology.handoffTargets,
+  ]);
+
+  const narrowInteractiveEdges = useMemo(
+    () =>
+      aggregateFoldedTopologyEdges(filteredEdges.filter(isInteractiveEdgeCapsule), (nodeKey) => {
+        if (visibleNarrowNodeKeySet.has(nodeKey)) return nodeKey;
+        return ownerBotKeyByNodeKey.get(nodeKey) ?? nodeKey;
+      }),
+    [filteredEdges, visibleNarrowNodeKeySet, ownerBotKeyByNodeKey],
+  );
+
+  const edgeKeySet = useMemo(() => {
+    const set = new Set<string>(filteredEdges.map((edge) => edge.edgeKey));
+    if (canvasLayout) {
+      canvasLayout.edgePaths.forEach((ep) => set.add(ep.edge.edgeKey));
+    }
+    narrowInteractiveEdges.forEach((edge) => set.add(edge.edgeKey));
+    return set;
+  }, [filteredEdges, canvasLayout, narrowInteractiveEdges]);
+
   const selectedEdgeKey = selectedKey && edgeKeySet.has(selectedKey) ? selectedKey : null;
   const selectedNodeKey = selectedKey && !edgeKeySet.has(selectedKey) ? selectedKey : null;
   const activeNodeKey = hoveredNodeKey ?? selectedNodeKey;
@@ -930,6 +974,7 @@ export function BotTopologyView({
     edge: BotGraphTopologyEdge,
     isDashed: boolean,
     surface: "svg" | "capsule",
+    sourceEdges?: readonly BotGraphTopologyEdge[],
   ): number => {
     let highlightOpacity = 0.95;
     if (surface === "capsule") {
@@ -951,17 +996,33 @@ export function BotTopologyView({
       return edge.edgeKey === selectedEdgeKey ? highlightOpacity : 0.12;
     }
     if (focus.active) {
-      return focus.highlightedEdgeKeys.has(edge.edgeKey) ? highlightOpacity : 0.12;
+      const matchesFocus =
+        focus.highlightedEdgeKeys.has(edge.edgeKey) ||
+        Boolean(sourceEdges?.some((se) => focus.highlightedEdgeKeys.has(se.edgeKey)));
+      return matchesFocus ? highlightOpacity : 0.12;
     }
     if (surface === "capsule") {
-      return 0.65;
+      return 0.88;
     }
-    return isDashed ? 0.28 : 0.36;
+    return isDashed ? 0.28 : 0.42;
   };
 
+  const visibleCapsulePaths = useMemo(
+    () =>
+      canvasLayout
+        ? canvasLayout.edgePaths.filter(
+            (ep) =>
+              ep.edge.count >= 2 ||
+              ep.edge.edgeKey === hoveredEdgeKey ||
+              ep.edge.edgeKey === selectedEdgeKey,
+          )
+        : [],
+    [canvasLayout, hoveredEdgeKey, selectedEdgeKey],
+  );
+
   const capsulePositions = useMemo(
-    () => (canvasLayout ? resolveTopologyEdgeCapsulePositions(canvasLayout.edgePaths) : new Map()),
-    [canvasLayout],
+    () => resolveTopologyEdgeCapsulePositions(visibleCapsulePaths),
+    [visibleCapsulePaths],
   );
 
   const effectiveCanvasHeight = useMemo(() => {
@@ -1748,39 +1809,64 @@ export function BotTopologyView({
 
   const renderToolbarAndBanners = () => (
     <View style={styles.toolbarStack}>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-        <View testID="bot-topology-edge-filter-bar" style={styles.chipBarRow}>
-          {EDGE_FILTER_OPTIONS.map((opt) => {
-            const active = edgeFilter === opt.value;
-            return (
-              <Pressable
-                key={opt.value}
-                testID={`bot-topology-edge-filter-${opt.value}`}
-                accessibilityRole="button"
-                accessibilityState={{ selected: active }}
-                onPress={() => setEdgeFilter(opt.value)}
-                style={[
-                  styles.filterChip,
-                  {
-                    backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                    borderColor: active ? theme.colors.accent : theme.colors.border,
-                  },
-                ]}
-              >
-                <Text
-                  style={{
-                    fontSize: 11,
-                    fontWeight: active ? "600" : "400",
-                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                  }}
+      <View style={styles.filterBarFadeWrap}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+          <View testID="bot-topology-edge-filter-bar" style={styles.chipBarRowWithFade}>
+            {EDGE_FILTER_OPTIONS.map((opt) => {
+              const active = edgeFilter === opt.value;
+              return (
+                <Pressable
+                  key={opt.value}
+                  testID={`bot-topology-edge-filter-${opt.value}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => setEdgeFilter(opt.value)}
+                  style={[
+                    styles.filterChip,
+                    {
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
                 >
-                  {t(opt.labelKey)}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-      </ScrollView>
+                  <Text
+                    style={{
+                      fontSize: 11,
+                      fontWeight: active ? "600" : "400",
+                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    }}
+                  >
+                    {t(opt.labelKey)}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </ScrollView>
+        {!isWideCanvas ? (
+          <View
+            testID="bot-topology-filter-fade-hint"
+            pointerEvents="none"
+            style={styles.filterRightFadeStack}
+          >
+            <View
+              style={[
+                styles.filterRightFadeStep,
+                { backgroundColor: withColorAlpha(theme.colors.surface0, 0.35) },
+              ]}
+            />
+            <View
+              style={[
+                styles.filterRightFadeStep,
+                { backgroundColor: withColorAlpha(theme.colors.surface0, 0.72) },
+              ]}
+            />
+            <View
+              style={[styles.filterRightFadeStep, { backgroundColor: theme.colors.surface0 }]}
+            />
+          </View>
+        ) : null}
+      </View>
 
       {topology.rootTaskChoices.length > 0 ? (
         <ScrollView horizontal showsHorizontalScrollIndicator={false}>
@@ -1904,10 +1990,7 @@ export function BotTopologyView({
   };
 
   if (!isWideCanvas || !canvasLayout) {
-    const interactiveEdges = aggregateFoldedTopologyEdges(
-      filteredEdges.filter(isInteractiveEdgeCapsule),
-      (nodeKey) => nodeKey,
-    );
+    const interactiveEdges = narrowInteractiveEdges;
     const expandedNarrowTasks = (effectiveTopology.tasks ?? []).filter((tk) => tk.isExpanded);
     const handoffTargets = effectiveTopology.handoffTargets ?? [];
 
@@ -2018,13 +2101,8 @@ export function BotTopologyView({
                   <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
                     {[
                       tr.botName,
-                      tr.schedule,
-                      translateCount(
-                        t,
-                        tr.runs ?? tr.recentRunCount,
-                        "botGraph.recentRunsCountOne",
-                        "botGraph.recentRunsCount",
-                      ),
+                      formatCronHumanReadable(tr.schedule, isZhLocale ? "zh" : "en"),
+                      t("botGraph.recentRunsCompact", { count: tr.runs ?? tr.recentRunCount }),
                     ]
                       .filter(Boolean)
                       .join(" · ")}
@@ -2434,8 +2512,16 @@ export function BotTopologyView({
     stroke: resolveEdgeStrokeColor(ep.edge, theme),
     strokeWidth: resolveEdgeStrokeWidth(ep.edge),
     dashed: ep.isDashed,
-    opacity: resolveEdgeOpacity(ep.edge, ep.isDashed, "svg"),
+    opacity: resolveEdgeOpacity(ep.edge, ep.isDashed, "svg", ep.sourceEdges),
     arrowPoints: ep.arrowPoints,
+    onPress: () =>
+      onSelect({
+        kind: "edge",
+        edge: ep.edge,
+        ...(ep.sourceEdges && ep.sourceEdges.length > 1 ? { sourceEdges: ep.sourceEdges } : {}),
+      }),
+    onHoverIn: () => setHoveredEdgeKey(ep.edge.edgeKey),
+    onHoverOut: () => setHoveredEdgeKey((curr) => (curr === ep.edge.edgeKey ? null : curr)),
   }));
 
   const scaledWidth = Math.round(canvasLayout.width * effectiveScale);
@@ -2599,21 +2685,17 @@ export function BotTopologyView({
                       </Text>
                     </View>
                     <Text
-                      numberOfLines={1}
-                      style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                      numberOfLines={2}
+                      style={{ fontSize: 10, color: theme.colors.foregroundMuted, lineHeight: 14 }}
                     >
                       {[
-                        tr.botName,
-                        tr.schedule,
-                        translateCount(
-                          t,
-                          tr.runs ?? tr.recentRunCount,
-                          "botGraph.recentRunsCountOne",
-                          "botGraph.recentRunsCount",
-                        ),
+                        [tr.botName, formatCronHumanReadable(tr.schedule, isZhLocale ? "zh" : "en")]
+                          .filter(Boolean)
+                          .join(" · "),
+                        t("botGraph.recentRunsCompact", { count: tr.runs ?? tr.recentRunCount }),
                       ]
                         .filter(Boolean)
-                        .join(" · ")}
+                        .join("\n")}
                     </Text>
                   </Pressable>
                 );
@@ -3015,7 +3097,20 @@ export function BotTopologyView({
               })}
 
               {canvasLayout.edgePaths.map((ep) => {
-                const pos = capsulePositions.get(ep.edge.edgeKey);
+                const isInteractive = isInteractiveEdgeCapsule(ep.edge);
+                if (!isInteractive) {
+                  return null;
+                }
+                const showVisiblePill =
+                  ep.edge.count >= 2 ||
+                  hoveredEdgeKey === ep.edge.edgeKey ||
+                  selectedEdgeKey === ep.edge.edgeKey;
+                const pos = showVisiblePill
+                  ? capsulePositions.get(ep.edge.edgeKey)
+                  : {
+                      left: Math.max(4, ep.midX - 18),
+                      top: Math.max(4, ep.midY - 10),
+                    };
                 if (!pos) {
                   return null;
                 }
@@ -3025,6 +3120,10 @@ export function BotTopologyView({
                     key={`cap:${ep.edge.edgeKey}`}
                     testID={`graph-edge-${ep.edge.edgeKey}`}
                     accessibilityRole="button"
+                    onHoverIn={() => setHoveredEdgeKey(ep.edge.edgeKey)}
+                    onHoverOut={() =>
+                      setHoveredEdgeKey((curr) => (curr === ep.edge.edgeKey ? null : curr))
+                    }
                     onPress={() =>
                       onSelect({
                         kind: "edge",
@@ -3035,26 +3134,45 @@ export function BotTopologyView({
                       })
                     }
                     style={[
-                      styles.edgeCapsule,
-                      {
-                        left: pos.left,
-                        top: pos.top,
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: selectedKey === ep.edge.edgeKey ? theme.colors.accent : color,
-                        opacity: resolveEdgeOpacity(ep.edge, ep.isDashed, "capsule"),
-                      },
+                      showVisiblePill ? styles.edgeCapsule : styles.edgeHitOnly,
+                      showVisiblePill
+                        ? {
+                            left: pos.left,
+                            top: pos.top,
+                            backgroundColor: theme.colors.surface0,
+                            borderColor:
+                              selectedKey === ep.edge.edgeKey ? theme.colors.accent : color,
+                            opacity: resolveEdgeOpacity(
+                              ep.edge,
+                              ep.isDashed,
+                              "capsule",
+                              ep.sourceEdges,
+                            ),
+                          }
+                        : {
+                            left: pos.left,
+                            top: pos.top,
+                            opacity: resolveEdgeOpacity(
+                              ep.edge,
+                              ep.isDashed,
+                              "capsule",
+                              ep.sourceEdges,
+                            ),
+                          },
                     ]}
                   >
-                    <Text
-                      style={{
-                        fontSize: 10,
-                        fontWeight: "600",
-                        color,
-                        fontVariant: ["tabular-nums"],
-                      }}
-                    >
-                      {ep.edge.count}
-                    </Text>
+                    {showVisiblePill ? (
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "600",
+                          color,
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {ep.edge.count}
+                      </Text>
+                    ) : null}
                   </Pressable>
                 );
               })}
@@ -3312,6 +3430,12 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  edgeHitOnly: {
+    position: "absolute",
+    width: 36,
+    height: 20,
+    backgroundColor: "transparent",
+  },
   tierSectionHeader: {
     flexDirection: "row",
     alignItems: "center",
@@ -3407,10 +3531,30 @@ const styles = StyleSheet.create({
   toolbarStack: {
     gap: 6,
   },
+  filterBarFadeWrap: {
+    position: "relative",
+  },
   chipBarRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+  },
+  chipBarRowWithFade: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingRight: 24,
+  },
+  filterRightFadeStack: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    width: 24,
+    flexDirection: "row",
+  },
+  filterRightFadeStep: {
+    flex: 1,
   },
   filterChip: {
     borderWidth: 1,

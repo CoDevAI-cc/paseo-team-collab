@@ -5,6 +5,7 @@ import { Icon, Loading } from "@getpaseo/plugin/client/ui";
 import {
   BOT_GRAPH_TASK_FLOW_DEFAULT_ROOTS,
   BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
+  aggregateFoldedTopologyEdges,
   computeTopologyNeedsReplySummary,
   getActiveTopologyTruncationKeys,
   isBotTaskActiveStatus,
@@ -29,6 +30,7 @@ import { BoundNavHistoryControls } from "./nav-history-controls.js";
 import { ActionButton, SegmentedTabs } from "./ui-primitives.js";
 import {
   getSidebarPreferences,
+  subscribeWebEscapeKey,
   updateSidebarPreferences,
   useDefaultMemberId,
   useSidebarPreferences,
@@ -717,6 +719,17 @@ export function BotGraphScreen({
     }
   }, [activeTruncationKeys.length, showTruncatedPopover]);
 
+  useEffect(() => {
+    setShowTruncatedPopover(false);
+  }, [viewMode]);
+
+  useEffect(() => {
+    if (!showTruncatedPopover) {
+      return;
+    }
+    return subscribeWebEscapeKey(() => setShowTruncatedPopover(false));
+  }, [showTruncatedPopover]);
+
   const resolvedSelection = useMemo<BotGraphSelection | null>(() => {
     if (!selection) return null;
     if (selection.kind === "task_node") {
@@ -793,16 +806,47 @@ export function BotGraphScreen({
       return fresh ? { kind: selection.kind, workspace: fresh } : null;
     }
     const fresh = topology.edges.find((e) => e.edgeKey === selection.edge.edgeKey);
-    if (fresh) {
-      return { kind: "edge", edge: fresh, sourceEdges: selection.sourceEdges };
-    }
     if (selection.sourceEdges && selection.sourceEdges.length > 0) {
-      const stillPresent = selection.sourceEdges.some((se) =>
-        topology.edges.some((e) => e.edgeKey === se.edgeKey),
-      );
-      return stillPresent ? selection : null;
+      const freshSources = selection.sourceEdges
+        .map((se) => topology.edges.find((e) => e.edgeKey === se.edgeKey))
+        .filter((e): e is NonNullable<typeof e> => Boolean(e));
+      if (freshSources.length === 0) return null;
+      if (freshSources.length === 1) {
+        return {
+          kind: "edge",
+          edge: freshSources[0]!,
+          sourceEdges: freshSources,
+        };
+      }
+      const recomputed = aggregateFoldedTopologyEdges(freshSources, (nodeKey) => {
+        if (
+          selection.sourceEdges?.some((se) => se.fromNodeKey === nodeKey) &&
+          selection.edge.fromNodeKey !== nodeKey
+        ) {
+          return selection.edge.fromNodeKey;
+        }
+        if (
+          selection.sourceEdges?.some((se) => se.toNodeKey === nodeKey) &&
+          selection.edge.toNodeKey !== nodeKey
+        ) {
+          return selection.edge.toNodeKey;
+        }
+        return nodeKey;
+      });
+      const merged = recomputed[0];
+      if (!merged) return null;
+      return {
+        kind: "edge",
+        edge: {
+          ...merged,
+          edgeKey: selection.edge.edgeKey,
+          fromNodeKey: selection.edge.fromNodeKey,
+          toNodeKey: selection.edge.toNodeKey,
+        },
+        sourceEdges: freshSources,
+      };
     }
-    return null;
+    return fresh ? { kind: "edge", edge: fresh } : null;
   }, [selection, topology, flow, viewMode]);
 
   const wideDesktop = containerWidth >= 1100;
@@ -906,29 +950,78 @@ export function BotGraphScreen({
       </View>
     ) : null;
 
-  const renderTruncatedPill = () =>
-    activeTruncationKeys.length > 0 ? (
-      <Pressable
-        testID="bot-graph-truncated-pill"
-        accessibilityRole="button"
-        accessibilityState={{ expanded: showTruncatedPopover }}
-        onPress={() => setShowTruncatedPopover((prev) => !prev)}
+  const renderTruncatedPopoverCard = (compact: boolean) =>
+    showTruncatedPopover && activeTruncationKeys.length > 0 ? (
+      <View
+        testID="bot-graph-truncated-popover"
         style={[
-          styles.summaryPill,
+          styles.truncatedPopover,
+          compact && styles.truncatedPopoverCompact,
           {
             backgroundColor: theme.colors.surface1,
-            borderColor: theme.colors.statusWarning,
+            borderColor: theme.colors.border,
           },
         ]}
       >
-        <Icon name="AlertCircle" size={11} color={theme.colors.statusWarning} />
-        <Text
-          numberOfLines={1}
-          style={[styles.summaryPillText, { color: theme.colors.statusWarning }]}
+        <View style={styles.truncatedPopoverHeader}>
+          <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}>
+            {t("botGraph.truncatedPopoverTitle")}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("botGraph.closeDrawerA11y")}
+            onPress={() => setShowTruncatedPopover(false)}
+          >
+            <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        </View>
+        <View style={styles.truncatedChipsRow}>
+          {activeTruncationKeys.map((key) => (
+            <View
+              key={key}
+              style={[
+                styles.truncatedItemChip,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.statusWarning,
+                },
+              ]}
+            >
+              <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.statusWarning }}>
+                {t(TRUNCATION_LABEL_KEYS[key])}
+              </Text>
+            </View>
+          ))}
+        </View>
+      </View>
+    ) : null;
+
+  const renderTruncatedPill = (compact: boolean = false) =>
+    activeTruncationKeys.length > 0 ? (
+      <View style={styles.truncatedAnchorWrap}>
+        <Pressable
+          testID="bot-graph-truncated-pill"
+          accessibilityRole="button"
+          accessibilityState={{ expanded: showTruncatedPopover }}
+          onPress={() => setShowTruncatedPopover((prev) => !prev)}
+          style={[
+            styles.summaryPill,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.statusWarning,
+            },
+          ]}
         >
-          {t("botGraph.truncatedPillLabel", { count: activeTruncationKeys.length })}
-        </Text>
-      </Pressable>
+          <Icon name="AlertCircle" size={11} color={theme.colors.statusWarning} />
+          <Text
+            numberOfLines={1}
+            style={[styles.summaryPillText, { color: theme.colors.statusWarning }]}
+          >
+            {t("botGraph.truncatedPillLabel", { count: activeTruncationKeys.length })}
+          </Text>
+        </Pressable>
+        {renderTruncatedPopoverCard(compact)}
+      </View>
     ) : null;
 
   const renderHiddenToggle = (compact: boolean) => (
@@ -1017,7 +1110,7 @@ export function BotGraphScreen({
         {layout.compact ? (
           <>
             <View style={styles.compactTitleRow}>
-              <View style={styles.titleBlock}>
+              <View style={styles.compactTitleLeft}>
                 <BoundNavHistoryControls
                   theme={theme}
                   compact
@@ -1030,7 +1123,7 @@ export function BotGraphScreen({
                 <Icon name="GitMerge" size={16} color={theme.colors.accent} />
                 <Text
                   numberOfLines={1}
-                  style={[styles.screenTitleText, { color: theme.colors.foreground }]}
+                  style={[styles.compactScreenTitleText, { color: theme.colors.foreground }]}
                 >
                   {t("botGraph.screenTitle")}
                 </Text>
@@ -1070,13 +1163,17 @@ export function BotGraphScreen({
               />
               {viewMode === "topology" ? (
                 <View style={styles.compactToggleGroup}>
-                  {renderNeedsReplyPill()}
-                  {renderTruncatedPill()}
                   {renderHiddenToggle(true)}
                   {renderHistoryToggle(true)}
                 </View>
               ) : null}
             </View>
+            {viewMode === "topology" && (needsReplyLabel || activeTruncationKeys.length > 0) ? (
+              <View style={styles.compactSummaryRow}>
+                {renderNeedsReplyPill()}
+                {renderTruncatedPill(true)}
+              </View>
+            ) : null}
           </>
         ) : (
           <View style={styles.desktopTopBarStack}>
@@ -1114,8 +1211,12 @@ export function BotGraphScreen({
               </View>
 
               <View style={styles.desktopRightCluster}>
-                {renderNeedsReplyPill()}
-                {renderTruncatedPill()}
+                {viewMode === "topology" ? (
+                  <>
+                    {renderNeedsReplyPill()}
+                    {renderTruncatedPill(false)}
+                  </>
+                ) : null}
                 <ActionButton
                   accessibilityLabel={t("botGraph.refreshAction")}
                   label={t("botGraph.refreshAction")}
@@ -1153,49 +1254,13 @@ export function BotGraphScreen({
       </View>
 
       {showTruncatedPopover && activeTruncationKeys.length > 0 ? (
-        <View
-          testID="bot-graph-truncated-popover"
-          style={[
-            styles.truncatedPopover,
-            {
-              backgroundColor: theme.colors.surface1,
-              borderColor: theme.colors.border,
-            },
-          ]}
-        >
-          <View style={styles.truncatedPopoverHeader}>
-            <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}>
-              {t("botGraph.truncatedPopoverTitle")}
-            </Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("botGraph.closeDrawerA11y")}
-              onPress={() => setShowTruncatedPopover(false)}
-            >
-              <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          </View>
-          <View style={styles.truncatedChipsRow}>
-            {activeTruncationKeys.map((key) => (
-              <View
-                key={key}
-                style={[
-                  styles.truncatedItemChip,
-                  {
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: theme.colors.statusWarning,
-                  },
-                ]}
-              >
-                <Text
-                  style={{ fontSize: 11, fontWeight: "500", color: theme.colors.statusWarning }}
-                >
-                  {t(TRUNCATION_LABEL_KEYS[key])}
-                </Text>
-              </View>
-            ))}
-          </View>
-        </View>
+        <Pressable
+          testID="bot-graph-truncated-backdrop"
+          accessibilityRole="button"
+          accessibilityLabel={t("botGraph.closeDrawerA11y")}
+          onPress={() => setShowTruncatedPopover(false)}
+          style={styles.popoverBackdrop}
+        />
       ) : null}
 
       {errorMsg ? (
@@ -1306,10 +1371,11 @@ export function BotGraphScreen({
 const styles = StyleSheet.create({
   screen: {
     flex: 1,
+    position: "relative",
   },
   topBar: {
     borderBottomWidth: 1,
-    zIndex: 30,
+    zIndex: 50,
   },
   topBarCompact: {
     flexDirection: "column",
@@ -1369,6 +1435,26 @@ const styles = StyleSheet.create({
     gap: 8,
     width: "100%",
   },
+  compactTitleLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  compactScreenTitleText: {
+    fontSize: 14,
+    fontWeight: "600",
+    flexShrink: 0,
+  },
+  compactSummaryRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+    width: "100%",
+    zIndex: 60,
+  },
   compactToggleGroup: {
     flexDirection: "row",
     alignItems: "center",
@@ -1415,15 +1501,35 @@ const styles = StyleSheet.create({
     fontWeight: "500",
     fontVariant: ["tabular-nums"],
   },
+  truncatedAnchorWrap: {
+    position: "relative",
+    zIndex: 60,
+  },
+  popoverBackdrop: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 40,
+  },
   truncatedPopover: {
-    marginHorizontal: 16,
-    marginTop: 8,
+    position: "absolute",
+    top: "100%",
+    right: 0,
+    marginTop: 6,
+    minWidth: 232,
     borderWidth: 1,
     borderRadius: 8,
     paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingVertical: 10,
     gap: 8,
-    zIndex: 25,
+    zIndex: 70,
+  },
+  truncatedPopoverCompact: {
+    right: undefined,
+    left: 0,
+    minWidth: 210,
   },
   truncatedPopoverHeader: {
     flexDirection: "row",
