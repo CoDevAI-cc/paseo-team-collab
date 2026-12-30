@@ -1069,17 +1069,21 @@ export class BotGraphService {
       const trigKind: "schedule" | "event" = isTriggerKindSchedule(run.source)
         ? "schedule"
         : "event";
-      const trigId = run.triggerId || run.source;
+      const rawTrigId = run.triggerId || run.source;
+      const isTaskReconcile = run.triggerId?.startsWith("task_reconcile:") === true;
+      const trigId = isTaskReconcile ? "task_reconcile" : rawTrigId;
       const nodeKey = `trig:${trigKind}:${run.botId}:${trigId}`;
       const bot = visibleBotMap.get(run.botId);
       const botTag = bot?.shortName || bot?.name || run.botId;
       let acc = triggerAccum.get(nodeKey);
       if (!acc) {
-        const schLabel = scheduleLabelByBotAndId.get(`${run.botId}:${trigId}`);
+        const label = isTaskReconcile
+          ? `Task Reconciliation (${botTag})`
+          : `${scheduleLabelByBotAndId.get(`${run.botId}:${trigId}`) || trigId} (${botTag})`;
         acc = {
           nodeKey,
           kind: trigKind,
-          label: `${schLabel || trigId} (${botTag})`,
+          label,
           botId: run.botId,
           activeTaskIds: new Set(),
           recentRunCount: 0,
@@ -1111,7 +1115,7 @@ export class BotGraphService {
         item: {
           kind: "event",
           id: run.runId,
-          title: run.summary || `${trigKind}:${trigId}`,
+          title: run.summary || `${trigKind}:${rawTrigId}`,
           status: run.status,
           rootTaskId: triggerRootTaskId,
           createdAt: run.createdAt,

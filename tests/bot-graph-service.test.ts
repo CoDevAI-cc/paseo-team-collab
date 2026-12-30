@@ -2266,4 +2266,158 @@ describe("Team Bots Phase 3: BotGraphService", () => {
     expect(choiceB?.pendingConfirmTasks).toBe(1);
     expect(choiceB?.subtreePendingRollupTasks).toBe(1);
   });
+
+  it("aggregates task_reconcile:<taskId> runs per bot while preserving per-run details and normal triggers", async () => {
+    const botA = makeBotDefinition({
+      ...makeTeamBot("bot-rec-a", "Alpha", "alice"),
+      schedules: [
+        {
+          id: "sch_daily",
+          name: "Daily Digest",
+          kind: "interval",
+          intervalMinutes: 60,
+          prompt: "daily digest",
+          enabled: true,
+        },
+      ],
+    });
+    const botB = makeTeamBot("bot-rec-b", "Beta", "alice");
+    botStore.upsertBot(botA);
+    botStore.upsertBot(botB);
+
+    const taskA1 = memoryStore.createTask({
+      taskId: "tsk_rec_a1",
+      title: "Alpha task 1",
+      ownerBotId: botA.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      status: "in_progress",
+      nowIso: "2026-12-20T09:00:00.000Z",
+    });
+    const taskA2 = memoryStore.createTask({
+      taskId: "tsk_rec_a2",
+      title: "Alpha task 2",
+      ownerBotId: botA.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      status: "in_progress",
+      nowIso: "2026-12-20T09:01:00.000Z",
+    });
+    const taskB1 = memoryStore.createTask({
+      taskId: "tsk_rec_b1",
+      title: "Beta task 1",
+      ownerBotId: botB.id,
+      requesterKind: "member",
+      requesterId: "alice",
+      status: "in_progress",
+      nowIso: "2026-12-20T09:02:00.000Z",
+    });
+
+    // Two task_reconcile runs for botA (one with summary, one without summary)
+    memoryStore.recordTriggerRun({
+      runId: "run_rec_a1",
+      botId: botA.id,
+      source: "event",
+      triggerId: `task_reconcile:${taskA1.taskId}`,
+      status: "completed",
+      summary: "Reconciled alpha task 1",
+      taskId: taskA1.taskId,
+      createdAt: "2026-12-20T09:10:00.000Z",
+    });
+    memoryStore.recordTriggerRun({
+      runId: "run_rec_a2",
+      botId: botA.id,
+      source: "event",
+      triggerId: `task_reconcile:${taskA2.taskId}`,
+      status: "completed",
+      summary: "",
+      taskId: taskA2.taskId,
+      createdAt: "2026-12-20T09:11:00.000Z",
+    });
+    // One task_reconcile run for botB (must stay separate from botA)
+    memoryStore.recordTriggerRun({
+      runId: "run_rec_b1",
+      botId: botB.id,
+      source: "event",
+      triggerId: `task_reconcile:${taskB1.taskId}`,
+      status: "completed",
+      summary: "",
+      taskId: taskB1.taskId,
+      createdAt: "2026-12-20T09:12:00.000Z",
+    });
+    // Normal schedule and event triggers must retain existing behavior
+    memoryStore.recordTriggerRun({
+      runId: "run_sch_a1",
+      botId: botA.id,
+      source: "schedule",
+      triggerId: "sch_daily",
+      status: "completed",
+      summary: "Digest sent",
+      createdAt: "2026-12-20T09:13:00.000Z",
+    });
+    memoryStore.recordTriggerRun({
+      runId: "run_evt_a1",
+      botId: botA.id,
+      source: "event",
+      triggerId: "evt_custom",
+      status: "completed",
+      summary: "",
+      createdAt: "2026-12-20T09:14:00.000Z",
+    });
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+
+    const topo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+
+    const recTriggers = topo.triggers.filter((t) => t.nodeKey.endsWith(":task_reconcile"));
+    expect(recTriggers).toHaveLength(2);
+
+    const recA = topo.triggers.find((t) => t.nodeKey === `trig:event:${botA.id}:task_reconcile`);
+    expect(recA).toBeDefined();
+    expect(recA?.label).toBe(`Task Reconciliation (${botA.shortName})`);
+    expect(recA?.recentRunCount).toBe(2);
+
+    const recB = topo.triggers.find((t) => t.nodeKey === `trig:event:${botB.id}:task_reconcile`);
+    expect(recB).toBeDefined();
+    expect(recB?.label).toBe(`Task Reconciliation (${botB.shortName})`);
+    expect(recB?.recentRunCount).toBe(1);
+
+    const recAEdgeItems = topo.edges
+      .filter((e) => e.kind === "trigger_thread" && e.fromNodeKey === recA?.nodeKey)
+      .flatMap((e) => e.items);
+    expect(recAEdgeItems.map((i) => i.id).sort()).toEqual(["run_rec_a1", "run_rec_a2"]);
+    expect(recAEdgeItems.find((i) => i.id === "run_rec_a1")?.title).toBe("Reconciled alpha task 1");
+    expect(recAEdgeItems.find((i) => i.id === "run_rec_a2")?.title).toBe(
+      `event:task_reconcile:${taskA2.taskId}`,
+    );
+
+    const recBEdgeItems = topo.edges
+      .filter((e) => e.kind === "trigger_thread" && e.fromNodeKey === recB?.nodeKey)
+      .flatMap((e) => e.items);
+    expect(recBEdgeItems.map((i) => i.id)).toEqual(["run_rec_b1"]);
+    expect(recBEdgeItems[0]?.title).toBe(`event:task_reconcile:${taskB1.taskId}`);
+
+    // Normal triggers unchanged
+    const schA = topo.triggers.find((t) => t.nodeKey === `trig:schedule:${botA.id}:sch_daily`);
+    expect(schA?.label).toBe(`Daily Digest (${botA.shortName})`);
+    expect(schA?.recentRunCount).toBe(1);
+
+    const evtA = topo.triggers.find((t) => t.nodeKey === `trig:event:${botA.id}:evt_custom`);
+    expect(evtA?.label).toBe(`evt_custom (${botA.shortName})`);
+    expect(evtA?.recentRunCount).toBe(1);
+    const evtAItems = topo.edges
+      .filter((e) => e.kind === "trigger_thread" && e.fromNodeKey === evtA?.nodeKey)
+      .flatMap((e) => e.items);
+    expect(evtAItems.map((i) => i.title)).toEqual(["event:evt_custom"]);
+  });
 });
