@@ -21,10 +21,29 @@
 - [x] 拆出`定时与触发`（`mode: "triggers"`）与`历史与归档`（`mode: "archived"` / `"history_30d"`）独立 Tab。
 - [x] 基于触发器结构化字段去除前端硬编码英文拼接，并收口`任务链路`入口。
 
-## 一期 PR 4：性能收敛与一期收口（本阶段）
+## 一期 PR 4：性能收敛与一期收口
 
 - [x] 汇总 `hostSnapshotMs` / `sqlMs` / `hydrateMs` / `layoutMs` 与 `daemon.log` 实测数据，收敛真实瓶颈（消除 `hydrateTaskRecords`/`hydrateProgressForTree`/`BotGraphService` N+1 查询，补齐 `getTopology` 权限隔离 inflight 去重；未改动 UI 与 SQLite schema）。
 - [x] 完成一期验收并记录 `EXPLAIN QUERY PLAN` 索引建议；因二期/三期任务与规格仍在同一 change 目录，暂缓执行 `openspec archive`，待二/三期拆出或收口后统一归档。
+
+## 纠偏 PR-A：终稿硬门禁、`live` 真裁剪与角标元数据（本阶段）
+
+- [x] 更新 `openspec/changes/bot-graph-live-redesign/` 终稿规范（P0–P4 分级、5 业务阶段、四向角标语法、可机验红线与 PR-B/PR-C 边界；不归档）。
+- [x] 在 `shared/bot-graph-model.ts` 新增向后兼容可选字段：`upcomingSchedules`、`outgoingSummary`、`hiddenSummary` 及裸 ID / 裸工作区正则常量。
+- [x] 在 `server/bot-memory.ts` 新增轻量只读触发键聚合查询（不扫 30d `trigger_runs` 明细行），在 `server/bot-graph-service.ts` 实现 `mode === "live"` 下 `triggers: []`、空工作区与裸 `wks_*` 丢弃、悬空边清理及隐私安全的角标元数据与 `hiddenSummary`。
+- [x] 在 `preview/showcase.ts` 新增脱敏 `density=prod` 生产密度夹具（5 Bot / 20 触发器 / 13 工作区 / `Runs 24/24` vs `Tasks 12/15`）。
+- [x] 新增只读回放校验脚本 `scripts/verify-bot-graph-live-replay.mjs`（仅复制临时目录只读校验，退出自动清理）。
+- [x] 补齐红线与私有隔离负例单测，通过 `openspec validate` 与全量门禁链。
+
+## 纠偏 PR-B：UI 壳层重排与真实快照并排复核（独立 PR）
+
+- [ ] 顶栏严格收口 `<= 2` 行，按 P0–P4 分区与 5 业务阶段重排视图，区分 `Runs` 与 `Tasks`。
+- [ ] 渲染四向角标（左上定时、右上状态、右下派活/产出、左下 30d 历史默认隐藏）及底栏 `hiddenSummary` 透明提示。
+- [ ] 使用 `density=prod` 与真实快照并排视觉复核通过。
+
+## 纠偏 PR-C：SQLite `trigger_name` 快照迁表（独立 PR）
+
+- [ ] 为 `bot_trigger_runs` 新增 `trigger_name` 快照列与迁表逻辑，解决`定时与触发` / `历史与归档`中的历史 `sch *` 哈希名。
 
 ## 二期：`指示图`视图（独立规划）
 

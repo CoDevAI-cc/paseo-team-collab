@@ -10,10 +10,10 @@ Evolve the Team Collab Bot Graph topology contract and backend service with mode
 
 `team_collab.bots.topology.request` SHALL accept optional `mode` (`"live" | "full" | "triggers" | "archived" | "history_30d"`, defaulting to `"full"`) and optional `includeHidden` (defaulting to `false`) while preserving `permissions: ["workspace.read"]` and all existing `canMemberViewBotRecord` / `canViewTopologyTask` checks. When `includeHidden` is `false`, bots with `hidden === true` SHALL be excluded along with their private threads, subagents, workspaces, and edges.
 
-#### Scenario: Live mode prunes zero-run triggers and archived history
+#### Scenario: Live mode prunes triggers, empty workspaces, bare IDs, and archived history
 
 - **WHEN** a caller requests `mode: "live"`
-- **THEN** triggers with `0` recent runs and no active tasks are omitted, `history_30d` edges and archived agents are excluded, `taskEvents` history is skipped, and active/running/blocked/needs-reply entities remain present
+- **THEN** 30-day `trigger_runs` detail scanning is skipped and `triggers` is empty (`[]`), workspace groups with no retained agents (and not matching a focused root task with valid metadata) or bare `wks_*` identifiers are omitted, dangling `workspace`/`agent` edges are removed, `history_30d` edges and archived agents are excluded, `taskEvents` history is skipped, bare ID regex `/^sch [0-9a-f]{6,}|^task_reconcile|^guardrail:/` produces `0` matches across live payload labels and displays, and active/running/blocked/needs-reply entities remain present
 
 #### Scenario: Default mode preserves backward compatibility
 
@@ -83,6 +83,29 @@ For Phase 3 Digital Office, the contract SHALL define `BotGraphOfficePresenceSum
 
 - **WHEN** Phase 3 renders a same-Host/Env frosted presence summary for another member
 - **THEN** only aggregate counters and `hasPendingReply` are exposed, drawer drill-in is disabled, and no bot names, bot IDs, task titles, repo names, or conversation content appear
+
+### Requirement: Four-Corner Port Badge Metadata and Transparent Hidden Summary
+
+Topology responses SHALL expose optional `upcomingSchedules` on bot nodes, optional `outgoingSummary` on bot and workspace nodes, and optional `hiddenSummary` (`{ omittedTriggers, omittedEmptyWorkspaces, omittedIdleBots }`) on the payload. All fields and counts MUST be computed strictly from caller-visible entities.
+
+#### Scenario: Upcoming schedules exclude disabled, system, and bare-ID items
+
+- **WHEN** a visible bot has an enabled future cron or interval schedule alongside a disabled schedule, a `task_reconcile` entry, a `guardrail:budget` entry, or an uncomputable schedule
+- **THEN** `upcomingSchedules` includes only the enabled future schedule sorted ascending by `nextRunAt`
+
+#### Scenario: Hidden summary counts never leak invisible private bots
+
+- **WHEN** another member owns a hidden or private bot with triggers, empty workspaces, and idle status
+- **THEN** the caller's `hiddenSummary.omittedTriggers`, `omittedEmptyWorkspaces`, and `omittedIdleBots` exclude that private bot's items completely
+
+### Requirement: Live UI Priority Classification and PR-B Delivery Gate
+
+The live view SHALL classify information by priority P0–P4 and unify tasks into 5 business stages (`待确认`, `进行中`, `待验收`, `已阻塞`, `已完成`) separating run counts from task completion. When PR-B updates `client/`, the topbar MUST stay within 2 rows and pass side-by-side visual review against a real snapshot.
+
+#### Scenario: PR-B delivery enforces topbar cap and side-by-side snapshot review
+
+- **WHEN** PR-B renders the redesigned live view with real production-density data
+- **THEN** the topbar renders at most 2 rows, run counts are separated from task completion, and visual sign-off compares side-by-side against the real snapshot reference
 
 ### Requirement: Stage Timing Telemetry
 

@@ -10,15 +10,33 @@
 
 ## 2. 查询模式裁剪策略（`server/bot-graph-service.ts`）
 
-| 模式           | `includeHistory30d` 生效值 | 任务/流水/触发器裁剪规则                                                                                                                                                                           |
-| :------------- | :------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `full`（默认） | 跟随入参                   | 保留既有全量查询与构图行为                                                                                                                                                                         |
-| `live`         | 强制 `false`               | 仅保留活跃任务（`pending`/`in_progress`/`waiting`/`blocked`）与待确认/待复核漂移任务；过滤 `0 runs` 且无活跃任务的静态触发器；跳过 `taskEvents` SQL 查询与纯归档 Agent 节点；仅保留 `running` 派发 |
-| `triggers`     | 跟随入参（默认 `false`）   | 保留全部 `schedule` 与 `eventSubscription`（含停用与 0 运行项，如实透出 `enabled`）及有近期运行记录的触发器和关联任务/线程；跳过 `taskEvents` 查询与归档 Agent 分组                                |
-| `archived`     | 强制 `true`                | 聚焦已归档 Agent 分组与非活跃/终态历史任务；过滤 `0 runs` 且无活跃任务的静态触发器定义                                                                                                             |
-| `history_30d`  | 强制 `true`                | 保留 30 天窗口内完整历史边与流水                                                                                                                                                                   |
+| 模式           | `includeHistory30d` 生效值 | 任务/流水/触发器裁剪规则                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| :------------- | :------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `full`（默认） | 跟随入参                   | 保留既有全量查询与构图行为                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `live`         | 强制 `false`               | 仅保留活跃任务（`pending`/`in_progress`/`waiting`/`blocked`）与待确认/待复核漂移任务；**跳过 30d `trigger_runs` 明细扫描并返回 `triggers: []`**（改用轻量聚合统计 `hiddenSummary.omittedTriggers`）；跳过 `taskEvents` SQL 查询与纯归档 Agent 节点；仅保留 `running` 派发；**`workspaceGroups` 仅保留有活跃/等待/阻塞/待收口代理或命中聚焦根任务且具备有效元数据的项，丢弃空工作区与裸 `wks_*`，并同步清理所有悬空 `workspace` 与 `agent` 边** |
+| `triggers`     | 跟随入参（默认 `false`）   | 保留全部 `schedule` 与 `eventSubscription`（含停用与 0 运行项，如实透出 `enabled`）及有近期运行记录的触发器和关联任务/线程；跳过 `taskEvents` 查询与归档 Agent 分组                                                                                                                                                                                                                                                                            |
+| `archived`     | 强制 `true`                | 聚焦已归档 Agent 分组与非活跃/终态历史任务；过滤 `0 runs` 且无活跃任务的静态触发器定义                                                                                                                                                                                                                                                                                                                                                         |
+| `history_30d`  | 强制 `true`                | 保留 30 天窗口内完整历史边与流水                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 所有模式下，`memberNodes`、`botNodes` 与 `rootTaskChoices` 均只从当前模式与权限过滤后的可见集合聚合，避免数据越权或前后口径不一致。
+
+## 2.1 纠偏 PR-A：终稿红线与四向角标元数据
+
+- **P0–P4 分级与 5 业务阶段**：前端（PR-B）按 P0（待我处理）→ P1（根任务进展）→ P2（协作与执行）→ P3（定时与触发 Tab）→ P4（历史与归档 Tab）展示；任务统一映射为`待确认` / `进行中` / `待验收` / `已阻塞` / `已完成`，不再将 `Runs 24/24` 混作任务完成度。
+- **四向角标向后兼容字段**（均为可选，零破坏 `client/`）：
+  - Bot 节点 `upcomingSchedules?: Array<{ id, label, nextRunAt, scheduleSummary }>`（左上角标）：仅包含 `enabled === true`、`kind` 为 `cron` 或 `interval`、且可通过 `computeScheduleNextRunAt` 算出未来 `nextRunAt`（`> nowMs`）的定时任务；排除已删除、禁用、`task_reconcile`、`guardrail:*`、无时间事件及无法算出未来时间的项；过滤 `id` / `label` / `scheduleSummary` 命中 `/^sch [0-9a-f]{6,}|^task_reconcile|^guardrail:/` 的裸 ID；按 `nextRunAt` 升序排列。
+  - Bot / Workspace 节点 `outgoingSummary?: { label?, workspaceCount?, agentCount?, blockedCount? }`（右下角标）：仅基于当前 viewer 可见的保留工作区、活跃代理与活跃阻塞任务聚合。
+  - Payload `hiddenSummary?: { omittedTriggers: number; omittedEmptyWorkspaces: number; omittedIdleBots: number }`：
+    - `omittedTriggers`：在 `mode === "live"` 下通过轻量 SQL `DISTINCT` 聚合（不扫 30d 明细行）叠加可见 Bot 已启用 `schedules` / `eventSubscriptions` 与可见任务关联的 `sourceScheduleId` 去重计数，并严格过滤不可见 Bot 与关联不可见任务的运行记录；非 `live` 模式为 `0`。
+    - `omittedEmptyWorkspaces`：在 `mode === "live"` 下被裁剪掉的可见空工作区与裸 `wks_*` 分组数量（不含不可见 Bot 归属工作区）；非 `live` 模式为 `0`。
+    - `omittedIdleBots`：在当前可见 `bots[]` 中满足 `status === "idle"`、`needsReplyThreadCount === 0`、`waitingPermissionCount === 0`、`activeTaskCount === 0` 且在保留的 `workspaceGroups` 中无任何归属代理的“完全静默” Bot 数量；PR-A 不改变 `bots[]` 返回可见性契约，供 PR-B 底栏默认折叠展示。
+- **隐私与权限硬隔离**：`upcomingSchedules`、`outgoingSummary`、`hiddenSummary` 三个计数与明细均仅基于当前 viewer 有权查看的 Bot / 触发器 / 工作区 / 任务计算，不得通过内容或计数差值泄露他人私有 Bot。
+- **可机验红线（`mode: "live"`）**：
+  - `triggers.length === 0`
+  - 空工作区与裸 `wks_*` `=== 0`（无悬空 `workspace` / `agent` 边）
+  - 裸 ID 正则 `/^sch [0-9a-f]{6,}|^task_reconcile|^guardrail:/` 命中 `=== 0`
+  - PR-B 交付红线：顶栏 `<= 2` 行，且须对照真实快照图并排复核。
+- **PR-A / PR-B / PR-C 边界**：PR-A 不改 `client/` 布局与 UI 组件、不改 SQLite schema；PR-B 落地 UI 与视觉复核；PR-C 执行 `trigger_name` 快照迁表。
 
 ## 3. 待回复双口径
 

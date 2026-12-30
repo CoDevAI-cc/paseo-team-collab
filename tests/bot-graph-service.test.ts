@@ -2687,7 +2687,8 @@ describe("Team Bots Phase 3: BotGraphService", () => {
         nowMs,
       });
       expect(liveTopo.mode).toBe("live");
-      expect(liveTopo.triggers.map((t) => t.triggerId)).toEqual(["sch_active"]);
+      expect(liveTopo.triggers).toEqual([]);
+      expect(liveTopo.hiddenSummary?.omittedTriggers).toBeGreaterThanOrEqual(1);
       expect(liveTopo.tasks?.some((t) => t.taskId === activeTask.taskId)).toBe(true);
       expect(liveTopo.tasks?.some((t) => t.taskId === doneTask.taskId)).toBe(false);
       expect(liveTopo.edges.some((e) => e.layer === "history_30d")).toBe(false);

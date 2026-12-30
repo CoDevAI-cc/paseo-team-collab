@@ -297,6 +297,42 @@ export function resolveThreadWaitingDurationMs(
   return Math.max(0, refMs - startMs);
 }
 
+export const BARE_TOPOLOGY_ID_REGEX = /^sch [0-9a-f]{6,}|^task_reconcile|^guardrail:/;
+export const BARE_WORKSPACE_ID_REGEX = /^wks_[0-9a-zA-Z]+$/;
+
+export function isBareTopologyId(value: string | null | undefined): boolean {
+  if (typeof value !== "string") return false;
+  return BARE_TOPOLOGY_ID_REGEX.test(value.trim());
+}
+
+export function isBareWorkspaceId(value: string | null | undefined): boolean {
+  if (typeof value !== "string") return false;
+  return BARE_WORKSPACE_ID_REGEX.test(value.trim());
+}
+
+export const BotGraphUpcomingScheduleSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  nextRunAt: z.string().min(1),
+  scheduleSummary: z.string().min(1),
+});
+export type BotGraphUpcomingSchedule = z.infer<typeof BotGraphUpcomingScheduleSchema>;
+
+export const BotGraphOutgoingSummarySchema = z.object({
+  label: z.string().min(1).optional(),
+  workspaceCount: z.number().int().nonnegative().optional(),
+  agentCount: z.number().int().nonnegative().optional(),
+  blockedCount: z.number().int().nonnegative().optional(),
+});
+export type BotGraphOutgoingSummary = z.infer<typeof BotGraphOutgoingSummarySchema>;
+
+export const BotGraphHiddenSummarySchema = z.object({
+  omittedTriggers: z.number().int().nonnegative(),
+  omittedEmptyWorkspaces: z.number().int().nonnegative(),
+  omittedIdleBots: z.number().int().nonnegative(),
+});
+export type BotGraphHiddenSummary = z.infer<typeof BotGraphHiddenSummarySchema>;
+
 export const BotGraphTopologyBotNodeSchema = z.object({
   nodeKey: z.string().min(1),
   botId: BotIdSchema,
@@ -332,6 +368,8 @@ export const BotGraphTopologyBotNodeSchema = z.object({
   allowedDelegateBotIds: z.array(BotIdSchema).optional(),
   hostName: z.string().nullable().optional(),
   roomKey: z.string().min(1).optional(),
+  upcomingSchedules: z.array(BotGraphUpcomingScheduleSchema).optional(),
+  outgoingSummary: BotGraphOutgoingSummarySchema.optional(),
 });
 export type BotGraphTopologyBotNode = z.infer<typeof BotGraphTopologyBotNodeSchema>;
 
@@ -347,6 +385,7 @@ export const BotGraphTopologyWorkspaceGroupSchema = z.object({
   activeAgents: z.array(BotGraphTopologyAgentSummarySchema).default([]),
   archivedAgents: z.array(BotGraphTopologyAgentSummarySchema).default([]),
   archivedCount: z.number().int().nonnegative().default(0),
+  outgoingSummary: BotGraphOutgoingSummarySchema.optional(),
 });
 export type BotGraphTopologyWorkspaceGroup = z.infer<typeof BotGraphTopologyWorkspaceGroupSchema>;
 
@@ -557,6 +596,7 @@ export const BotGraphTopologyPayloadSchema = z.object({
   hiddenHistoryEdgeCount: z.number().int().nonnegative().catch(0).optional(),
   foldedThreadCount: z.number().int().nonnegative().catch(0).optional(),
   foldedTaskCount: z.number().int().nonnegative().catch(0).optional(),
+  hiddenSummary: BotGraphHiddenSummarySchema.optional(),
 });
 export type BotGraphTopologyPayload = z.infer<typeof BotGraphTopologyPayloadSchema>;
 
