@@ -21,7 +21,7 @@ import {
   resolveWorkspaceLabelColors,
   type IdentityColorName,
 } from "../shared/identity-palette.js";
-import { pickReadableForeground } from "./appearance.js";
+import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { useReduceMotion, useSharedLoop } from "./motion.js";
 
 export type DateRangePreset = "today" | "7d" | "30d" | "90d" | "all";
@@ -401,6 +401,8 @@ export const ActionButton = memo(function ActionButton({
 export interface SegmentedOption<Value extends string> {
   readonly value: Value;
   readonly label: string;
+  readonly badge?: number;
+  readonly badgeTone?: "default" | "warning";
 }
 
 export interface SegmentedTabsProps<Value extends string> {
@@ -442,12 +444,14 @@ export function SegmentedTabs<Value extends string>({
     >
       {options.map((opt) => {
         const active = opt.value === value;
+        const hasBadge = typeof opt.badge === "number" && opt.badge > 0;
+        const a11yLabel = hasBadge ? `${opt.label} (${opt.badge})` : opt.label;
         return (
           <Pressable
             key={opt.value}
             testID={itemTestIdPrefix ? `${itemTestIdPrefix}-${opt.value}` : undefined}
             accessibilityRole="button"
-            accessibilityLabel={opt.label}
+            accessibilityLabel={a11yLabel}
             accessibilityState={{ selected: active, disabled }}
             disabled={disabled}
             onPress={() => {
@@ -471,6 +475,7 @@ export function SegmentedTabs<Value extends string>({
               style={[
                 uiStyles.segmentLabel,
                 {
+                  flexShrink: 1,
                   color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
                   fontWeight: active ? "500" : "400",
                 },
@@ -478,6 +483,33 @@ export function SegmentedTabs<Value extends string>({
             >
               {opt.label}
             </Text>
+            {typeof opt.badge === "number" && opt.badge > 0 ? (
+              <View
+                style={{
+                  borderRadius: 999,
+                  paddingHorizontal: 5,
+                  paddingVertical: 1,
+                  backgroundColor:
+                    opt.badgeTone === "warning"
+                      ? withColorAlpha(theme.colors.statusWarning, active ? 0.2 : 0.14)
+                      : theme.colors.surface2,
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 10,
+                    fontWeight: "600",
+                    fontVariant: ["tabular-nums"],
+                    color:
+                      opt.badgeTone === "warning"
+                        ? theme.colors.statusWarning
+                        : theme.colors.foregroundMuted,
+                  }}
+                >
+                  {opt.badge}
+                </Text>
+              </View>
+            ) : null}
           </Pressable>
         );
       })}
@@ -875,6 +907,8 @@ const uiStyles = StyleSheet.create({
     width: "100%",
   },
   segmentItem: {
+    flexDirection: "row",
+    gap: 5,
     paddingHorizontal: 10,
     borderRadius: 6,
     borderWidth: StyleSheet.hairlineWidth,

@@ -18,16 +18,22 @@ import {
 } from "../shared/contracts.js";
 import { BotGraphDetailDrawer, type BotGraphSelection } from "./bot-graph-detail-drawer.js";
 import {
+  computeLiveRunningAgentCount,
+  extractLiveP0Items,
+  filterLiveWorkspaces,
+  isSilentIdleBot,
+} from "./bot-graph-live-model.js";
+import { BotGraphLiveView } from "./bot-graph-live-view.js";
+import {
   BotHistoryTabView,
   BotTriggersTabView,
   type BotGraphHistoryEventCategory,
   type BotGraphHistorySubTab,
 } from "./bot-graph-tabs.js";
 import { BotTaskFlowView } from "./bot-task-flow-view.js";
-import { BotTopologyView } from "./bot-topology-view.js";
+import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import {
   getTeamCollabHostEntry,
-  openHostBotWorkbench,
   subscribeBotTasksChanged,
   useTeamCollabHosts,
 } from "./host-registry.js";
@@ -174,6 +180,7 @@ function getSelectionKey(selection: BotGraphSelection | null): string | null {
   if (selection.kind === "member") return selection.member.nodeKey;
   if (selection.kind === "trigger") return selection.trigger.nodeKey;
   if (selection.kind === "bot") return selection.bot.nodeKey;
+  if (selection.kind === "bot_schedules") return `${selection.bot.nodeKey}:schedules`;
   return selection.agent.nodeKey;
 }
 
@@ -210,7 +217,7 @@ export function BotGraphScreen({
       : null;
 
   const effectiveActorMemberId = defaultMemberId ?? paramActorMemberId;
-  const showHistory30d = sidebarPrefs.botGraphShowHistory30d;
+  const show30dOverlay = sidebarPrefs.botGraphShowHistory30d;
 
   const [selectedHostId, setSelectedHostId] = useState<string>(
     () => paramHostId ?? host?.id ?? hosts[0]?.hostId ?? "",
@@ -240,9 +247,6 @@ export function BotGraphScreen({
   const [maxRootsHintVisible, setMaxRootsHintVisible] = useState(false);
   const [layoutMode, setLayoutMode] = useState<BotGraphTaskFlowLayoutMode>("swimlane");
   const [focusRootTaskIds, setFocusRootTaskIds] = useState<string[]>(() => [...paramRootTaskIds]);
-  const [focusNodeKey, setFocusNodeKey] = useState<string | null>(
-    paramFocusBotId ? `bot:${paramFocusBotId}` : null,
-  );
   const [pendingHighlightTaskId, setPendingHighlightTaskId] = useState<string | null>(paramTaskId);
   const [selection, setSelection] = useState<BotGraphSelection | null>(null);
 
@@ -250,11 +254,15 @@ export function BotGraphScreen({
   const topologyRef = useRef<BotGraphTopologyPayload | null>(null);
   topologyRef.current = topology;
   const [triggersTopology, setTriggersTopology] = useState<BotGraphTopologyPayload | null>(null);
-  const [historyEventsTopology, setHistoryEventsTopology] =
-    useState<BotGraphTopologyPayload | null>(null);
+  const [historyEventsState, setHistoryEventsState] = useState<{
+    key: string;
+    payload: BotGraphTopologyPayload;
+  } | null>(null);
   const [archivedTopology, setArchivedTopology] = useState<BotGraphTopologyPayload | null>(null);
   const [flow, setFlow] = useState<BotGraphTaskFlowPayload | null>(null);
   const [includeHidden, setIncludeHidden] = useState(false);
+  const [showIdleBots, setShowIdleBots] = useState(false);
+  const [showFilterPopover, setShowFilterPopover] = useState(false);
   const [showTruncatedPopover, setShowTruncatedPopover] = useState(false);
   const [loadingTopo, setLoadingTopo] = useState(false);
   const [loadingTab, setLoadingTab] = useState(false);
@@ -374,12 +382,13 @@ export function BotGraphScreen({
     topologyRef.current = null;
     setTopology(null);
     setTriggersTopology(null);
-    setHistoryEventsTopology(null);
+    setHistoryEventsState(null);
     setArchivedTopology(null);
     setErrorMsg(null);
     setTabErrorMsg(null);
     setLoadingTab(false);
     setShowTruncatedPopover(false);
+    setShowFilterPopover(false);
     setMaxRootsHintVisible(false);
 
     if (hostChanged) {
@@ -409,7 +418,6 @@ export function BotGraphScreen({
       const nextFocus = matchesParamHost ? [...paramRootTaskIds] : [];
       setFocusRootTaskIds(nextFocus);
       focusRootTaskIdsRef.current = nextFocus;
-      setFocusNodeKey(matchesParamHost && paramFocusBotId ? `bot:${paramFocusBotId}` : null);
       setPendingHighlightTaskId(matchesParamHost ? paramTaskId : null);
     }
   }, [
@@ -487,17 +495,7 @@ export function BotGraphScreen({
     if (paramTaskId) {
       setPendingHighlightTaskId(paramTaskId);
     }
-    if (paramFocusBotId) {
-      setFocusNodeKey(`bot:${paramFocusBotId}`);
-    }
-  }, [
-    params.tab,
-    paramRootTaskIdsKey,
-    paramTaskId,
-    paramFocusBotId,
-    nextFocusTick,
-    persistRootTaskIdsForHost,
-  ]);
+  }, [params.tab, paramRootTaskIdsKey, paramTaskId, nextFocusTick, persistRootTaskIdsForHost]);
 
   const loadTopology = useCallback(
     async (options?: { force?: boolean }) => {
@@ -507,7 +505,7 @@ export function BotGraphScreen({
         setLoadingTopo(false);
         return;
       }
-      const mode: BotGraphTopologyMode = showHistory30d ? "history_30d" : "live";
+      const mode: BotGraphTopologyMode = "live";
       const curFocusRoots = focusRootTaskIdsRef.current;
       const cacheKey = buildTabCacheKey(
         resolvedHostId,
@@ -537,7 +535,7 @@ export function BotGraphScreen({
           actorMemberId: effectiveActorMemberId,
           mode,
           includeHidden,
-          includeHistory30d: showHistory30d,
+          includeHistory30d: false,
           ...(curFocusRoots.length > 0
             ? { focusRootTaskId: curFocusRoots[0], focusRootTaskIds: [...curFocusRoots] }
             : {}),
@@ -577,35 +575,39 @@ export function BotGraphScreen({
         }
       }
     },
-    [
-      activeHostEntry,
-      effectiveActorMemberId,
-      includeHidden,
-      showHistory30d,
-      resolvedHostId,
-      touchRootFocusTicks,
-    ],
+    [activeHostEntry, effectiveActorMemberId, includeHidden, resolvedHostId, touchRootFocusTicks],
   );
+
+  const currentHistoryKey = useMemo(
+    () => buildTabCacheKey(resolvedHostId, effectiveActorMemberId, "history_30d", includeHidden),
+    [resolvedHostId, effectiveActorMemberId, includeHidden],
+  );
+  const historyEventsTopology =
+    historyEventsState?.key === currentHistoryKey ? historyEventsState.payload : null;
 
   const loadTabTopology = useCallback(
     async (mode: "triggers" | "history_30d" | "archived", options?: { force?: boolean }) => {
       const seq = ++tabSeqRef.current;
-      const setTarget = (payload: BotGraphTopologyPayload | null) => {
-        if (mode === "triggers") setTriggersTopology(payload);
-        else if (mode === "archived") setArchivedTopology(payload);
-        else setHistoryEventsTopology(payload);
-      };
-      if (!activeHostEntry?.getBotTopology) {
-        setTarget(null);
-        setLoadingTab(false);
-        return;
-      }
       const cacheKey = buildTabCacheKey(
         resolvedHostId,
         effectiveActorMemberId,
         mode,
         includeHidden,
       );
+      const setTarget = (payload: BotGraphTopologyPayload | null) => {
+        if (mode === "triggers") {
+          setTriggersTopology(payload);
+        } else if (mode === "archived") {
+          setArchivedTopology(payload);
+        } else {
+          setHistoryEventsState(payload ? { key: cacheKey, payload } : null);
+        }
+      };
+      if (!activeHostEntry?.getBotTopology) {
+        setTarget(null);
+        setLoadingTab(false);
+        return;
+      }
       if (options?.force) {
         tabCacheRef.current.delete(cacheKey);
       } else {
@@ -640,6 +642,9 @@ export function BotGraphScreen({
         setTarget(payload);
       } catch (err) {
         if (!mountedRef.current || seq !== tabSeqRef.current) return;
+        if (mode === "history_30d") {
+          setHistoryEventsState((cur) => (cur?.key === cacheKey ? null : cur));
+        }
         setTabErrorMsg(err instanceof Error ? err.message : String(err));
       } finally {
         if (mountedRef.current && seq === tabSeqRef.current) {
@@ -692,8 +697,10 @@ export function BotGraphScreen({
       void loadTabTopology("triggers");
     } else if (viewMode === "history") {
       void loadTabTopology(historySubTab === "archived" ? "archived" : "history_30d");
+    } else if (viewMode === "topology" && show30dOverlay) {
+      void loadTabTopology("history_30d");
     }
-  }, [viewMode, historySubTab, loadTabTopology]);
+  }, [viewMode, historySubTab, show30dOverlay, loadTabTopology]);
 
   useEffect(() => {
     if (viewMode === "task_flow") {
@@ -715,10 +722,13 @@ export function BotGraphScreen({
       return;
     }
     void loadTopology({ force: true });
+    if (viewMode === "topology" && show30dOverlay) {
+      void loadTabTopology("history_30d", { force: true });
+    }
     if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
       void loadTaskFlow(selectedRootTaskIdsRef.current);
     }
-  }, [viewMode, historySubTab, loadTabTopology, loadTopology, loadTaskFlow]);
+  }, [viewMode, historySubTab, show30dOverlay, loadTabTopology, loadTopology, loadTaskFlow]);
 
   useEffect(() => {
     if (viewMode !== "task_flow" || !pendingHighlightTaskId || !flow) {
@@ -845,30 +855,12 @@ export function BotGraphScreen({
       }
       setFocusRootTaskIds(nextFocusRoots);
       focusRootTaskIdsRef.current = nextFocusRoots;
-      setFocusNodeKey(loc.nodeKey ?? null);
       setPendingHighlightTaskId(null);
       setViewMode("topology");
       setSelection(null);
     },
     [],
   );
-
-  const handleToggleTopologyFocusRoot = useCallback((rootTaskId: string) => {
-    const cleanId = rootTaskId.trim();
-    if (!cleanId) return;
-    const prev = focusRootTaskIdsRef.current;
-    let next: string[];
-    if (prev.includes(cleanId)) {
-      next = prev.filter((id) => id !== cleanId);
-    } else if (prev.length >= BOT_GRAPH_TASK_FLOW_MAX_ROOTS) {
-      next = [...prev.slice(1), cleanId];
-    } else {
-      next = [...prev, cleanId];
-    }
-    focusRootTaskIdsRef.current = next;
-    setFocusRootTaskIds(next);
-    setFocusNodeKey(null);
-  }, []);
 
   const handleCanvasLayout = useCallback((ev: LayoutChangeEvent) => {
     const nextWidth = Math.round(ev.nativeEvent.layout.width);
@@ -877,15 +869,79 @@ export function BotGraphScreen({
     }
   }, []);
 
-  const viewOptions = useMemo(
-    () => [
-      { value: "topology" as const, label: t("botGraph.tabTopology") },
-      { value: "task_flow" as const, label: t("botGraph.tabTaskFlow") },
-      { value: "triggers" as const, label: t("botGraph.tabTriggers") },
-      { value: "history" as const, label: t("botGraph.tabHistory") },
-    ],
-    [t],
+  const needsReplySummary = useMemo(
+    () => (topology ? computeTopologyNeedsReplySummary(topology) : null),
+    [topology],
   );
+  const liveWorkspacesResult = useMemo(
+    () =>
+      topology ? filterLiveWorkspaces(topology.workspaceGroups) : { visible: [], omittedCount: 0 },
+    [topology],
+  );
+  const liveRunningCount = useMemo(
+    () => computeLiveRunningAgentCount(liveWorkspacesResult.visible),
+    [liveWorkspacesResult.visible],
+  );
+  const liveP0Items = useMemo(() => (topology ? extractLiveP0Items(topology) : []), [topology]);
+  const liveIdleBotsCount = useMemo(
+    () =>
+      topology
+        ? topology.bots.filter((b) => isSilentIdleBot(b, liveWorkspacesResult.visible)).length
+        : 0,
+    [topology, liveWorkspacesResult.visible],
+  );
+  const activeTruncationKeys = useMemo(
+    () => getActiveTopologyTruncationKeys(topology?.truncated),
+    [topology?.truncated],
+  );
+
+  const viewOptions = useMemo(() => {
+    const pendingBadge = needsReplySummary?.threadCount ?? 0;
+    const flowBadge = topology?.rootTaskChoices.length ?? 0;
+    const triggersBadge =
+      triggersTopology?.triggers.length ??
+      (topology
+        ? Math.max(topology.hiddenSummary?.omittedTriggers ?? 0, topology.triggers.length)
+        : 0);
+    const historyBadge =
+      archivedTopology?.workspaceGroups.length ??
+      (topology
+        ? Math.max(
+            topology.hiddenSummary?.omittedEmptyWorkspaces ?? 0,
+            liveWorkspacesResult.omittedCount,
+          )
+        : 0);
+    return [
+      {
+        value: "topology" as const,
+        label: t("botGraph.tabTopology"),
+        badge: pendingBadge > 0 ? pendingBadge : undefined,
+        badgeTone: pendingBadge > 0 ? ("warning" as const) : ("default" as const),
+      },
+      {
+        value: "task_flow" as const,
+        label: t("botGraph.tabTaskFlow"),
+        badge: flowBadge > 0 ? flowBadge : undefined,
+      },
+      {
+        value: "triggers" as const,
+        label: t("botGraph.tabTriggers"),
+        badge: triggersBadge > 0 ? triggersBadge : undefined,
+      },
+      {
+        value: "history" as const,
+        label: t("botGraph.tabHistory"),
+        badge: historyBadge > 0 ? historyBadge : undefined,
+      },
+    ];
+  }, [
+    t,
+    needsReplySummary?.threadCount,
+    topology,
+    triggersTopology?.triggers.length,
+    archivedTopology?.workspaceGroups.length,
+    liveWorkspacesResult.omittedCount,
+  ]);
 
   const handleJumpFromTruncation = useCallback(
     (key: BotGraphTruncationKey) => {
@@ -931,15 +987,6 @@ export function BotGraphScreen({
     [topology, touchRootFocusTicks],
   );
 
-  const needsReplySummary = useMemo(
-    () => (topology ? computeTopologyNeedsReplySummary(topology) : null),
-    [topology],
-  );
-  const activeTruncationKeys = useMemo(
-    () => getActiveTopologyTruncationKeys(topology?.truncated),
-    [topology?.truncated],
-  );
-
   useEffect(() => {
     if (activeTruncationKeys.length === 0 && showTruncatedPopover) {
       setShowTruncatedPopover(false);
@@ -948,14 +995,18 @@ export function BotGraphScreen({
 
   useEffect(() => {
     setShowTruncatedPopover(false);
+    setShowFilterPopover(false);
   }, [viewMode]);
 
   useEffect(() => {
-    if (!showTruncatedPopover) {
+    if (!showTruncatedPopover && !showFilterPopover) {
       return;
     }
-    return subscribeWebEscapeKey(() => setShowTruncatedPopover(false));
-  }, [showTruncatedPopover]);
+    return subscribeWebEscapeKey(() => {
+      setShowTruncatedPopover(false);
+      setShowFilterPopover(false);
+    });
+  }, [showTruncatedPopover, showFilterPopover]);
 
   const activeDrawerTopology = useMemo(() => {
     if (viewMode === "triggers") return triggersTopology ?? topology;
@@ -971,6 +1022,13 @@ export function BotGraphScreen({
     archivedTopology,
     topology,
   ]);
+
+  const historyOverlayEdges = useMemo(() => {
+    if (!show30dOverlay || !historyEventsTopology) return undefined;
+    return historyEventsTopology.edges.filter(
+      (e) => e.layer === "history_30d" || e.kind === "bot_bot_history_30d",
+    );
+  }, [show30dOverlay, historyEventsTopology]);
 
   const resolvedSelection = useMemo<BotGraphSelection | null>(() => {
     if (!selection) return null;
@@ -1029,6 +1087,10 @@ export function BotGraphScreen({
       const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
       return fresh ? { kind: "bot", bot: fresh } : null;
     }
+    if (selection.kind === "bot_schedules") {
+      const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
+      return fresh ? { kind: "bot_schedules", bot: fresh } : null;
+    }
     if (selection.kind === "thread") {
       const fresh = (activeDrawerTopology.threads ?? []).find(
         (thr) => thr.nodeKey === selection.thread.nodeKey,
@@ -1053,10 +1115,14 @@ export function BotGraphScreen({
       );
       return fresh ? { kind: selection.kind, workspace: fresh } : null;
     }
-    const fresh = activeDrawerTopology.edges.find((e) => e.edgeKey === selection.edge.edgeKey);
+    const edgePool =
+      viewMode === "topology" && show30dOverlay && historyOverlayEdges?.length
+        ? [...activeDrawerTopology.edges, ...historyOverlayEdges]
+        : activeDrawerTopology.edges;
+    const fresh = edgePool.find((e) => e.edgeKey === selection.edge.edgeKey);
     if (selection.sourceEdges && selection.sourceEdges.length > 0) {
       const freshSources = selection.sourceEdges
-        .map((se) => activeDrawerTopology.edges.find((e) => e.edgeKey === se.edgeKey))
+        .map((se) => edgePool.find((e) => e.edgeKey === se.edgeKey))
         .filter((e): e is NonNullable<typeof e> => Boolean(e));
       if (freshSources.length === 0) return null;
       if (freshSources.length === 1) {
@@ -1095,7 +1161,7 @@ export function BotGraphScreen({
       };
     }
     return fresh ? { kind: "edge", edge: fresh } : null;
-  }, [selection, activeDrawerTopology, flow, viewMode]);
+  }, [selection, activeDrawerTopology, flow, viewMode, show30dOverlay, historyOverlayEdges]);
 
   const wideDesktop = containerWidth >= 1100;
   const isNarrowTopBar = layout.compact || containerWidth < 920;
@@ -1179,13 +1245,20 @@ export function BotGraphScreen({
 
   const renderNeedsReplyPill = () =>
     needsReplyLabel ? (
-      <View
+      <Pressable
         testID="bot-graph-needs-reply-summary"
+        accessibilityRole="button"
+        onPress={() => {
+          setViewMode("topology");
+          if (liveP0Items[0]) {
+            setSelection({ kind: "bot", bot: liveP0Items[0].bot });
+          }
+        }}
         style={[
           styles.summaryPill,
           {
-            backgroundColor: theme.colors.surface1,
-            borderColor: theme.colors.statusWarning,
+            backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.12),
+            borderColor: withColorAlpha(theme.colors.statusWarning, 0.45),
           },
         ]}
       >
@@ -1196,8 +1269,306 @@ export function BotGraphScreen({
         >
           {needsReplyLabel}
         </Text>
-      </View>
+      </Pressable>
     ) : null;
+
+  const renderRunningPill = () => (
+    <View
+      testID="bot-graph-running-summary"
+      style={[
+        styles.summaryPill,
+        {
+          backgroundColor:
+            liveRunningCount > 0
+              ? withColorAlpha(theme.colors.statusSuccess, 0.12)
+              : theme.colors.surface2,
+          borderColor:
+            liveRunningCount > 0
+              ? withColorAlpha(theme.colors.statusSuccess, 0.45)
+              : theme.colors.border,
+        },
+      ]}
+    >
+      <View
+        style={[
+          styles.summaryDot,
+          {
+            backgroundColor:
+              liveRunningCount > 0 ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
+          },
+        ]}
+      />
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.summaryPillText,
+          {
+            color: liveRunningCount > 0 ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
+          },
+        ]}
+      >
+        {t("botGraph.runningSummary", { count: liveRunningCount })}
+      </Text>
+    </View>
+  );
+
+  const handleToggle30dOverlay = useCallback(() => {
+    updateSidebarPreferences({ botGraphShowHistory30d: !show30dOverlay });
+  }, [show30dOverlay]);
+
+  const renderFilterPopoverButton = (compact: boolean) => (
+    <View style={styles.filterAnchorWrap}>
+      <Pressable
+        testID="bot-graph-filter-btn"
+        accessibilityRole="button"
+        accessibilityLabel={t("botGraph.filterAction")}
+        accessibilityState={{ expanded: showFilterPopover }}
+        hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
+        onPress={() => {
+          setShowTruncatedPopover(false);
+          setShowFilterPopover((prev) => !prev);
+        }}
+        style={[
+          styles.toggleChip,
+          {
+            backgroundColor:
+              showFilterPopover || includeHidden || show30dOverlay || showIdleBots
+                ? theme.colors.surface2
+                : theme.colors.surface1,
+            borderColor:
+              showFilterPopover || includeHidden || show30dOverlay || showIdleBots
+                ? theme.colors.accent
+                : theme.colors.border,
+          },
+        ]}
+      >
+        <Icon
+          name="SlidersHorizontal"
+          size={12}
+          color={
+            showFilterPopover || includeHidden || show30dOverlay || showIdleBots
+              ? theme.colors.accent
+              : theme.colors.foregroundMuted
+          }
+        />
+        {!compact ? (
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: 11,
+              fontWeight: showFilterPopover ? "600" : "500",
+              color: theme.colors.foreground,
+            }}
+          >
+            {t("botGraph.filterAction")}
+          </Text>
+        ) : null}
+      </Pressable>
+      {showFilterPopover ? (
+        <View
+          testID="bot-graph-filter-popover"
+          style={[
+            styles.truncatedPopover,
+            compact && styles.truncatedPopoverCompact,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <View style={styles.truncatedPopoverHeader}>
+            <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}>
+              {t("botGraph.filterPopoverTitle")}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("botGraph.closeDrawerA11y")}
+              onPress={() => setShowFilterPopover(false)}
+            >
+              <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+          <View style={styles.truncatedList}>
+            {renderHiddenToggle(compact)}
+            <Pressable
+              testID="bot-graph-overlay-30d-toggle"
+              accessibilityRole="button"
+              accessibilityState={{ selected: show30dOverlay }}
+              hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
+              onPress={handleToggle30dOverlay}
+              style={[
+                styles.toggleChip,
+                {
+                  backgroundColor: show30dOverlay ? theme.colors.surface2 : theme.colors.surface0,
+                  borderColor: show30dOverlay ? theme.colors.accent : theme.colors.border,
+                },
+              ]}
+            >
+              <Icon
+                name="Layers"
+                size={12}
+                color={show30dOverlay ? theme.colors.accent : theme.colors.foregroundMuted}
+              />
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 11,
+                  fontWeight: show30dOverlay ? "600" : "400",
+                  color: show30dOverlay ? theme.colors.foreground : theme.colors.foregroundMuted,
+                }}
+              >
+                {t("botGraph.liveOverlay30d")}
+              </Text>
+            </Pressable>
+            {liveIdleBotsCount > 0 ? (
+              <Pressable
+                testID="bot-graph-idle-bots-toggle"
+                accessibilityRole="button"
+                accessibilityState={{ selected: showIdleBots }}
+                onPress={() => setShowIdleBots((prev) => !prev)}
+                style={[
+                  styles.toggleChip,
+                  {
+                    backgroundColor: showIdleBots ? theme.colors.surface2 : theme.colors.surface0,
+                    borderColor: showIdleBots ? theme.colors.accent : theme.colors.border,
+                  },
+                ]}
+              >
+                <Icon
+                  name="Users"
+                  size={12}
+                  color={showIdleBots ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 11,
+                    fontWeight: showIdleBots ? "600" : "400",
+                    color: showIdleBots ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  }}
+                >
+                  {showIdleBots
+                    ? t("botGraph.liveHideIdleBots", { count: liveIdleBotsCount })
+                    : t("botGraph.liveShowIdleBots", { count: liveIdleBotsCount })}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      ) : null}
+    </View>
+  );
+
+  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
+  const renderP0ActionStrip = (compact: boolean) => {
+    if (liveP0Items.length === 0) {
+      return (
+        <View testID="bot-graph-p0-strip" style={styles.p0StripRow}>
+          <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusSuccess }]} />
+          <Text
+            testID="bot-graph-p0-empty"
+            numberOfLines={1}
+            style={{ fontSize: 12, fontWeight: "500", color: theme.colors.statusSuccess }}
+          >
+            {t("botGraph.p0Empty")}
+          </Text>
+        </View>
+      );
+    }
+
+    const chips = liveP0Items.map((item) => {
+      let summary = t("botGraph.p0ErrorSummary");
+      if (item.kind === "permission") {
+        summary = t(
+          item.count === 1 ? "botGraph.p0WaitingPermissionOne" : "botGraph.p0WaitingPermission",
+          { count: item.count },
+        );
+      } else if (item.kind === "reply") {
+        summary = t(item.count === 1 ? "botGraph.p0ReplyCountOne" : "botGraph.p0ReplyCount", {
+          count: item.count,
+        });
+      } else if (item.kind === "review") {
+        summary = t(item.count === 1 ? "botGraph.p0NeedsReviewOne" : "botGraph.p0NeedsReview", {
+          count: item.count,
+        });
+      }
+      return (
+        <View
+          key={item.botId}
+          testID={`bot-graph-p0-item-${item.botId}`}
+          style={[
+            styles.p0Chip,
+            {
+              backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.08),
+              borderColor: withColorAlpha(theme.colors.statusWarning, 0.42),
+            },
+          ]}
+        >
+          <Text
+            numberOfLines={1}
+            style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}
+          >
+            {item.botLabel}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={{ fontSize: 12, color: theme.colors.foregroundMuted, flexShrink: 1 }}
+          >
+            {summary}
+          </Text>
+          <Pressable
+            testID={`bot-graph-p0-action-${item.botId}`}
+            accessibilityRole="button"
+            onPress={() => setSelection({ kind: "bot", bot: item.bot })}
+            style={[styles.p0GoBtn, { backgroundColor: theme.colors.accent }]}
+          >
+            <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
+              {t("botGraph.p0GoAction")}
+            </Text>
+          </Pressable>
+        </View>
+      );
+    });
+
+    if (compact) {
+      return (
+        <View testID="bot-graph-p0-strip" style={styles.p0StripCompact}>
+          <View style={styles.p0LabelWrap}>
+            <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusWarning }]} />
+            <Text style={[styles.p0LabelText, { color: theme.colors.statusWarning }]}>
+              {t("botGraph.p0Label")}
+            </Text>
+          </View>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.p0ChipsScroll}
+          >
+            {chips}
+          </ScrollView>
+        </View>
+      );
+    }
+
+    return (
+      <View testID="bot-graph-p0-strip" style={styles.p0StripRow}>
+        <View style={styles.p0LabelWrap}>
+          <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusWarning }]} />
+          <Text style={[styles.p0LabelText, { color: theme.colors.statusWarning }]}>
+            {t("botGraph.p0Label")}
+          </Text>
+        </View>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.p0ScrollFlex}
+          contentContainerStyle={styles.p0ChipsScroll}
+        >
+          {chips}
+        </ScrollView>
+      </View>
+    );
+  };
 
   const renderTruncatedPopoverCard = (compact: boolean) =>
     showTruncatedPopover && activeTruncationKeys.length > 0 ? (
@@ -1330,39 +1701,6 @@ export function BotGraphScreen({
     </Pressable>
   );
 
-  const renderHistoryToggle = (compact: boolean) => (
-    <Pressable
-      testID="bot-graph-history-toggle"
-      accessibilityRole="button"
-      accessibilityState={{ selected: showHistory30d }}
-      hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
-      onPress={() => updateSidebarPreferences({ botGraphShowHistory30d: !showHistory30d })}
-      style={[
-        styles.toggleChip,
-        {
-          backgroundColor: showHistory30d ? theme.colors.surface2 : theme.colors.surface1,
-          borderColor: showHistory30d ? theme.colors.accent : theme.colors.border,
-        },
-      ]}
-    >
-      <Icon
-        name="Clock"
-        size={12}
-        color={showHistory30d ? theme.colors.accent : theme.colors.foregroundMuted}
-      />
-      <Text
-        numberOfLines={1}
-        style={{
-          fontSize: 11,
-          fontWeight: showHistory30d ? "600" : "400",
-          color: showHistory30d ? theme.colors.foreground : theme.colors.foregroundMuted,
-        }}
-      >
-        {t("botGraph.historyToggleLabel")}
-      </Text>
-    </Pressable>
-  );
-
   return (
     <View
       testID="bot-graph-screen"
@@ -1382,7 +1720,7 @@ export function BotGraphScreen({
       >
         {isNarrowTopBar ? (
           <>
-            <View style={styles.compactTitleRow}>
+            <View testID="bot-graph-topbar-row-1" style={styles.compactTitleRow}>
               <View style={styles.compactTitleLeft}>
                 <BoundNavHistoryControls
                   theme={theme}
@@ -1403,6 +1741,7 @@ export function BotGraphScreen({
               </View>
               <View style={styles.compactHeaderActions}>
                 {viewMode === "topology" ? renderTruncatedPill(true) : null}
+                {viewMode === "topology" ? renderFilterPopoverButton(true) : null}
                 <ActionButton
                   accessibilityLabel={t("botGraph.refreshAction")}
                   icon="RefreshCw"
@@ -1420,6 +1759,7 @@ export function BotGraphScreen({
               <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
+                style={styles.compactTabsScroll}
                 contentContainerStyle={styles.controlsTabsScrollContent}
               >
                 <SegmentedTabs<BotGraphScreenTab>
@@ -1438,7 +1778,7 @@ export function BotGraphScreen({
           </>
         ) : (
           <View style={styles.desktopTopBarStack}>
-            <View style={styles.desktopTopBarRow}>
+            <View testID="bot-graph-topbar-row-1" style={styles.desktopTopBarRow}>
               <View style={styles.titleBlock}>
                 <BoundNavHistoryControls
                   theme={theme}
@@ -1469,13 +1809,16 @@ export function BotGraphScreen({
                   theme={theme}
                   compactLayout={false}
                 />
+                {renderHostPills(false)}
               </View>
 
               <View style={styles.desktopRightCluster}>
                 {viewMode === "topology" ? (
                   <>
                     {renderNeedsReplyPill()}
+                    {renderRunningPill()}
                     {renderTruncatedPill(false)}
+                    {renderFilterPopoverButton(false)}
                   </>
                 ) : null}
                 <ActionButton
@@ -1491,30 +1834,33 @@ export function BotGraphScreen({
               </View>
             </View>
 
-            {viewMode === "topology" || selectableHostEntries.length > 1 ? (
+            {viewMode === "topology" ? (
               <View
                 testID="bot-graph-controls-row"
-                style={[styles.desktopSubRow, { borderTopColor: theme.colors.border }]}
+                style={[
+                  styles.desktopSubRow,
+                  {
+                    borderTopColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
               >
-                <View style={styles.desktopSubLeft}>{renderHostPills(false)}</View>
-                {viewMode === "topology" ? (
-                  <View style={styles.desktopSubRight}>
-                    {renderHiddenToggle(false)}
-                    {renderHistoryToggle(false)}
-                  </View>
-                ) : null}
+                {renderP0ActionStrip(false)}
               </View>
             ) : null}
           </View>
         )}
       </View>
 
-      {showTruncatedPopover && activeTruncationKeys.length > 0 ? (
+      {(showTruncatedPopover && activeTruncationKeys.length > 0) || showFilterPopover ? (
         <Pressable
           testID="bot-graph-truncated-backdrop"
           accessibilityRole="button"
           accessibilityLabel={t("botGraph.closeDrawerA11y")}
-          onPress={() => setShowTruncatedPopover(false)}
+          onPress={() => {
+            setShowTruncatedPopover(false);
+            setShowFilterPopover(false);
+          }}
           style={styles.popoverBackdrop}
         />
       ) : null}
@@ -1533,60 +1879,73 @@ export function BotGraphScreen({
         </View>
       ) : null}
 
+      {viewMode === "topology" && show30dOverlay && tabErrorMsg ? (
+        <View
+          testID="bot-graph-overlay-error"
+          style={[
+            styles.errorBanner,
+            {
+              borderColor: withColorAlpha(theme.colors.statusWarning, 0.55),
+              backgroundColor: theme.colors.surface1,
+            },
+          ]}
+        >
+          <Icon name="AlertCircle" size={13} color={theme.colors.statusWarning} />
+          <Text style={{ fontSize: 12, color: theme.colors.statusWarning, flex: 1 }}>
+            {tabErrorMsg}
+          </Text>
+        </View>
+      ) : null}
+
       <View style={styles.mainBody}>
         <View style={styles.canvasPane}>
           {isNarrowTopBar && (selectableHostEntries.length > 1 || viewMode === "topology") ? (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              style={styles.narrowFilterStrip}
-              contentContainerStyle={styles.narrowFilterStripContent}
-            >
+            <View style={styles.narrowTopMeta}>
               {renderHostPills(layout.compact)}
               {viewMode === "topology" ? (
                 <>
-                  {renderNeedsReplyPill()}
-                  {renderHiddenToggle(layout.compact)}
-                  {renderHistoryToggle(layout.compact)}
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    style={styles.narrowFilterStrip}
+                    contentContainerStyle={styles.narrowFilterStripContent}
+                  >
+                    {renderNeedsReplyPill()}
+                    {renderRunningPill()}
+                  </ScrollView>
+                  {renderP0ActionStrip(true)}
                 </>
               ) : null}
-            </ScrollView>
+            </View>
           ) : null}
 
           {viewMode === "topology" && loadingTopo && !topology ? <Loading /> : null}
           {viewMode === "topology" && topology ? (
-            <BotTopologyView
+            <BotGraphLiveView
               topology={topology}
-              showHistory30d={showHistory30d}
-              focusRootTaskId={focusRootTaskIds[0] ?? null}
-              focusRootTaskIds={focusRootTaskIds}
-              focusNodeKey={focusNodeKey}
+              historyOverlayEdges={historyOverlayEdges}
+              show30dOverlay={show30dOverlay}
+              showIdleBots={showIdleBots}
+              hideRightRail={Boolean(resolvedSelection) && containerWidth < 1720}
               selectedKey={selectedKey}
               containerWidth={
                 wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
               }
               theme={theme}
+              onToggle30dOverlay={handleToggle30dOverlay}
+              onToggleIdleBots={() => setShowIdleBots((prev) => !prev)}
               onSelect={(nextSel) => setSelection(nextSel)}
-              onOpenThread={(botId, threadId, botName) => {
-                const resolvedBotName =
-                  botName?.trim() ||
-                  topology.bots.find((b) => b.botId === botId)?.name?.trim() ||
-                  undefined;
-                openHostBotWorkbench({
-                  hostId: resolvedHostId,
-                  botId,
-                  ...(resolvedBotName ? { botName: resolvedBotName } : {}),
-                  threadId,
-                  ...(effectiveActorMemberId ? { actorMemberId: effectiveActorMemberId } : {}),
-                });
+              onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
+              onOpenRootTask={(rootTaskId) => handleOpenTaskFlow(rootTaskId)}
+              onJumpToTriggers={() => {
+                setViewMode("triggers");
+                setSelection(null);
               }}
-              onClearFocus={() => {
-                setFocusRootTaskIds([]);
-                focusRootTaskIdsRef.current = [];
-                setFocusNodeKey(null);
+              onJumpToArchivedWorkspaces={() => {
+                setHistorySubTab("archived");
+                setViewMode("history");
+                setSelection(null);
               }}
-              onToggleFocusRoot={handleToggleTopologyFocusRoot}
-              onEnableHistory30d={() => updateSidebarPreferences({ botGraphShowHistory30d: true })}
             />
           ) : null}
 
@@ -1675,6 +2034,10 @@ export function BotGraphScreen({
           }}
           onOpenTaskFlow={handleOpenTaskFlow}
           onLocateInTopology={handleLocateInTopology}
+          onOpenTriggersTab={() => {
+            setViewMode("triggers");
+            setSelection(null);
+          }}
           onPermissionCompleted={refreshActiveTab}
         />
       </View>
@@ -1686,10 +2049,15 @@ const styles = StyleSheet.create({
   screen: {
     flex: 1,
     position: "relative",
+    minWidth: 0,
+    maxWidth: "100%",
+    overflow: "hidden",
   },
   topBar: {
     borderBottomWidth: 1,
     zIndex: 50,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   topBarCompact: {
     flexDirection: "column",
@@ -1782,8 +2150,14 @@ const styles = StyleSheet.create({
     zIndex: 10,
     width: "100%",
     maxWidth: "100%",
+    minWidth: 0,
     flexShrink: 1,
     flexWrap: "wrap",
+    overflow: "hidden",
+  },
+  compactTabsScroll: {
+    width: "100%",
+    maxWidth: "100%",
   },
   controlsTabsScrollContent: {
     flexDirection: "row",
@@ -1844,6 +2218,72 @@ const styles = StyleSheet.create({
   truncatedAnchorWrap: {
     position: "relative",
     zIndex: 85,
+  },
+  filterAnchorWrap: {
+    position: "relative",
+    zIndex: 85,
+  },
+  narrowTopMeta: {
+    gap: 6,
+    marginBottom: 8,
+  },
+  p0StripRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "nowrap",
+    gap: 8,
+    width: "100%",
+    minWidth: 0,
+  },
+  p0ScrollFlex: {
+    flex: 1,
+    minWidth: 0,
+  },
+  p0StripCompact: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: 6,
+    width: "100%",
+  },
+  p0LabelWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    flexShrink: 0,
+  },
+  p0LabelText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  p0ChipsWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+    flex: 1,
+    minWidth: 0,
+  },
+  p0ChipsScroll: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  p0Chip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingLeft: 10,
+    paddingRight: 5,
+    paddingVertical: 3,
+    maxWidth: 320,
+  },
+  p0GoBtn: {
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    flexShrink: 0,
   },
   popoverBackdrop: {
     position: "absolute",
@@ -1908,7 +2348,8 @@ const styles = StyleSheet.create({
     maxWidth: "100%",
   },
   hostPillsCompactRow: {
-    width: "100%",
+    maxWidth: "100%",
+    flexShrink: 1,
   },
   hostPill: {
     flexDirection: "row",
@@ -1954,9 +2395,14 @@ const styles = StyleSheet.create({
   mainBody: {
     flex: 1,
     flexDirection: "row",
+    minWidth: 0,
+    maxWidth: "100%",
+    overflow: "hidden",
   },
   canvasPane: {
     flex: 1,
     padding: 12,
+    minWidth: 0,
+    maxWidth: "100%",
   },
 });
