@@ -40,6 +40,7 @@ import {
   formatActiveBotTasksPromptBlock,
   DEFAULT_BOT_GUARDRAILS,
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_DISPATCHED_BOT_META_KEY,
   TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
@@ -9969,5 +9970,294 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
     });
     expect(remRes).toEqual({ addedPrUrls: [], prLinkReminder: null });
     expect(memoryStore.listTaskDeliverables(target.taskId)).toHaveLength(0);
+  });
+
+  it("blocks missing VERDICT auto-close on review/approver delegations and exposes needs_review driftState", async () => {
+    const nowMs = Date.parse("2026-12-23T12:00:00.000Z");
+    const over1hIso = new Date(
+      nowMs - BOT_TASK_DELEGATION_ORPHAN_AUTO_DONE_MS - 60_000,
+    ).toISOString();
+
+    const approverBot = makeBot({
+      id: "approver-bot",
+      name: "Approver Bot",
+      defaultAttachmentRole: "approver",
+      scope: "team",
+      ownerMemberId: "alice",
+    });
+    botStore.upsertBot(approverBot);
+
+    const liveAgents = new Map<string, Record<string, unknown>>();
+    const callerMetaByAgent = new Map<string, Record<string, unknown>>();
+    const mockPaseo = {
+      agents: {
+        list: async () => ({ entries: Array.from(liveAgents.values()) }),
+        ref: (agentId: string) => ({
+          current: () => ({
+            id: agentId,
+            status: "idle",
+            archivedAt: null,
+            metadata: callerMetaByAgent.get(agentId) ?? {},
+          }),
+          timeline: { append: async () => {} },
+        }),
+      },
+    };
+
+    const seed = (
+      key: string,
+      opts: {
+        bot: BotDefinition;
+        intent: "task" | "review_plan" | "review_changes" | "decision";
+        verdict?: "approve" | "revise" | "escalate_to_user" | null;
+        callerAgentId?: string;
+      },
+    ) => {
+      const thrId = `thr_vg_${key}`;
+      const agId = `ag_vg_${key}`;
+      memoryStore.upsertThread({
+        threadId: thrId,
+        botId: opts.bot.id,
+        agentId: agId,
+        title: `VG ${key}`,
+        isPrimary: false,
+        createdByMemberId: "alice",
+        kind: "delegation",
+        createdAt: over1hIso,
+        lastActivityAt: over1hIso,
+      });
+      liveAgents.set(agId, {
+        id: agId,
+        status: "idle",
+        waitingOn: 0,
+        localWaitingOn: 0,
+        pendingPermissions: [],
+      });
+      const task = memoryStore.createTask({
+        title: `VG Task ${key}`,
+        ownerBotId: opts.bot.id,
+        sourceThreadId: thrId,
+        status: "in_progress",
+        autoCreated: true,
+        autoCreateSource: "delegation",
+        nowIso: over1hIso,
+      });
+      const del = memoryStore.createDelegation({
+        delegationId: `del_vg_${key}`,
+        callerAgentId: opts.callerAgentId ?? `ag_caller_vg_${key}`,
+        callerWorkspaceId: "ws_1",
+        callerTitle: "Caller",
+        botId: opts.bot.id,
+        botName: opts.bot.name,
+        botThreadId: thrId,
+        botAgentId: agId,
+        actorMemberId: "alice",
+        taskSummary: `VG work ${key}`,
+        intent: opts.intent,
+        mode: "async",
+        status: "completed",
+        verdict: opts.verdict ?? null,
+        resultSummary: opts.verdict === "approve" ? "VERDICT: APPROVE" : "LGTM maybe",
+        callbackDelivered: true,
+        taskId: task.taskId,
+        createdAt: over1hIso,
+        updatedAt: over1hIso,
+        completedAt: over1hIso,
+      });
+      return { task, del };
+    };
+
+    const reviewMissing = seed("review_missing", {
+      bot: teamBot,
+      intent: "review_changes",
+      verdict: null,
+    });
+    const reviewApproved = seed("review_approved", {
+      bot: teamBot,
+      intent: "review_changes",
+      verdict: "approve",
+    });
+    const taskApproverDefaultMissing = seed("approver_default_missing", {
+      bot: approverBot,
+      intent: "task",
+      verdict: null,
+    });
+    const taskApproverAttachedMissing = seed("approver_attached_missing", {
+      bot: teamBot,
+      intent: "task",
+      verdict: null,
+      callerAgentId: "ag_caller_attached_approver",
+    });
+    callerMetaByAgent.set("ag_caller_attached_approver", {
+      [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { [teamBot.id]: "approver" },
+    });
+    const taskCollaboratorNoVerdict = seed("collab_task_ok", {
+      bot: teamBot,
+      intent: "task",
+      verdict: null,
+    });
+
+    // Direct settlement path rejects review missing verdict and requireVerdict=true
+    expect(
+      await taskService.maybeAutoCompleteDelegationWrapperTask({
+        delegation: reviewMissing.del,
+        verdict: null,
+        requireVerdict: true,
+        source: "delegation_settlement",
+        nowMs,
+        paseo: mockPaseo as never,
+      }),
+    ).toEqual({
+      completed: false,
+      taskId: reviewMissing.task.taskId,
+      reason: "missing_verdict",
+    });
+    expect(
+      await taskService.maybeAutoCompleteDelegationWrapperTask({
+        delegation: reviewMissing.del,
+        verdict: null,
+        source: "delegation_settlement",
+        nowMs,
+        paseo: mockPaseo as never,
+      }),
+    ).toEqual({
+      completed: false,
+      taskId: reviewMissing.task.taskId,
+      reason: "missing_verdict",
+    });
+    expect(
+      await taskService.maybeAutoCompleteDelegationWrapperTask({
+        delegation: taskCollaboratorNoVerdict.del,
+        verdict: null,
+        requireVerdict: true,
+        source: "delegation_settlement",
+        nowMs,
+        paseo: mockPaseo as never,
+      }),
+    ).toEqual({
+      completed: false,
+      taskId: taskCollaboratorNoVerdict.task.taskId,
+      reason: "missing_verdict",
+    });
+    // Omitted requireVerdict falls back to resolveDelegationRequiresVerdict (default approver bot)
+    expect(
+      await taskService.maybeAutoCompleteDelegationWrapperTask({
+        delegation: taskApproverDefaultMissing.del,
+        verdict: null,
+        source: "delegation_settlement",
+        nowMs,
+        paseo: mockPaseo as never,
+      }),
+    ).toEqual({
+      completed: false,
+      taskId: taskApproverDefaultMissing.task.taskId,
+      reason: "missing_verdict",
+    });
+
+    // Orphan reconciler skips review/approver missing verdict, auto-closes collaborator task & approved review
+    const recRes = await taskService.reconcileOrphanDelegationTasks({
+      paseo: mockPaseo as never,
+      nowMs,
+    });
+    expect(new Set(recRes.completedTaskIds)).toEqual(
+      new Set([reviewApproved.task.taskId, taskCollaboratorNoVerdict.task.taskId]),
+    );
+    expect(new Set(recRes.skippedTaskIds)).toEqual(
+      new Set([
+        reviewMissing.task.taskId,
+        taskApproverDefaultMissing.task.taskId,
+        taskApproverAttachedMissing.task.taskId,
+      ]),
+    );
+
+    expect(memoryStore.getTask(reviewMissing.task.taskId)?.status).toBe("in_progress");
+    expect(memoryStore.getTask(taskApproverDefaultMissing.task.taskId)?.status).toBe("in_progress");
+    expect(memoryStore.getTask(taskApproverAttachedMissing.task.taskId)?.status).toBe(
+      "in_progress",
+    );
+    expect(memoryStore.getTask(reviewApproved.task.taskId)?.status).toBe("done");
+    expect(memoryStore.getTask(taskCollaboratorNoVerdict.task.taskId)?.status).toBe("done");
+
+    // Task read APIs dynamically expose driftState='needs_review' for missing verdict (zero schema change)
+    const detailReview = await taskService.getTaskForMember({
+      actorMemberId: "alice",
+      taskId: reviewMissing.task.taskId,
+      nowMs,
+    });
+    expect(detailReview.detail?.task.driftState).toBe("needs_review");
+    expect(detailReview.detail?.task.driftReason).toBe(
+      "completed_review_delegation_missing_verdict",
+    );
+
+    const listTeam = await taskService.listTasksForMember({
+      actorMemberId: "alice",
+      botId: teamBot.id,
+      nowMs,
+    });
+    const listItem = listTeam.tasks.find((t) => t.taskId === reviewMissing.task.taskId);
+    expect(listItem?.driftState).toBe("needs_review");
+    expect(listItem?.driftReason).toBe("completed_review_delegation_missing_verdict");
+
+    const detailApproverDefault = await taskService.getTaskForMember({
+      actorMemberId: "alice",
+      taskId: taskApproverDefaultMissing.task.taskId,
+      nowMs,
+    });
+    expect(detailApproverDefault.detail?.task.driftState).toBe("needs_review");
+    expect(detailApproverDefault.detail?.task.driftReason).toBe(
+      "completed_review_delegation_missing_verdict",
+    );
+
+    // Live paseo snapshot (via getPaseo) drives per-agent attachedRole overrides in hydrateTaskRecords
+    const taskApproverOverriddenToCollab = seed("approver_override_collab", {
+      bot: approverBot,
+      intent: "task",
+      verdict: null,
+      callerAgentId: "ag_caller_override_collab",
+    });
+    callerMetaByAgent.set("ag_caller_override_collab", {
+      [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { [approverBot.id]: "collaborator" },
+    });
+    const taskServiceWithPaseo = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => roster,
+      getPaseo: () => mockPaseo as never,
+    });
+    try {
+      const detailApproverAttached = await taskServiceWithPaseo.getTaskForMember({
+        actorMemberId: "alice",
+        taskId: taskApproverAttachedMissing.task.taskId,
+        nowMs,
+      });
+      expect(detailApproverAttached.detail?.task.driftState).toBe("needs_review");
+      expect(detailApproverAttached.detail?.task.driftReason).toBe(
+        "completed_review_delegation_missing_verdict",
+      );
+
+      const detailOverrideCollab = await taskServiceWithPaseo.getTaskForMember({
+        actorMemberId: "alice",
+        taskId: taskApproverOverriddenToCollab.task.taskId,
+        nowMs,
+      });
+      expect(detailOverrideCollab.detail?.task.driftState).not.toBe("needs_review");
+      expect(detailOverrideCollab.detail?.task.driftReason).not.toBe(
+        "completed_review_delegation_missing_verdict",
+      );
+
+      const overrideCloseRes = await taskServiceWithPaseo.maybeAutoCompleteDelegationWrapperTask({
+        delegation: taskApproverOverriddenToCollab.del,
+        verdict: null,
+        source: "delegation_settlement",
+        nowMs,
+        paseo: mockPaseo as never,
+      });
+      expect(overrideCloseRes.completed).toBe(true);
+      expect(overrideCloseRes.taskId).toBe(taskApproverOverriddenToCollab.task.taskId);
+      expect(memoryStore.getTask(taskApproverOverriddenToCollab.task.taskId)?.status).toBe("done");
+    } finally {
+      taskServiceWithPaseo.dispose();
+    }
   });
 });

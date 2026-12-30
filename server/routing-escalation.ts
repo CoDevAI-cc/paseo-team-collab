@@ -1026,7 +1026,9 @@ export class RoutingEscalationService {
       !input.userInterrupted &&
       stopKind !== "failed" &&
       stopKind !== "quota" &&
-      stopKind !== "canceled";
+      stopKind !== "canceled" &&
+      stopKind !== "silent" &&
+      stopKind !== "unfinished";
     const taskIds = this.collectLinkedTaskIds({
       agentId: input.agentId,
       metadata: input.metadata,

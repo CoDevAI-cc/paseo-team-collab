@@ -2029,4 +2029,137 @@ describe("dispatch human-intervention classification & false-positive asks_user 
     expect(memoryStore.getBotDispatch(dsp.dispatchId)?.status).toBe("running");
     expect(runtime.settlementGuard.isDispatchPaused(dsp.dispatchId)).toBe(true);
   });
+
+  it("fails silent/unfinished/quota stops with reason tags while keeping asksUser pause, completed, and canceled priority", async () => {
+    const sentMessages: Array<{ agentId: string; text: string }> = [];
+    const paseo = makeMockPaseo({ sentMessages });
+
+    const cases: Array<{
+      key: string;
+      outcomeKind: string;
+      stopKind: string;
+      asksUser?: boolean;
+      resultSummary?: string | null;
+      expectedStatus: "failed" | "completed" | "aborted" | "running";
+      expectedTag?: string;
+      expectPaused?: boolean;
+      expectedExactSummary?: string;
+    }> = [
+      {
+        key: "silent_empty",
+        outcomeKind: "completed",
+        stopKind: "silent",
+        resultSummary: null,
+        expectedStatus: "failed",
+        expectedTag: "[silent_stop]",
+      },
+      {
+        key: "silent_with_text",
+        outcomeKind: "completed",
+        stopKind: "silent",
+        resultSummary: "exited early",
+        expectedStatus: "failed",
+        expectedTag: "[silent_stop]",
+        expectedExactSummary: "[silent_stop] exited early",
+      },
+      {
+        key: "silent_pretagged",
+        outcomeKind: "completed",
+        stopKind: "silent",
+        resultSummary: "[silent_stop] already tagged",
+        expectedStatus: "failed",
+        expectedTag: "[silent_stop]",
+        expectedExactSummary: "[silent_stop] already tagged",
+      },
+      {
+        key: "unfinished_empty",
+        outcomeKind: "completed",
+        stopKind: "unfinished",
+        resultSummary: "",
+        expectedStatus: "failed",
+        expectedTag: "[unfinished_stop]",
+      },
+      {
+        key: "quota_with_text",
+        outcomeKind: "completed",
+        stopKind: "quota",
+        resultSummary: "Rate limit reached",
+        expectedStatus: "failed",
+        expectedTag: "[quota_stop]",
+        expectedExactSummary: "[quota_stop] Rate limit reached",
+      },
+      {
+        key: "asks_user_still_pauses",
+        outcomeKind: "completed",
+        stopKind: "asks_user",
+        asksUser: true,
+        asksUserSource: "explicit",
+        resultSummary: "Need clarification before editing.",
+        expectedStatus: "running",
+        expectPaused: true,
+      } as never,
+      {
+        key: "normal_completed",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        resultSummary: "All checks passed.",
+        expectedStatus: "completed",
+        expectedExactSummary: "All checks passed.",
+      },
+      {
+        key: "canceled_outcome_wins",
+        outcomeKind: "canceled",
+        stopKind: "silent",
+        resultSummary: "cancelled by caller",
+        expectedStatus: "aborted",
+        expectedExactSummary: "cancelled by caller",
+      },
+      {
+        key: "canceled_stopkind_wins",
+        outcomeKind: "completed",
+        stopKind: "canceled",
+        resultSummary: "cancelled via stopKind",
+        expectedStatus: "aborted",
+        expectedExactSummary: "cancelled via stopKind",
+      },
+    ];
+
+    for (const c of cases) {
+      const dsp = memoryStore.createBotDispatch({
+        sourceBotId: botId,
+        sourceThreadId,
+        targetAgentId: `ag_stop_${c.key}`,
+        workspaceId: "ws_test",
+        action: "create",
+        notifyOnComplete: true,
+        promptPreview: `Test ${c.key}`,
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: `ag_stop_${c.key}`,
+        dispatchId: dsp.dispatchId,
+        outcomeKind: c.outcomeKind,
+        stopKind: c.stopKind,
+        asksUser: c.asksUser ?? false,
+        asksUserSource: (c as { asksUserSource?: "heuristic" | "explicit" }).asksUserSource,
+        resultSummary: c.resultSummary ?? null,
+        paseo,
+      });
+      const updated = memoryStore.getBotDispatch(dsp.dispatchId);
+      expect(updated?.status, c.key).toBe(c.expectedStatus);
+      if (c.expectPaused) {
+        expect(runtime.settlementGuard.isDispatchPaused(dsp.dispatchId), c.key).toBe(true);
+        continue;
+      }
+      if (c.expectedExactSummary !== undefined) {
+        expect(updated?.resultSummary, c.key).toBe(c.expectedExactSummary);
+      }
+      const cb = sentMessages.find((m) => m.text.includes(dsp.dispatchId));
+      expect(cb, c.key).toBeTruthy();
+      expect(cb!.text, c.key).toContain(`Status: ${c.expectedStatus}`);
+      if (c.expectedTag) {
+        expect(updated?.resultSummary, c.key).toContain(c.expectedTag);
+        expect(cb!.text, c.key).toContain(`Summary:\n${c.expectedTag}`);
+      }
+    }
+  });
 });

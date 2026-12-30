@@ -8039,19 +8039,56 @@ export class BotRuntime {
     }
 
     this.settlementGuard.clearDispatchPaused(dispatch.dispatchId);
+    const isCanceled = params.outcomeKind === "canceled" || params.stopKind === "canceled";
+    let abnormalStop: { tag: string; defaultSummary: string } | null = null;
+    if (!isCanceled) {
+      switch (params.stopKind) {
+        case "silent":
+          abnormalStop = {
+            tag: "[silent_stop]",
+            defaultSummary: "[silent_stop] Agent exited without producing a usable response.",
+          };
+          break;
+        case "unfinished":
+          abnormalStop = {
+            tag: "[unfinished_stop]",
+            defaultSummary:
+              "[unfinished_stop] Agent stopped after tool calls without producing a final response.",
+          };
+          break;
+        case "quota":
+          abnormalStop = {
+            tag: "[quota_stop]",
+            defaultSummary: "[quota_stop] Agent stopped due to quota or rate limit exhaustion.",
+          };
+          break;
+        default:
+          break;
+      }
+    }
     let nextStatus: "completed" | "aborted" | "failed" = "failed";
-    if (params.outcomeKind === "completed") {
-      nextStatus = "completed";
-    } else if (params.outcomeKind === "canceled") {
+    if (isCanceled) {
       nextStatus = "aborted";
+    } else if (abnormalStop) {
+      nextStatus = "failed";
+    } else if (params.outcomeKind === "completed") {
+      nextStatus = "completed";
+    }
+    let effectiveSummary = rawSummary;
+    if (abnormalStop) {
+      if (!rawSummary) {
+        effectiveSummary = abnormalStop.defaultSummary;
+      } else if (!rawSummary.includes(abnormalStop.tag)) {
+        effectiveSummary = `${abnormalStop.tag} ${rawSummary}`;
+      }
     }
 
     const updatedDispatch = this.memoryStore.updateBotDispatchStatus(dispatch.dispatchId, {
       status: nextStatus,
-      resultSummary: rawSummary,
+      resultSummary: effectiveSummary,
       completedAt: nowIso,
       updatedAt: nowIso,
-    }) ?? { ...dispatch, status: nextStatus, resultSummary: rawSummary };
+    }) ?? { ...dispatch, status: nextStatus, resultSummary: effectiveSummary };
     if (!dispatch.notifyOnComplete) {
       return;
     }
@@ -8059,7 +8096,7 @@ export class BotRuntime {
     const workspaceId = params.workspaceId ?? dispatch.workspaceId;
     const settledCallbackSummary =
       settleDelegationResultWithOverflow({
-        raw: rawSummary,
+        raw: effectiveSummary,
         scopeKey: dispatch.dispatchId,
         overflowDir: this.resolveOverflowDir(),
         surface: "dispatchCallbackSummary",
