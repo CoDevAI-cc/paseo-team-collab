@@ -411,8 +411,25 @@ export interface RecordTurnEndInput {
   nudgeKind?: TurnNudgeKind | null;
   nudgeQuote?: string | null;
   quotaResetAt?: string | null;
+  dispatchId?: string | null;
   retentionDays?: number;
   referenceNowMs?: number;
+}
+
+export interface DispatchTurnUsageRow {
+  dispatchId: string | null;
+  agentId: string;
+  turnId: string | null;
+  provider: string;
+  model: string | null;
+  durationMs: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  toolCallCount: number;
+  outcome: string;
+  timestamp: string;
 }
 
 export interface ReadReceiptRecord {
@@ -770,6 +787,7 @@ interface TurnEventRow {
   nudge_kind: string | null;
   nudge_quote: string | null;
   quota_reset_at: string | null;
+  dispatch_id: string | null;
 }
 
 export type TurnCostEstimator = (input: {
@@ -1059,7 +1077,8 @@ export class UsageLedger {
         asks_user INTEGER NOT NULL DEFAULT 0,
         nudge_kind TEXT,
         nudge_quote TEXT,
-        quota_reset_at TEXT
+        quota_reset_at TEXT,
+        dispatch_id TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_turn_events_date_owner ON turn_events(date, owner_id);
@@ -1281,6 +1300,7 @@ export class UsageLedger {
       { name: "nudge_quote", definition: "TEXT" },
       { name: "quota_reset_at", definition: "TEXT" },
       { name: "cost_source", definition: "TEXT NOT NULL DEFAULT 'reported'" },
+      { name: "dispatch_id", definition: "TEXT" },
     ];
 
     for (const col of requiredColumns) {
@@ -1288,6 +1308,11 @@ export class UsageLedger {
         this.db.exec(`ALTER TABLE turn_events ADD COLUMN ${col.name} ${col.definition}`);
       }
     }
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_turn_events_dispatch_id
+        ON turn_events(dispatch_id) WHERE dispatch_id IS NOT NULL;
+    `);
   }
 
   private rememberSettledTurnKey(turnKey: string): void {
@@ -1430,6 +1455,10 @@ export class UsageLedger {
       typeof input.quotaResetAt === "string" && input.quotaResetAt.trim()
         ? input.quotaResetAt.trim()
         : null;
+    const dispatchId =
+      typeof input.dispatchId === "string" && input.dispatchId.trim()
+        ? input.dispatchId.trim()
+        : null;
 
     const retentionDays = input.retentionDays ?? this.getRetentionDays();
     const refMs = input.referenceNowMs ?? Math.max(Date.now(), finishedMs);
@@ -1470,7 +1499,7 @@ export class UsageLedger {
         duration_ms, input_tokens, cached_input_tokens, output_tokens, cost_usd, cost_source,
         outcome, prompt_preview,
         result_summary, changed_files_json, tool_call_count, pr_url,
-        stop_kind, asks_user, nudge_kind, nudge_quote, quota_reset_at
+        stop_kind, asks_user, nudge_kind, nudge_quote, quota_reset_at, dispatch_id
       ) VALUES (
         ?, ?, ?, ?,
         ?, ?, ?, ?,
@@ -1478,7 +1507,7 @@ export class UsageLedger {
         ?, ?, ?, ?, ?, ?,
         ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?
       )
     `);
 
@@ -1551,6 +1580,7 @@ export class UsageLedger {
         nudgeKind,
         nudgeQuote,
         quotaResetAt,
+        dispatchId,
       );
 
       if (Number(res.changes) > 0) {
@@ -1753,6 +1783,109 @@ export class UsageLedger {
       | { cnt?: number | null }
       | undefined;
     return toNonNegInt(Number(row?.cnt) || 0);
+  }
+
+  /**
+   * Exact-only turn usage lookup for joining `bot_dispatches` rows.
+   * Matches by `dispatch_id` or exact `(agent_id, turn_id)` — never by time window.
+   */
+  lookupTurnEventsForDispatches(input: {
+    dispatchIds?: readonly string[];
+    agentTurns?: ReadonlyArray<{ agentId: string; turnId: string }>;
+  }): {
+    byDispatchId: Map<string, DispatchTurnUsageRow[]>;
+    byAgentTurn: Map<string, DispatchTurnUsageRow[]>;
+  } {
+    const byDispatchId = new Map<string, DispatchTurnUsageRow[]>();
+    const byAgentTurn = new Map<string, DispatchTurnUsageRow[]>();
+    const mapRow = (row: Record<string, unknown>): DispatchTurnUsageRow => ({
+      dispatchId:
+        typeof row.dispatch_id === "string" && row.dispatch_id.trim()
+          ? row.dispatch_id.trim()
+          : null,
+      agentId: String(row.agent_id ?? ""),
+      turnId: typeof row.turn_id === "string" && row.turn_id.trim() ? row.turn_id.trim() : null,
+      provider: String(row.provider ?? "unknown"),
+      model: typeof row.model === "string" && row.model.trim() ? row.model.trim() : null,
+      durationMs: toNonNegInt(Number(row.duration_ms) || 0),
+      inputTokens: toNonNegInt(Number(row.input_tokens) || 0),
+      cachedInputTokens: toNonNegInt(Number(row.cached_input_tokens) || 0),
+      outputTokens: toNonNegInt(Number(row.output_tokens) || 0),
+      costUsd: toNonNegFloat(Number(row.cost_usd) || 0),
+      toolCallCount: toNonNegInt(Number(row.tool_call_count) || 0),
+      outcome: String(row.outcome ?? "completed"),
+      timestamp: String(row.timestamp ?? ""),
+    });
+
+    const cleanDispatchIds = Array.from(
+      new Set((input.dispatchIds ?? []).map((id) => id.trim()).filter(Boolean)),
+    );
+    const CHUNK = 200;
+    for (let i = 0; i < cleanDispatchIds.length; i += CHUNK) {
+      const slice = cleanDispatchIds.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT dispatch_id, agent_id, turn_id, provider, model, duration_ms,
+                  input_tokens, cached_input_tokens, output_tokens, cost_usd,
+                  tool_call_count, outcome, timestamp
+           FROM turn_events
+           WHERE dispatch_id IN (${placeholders})
+           ORDER BY timestamp ASC, id ASC`,
+        )
+        .all(...slice) as Record<string, unknown>[];
+      for (const raw of rows) {
+        const mapped = mapRow(raw);
+        if (!mapped.dispatchId) continue;
+        const bucket = byDispatchId.get(mapped.dispatchId);
+        if (bucket) {
+          bucket.push(mapped);
+        } else {
+          byDispatchId.set(mapped.dispatchId, [mapped]);
+        }
+      }
+    }
+
+    const pairMap = new Map<string, { agentId: string; turnId: string }>();
+    for (const pair of input.agentTurns ?? []) {
+      const agentId = pair.agentId.trim();
+      const turnId = pair.turnId.trim();
+      if (!agentId || !turnId) continue;
+      pairMap.set(`${agentId}\0${turnId}`, { agentId, turnId });
+    }
+    const pairs = Array.from(pairMap.values());
+    const PAIR_CHUNK = 100;
+    for (let i = 0; i < pairs.length; i += PAIR_CHUNK) {
+      const slice = pairs.slice(i, i + PAIR_CHUNK);
+      const predicates = slice.map(() => "(agent_id = ? AND turn_id = ?)").join(" OR ");
+      const params: string[] = [];
+      for (const pair of slice) {
+        params.push(pair.agentId, pair.turnId);
+      }
+      const rows = this.db
+        .prepare(
+          `SELECT dispatch_id, agent_id, turn_id, provider, model, duration_ms,
+                  input_tokens, cached_input_tokens, output_tokens, cost_usd,
+                  tool_call_count, outcome, timestamp
+           FROM turn_events
+           WHERE ${predicates}
+           ORDER BY timestamp ASC, id ASC`,
+        )
+        .all(...params) as Record<string, unknown>[];
+      for (const raw of rows) {
+        const mapped = mapRow(raw);
+        if (!mapped.agentId || !mapped.turnId) continue;
+        const key = `${mapped.agentId}\0${mapped.turnId}`;
+        const bucket = byAgentTurn.get(key);
+        if (bucket) {
+          bucket.push(mapped);
+        } else {
+          byAgentTurn.set(key, [mapped]);
+        }
+      }
+    }
+
+    return { byDispatchId, byAgentTurn };
   }
 
   private formatUtcOffsetModifier(utcOffsetMinutes?: number): string | null {

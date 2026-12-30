@@ -5,6 +5,18 @@ import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/serv
 import { z } from "zod";
 import { formatKnowledgeIndexBlock } from "./bot-knowledge-access.js";
 import { OneShotDeliveryGate } from "./delivery-gate.js";
+import {
+  extractLatestRecipeScore,
+  isRecipeReviewOutcome,
+  normalizeModelTierForStorage,
+  normalizeRecipeDigestForStorage,
+  normalizeRecipeIdForStorage,
+  normalizeRecipeVersionForStorage,
+  parseMissTagsFromStorage,
+  sanitizeMissTags,
+  serializeMissTagsForStorage,
+  type RecipeReviewOutcome,
+} from "../shared/recipe-score.js";
 import { settleResultText } from "../shared/result-settlement.js";
 import { truncateCodePoints } from "../shared/turn-classifier.js";
 import {
@@ -201,9 +213,161 @@ export interface BotDispatchRecord {
   taskId: string | null;
   turnId: string | null;
   queuedBehindTurnId: string | null;
+  recipeId: string | null;
+  recipeVersion: string | null;
+  recipeDigest: string | null;
+  modelTier: string | null;
+  reviewScore: number | null;
+  reviewOutcome: RecipeReviewOutcome | null;
+  missTags: string[] | null;
+  hubReportedAt: string | null;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
+}
+
+export interface RecordDispatchScoreInput {
+  recipeId?: string | null;
+  recipeVersion?: string | null;
+  reviewScore: number;
+  reviewOutcome: RecipeReviewOutcome;
+  missTags?: readonly string[] | null;
+  updatedAt?: string;
+}
+
+export type RecordDispatchScoreResult =
+  | {
+      ok: true;
+      dispatch: BotDispatchRecord;
+      droppedUnsafeTagCount: number;
+      truncated: boolean;
+    }
+  | {
+      ok: false;
+      errorCode:
+        | "store_closed"
+        | "dispatch_not_found"
+        | "invalid_score"
+        | "invalid_outcome"
+        | "invalid_recipe_ref"
+        | "recipe_mismatch"
+        | "no_valid_score_line";
+      message: string;
+    };
+
+export type DispatchUsageJoinQuality = "exact" | "unlinked";
+export type DispatchUsageJoinSource = "dispatch_id" | "agent_turn" | null;
+
+export interface DispatchTurnUsageLookupRow {
+  dispatchId: string | null;
+  agentId: string;
+  turnId: string | null;
+  provider: string;
+  model: string | null;
+  durationMs: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  toolCallCount: number;
+  outcome: string;
+  timestamp: string;
+}
+
+export interface DispatchUsageSummary {
+  turnCount: number;
+  provider: string;
+  model: string | null;
+  durationMs: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  toolCallCount: number;
+}
+
+export interface DispatchWithUsageRecord {
+  dispatch: BotDispatchRecord;
+  joinQuality: DispatchUsageJoinQuality;
+  joinSource: DispatchUsageJoinSource;
+  usage: DispatchUsageSummary | null;
+}
+
+/**
+ * Joins `bot_dispatches` rows with exact `turn_events` rows.
+ * Precedence: exact `dispatch_id` → exact `(target_agent_id, turn_id)` → `unlinked`.
+ * Never estimates matches by timestamp window.
+ */
+export function joinDispatchesWithTurnUsage(
+  dispatches: readonly BotDispatchRecord[],
+  lookup: {
+    byDispatchId: ReadonlyMap<string, readonly DispatchTurnUsageLookupRow[]>;
+    byAgentTurn: ReadonlyMap<string, readonly DispatchTurnUsageLookupRow[]>;
+  },
+): DispatchWithUsageRecord[] {
+  const aggregate = (rows: readonly DispatchTurnUsageLookupRow[]): DispatchUsageSummary => {
+    let durationMs = 0;
+    let inputTokens = 0;
+    let cachedInputTokens = 0;
+    let outputTokens = 0;
+    let costUsd = 0;
+    let toolCallCount = 0;
+    for (const row of rows) {
+      durationMs += row.durationMs;
+      inputTokens += row.inputTokens;
+      cachedInputTokens += row.cachedInputTokens;
+      outputTokens += row.outputTokens;
+      costUsd += row.costUsd;
+      toolCallCount += row.toolCallCount;
+    }
+    const latest = rows[rows.length - 1]!;
+    return {
+      turnCount: rows.length,
+      provider: latest.provider,
+      model: latest.model,
+      durationMs,
+      inputTokens,
+      cachedInputTokens,
+      outputTokens,
+      costUsd: Math.round(costUsd * 1e8) / 1e8,
+      toolCallCount,
+    };
+  };
+
+  return dispatches.map((dispatch) => {
+    const byId = lookup.byDispatchId.get(dispatch.dispatchId);
+    if (byId && byId.length > 0) {
+      return {
+        dispatch,
+        joinQuality: "exact" as const,
+        joinSource: "dispatch_id" as const,
+        usage: aggregate(byId),
+      };
+    }
+    if (dispatch.turnId) {
+      const byPair = lookup.byAgentTurn.get(`${dispatch.targetAgentId}\0${dispatch.turnId}`);
+      if (byPair && byPair.length > 0) {
+        // Exclude rows explicitly linked to a different dispatch to prevent double attribution.
+        const eligible = byPair.filter(
+          (row) => row.dispatchId === null || row.dispatchId === dispatch.dispatchId,
+        );
+        if (eligible.length > 0) {
+          return {
+            dispatch,
+            joinQuality: "exact" as const,
+            joinSource: "agent_turn" as const,
+            usage: aggregate(eligible),
+          };
+        }
+      }
+    }
+    return {
+      dispatch,
+      joinQuality: "unlinked" as const,
+      joinSource: null,
+      usage: null,
+    };
+  });
 }
 
 export interface BotTombstoneRecord {
@@ -660,7 +824,7 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-export const BOT_MEMORY_SCHEMA_VERSION = 17;
+export const BOT_MEMORY_SCHEMA_VERSION = 18;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -693,12 +857,90 @@ export class BotMemoryStore {
     this.initializeSchema();
   }
 
+  private createPreMigrationBackupIfNeeded(currentUserVersion: number): void {
+    if (currentUserVersion <= 0 || currentUserVersion >= BOT_MEMORY_SCHEMA_VERSION) {
+      return;
+    }
+    if (!fs.existsSync(this.dbPath)) {
+      return;
+    }
+    let size = 0;
+    try {
+      size = fs.statSync(this.dbPath).size;
+    } catch {
+      return;
+    }
+    if (size <= 0) {
+      return;
+    }
+    const dbDir = path.dirname(this.dbPath);
+    const dbBase = path.basename(this.dbPath);
+    const backupPrefix = `${dbBase}.pre-v${BOT_MEMORY_SCHEMA_VERSION}-`;
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const rand = globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 12);
+    let backupPath = `${this.dbPath}.pre-v${BOT_MEMORY_SCHEMA_VERSION}-${stamp}.bak`;
+    let suffix = 1;
+    while (fs.existsSync(backupPath)) {
+      backupPath = `${this.dbPath}.pre-v${BOT_MEMORY_SCHEMA_VERSION}-${stamp}-${suffix}.bak`;
+      suffix += 1;
+    }
+    const tmpDir = path.join(dbDir, `.${dbBase}.bak-tmp-${process.pid}-${rand}`);
+    const tmpFile = path.join(tmpDir, "snapshot.sqlite");
+    try {
+      fs.mkdirSync(tmpDir, { mode: 0o700 });
+      try {
+        fs.chmodSync(tmpDir, 0o700);
+      } catch {
+        // Ignore chmod error on non-POSIX filesystems
+      }
+      const escapedTmpFile = tmpFile.replaceAll("'", "''");
+      this.db.exec(`VACUUM INTO '${escapedTmpFile}';`);
+      try {
+        fs.chmodSync(tmpFile, 0o600);
+      } catch {
+        // Ignore chmod error on non-POSIX filesystems
+      }
+      fs.renameSync(tmpFile, backupPath);
+
+      // Retain at most the 2 newest pre-vN backups to prevent crash-loop disk growth.
+      const backups = fs
+        .readdirSync(dbDir)
+        .filter((name) => name.startsWith(backupPrefix) && name.endsWith(".bak"))
+        .sort()
+        .reverse();
+      for (const stale of backups.slice(2)) {
+        try {
+          fs.unlinkSync(path.join(dbDir, stale));
+        } catch {
+          // Best-effort backup rotation
+        }
+      }
+    } catch (err) {
+      // All v18 changes are nullable additive columns/indexes; warn without blocking daemon startup.
+      console.warn(
+        `[TeamCollab] Pre-v${BOT_MEMORY_SCHEMA_VERSION} backup failed; continuing additive migration:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort temp directory cleanup
+      }
+    }
+  }
+
   private initializeSchema(): void {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = 5000;
     `);
+    const preMigrationVersionRow = this.db.prepare(`PRAGMA user_version`).get() as
+      | { user_version?: number }
+      | undefined;
+    const preMigrationVersion = Number(preMigrationVersionRow?.user_version ?? 0);
+    this.createPreMigrationBackupIfNeeded(preMigrationVersion);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS bot_threads (
         thread_id TEXT PRIMARY KEY,
@@ -850,6 +1092,14 @@ export class BotMemoryStore {
         result_summary TEXT,
         turn_id TEXT,
         queued_behind_turn_id TEXT,
+        recipe_id TEXT,
+        recipe_version TEXT,
+        recipe_digest TEXT,
+        model_tier TEXT,
+        review_score INTEGER,
+        review_outcome TEXT,
+        miss_tags_json TEXT,
+        hub_reported_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         completed_at TEXT
@@ -1164,6 +1414,23 @@ export class BotMemoryStore {
       this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN callback_delivered_at TEXT`);
       addedV17DispatchCols = true;
     }
+    let addedV18DispatchCols = false;
+    const v18DispatchCols: ReadonlyArray<readonly [string, string]> = [
+      ["recipe_id", "TEXT"],
+      ["recipe_version", "TEXT"],
+      ["recipe_digest", "TEXT"],
+      ["model_tier", "TEXT"],
+      ["review_score", "INTEGER"],
+      ["review_outcome", "TEXT"],
+      ["miss_tags_json", "TEXT"],
+      ["hub_reported_at", "TEXT"],
+    ];
+    for (const [colName, colType] of v18DispatchCols) {
+      if (!existingDispatchCols.has(colName)) {
+        this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN ${colName} ${colType}`);
+        addedV18DispatchCols = true;
+      }
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_task_id
         ON bot_dispatches(task_id) WHERE task_id IS NOT NULL;
@@ -1173,6 +1440,15 @@ export class BotMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_running
         ON bot_dispatches(status, created_at ASC)
         WHERE status = 'running';
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_agent_turn
+        ON bot_dispatches(target_agent_id, turn_id)
+        WHERE turn_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_recipe_lookup
+        ON bot_dispatches(recipe_id, recipe_version, created_at DESC)
+        WHERE recipe_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_hub_report
+        ON bot_dispatches(created_at DESC, status, updated_at ASC)
+        WHERE recipe_id IS NOT NULL AND hub_reported_at IS NULL;
     `);
     if (existingDispatchCols.has("notify_on_complete")) {
       this.db.exec(`
@@ -1422,6 +1698,7 @@ export class BotMemoryStore {
       addedCallerCols ||
       addedV16DelegationCols ||
       addedV17DispatchCols ||
+      addedV18DispatchCols ||
       currentUserVersion < BOT_MEMORY_SCHEMA_VERSION
     ) {
       this.db.exec("BEGIN IMMEDIATE");
@@ -3867,6 +4144,31 @@ export class BotMemoryStore {
         typeof row.queued_behind_turn_id === "string" && row.queued_behind_turn_id.trim()
           ? row.queued_behind_turn_id.trim()
           : null,
+      recipeId:
+        typeof row.recipe_id === "string" && row.recipe_id.trim() ? row.recipe_id.trim() : null,
+      recipeVersion:
+        typeof row.recipe_version === "string" && row.recipe_version.trim()
+          ? row.recipe_version.trim()
+          : null,
+      recipeDigest:
+        typeof row.recipe_digest === "string" && row.recipe_digest.trim()
+          ? row.recipe_digest.trim()
+          : null,
+      modelTier:
+        typeof row.model_tier === "string" && row.model_tier.trim() ? row.model_tier.trim() : null,
+      reviewScore:
+        typeof row.review_score === "number" &&
+        Number.isInteger(row.review_score) &&
+        row.review_score >= 0 &&
+        row.review_score <= 100
+          ? row.review_score
+          : null,
+      reviewOutcome: isRecipeReviewOutcome(row.review_outcome) ? row.review_outcome : null,
+      missTags: parseMissTagsFromStorage(row.miss_tags_json),
+      hubReportedAt:
+        typeof row.hub_reported_at === "string" && row.hub_reported_at.trim()
+          ? row.hub_reported_at.trim()
+          : null,
       createdAt: String(row.created_at ?? ""),
       updatedAt: String(row.updated_at ?? ""),
       completedAt: typeof row.completed_at === "string" ? row.completed_at : null,
@@ -3885,6 +4187,10 @@ export class BotMemoryStore {
     taskId?: string | null;
     turnId?: string | null;
     queuedBehindTurnId?: string | null;
+    recipeId?: string | null;
+    recipeVersion?: string | null;
+    recipeDigest?: string | null;
+    modelTier?: string | null;
     createdAt?: string;
   }): BotDispatchRecord {
     const nowIso = input.createdAt?.trim() || new Date().toISOString();
@@ -3894,6 +4200,17 @@ export class BotMemoryStore {
     const taskId = input.taskId?.trim() || null;
     const turnId = input.turnId?.trim() || null;
     const queuedBehindTurnId = input.queuedBehindTurnId?.trim() || null;
+    const recipeId = normalizeRecipeIdForStorage(input.recipeId);
+    const isAdhocRecipe = recipeId !== null && recipeId.toLowerCase().startsWith("adhoc:");
+    const recipeVersion =
+      recipeId !== null && !isAdhocRecipe
+        ? normalizeRecipeVersionForStorage(input.recipeVersion)
+        : null;
+    const recipeDigest =
+      recipeId !== null && !isAdhocRecipe
+        ? normalizeRecipeDigestForStorage(input.recipeDigest)
+        : null;
+    const modelTier = normalizeModelTierForStorage(input.modelTier);
     const record: BotDispatchRecord = {
       dispatchId,
       sourceBotId: input.sourceBotId,
@@ -3914,6 +4231,14 @@ export class BotMemoryStore {
       taskId,
       turnId,
       queuedBehindTurnId,
+      recipeId,
+      recipeVersion,
+      recipeDigest,
+      modelTier,
+      reviewScore: null,
+      reviewOutcome: null,
+      missTags: null,
+      hubReportedAt: null,
       createdAt: nowIso,
       updatedAt: nowIso,
       completedAt: null,
@@ -3927,8 +4252,9 @@ export class BotMemoryStore {
            dispatch_id, source_bot_id, source_thread_id, target_agent_id,
            workspace_id, action, status, notify_on_complete, callback_delivered,
            prompt_preview, result_summary, task_id, turn_id, queued_behind_turn_id,
+           recipe_id, recipe_version, recipe_digest, model_tier,
            created_at, updated_at, completed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, NULL)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         record.dispatchId,
@@ -3943,6 +4269,10 @@ export class BotMemoryStore {
         record.taskId,
         record.turnId,
         record.queuedBehindTurnId,
+        record.recipeId,
+        record.recipeVersion,
+        record.recipeDigest,
+        record.modelTier,
         record.createdAt,
         record.updatedAt,
       );
@@ -4209,6 +4539,259 @@ export class BotMemoryStore {
       .run(...args);
     this.bumpTaskWriteGen();
     return this.getBotDispatch(dispatchId);
+  }
+
+  /**
+   * Finds the exact `dispatch_id` bound to `(targetAgentId, turnId)`.
+   * Never guesses by timestamp window.
+   */
+  findDispatchIdForAgentTurn(targetAgentId: string, turnId: string | null): string | null {
+    const cleanAgentId = targetAgentId.trim();
+    const cleanTurnId = turnId?.trim() || "";
+    if (this.closed || !cleanAgentId || !cleanTurnId) return null;
+    const row = this.db
+      .prepare(
+        `SELECT dispatch_id FROM bot_dispatches
+         WHERE target_agent_id = ? AND turn_id = ?
+         ORDER BY (status = 'running') DESC, created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(cleanAgentId, cleanTurnId) as { dispatch_id?: string } | undefined;
+    return typeof row?.dispatch_id === "string" && row.dispatch_id.trim()
+      ? row.dispatch_id.trim()
+      : null;
+  }
+
+  /**
+   * Validates and persists a structured recipe review score on a `bot_dispatches` row.
+   * Refuses mismatched attribution when `recipe_id` or `recipe_version` is already recorded.
+   */
+  recordDispatchScore(
+    dispatchId: string,
+    input: RecordDispatchScoreInput,
+  ): RecordDispatchScoreResult {
+    if (this.closed) {
+      return { ok: false, errorCode: "store_closed", message: "BotMemoryStore is closed." };
+    }
+    const cleanDispatchId = dispatchId.trim();
+    if (!cleanDispatchId) {
+      return {
+        ok: false,
+        errorCode: "dispatch_not_found",
+        message: "dispatchId is required.",
+      };
+    }
+    if (!isRecipeReviewOutcome(input.reviewOutcome)) {
+      return {
+        ok: false,
+        errorCode: "invalid_outcome",
+        message: "reviewOutcome must be 'pass', 'rework', or 'fail'.",
+      };
+    }
+    if (
+      typeof input.reviewScore !== "number" ||
+      !Number.isInteger(input.reviewScore) ||
+      input.reviewScore < 0 ||
+      input.reviewScore > 100
+    ) {
+      return {
+        ok: false,
+        errorCode: "invalid_score",
+        message: "reviewScore must be an integer between 0 and 100.",
+      };
+    }
+    let incomingRecipeId: string | null = null;
+    if (input.recipeId !== undefined && input.recipeId !== null) {
+      incomingRecipeId = normalizeRecipeIdForStorage(input.recipeId);
+      if (!incomingRecipeId) {
+        return {
+          ok: false,
+          errorCode: "invalid_recipe_ref",
+          message: "Invalid recipeId for dispatch score.",
+        };
+      }
+    }
+    const isIncomingAdhoc =
+      incomingRecipeId !== null && incomingRecipeId.toLowerCase().startsWith("adhoc:");
+    const hasRawVersion =
+      input.recipeVersion !== undefined &&
+      input.recipeVersion !== null &&
+      String(input.recipeVersion).trim() !== "";
+    let incomingVersion: string | null = null;
+    if (hasRawVersion) {
+      if (isIncomingAdhoc) {
+        return {
+          ok: false,
+          errorCode: "invalid_recipe_ref",
+          message: "adhoc recipes must not specify recipeVersion.",
+        };
+      }
+      incomingVersion = normalizeRecipeVersionForStorage(input.recipeVersion);
+      if (!incomingVersion) {
+        return {
+          ok: false,
+          errorCode: "invalid_recipe_ref",
+          message: "Invalid recipeVersion for dispatch score.",
+        };
+      }
+    }
+    const missResult = sanitizeMissTags(input.missTags ?? []);
+    const missTagsJson = serializeMissTagsForStorage(missResult.tags);
+    const updatedAt = input.updatedAt?.trim() || new Date().toISOString();
+
+    return this.withImmediateTx<RecordDispatchScoreResult>(() => {
+      const existing = this.getBotDispatch(cleanDispatchId);
+      if (!existing) {
+        return {
+          ok: false,
+          errorCode: "dispatch_not_found",
+          message: `Dispatch '${cleanDispatchId}' not found.`,
+        };
+      }
+      const existingIsAdhoc =
+        existing.recipeId !== null && existing.recipeId.toLowerCase().startsWith("adhoc:");
+      if (existing.recipeId !== null && incomingRecipeId !== null) {
+        if (existing.recipeId !== incomingRecipeId) {
+          return {
+            ok: false,
+            errorCode: "recipe_mismatch",
+            message: `Score recipeId '${incomingRecipeId}' does not match dispatch recipeId '${existing.recipeId}'.`,
+          };
+        }
+      }
+      if (existingIsAdhoc && hasRawVersion) {
+        return {
+          ok: false,
+          errorCode: "recipe_mismatch",
+          message: `Score recipeVersion '${incomingVersion ?? input.recipeVersion}' does not match adhoc dispatch '${existing.recipeId}'.`,
+        };
+      }
+      if (
+        existing.recipeVersion !== null &&
+        incomingVersion !== null &&
+        existing.recipeVersion !== incomingVersion
+      ) {
+        return {
+          ok: false,
+          errorCode: "recipe_mismatch",
+          message: `Score recipeVersion '${incomingVersion}' does not match dispatch recipeVersion '${existing.recipeVersion}'.`,
+        };
+      }
+      const nextRecipeId = existing.recipeId ?? incomingRecipeId;
+      const nextRecipeVersion = existing.recipeVersion ?? incomingVersion;
+      this.db
+        .prepare(
+          `UPDATE bot_dispatches
+           SET recipe_id = ?,
+               recipe_version = ?,
+               review_score = ?,
+               review_outcome = ?,
+               miss_tags_json = ?,
+               updated_at = ?
+           WHERE dispatch_id = ?`,
+        )
+        .run(
+          nextRecipeId,
+          nextRecipeVersion,
+          input.reviewScore,
+          input.reviewOutcome,
+          missTagsJson,
+          updatedAt,
+          cleanDispatchId,
+        );
+      this.bumpTaskWriteGen();
+      const updated = this.getBotDispatch(cleanDispatchId);
+      if (!updated) {
+        return {
+          ok: false,
+          errorCode: "dispatch_not_found",
+          message: `Dispatch '${cleanDispatchId}' disappeared during score update.`,
+        };
+      }
+      return {
+        ok: true,
+        dispatch: updated,
+        droppedUnsafeTagCount: missResult.droppedUnsafeCount,
+        truncated: missResult.truncated,
+      };
+    });
+  }
+
+  /**
+   * Parses the last valid `SCORE:` line from `scoreText` and persists it on `dispatchId`.
+   */
+  applyScoreLineToDispatch(
+    dispatchId: string,
+    scoreText: string,
+    options?: { updatedAt?: string },
+  ): RecordDispatchScoreResult {
+    const parsed = extractLatestRecipeScore(scoreText);
+    if (!parsed) {
+      return {
+        ok: false,
+        errorCode: "no_valid_score_line",
+        message: "No valid SCORE: line found.",
+      };
+    }
+    const res = this.recordDispatchScore(dispatchId, {
+      recipeId: parsed.recipeId,
+      recipeVersion: parsed.recipeVersion,
+      reviewScore: parsed.score,
+      reviewOutcome: parsed.outcome,
+      missTags: parsed.missTags,
+      updatedAt: options?.updatedAt,
+    });
+    if (!res.ok) return res;
+    return {
+      ...res,
+      droppedUnsafeTagCount: res.droppedUnsafeTagCount + parsed.droppedUnsafeTagCount,
+      truncated: res.truncated || parsed.truncated,
+    };
+  }
+
+  listDispatchesByRecipe(options?: {
+    recipeId?: string;
+    recipeVersion?: string | null;
+    pendingHubReportOnly?: boolean;
+    limit?: number;
+  }): BotDispatchRecord[] {
+    if (this.closed) return [];
+    const clauses: string[] = ["recipe_id IS NOT NULL"];
+    const args: Array<string | number> = [];
+    if (options?.recipeId?.trim()) {
+      clauses.push("recipe_id = ?");
+      args.push(options.recipeId.trim());
+    }
+    if (options?.recipeVersion !== undefined) {
+      if (options.recipeVersion === null) {
+        clauses.push("recipe_version IS NULL");
+      } else {
+        const normalizedVer =
+          normalizeRecipeVersionForStorage(options.recipeVersion) ?? options.recipeVersion.trim();
+        clauses.push("recipe_version = ?");
+        args.push(normalizedVer);
+      }
+    }
+    if (options?.pendingHubReportOnly) {
+      clauses.push("hub_reported_at IS NULL");
+    }
+    const bounded = Number.isFinite(options?.limit)
+      ? Math.max(1, Math.min(500, Math.floor(options!.limit!)))
+      : 100;
+    args.push(bounded);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_dispatches
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(...args) as Record<string, unknown>[];
+    return rows.map((row) => this.mapBotDispatchRow(row));
+  }
+
+  listPendingHubReportDispatches(limit = 100): BotDispatchRecord[] {
+    return this.listDispatchesByRecipe({ pendingHubReportOnly: true, limit });
   }
 
   createEvolutionProposal(

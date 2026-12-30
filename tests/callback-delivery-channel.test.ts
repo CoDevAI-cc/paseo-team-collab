@@ -133,13 +133,13 @@ describe("CallbackDeliveryChannel", () => {
     vi.restoreAllMocks();
   });
 
-  it("upgrades bots.sqlite user_version to 17 with 33 bot_delegations columns", () => {
-    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(17);
+  it("upgrades bots.sqlite user_version to 18 with 33 bot_delegations columns", () => {
+    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(18);
     const dbPath = path.join(botStore.botsRootDir, "bots.sqlite");
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
       const versionRow = db.prepare("PRAGMA user_version").get() as { user_version: number };
-      expect(versionRow.user_version).toBe(17);
+      expect(versionRow.user_version).toBe(18);
       const cols = db.prepare("PRAGMA table_info(bot_delegations)").all() as Array<{
         name: string;
       }>;

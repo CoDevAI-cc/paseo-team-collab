@@ -137,6 +137,7 @@ export interface AgentTurnAfterDeps {
     | "getThread"
     | "appendLearnedPreferenceIfNovel"
   > & {
+    findDispatchIdForAgentTurn?: BotMemoryStore["findDispatchIdForAgentTurn"];
     deliveryGate: Pick<BotMemoryStore["deliveryGate"], "claimEmittedPrEvent">;
   };
   botStore: Pick<BotStore, "getBot" | "upsertBot">;
@@ -1199,10 +1200,20 @@ export async function handleAgentTurnAfter(
           deps,
         });
 
+    let linkedDispatchId: string | null = null;
+    if (!ownership.isManagedBotAfter && turnId && deps.botMemoryStore.findDispatchIdForAgentTurn) {
+      try {
+        linkedDispatchId = deps.botMemoryStore.findDispatchIdForAgentTurn(agent.id, turnId);
+      } catch (err) {
+        console.warn("[TeamCollab] Failed to look up dispatchId for turn_events:", err);
+      }
+    }
+
     try {
       deps.usageLedger.recordTurnEnd({
         agentId: agent.id,
         turnId,
+        ...(linkedDispatchId ? { dispatchId: linkedDispatchId } : {}),
         ...(timing.explicitTurnStartMs !== undefined
           ? { startedAtMs: timing.explicitTurnStartMs }
           : {}),

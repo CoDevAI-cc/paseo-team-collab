@@ -1993,6 +1993,10 @@ export class RoutingExecutionKernel {
         notifyOnComplete: primaryDispatch?.notifyOnComplete ?? true,
         promptPreview: input.interruptedPrompt ?? primaryDispatch?.promptPreview ?? "",
         taskId: primaryTaskId,
+        recipeId: primaryDispatch?.recipeId ?? null,
+        recipeVersion: primaryDispatch?.recipeVersion ?? null,
+        recipeDigest: primaryDispatch?.recipeDigest ?? null,
+        modelTier: finalDecision.tier ?? primaryDispatch?.modelTier ?? null,
       });
       const detailJson = redactSecrets(
         JSON.stringify({
