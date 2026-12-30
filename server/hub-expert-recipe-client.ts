@@ -3,8 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { normalizeHubBaseUrl, type BotHubBinding } from "../shared/bots.js";
-import { assertRealpathInside, type BotStore } from "./bot-store.js";
-import { doesHubMatchBinding, extractSafeErrorCode } from "./hub-baseline-client.js";
+import { assertRealpathInside, ensurePrivateDirTreeNoSymlink, type BotStore } from "./bot-store.js";
+import {
+  doesHubMatchBinding,
+  extractSafeErrorCode,
+  extractSafeEtag,
+  formatIfNoneMatchHeader,
+} from "./hub-baseline-client.js";
 import {
   loadHubCredentials,
   type HubCredentials,
@@ -59,16 +64,14 @@ export const HubExpertRecipeModelDefaultsSchema = z
   .strict();
 export type HubExpertRecipeModelDefaults = z.infer<typeof HubExpertRecipeModelDefaultsSchema>;
 
-export const HubExpertRecipePermissionTemplateSchema = z
-  .object({
-    readonly: z.boolean().optional(),
-    leaf: z.boolean().optional(),
-    lazyToolConfig: z.record(z.string(), z.unknown()).nullable().optional(),
-    requiredCaps: z.array(z.string()).optional(),
-    allowInteractiveMode: z.boolean().optional(),
-    maxToolCalls: z.number().nullable().optional(),
-  })
-  .strict();
+export const HubExpertRecipePermissionTemplateSchema = z.object({
+  readonly: z.boolean().optional(),
+  leaf: z.boolean().optional(),
+  lazyToolConfig: z.record(z.string(), z.unknown()).nullable().optional(),
+  requiredCaps: z.array(z.string()).optional(),
+  allowInteractiveMode: z.boolean().optional(),
+  maxToolCalls: z.number().nullable().optional(),
+});
 export type HubExpertRecipePermissionTemplate = z.infer<
   typeof HubExpertRecipePermissionTemplateSchema
 >;
@@ -112,7 +115,7 @@ export const HubExpertRecipeVersionDtoSchema = z.object({
   model_defaults: z.record(z.string(), z.unknown()),
   permission_template: z.record(z.string(), z.unknown()),
   rubric: z.record(z.string(), z.unknown()),
-  content_sha256: z.string().optional(),
+  content_sha256: z.unknown().optional(),
   status: HubExpertRecipeVersionStatusSchema.optional().default("published"),
   isYanked: z.boolean().optional().default(false),
   publishedByUserId: z.number().int().positive().nullable().optional().default(null),
@@ -437,10 +440,17 @@ export function verifyRecipeVersionIntegrity(
   version: Pick<
     HubExpertRecipeVersionDto,
     "role_prompt_md" | "skill_refs" | "model_defaults" | "permission_template" | "rubric"
-  > & { content_sha256?: string },
+  > & { content_sha256?: unknown },
   expectedDetailDigest?: string,
 ): IntegrityCheckResult {
-  const declared = version.content_sha256?.trim() ?? "";
+  const rawDeclared = version.content_sha256;
+  if (rawDeclared === undefined || rawDeclared === null) {
+    return { ok: false, reason: "missing_digest" };
+  }
+  if (typeof rawDeclared !== "string") {
+    return { ok: false, reason: "invalid_digest" };
+  }
+  const declared = rawDeclared.trim();
   if (!declared) {
     return { ok: false, reason: "missing_digest" };
   }
@@ -540,15 +550,20 @@ export function resolveExpertRecipeCacheRoot(dataDir?: string): string {
 }
 
 function buildCacheScopeSegment(params: {
+  hubUrl: string;
   envId: number;
+  envSlug: string;
   scope?: HubExpertRecipeScope;
   teamSlug?: string | null;
   memberId?: string | null;
   botId?: string | null;
 }): string {
+  const normalizedHubUrl = normalizeHubBaseUrl(params.hubUrl) ?? params.hubUrl.trim();
   const safeScope = params.scope ?? "auto";
   const canonical = JSON.stringify({
+    hubUrl: normalizedHubUrl,
     envId: params.envId,
+    envSlug: params.envSlug.trim(),
     scope: safeScope,
     teamSlug: params.teamSlug?.trim() ?? "",
     memberId: params.memberId?.trim() ?? "",
@@ -556,32 +571,6 @@ function buildCacheScopeSegment(params: {
   });
   const hash = crypto.createHash("sha256").update(canonical, "utf8").digest("hex").slice(0, 16);
   return `e${params.envId}_${safeScope}_${hash}`;
-}
-
-function extractSafeEtag(rawEtag: string | null, secretCredential: string): string | null {
-  if (!rawEtag) {
-    return null;
-  }
-  const unquoted = rawEtag
-    .trim()
-    .replace(/^W\//i, "")
-    .replace(/^"+|"+$/g, "")
-    .trim();
-  if (!unquoted || unquoted.length > 128) {
-    return null;
-  }
-  if (unquoted.includes("cdah_env_") || unquoted.includes(secretCredential)) {
-    return null;
-  }
-  return unquoted;
-}
-
-function formatIfNoneMatchHeader(rawDigest: string): string {
-  const trimmed = rawDigest.trim();
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed;
-  }
-  return `"${trimmed.replace(/"/g, "")}"`;
 }
 
 function readRegularFileNoSymlink(
@@ -642,63 +631,35 @@ function readRegularFileNoSymlink(
   }
 }
 
-function ensurePrivateDirTreeNoSymlink(baseRoot: string, leafDir: string): void {
-  const resolvedBase = path.resolve(baseRoot);
-  const resolvedLeaf = assertRealpathInside(resolvedBase, leafDir);
-  const rel = path.relative(resolvedBase, resolvedLeaf);
-
-  // Ensure baseRoot exists without being a symlink.
-  try {
-    const baseStat = fs.lstatSync(resolvedBase);
-    if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
-      throw new Error("Refusing symlink or non-directory cache root");
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-      throw err;
-    }
-    fs.mkdirSync(resolvedBase, { recursive: true, mode: 0o700 });
-    assertRealpathInside(resolvedBase, resolvedBase);
-  }
-
-  if (rel) {
-    let current = resolvedBase;
-    for (const seg of rel.split(path.sep).filter(Boolean)) {
-      current = path.join(current, seg);
-      try {
-        const st = fs.lstatSync(current);
-        if (st.isSymbolicLink() || !st.isDirectory()) {
-          throw new Error("Refusing symlink or non-directory cache directory");
-        }
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-          throw err;
-        }
-        fs.mkdirSync(current, { mode: 0o700 });
-      }
-      try {
-        fs.chmodSync(current, 0o700);
-      } catch {
-        // Ignore chmod failure on unsupported filesystems
-      }
-    }
-  }
-  assertRealpathInside(resolvedBase, resolvedLeaf);
-}
-
 function writeCacheFileAtomicNoSymlink(
   baseRoot: string,
   targetPath: string,
   content: string,
 ): { ok: true } | { ok: false; reason: string } {
+  if (Buffer.byteLength(content, "utf8") > MAX_CACHE_FILE_BYTES) {
+    return { ok: false, reason: "file_too_large" };
+  }
   let parentDir: string;
   try {
     const dataDir = path.dirname(path.dirname(baseRoot));
+    const resolvedBase = path.resolve(baseRoot);
     // Verify dataDir/cache and dataDir/cache/expert-recipes are not symlinks before creating.
-    assertRealpathInside(dataDir, baseRoot);
+    assertRealpathInside(dataDir, resolvedBase);
+    try {
+      const baseStat = fs.lstatSync(resolvedBase);
+      if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+        return { ok: false, reason: "path_or_symlink_rejected" };
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw err;
+      }
+      fs.mkdirSync(resolvedBase, { recursive: true, mode: 0o700 });
+      assertRealpathInside(dataDir, resolvedBase);
+    }
     parentDir = path.dirname(targetPath);
-    ensurePrivateDirTreeNoSymlink(baseRoot, parentDir);
-    assertRealpathInside(baseRoot, targetPath);
+    ensurePrivateDirTreeNoSymlink(resolvedBase, parentDir);
+    assertRealpathInside(resolvedBase, targetPath);
   } catch {
     return { ok: false, reason: "path_or_symlink_rejected" };
   }
@@ -768,9 +729,24 @@ function writeCacheFileAtomicNoSymlink(
   }
 }
 
+function doesRecipeVersionMatchRef(
+  recipe: HubExpertRecipeDto,
+  version: HubExpertRecipeVersionDto,
+  parsedRef: ParsedFormalRecipeRef,
+): boolean {
+  return (
+    recipe.slug === parsedRef.slug &&
+    version.version === parsedRef.version &&
+    version.versionLabel === parsedRef.versionLabel &&
+    version.recipeId === recipe.id
+  );
+}
+
 function resolveScopedCacheFilePath(params: {
   dataDir?: string;
+  hubUrl: string;
   envId: number;
+  envSlug: string;
   recipeRef: ParsedFormalRecipeRef;
   scope?: HubExpertRecipeScope;
   teamSlug?: string | null;
@@ -779,7 +755,9 @@ function resolveScopedCacheFilePath(params: {
 }): { cacheRoot: string; filePath: string } {
   const cacheRoot = resolveExpertRecipeCacheRoot(params.dataDir);
   const scopeSegment = buildCacheScopeSegment({
+    hubUrl: params.hubUrl,
     envId: params.envId,
+    envSlug: params.envSlug,
     scope: params.scope,
     teamSlug: params.teamSlug,
     memberId: params.memberId,
@@ -794,7 +772,9 @@ function resolveScopedCacheFilePath(params: {
 
 function readCachedRecipe(params: {
   dataDir?: string;
+  hubUrl: string;
   envId: number;
+  envSlug: string;
   recipeRef: ParsedFormalRecipeRef;
   scope?: HubExpertRecipeScope;
   teamSlug?: string | null;
@@ -805,7 +785,14 @@ function readCachedRecipe(params: {
   | { kind: "hit"; entry: CachedRecipeEntry; contentSha256: string }
   | { kind: "miss" }
   | { kind: "rejected"; reason: string } {
-  const { cacheRoot, filePath } = resolveScopedCacheFilePath(params);
+  const normalizedHubUrl = normalizeHubBaseUrl(params.hubUrl);
+  if (!normalizedHubUrl) {
+    return { kind: "rejected", reason: "invalid_hub_url" };
+  }
+  const { cacheRoot, filePath } = resolveScopedCacheFilePath({
+    ...params,
+    hubUrl: normalizedHubUrl,
+  });
   try {
     const dataDir = resolveTeamCollabDataDir(params.dataDir);
     assertRealpathInside(dataDir, cacheRoot);
@@ -830,8 +817,19 @@ function readCachedRecipe(params: {
   if (!parsed.success) {
     return { kind: "rejected", reason: "invalid_cache_schema" };
   }
-  if (parsed.data.envId !== params.envId || parsed.data.recipeRef !== params.recipeRef.normalized) {
+  const cachedHubUrl = normalizeHubBaseUrl(parsed.data.hubUrl);
+  const expectedScope = params.scope ?? null;
+  if (
+    cachedHubUrl !== normalizedHubUrl ||
+    parsed.data.envId !== params.envId ||
+    parsed.data.envSlug !== params.envSlug ||
+    parsed.data.scope !== expectedScope ||
+    parsed.data.recipeRef !== params.recipeRef.normalized
+  ) {
     return { kind: "rejected", reason: "cache_scope_mismatch" };
+  }
+  if (!doesRecipeVersionMatchRef(parsed.data.recipe, parsed.data.version, params.recipeRef)) {
+    return { kind: "rejected", reason: "cache_ref_mismatch" };
   }
   if (parsed.data.version.isYanked || parsed.data.version.status !== "published") {
     return { kind: "rejected", reason: "cached_version_unavailable" };
@@ -839,6 +837,12 @@ function readCachedRecipe(params: {
   const integrity = verifyRecipeVersionIntegrity(parsed.data.version, params.expectedDetailDigest);
   if (!integrity.ok) {
     return { kind: "rejected", reason: `cache_${integrity.reason}` };
+  }
+  if (
+    !SHA256_HEX_PATTERN.test(parsed.data.etag) ||
+    !timingSafeHexEqual(parsed.data.etag, integrity.contentSha256)
+  ) {
+    return { kind: "rejected", reason: "cache_etag_mismatch" };
   }
   return { kind: "hit", entry: parsed.data, contentSha256: integrity.contentSha256 };
 }
@@ -868,7 +872,25 @@ function extractModelDefaultsSuggestion(
 function extractPermissionTemplateSummary(
   raw: Record<string, unknown>,
 ): HubExpertRecipePermissionTemplate | null {
-  const parsed = HubExpertRecipePermissionTemplateSchema.safeParse(raw);
+  const candidate: Record<string, unknown> = {};
+  if (typeof raw.readonly === "boolean") candidate.readonly = raw.readonly;
+  if (typeof raw.leaf === "boolean") candidate.leaf = raw.leaf;
+  if (raw.lazyToolConfig === null || isPlainObject(raw.lazyToolConfig)) {
+    candidate.lazyToolConfig = raw.lazyToolConfig;
+  }
+  if (Array.isArray(raw.requiredCaps) && raw.requiredCaps.every((v) => typeof v === "string")) {
+    candidate.requiredCaps = raw.requiredCaps;
+  }
+  if (typeof raw.allowInteractiveMode === "boolean") {
+    candidate.allowInteractiveMode = raw.allowInteractiveMode;
+  }
+  if (
+    raw.maxToolCalls === null ||
+    (typeof raw.maxToolCalls === "number" && Number.isFinite(raw.maxToolCalls))
+  ) {
+    candidate.maxToolCalls = raw.maxToolCalls;
+  }
+  const parsed = HubExpertRecipePermissionTemplateSchema.safeParse(candidate);
   if (!parsed.success) {
     return null;
   }
@@ -965,6 +987,88 @@ function appendCommonQueryParams(
   }
 }
 
+type HubRequestResult =
+  | {
+      kind: "response";
+      status: number;
+      ok: boolean;
+      etag: string | null;
+      json: unknown;
+      jsonValid: boolean;
+    }
+  | { kind: "timeout" }
+  | { kind: "network" }
+  | { kind: "invalid_response" };
+
+async function readBoundedResponseBytes(
+  response: Response,
+  maxBytes: number,
+  controller: AbortController,
+): Promise<{ ok: true; text: string } | { ok: false }> {
+  const rawLength = response.headers.get("content-length");
+  if (rawLength !== null) {
+    const trimmed = rawLength.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const declared = Number(trimmed);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await response.body?.cancel?.().catch(() => {});
+        controller.abort();
+        return { ok: false };
+      }
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let onAbort: (() => void) | null = null;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      if (controller.signal.aborted) {
+        reject(new Error("aborted"));
+        return;
+      }
+      onAbort = () => reject(new Error("aborted"));
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      while (true) {
+        const { done, value } = await Promise.race([reader.read(), abortPromise]);
+        if (done) {
+          break;
+        }
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            controller.abort();
+            return { ok: false };
+          }
+          chunks.push(value);
+        }
+      }
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    } finally {
+      if (onAbort) {
+        controller.signal.removeEventListener("abort", onAbort);
+      }
+      reader.releaseLock?.();
+    }
+    if (chunks.length === 0) {
+      return { ok: true, text: "" };
+    }
+    return { ok: true, text: Buffer.concat(chunks, totalBytes).toString("utf8") };
+  }
+
+  const text = await response.text();
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    return { ok: false };
+  }
+  return { ok: true, text };
+}
+
 async function performHubRequest(params: {
   url: string;
   method: "GET" | "POST";
@@ -973,8 +1077,9 @@ async function performHubRequest(params: {
   body?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  maxBytes?: number;
   fetchImpl?: typeof fetch;
-}): Promise<{ kind: "response"; response: Response } | { kind: "timeout" } | { kind: "network" }> {
+}): Promise<HubRequestResult> {
   const {
     url,
     method,
@@ -983,8 +1088,13 @@ async function performHubRequest(params: {
     body,
     signal,
     timeoutMs = DEFAULT_RECIPE_TIMEOUT_MS,
+    maxBytes = MAX_CACHE_FILE_BYTES,
     fetchImpl,
   } = params;
+  const normalizedBaseUrl = normalizeHubBaseUrl(hub.hubUrl);
+  if (!normalizedBaseUrl || !url.startsWith(`${normalizedBaseUrl}/`)) {
+    return { kind: "invalid_response" };
+  }
   const effectiveFetch = fetchImpl ?? globalThis.fetch;
 
   const controller = new AbortController();
@@ -1016,7 +1126,37 @@ async function performHubRequest(params: {
       redirect: "error",
       signal: controller.signal,
     });
-    return { kind: "response", response };
+    const etag = extractSafeEtag(response.headers.get("etag"), hub.envCredential);
+    if (response.status === 304) {
+      return {
+        kind: "response",
+        status: 304,
+        ok: false,
+        etag,
+        json: null,
+        jsonValid: true,
+      };
+    }
+    const readRes = await readBoundedResponseBytes(response, maxBytes, controller);
+    if (!readRes.ok) {
+      return { kind: "invalid_response" };
+    }
+    let json: unknown = null;
+    let jsonValid = false;
+    try {
+      json = JSON.parse(readRes.text);
+      jsonValid = true;
+    } catch {
+      jsonValid = false;
+    }
+    return {
+      kind: "response",
+      status: response.status,
+      ok: response.ok,
+      etag,
+      json,
+      jsonValid,
+    };
   } catch {
     return timedOut ? { kind: "timeout" } : { kind: "network" };
   } finally {
@@ -1034,7 +1174,10 @@ export async function fetchExpertRecipesList(
   if (!memberId) {
     return { kind: "member_id_required" };
   }
-  const baseUrl = options.hub.hubUrl.replace(/\/+$/, "");
+  const baseUrl = normalizeHubBaseUrl(options.hub.hubUrl);
+  if (!baseUrl) {
+    return { kind: "invalid_response" };
+  }
   const search = new URLSearchParams();
   appendCommonQueryParams(search, {
     memberId,
@@ -1066,26 +1209,19 @@ export async function fetchExpertRecipesList(
     return req;
   }
 
-  const { response } = req;
-  if (!response.ok) {
-    const errorBody = await response.json().catch(() => null);
-    const code = extractSafeErrorCode(errorBody, options.hub.envCredential);
-    return code
-      ? { kind: "http", status: response.status, code }
-      : { kind: "http", status: response.status };
+  if (!req.ok) {
+    const code = extractSafeErrorCode(req.json, options.hub.envCredential);
+    return code ? { kind: "http", status: req.status, code } : { kind: "http", status: req.status };
   }
 
-  let rawJson: unknown;
-  try {
-    rawJson = await response.json();
-  } catch {
+  if (!req.jsonValid) {
     return { kind: "invalid_response" };
   }
-  const parsed = HubExpertRecipeListResponseSchema.safeParse(rawJson);
+  const parsed = HubExpertRecipeListResponseSchema.safeParse(req.json);
   if (!parsed.success) {
     return { kind: "invalid_response" };
   }
-  return { kind: "ok", status: response.status, body: parsed.data };
+  return { kind: "ok", status: req.status, body: parsed.data };
 }
 
 export async function fetchExpertRecipeDetail(
@@ -1100,7 +1236,10 @@ export async function fetchExpertRecipeDetail(
     return { kind: "invalid_recipe_ref" };
   }
 
-  const baseUrl = options.hub.hubUrl.replace(/\/+$/, "");
+  const baseUrl = normalizeHubBaseUrl(options.hub.hubUrl);
+  if (!baseUrl) {
+    return { kind: "invalid_response" };
+  }
   const search = new URLSearchParams();
   appendCommonQueryParams(search, {
     memberId,
@@ -1136,39 +1275,32 @@ export async function fetchExpertRecipeDetail(
     return req;
   }
 
-  const { response } = req;
-  if (response.status === 304) {
+  if (req.status === 304) {
     return {
       kind: "not_modified",
       status: 304,
-      etag: extractSafeEtag(response.headers.get("etag"), options.hub.envCredential),
+      etag: req.etag,
     };
   }
 
-  if (!response.ok) {
-    const errorBody = await response.json().catch(() => null);
-    const code = extractSafeErrorCode(errorBody, options.hub.envCredential);
-    return code
-      ? { kind: "http", status: response.status, code }
-      : { kind: "http", status: response.status };
+  if (!req.ok) {
+    const code = extractSafeErrorCode(req.json, options.hub.envCredential);
+    return code ? { kind: "http", status: req.status, code } : { kind: "http", status: req.status };
   }
 
-  let rawJson: unknown;
-  try {
-    rawJson = await response.json();
-  } catch {
+  if (!req.jsonValid) {
     return { kind: "invalid_response" };
   }
-  const parsed = HubExpertRecipeDetailResponseSchema.safeParse(rawJson);
+  const parsed = HubExpertRecipeDetailResponseSchema.safeParse(req.json);
   if (!parsed.success) {
     return { kind: "invalid_response" };
   }
 
   return {
     kind: "ok",
-    status: response.status,
+    status: req.status,
     body: parsed.data,
-    etag: extractSafeEtag(response.headers.get("etag"), options.hub.envCredential),
+    etag: req.etag,
   };
 }
 
@@ -1203,7 +1335,10 @@ export async function resolveExpertRecipesBatch(
     refsPayload.push(entry);
   }
 
-  const baseUrl = options.hub.hubUrl.replace(/\/+$/, "");
+  const baseUrl = normalizeHubBaseUrl(options.hub.hubUrl);
+  if (!baseUrl) {
+    return { kind: "invalid_response" };
+  }
   const url = `${baseUrl}/api/agent-hub/env-daemon/team-bots/expert-recipes/resolve`;
 
   const req = await performHubRequest({
@@ -1220,26 +1355,19 @@ export async function resolveExpertRecipesBatch(
     return req;
   }
 
-  const { response } = req;
-  if (!response.ok) {
-    const errorBody = await response.json().catch(() => null);
-    const code = extractSafeErrorCode(errorBody, options.hub.envCredential);
-    return code
-      ? { kind: "http", status: response.status, code }
-      : { kind: "http", status: response.status };
+  if (!req.ok) {
+    const code = extractSafeErrorCode(req.json, options.hub.envCredential);
+    return code ? { kind: "http", status: req.status, code } : { kind: "http", status: req.status };
   }
 
-  let rawJson: unknown;
-  try {
-    rawJson = await response.json();
-  } catch {
+  if (!req.jsonValid) {
     return { kind: "invalid_response" };
   }
-  const parsed = HubExpertRecipeResolveResponseSchema.safeParse(rawJson);
+  const parsed = HubExpertRecipeResolveResponseSchema.safeParse(req.json);
   if (!parsed.success) {
     return { kind: "invalid_response" };
   }
-  return { kind: "ok", status: response.status, body: parsed.data };
+  return { kind: "ok", status: req.status, body: parsed.data };
 }
 
 function buildFallbackResult(params: {
@@ -1359,24 +1487,89 @@ export async function resolveExpertRecipeWithCache(
   const loadCredentials = options.loadCredentials ?? loadHubCredentials;
   const now = options.now ?? (() => new Date());
 
-  const credResult = loadCredentials();
-  const activeBinding =
-    options.hubBinding && options.hubBinding.state === "attached" ? options.hubBinding : null;
+  const makeFailureResult = (
+    status: "invalid_ref" | "digest_mismatch" | "version_unavailable",
+    fallbackReason: string,
+    warning: string,
+  ): ResolveExpertRecipeWithCacheResult => ({
+    ok: false,
+    status,
+    recipeRef: parsedRef.normalized,
+    source: "fallback",
+    notModified: false,
+    contentSha256: null,
+    etag: null,
+    recipe: null,
+    version: null,
+    suggestedModelDefaults: null,
+    permissionTemplate: null,
+    localExcerpt: null,
+    fallbackReason,
+    warning,
+  });
 
-  const cacheEnvId = credResult.ok ? credResult.hub.envId : activeBinding?.envId;
-  const cacheRead =
-    cacheEnvId !== undefined
-      ? readCachedRecipe({
-          dataDir: effectiveDataDir,
-          envId: cacheEnvId,
-          recipeRef: parsedRef,
-          scope: options.scope,
-          teamSlug: effectiveTeamSlug,
-          memberId: effectiveMemberId,
-          botId: effectiveBotId,
-          expectedDetailDigest: options.expectedDetailDigest,
-        })
-      : ({ kind: "miss" } as const);
+  const fallback = (
+    fallbackReason: string,
+    warning: string,
+    hit: { entry: CachedRecipeEntry; contentSha256: string } | null = null,
+    notModified = false,
+  ): ResolveExpertRecipeWithCacheResult =>
+    buildFallbackResult({
+      recipeRef: parsedRef,
+      fallbackReason,
+      warning,
+      dataDir: effectiveDataDir,
+      botStore: options.botStore,
+      botId: effectiveBotId,
+      teamSlug: effectiveTeamSlug,
+      localKnowledgeRoots: options.localKnowledgeRoots,
+      cachedHit: hit,
+      notModified,
+    });
+
+  // Check bot binding before reading any Hub-scoped cache to avoid cross-Hub/env cache leakage.
+  if (options.hubBinding?.state === "detached") {
+    return fallback("hub_detached", "Bot Hub binding is detached", null);
+  }
+
+  const credResult = loadCredentials();
+  if (
+    credResult.ok &&
+    options.hubBinding &&
+    !doesHubMatchBinding(credResult.hub, options.hubBinding)
+  ) {
+    return fallback("binding_mismatch", "Hub credentials do not match bot binding", null);
+  }
+
+  let cacheIdentity: { hubUrl: string; envId: number; envSlug: string } | null = null;
+  if (credResult.ok) {
+    cacheIdentity = {
+      hubUrl: credResult.hub.hubUrl,
+      envId: credResult.hub.envId,
+      envSlug: credResult.hub.envSlug,
+    };
+  } else if (options.hubBinding?.state === "attached") {
+    cacheIdentity = {
+      hubUrl: options.hubBinding.hubUrl,
+      envId: options.hubBinding.envId,
+      envSlug: options.hubBinding.envSlug,
+    };
+  }
+
+  const cacheRead = cacheIdentity
+    ? readCachedRecipe({
+        dataDir: effectiveDataDir,
+        hubUrl: cacheIdentity.hubUrl,
+        envId: cacheIdentity.envId,
+        envSlug: cacheIdentity.envSlug,
+        recipeRef: parsedRef,
+        scope: options.scope,
+        teamSlug: effectiveTeamSlug,
+        memberId: effectiveMemberId,
+        botId: effectiveBotId,
+        expectedDetailDigest: options.expectedDetailDigest,
+      })
+    : ({ kind: "miss" } as const);
 
   const cachedHit = cacheRead.kind === "hit" ? cacheRead : null;
   const cacheRejectNote =
@@ -1384,60 +1577,15 @@ export async function resolveExpertRecipeWithCache(
 
   if (!credResult.ok) {
     const reason = credResult.reason === "file_missing" ? "no_credentials" : "invalid_credentials";
-    return buildFallbackResult({
-      recipeRef: parsedRef,
-      fallbackReason: reason,
-      warning: `Hub unavailable (${reason})${cacheRejectNote}`,
-      dataDir: effectiveDataDir,
-      botStore: options.botStore,
-      botId: effectiveBotId,
-      teamSlug: effectiveTeamSlug,
-      localKnowledgeRoots: options.localKnowledgeRoots,
-      cachedHit,
-    });
-  }
-
-  if (options.hubBinding) {
-    if (options.hubBinding.state === "detached") {
-      return buildFallbackResult({
-        recipeRef: parsedRef,
-        fallbackReason: "hub_detached",
-        warning: `Bot Hub binding is detached${cacheRejectNote}`,
-        dataDir: effectiveDataDir,
-        botStore: options.botStore,
-        botId: effectiveBotId,
-        teamSlug: effectiveTeamSlug,
-        localKnowledgeRoots: options.localKnowledgeRoots,
-        cachedHit,
-      });
-    }
-    if (!doesHubMatchBinding(credResult.hub, options.hubBinding)) {
-      return buildFallbackResult({
-        recipeRef: parsedRef,
-        fallbackReason: "binding_mismatch",
-        warning: `Hub credentials do not match bot binding${cacheRejectNote}`,
-        dataDir: effectiveDataDir,
-        botStore: options.botStore,
-        botId: effectiveBotId,
-        teamSlug: effectiveTeamSlug,
-        localKnowledgeRoots: options.localKnowledgeRoots,
-        cachedHit,
-      });
-    }
+    return fallback(reason, `Hub unavailable (${reason})${cacheRejectNote}`, cachedHit);
   }
 
   if (!effectiveMemberId) {
-    return buildFallbackResult({
-      recipeRef: parsedRef,
-      fallbackReason: "member_id_required",
-      warning: `memberId is required to query Hub recipes${cacheRejectNote}`,
-      dataDir: effectiveDataDir,
-      botStore: options.botStore,
-      botId: effectiveBotId,
-      teamSlug: effectiveTeamSlug,
-      localKnowledgeRoots: options.localKnowledgeRoots,
+    return fallback(
+      "member_id_required",
+      `memberId is required to query Hub recipes${cacheRejectNote}`,
       cachedHit,
-    });
+    );
   }
 
   const fetchResult = await fetchExpertRecipeDetail({
@@ -1448,7 +1596,7 @@ export async function resolveExpertRecipeWithCache(
     teamSlug: effectiveTeamSlug,
     botId: effectiveBotId,
     expectedDetailDigest: options.expectedDetailDigest,
-    ifNoneMatch: cachedHit?.entry.etag ?? undefined,
+    ifNoneMatch: cachedHit?.contentSha256 ?? undefined,
     signal: options.signal,
     timeoutMs: options.timeoutMs,
     fetchImpl: options.fetchImpl,
@@ -1456,215 +1604,113 @@ export async function resolveExpertRecipeWithCache(
 
   if (fetchResult.kind === "not_modified") {
     if (!cachedHit) {
-      return buildFallbackResult({
-        recipeRef: parsedRef,
-        fallbackReason: "unexpected_304",
-        warning: "Hub returned 304 without a valid local cache entry",
-        dataDir: effectiveDataDir,
-        botStore: options.botStore,
-        botId: effectiveBotId,
-        teamSlug: effectiveTeamSlug,
-        localKnowledgeRoots: options.localKnowledgeRoots,
-      });
+      return fallback("unexpected_304", "Hub returned 304 without a valid local cache entry", null);
     }
     if (
-      fetchResult.etag &&
-      SHA256_HEX_PATTERN.test(fetchResult.etag) &&
-      !timingSafeHexEqual(fetchResult.etag, cachedHit.contentSha256)
+      fetchResult.etag !== null &&
+      (!SHA256_HEX_PATTERN.test(fetchResult.etag) ||
+        !timingSafeHexEqual(fetchResult.etag, cachedHit.contentSha256))
     ) {
-      return {
-        ok: false,
-        status: "digest_mismatch",
-        recipeRef: parsedRef.normalized,
-        source: "fallback",
-        notModified: false,
-        contentSha256: null,
-        etag: null,
-        recipe: null,
-        version: null,
-        suggestedModelDefaults: null,
-        permissionTemplate: null,
-        localExcerpt: null,
-        fallbackReason: "etag_digest_mismatch",
-        warning: "Hub 304 ETag does not match cached recipe content_sha256",
-      };
+      return makeFailureResult(
+        "digest_mismatch",
+        "etag_digest_mismatch",
+        "Hub 304 ETag does not match cached recipe content_sha256",
+      );
     }
-    return buildFallbackResult({
-      recipeRef: parsedRef,
-      fallbackReason: "",
-      warning: "",
-      dataDir: effectiveDataDir,
-      botStore: options.botStore,
-      botId: effectiveBotId,
-      teamSlug: effectiveTeamSlug,
-      localKnowledgeRoots: options.localKnowledgeRoots,
-      cachedHit,
-      notModified: true,
-    });
+    return fallback("", "", cachedHit, true);
   }
 
   if (fetchResult.kind === "timeout" || fetchResult.kind === "network") {
-    return buildFallbackResult({
-      recipeRef: parsedRef,
-      fallbackReason: fetchResult.kind,
-      warning: `Hub unreachable (${fetchResult.kind})${cacheRejectNote}`,
-      dataDir: effectiveDataDir,
-      botStore: options.botStore,
-      botId: effectiveBotId,
-      teamSlug: effectiveTeamSlug,
-      localKnowledgeRoots: options.localKnowledgeRoots,
+    return fallback(
+      fetchResult.kind,
+      `Hub unreachable (${fetchResult.kind})${cacheRejectNote}`,
       cachedHit,
-    });
+    );
   }
 
   if (fetchResult.kind === "http") {
     if (fetchResult.status === 409 && fetchResult.code === "DIGEST_MISMATCH") {
-      return {
-        ok: false,
-        status: "digest_mismatch",
-        recipeRef: parsedRef.normalized,
-        source: "fallback",
-        notModified: false,
-        contentSha256: null,
-        etag: null,
-        recipe: null,
-        version: null,
-        suggestedModelDefaults: null,
-        permissionTemplate: null,
-        localExcerpt: null,
-        fallbackReason: "DIGEST_MISMATCH",
-        warning: "Hub rejected recipe expectedDetailDigest (409 DIGEST_MISMATCH)",
-      };
+      return makeFailureResult(
+        "digest_mismatch",
+        "DIGEST_MISMATCH",
+        "Hub rejected recipe expectedDetailDigest (409 DIGEST_MISMATCH)",
+      );
     }
     if (fetchResult.status === 409 && fetchResult.code === "VERSION_UNAVAILABLE") {
-      return {
-        ok: false,
-        status: "version_unavailable",
-        recipeRef: parsedRef.normalized,
-        source: "fallback",
-        notModified: false,
-        contentSha256: null,
-        etag: null,
-        recipe: null,
-        version: null,
-        suggestedModelDefaults: null,
-        permissionTemplate: null,
-        localExcerpt: null,
-        fallbackReason: "VERSION_UNAVAILABLE",
-        warning: "Requested recipe version is rolled back or unavailable",
-      };
+      return makeFailureResult(
+        "version_unavailable",
+        "VERSION_UNAVAILABLE",
+        "Requested recipe version is rolled back or unavailable",
+      );
     }
     const reason = fetchResult.code
       ? `http_${fetchResult.status}_${fetchResult.code}`
       : `http_${fetchResult.status}`;
-    return buildFallbackResult({
-      recipeRef: parsedRef,
-      fallbackReason: reason,
-      warning: `Hub returned HTTP ${fetchResult.status}${fetchResult.code ? ` (${fetchResult.code})` : ""}${cacheRejectNote}`,
-      dataDir: effectiveDataDir,
-      botStore: options.botStore,
-      botId: effectiveBotId,
-      teamSlug: effectiveTeamSlug,
-      localKnowledgeRoots: options.localKnowledgeRoots,
+    return fallback(
+      reason,
+      `Hub returned HTTP ${fetchResult.status}${fetchResult.code ? ` (${fetchResult.code})` : ""}${cacheRejectNote}`,
       cachedHit,
-    });
+    );
   }
 
   if (fetchResult.kind !== "ok") {
-    return buildFallbackResult({
-      recipeRef: parsedRef,
-      fallbackReason: fetchResult.kind,
-      warning: `Hub returned unusable response (${fetchResult.kind})${cacheRejectNote}`,
-      dataDir: effectiveDataDir,
-      botStore: options.botStore,
-      botId: effectiveBotId,
-      teamSlug: effectiveTeamSlug,
-      localKnowledgeRoots: options.localKnowledgeRoots,
+    return fallback(
+      fetchResult.kind,
+      `Hub returned unusable response (${fetchResult.kind})${cacheRejectNote}`,
       cachedHit,
-    });
+    );
   }
 
   const { recipe, version } = fetchResult.body;
   if (!version) {
-    return buildFallbackResult({
-      recipeRef: parsedRef,
-      fallbackReason: "version_missing",
-      warning: `Recipe '${parsedRef.normalized}' has no published version on Hub`,
-      dataDir: effectiveDataDir,
-      botStore: options.botStore,
-      botId: effectiveBotId,
-      teamSlug: effectiveTeamSlug,
-      localKnowledgeRoots: options.localKnowledgeRoots,
+    return fallback(
+      "version_missing",
+      `Recipe '${parsedRef.normalized}' has no published version on Hub`,
       cachedHit,
-    });
+    );
+  }
+  if (!doesRecipeVersionMatchRef(recipe, version, parsedRef)) {
+    return makeFailureResult(
+      "digest_mismatch",
+      "recipe_ref_mismatch",
+      `Refused Hub recipe '${parsedRef.normalized}': returned payload does not match requested slug/version/recipeId`,
+    );
   }
   if (version.isYanked || version.status !== "published") {
-    return {
-      ok: false,
-      status: "version_unavailable",
-      recipeRef: parsedRef.normalized,
-      source: "fallback",
-      notModified: false,
-      contentSha256: null,
-      etag: null,
-      recipe: null,
-      version: null,
-      suggestedModelDefaults: null,
-      permissionTemplate: null,
-      localExcerpt: null,
-      fallbackReason: "version_unavailable",
-      warning: `Recipe version '${parsedRef.normalized}' is yanked or not published`,
-    };
+    return makeFailureResult(
+      "version_unavailable",
+      "version_unavailable",
+      `Recipe version '${parsedRef.normalized}' is yanked or not published`,
+    );
   }
 
   const integrity = verifyRecipeVersionIntegrity(version, options.expectedDetailDigest);
   if (!integrity.ok) {
-    return {
-      ok: false,
-      status: "digest_mismatch",
-      recipeRef: parsedRef.normalized,
-      source: "fallback",
-      notModified: false,
-      contentSha256: null,
-      etag: null,
-      recipe: null,
-      version: null,
-      suggestedModelDefaults: null,
-      permissionTemplate: null,
-      localExcerpt: null,
-      fallbackReason: integrity.reason,
-      warning: `Refused Hub recipe '${parsedRef.normalized}': integrity check failed (${integrity.reason})`,
-    };
+    return makeFailureResult(
+      "digest_mismatch",
+      integrity.reason,
+      `Refused Hub recipe '${parsedRef.normalized}': integrity check failed (${integrity.reason})`,
+    );
   }
 
   if (
-    fetchResult.etag &&
-    SHA256_HEX_PATTERN.test(fetchResult.etag) &&
-    !timingSafeHexEqual(fetchResult.etag, integrity.contentSha256)
+    fetchResult.etag !== null &&
+    (!SHA256_HEX_PATTERN.test(fetchResult.etag) ||
+      !timingSafeHexEqual(fetchResult.etag, integrity.contentSha256))
   ) {
-    return {
-      ok: false,
-      status: "digest_mismatch",
-      recipeRef: parsedRef.normalized,
-      source: "fallback",
-      notModified: false,
-      contentSha256: null,
-      etag: null,
-      recipe: null,
-      version: null,
-      suggestedModelDefaults: null,
-      permissionTemplate: null,
-      localExcerpt: null,
-      fallbackReason: "etag_digest_mismatch",
-      warning: `Refused Hub recipe '${parsedRef.normalized}': ETag does not match content_sha256`,
-    };
+    return makeFailureResult(
+      "digest_mismatch",
+      "etag_digest_mismatch",
+      `Refused Hub recipe '${parsedRef.normalized}': ETag does not match content_sha256`,
+    );
   }
 
+  const normalizedHubUrl = normalizeHubBaseUrl(credResult.hub.hubUrl) ?? credResult.hub.hubUrl;
   const normalizedEtag = integrity.contentSha256;
   const cacheEntry: CachedRecipeEntry = {
     schemaVersion: CACHE_SCHEMA_VERSION,
     savedAt: now().toISOString(),
-    hubUrl: normalizeHubBaseUrl(credResult.hub.hubUrl) ?? credResult.hub.hubUrl,
+    hubUrl: normalizedHubUrl,
     envId: credResult.hub.envId,
     envSlug: credResult.hub.envSlug,
     scope: options.scope ?? null,
@@ -1679,7 +1725,9 @@ export async function resolveExpertRecipeWithCache(
 
   const { cacheRoot, filePath } = resolveScopedCacheFilePath({
     dataDir: effectiveDataDir,
+    hubUrl: normalizedHubUrl,
     envId: credResult.hub.envId,
+    envSlug: credResult.hub.envSlug,
     recipeRef: parsedRef,
     scope: options.scope,
     teamSlug: effectiveTeamSlug,

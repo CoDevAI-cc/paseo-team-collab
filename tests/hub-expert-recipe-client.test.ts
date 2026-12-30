@@ -1,5 +1,4 @@
 // @vitest-environment node
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -62,7 +61,11 @@ function makeRecipeDto(overrides?: Partial<HubExpertRecipeDto>): HubExpertRecipe
   };
 }
 
-function makeVersionDto(overrides?: Partial<HubExpertRecipeVersionDto>): HubExpertRecipeVersionDto {
+function makeVersionDto(
+  overrides?: Partial<Omit<HubExpertRecipeVersionDto, "content_sha256">> & {
+    content_sha256?: string;
+  },
+): Omit<HubExpertRecipeVersionDto, "content_sha256"> & { content_sha256: string } {
   const base: Omit<HubExpertRecipeVersionDto, "content_sha256"> = {
     id: 501,
     recipeId: 101,
@@ -104,7 +107,7 @@ function makeVersionDto(overrides?: Partial<HubExpertRecipeVersionDto>): HubExpe
   return {
     ...base,
     content_sha256:
-      overrides && "content_sha256" in overrides ? overrides.content_sha256 : computed,
+      overrides && "content_sha256" in overrides ? (overrides.content_sha256 ?? "") : computed,
   };
 }
 
@@ -135,11 +138,19 @@ function makeDispatchPaseoStub() {
   };
   const paseo = {
     workspaces: {
-      ref: vi.fn(() => ({
-        ...wsRef,
-        refresh: vi.fn(async () => wsRef),
-        current: vi.fn(() => wsRef),
-      })),
+      ref: vi.fn((id: string) => {
+        if (id === "ws-forbidden") {
+          return {
+            refresh: vi.fn(async () => null),
+            current: vi.fn(() => null),
+          };
+        }
+        return {
+          ...wsRef,
+          refresh: vi.fn(async () => wsRef),
+          current: vi.fn(() => wsRef),
+        };
+      }),
     },
     providers: {
       snapshot: vi.fn(async () => ({
@@ -178,7 +189,7 @@ describe("hub-expert-recipe-client (P2-3)", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("matches P2-2 canonical SHA-256 computation across key orders", () => {
+  it("matches P2-2 canonical SHA-256 golden vector across nested objects, null, undefined array items, and rejects __proto__", () => {
     const digestA = computeRecipeContentSha256({
       role_prompt_md: "prompt",
       skill_refs: [],
@@ -195,6 +206,39 @@ describe("hub-expert-recipe-client (P2-3)", () => {
     });
     expect(digestA).toMatch(/^[a-f0-9]{64}$/);
     expect(digestA).toBe(digestB);
+
+    // Golden vector: nested object sorted keys, explicit null, undefined object key dropped, undefined array item -> null
+    const nestedA = computeRecipeContentSha256({
+      role_prompt_md: "golden",
+      skill_refs: [],
+      model_defaults: { z: 1, a: { d: null, b: [1, undefined, "x"], drop: undefined } } as Record<
+        string,
+        unknown
+      >,
+      permission_template: {},
+      rubric: { k: "v" },
+    });
+    const nestedB = computeRecipeContentSha256({
+      role_prompt_md: "golden",
+      skill_refs: [],
+      model_defaults: { a: { b: [1, null, "x"], d: null }, z: 1 } as Record<string, unknown>,
+      permission_template: {},
+      rubric: { k: "v" },
+    });
+    expect(nestedA).toBe(nestedB);
+    expect(nestedA).toMatch(/^[a-f0-9]{64}$/);
+
+    // __proto__ must be rejected during canonicalization
+    const withProto = JSON.parse('{"__proto__":{"polluted":true}}') as Record<string, unknown>;
+    expect(() =>
+      computeRecipeContentSha256({
+        role_prompt_md: "x",
+        skill_refs: [],
+        model_defaults: withProto,
+        permission_template: {},
+        rubric: {},
+      }),
+    ).toThrow(/Forbidden key/);
   });
 
   it("rejects path traversal, invalid versions, and accepts valid adhoc/formal refs", () => {
@@ -836,20 +880,19 @@ describe("hub-expert-recipe-client (P2-3)", () => {
     // 6. Tampered digest_mismatch -> blocks dispatch
     resolveMock.mockResolvedValueOnce({
       ok: false,
-      status: "digest_mismatch" as never,
+      status: "digest_mismatch",
       recipeRef: "code-review@v1",
-      source: "fallback" as never,
+      source: "fallback",
       notModified: false,
-      contentSha256: null as never,
-      etag: null as never,
-      recipe: null as never,
-      version: null as never,
-      suggestedModelDefaults: null as never,
-      permissionTemplate: null as never,
+      contentSha256: null,
+      etag: null,
+      recipe: null,
+      version: null,
+      suggestedModelDefaults: null,
+      permissionTemplate: null,
       localExcerpt: null,
-      fallbackReason: "digest_mismatch" as never,
-      warning:
-        "Refused Hub recipe 'code-review@v1': integrity check failed (digest_mismatch)" as never,
+      fallbackReason: "digest_mismatch",
+      warning: "Refused Hub recipe 'code-review@v1': integrity check failed (digest_mismatch)",
     });
     const badDigestDispatch = await dispatchTool.execute(
       {
@@ -863,6 +906,337 @@ describe("hub-expert-recipe-client (P2-3)", () => {
     );
     expect(badDigestDispatch.isError).toBe(true);
     expect(createdRequests).toHaveLength(3);
+
+    // 7. version_unavailable -> blocked cleanly with errorCode=version_unavailable
+    resolveMock.mockResolvedValueOnce({
+      ok: false,
+      status: "version_unavailable",
+      recipeRef: "code-review@v1",
+      source: "fallback",
+      notModified: false,
+      contentSha256: null,
+      etag: null,
+      recipe: null,
+      version: null,
+      suggestedModelDefaults: null,
+      permissionTemplate: null,
+      localExcerpt: null,
+      fallbackReason: "VERSION_UNAVAILABLE",
+      warning: "Requested recipe version is rolled back or unavailable",
+    });
+    const unavailableDispatch = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "ws-allowed",
+        prompt: "yanked",
+        recipe: "code-review@v1",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(unavailableDispatch.isError).toBe(true);
+    expect((unavailableDispatch.structuredContent as Record<string, unknown>)?.errorCode).toBe(
+      "version_unavailable",
+    );
+    expect(createdRequests).toHaveLength(3);
+
+    // 8. action="send" with recipe -> rejected before calling resolver
+    resolveMock.mockClear();
+    const sendWithRecipe = await dispatchTool.execute(
+      {
+        action: "send",
+        agentId: "ag-existing",
+        prompt: "follow-up",
+        recipe: "code-review@v1",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(sendWithRecipe.isError).toBe(true);
+    expect(sendWithRecipe.text).toContain("action='create'");
+    expect((sendWithRecipe.structuredContent as Record<string, unknown>)?.errorCode).toBe(
+      "recipe_unsupported_for_send",
+    );
+    expect(resolveMock).not.toHaveBeenCalled();
+
+    // 9. Failed executeCreate (isError=true) must NOT append recipeResolution/summary
+    resolveMock.mockClear();
+    const disallowedWs = await dispatchTool.execute(
+      {
+        action: "create",
+        workspaceId: "ws-forbidden",
+        prompt: "outside allowlist",
+        recipe: "code-review@v1",
+        confirmed: true,
+      },
+      ctx,
+    );
+    expect(disallowedWs.isError).toBe(true);
+    expect(disallowedWs.text).not.toContain("recipe=code-review@v1");
+    expect(
+      (disallowedWs.structuredContent as Record<string, unknown>)?.recipeResolution,
+    ).toBeUndefined();
+  });
+
+  it("bounds response body timeout and size limits and rejects invalid hubUrl", async () => {
+    // 1. Hanging response body stream -> timeout
+    const hangingStream = new ReadableStream<Uint8Array>({
+      start() {
+        // Never enqueue or close
+      },
+    });
+    const timeoutRes = await fetchExpertRecipeDetail({
+      hub: TEST_HUB,
+      memberId: "jerry",
+      recipeRef: "code-review@v1",
+      timeoutMs: 25,
+      fetchImpl: async () =>
+        new Response(hangingStream as never, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    });
+    expect(timeoutRes.kind).toBe("timeout");
+
+    // 2. Oversized Content-Length -> rejected without caching
+    const tooBigDeclared = await resolveExpertRecipeWithCache({
+      recipeRef: "code-review@v1",
+      memberId: "jerry",
+      dataDir: tmpDir,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: async () =>
+        new Response("{}", {
+          status: 200,
+          headers: { "Content-Length": String(5 * 1024 * 1024) },
+        }),
+    });
+    expect(tooBigDeclared.source).toBe("fallback");
+    expect(tooBigDeclared.fallbackReason).toBe("invalid_response");
+
+    // 3. Oversized streaming body (no Content-Length) -> rejected without caching
+    const bigStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new Uint8Array(512 * 1024);
+        for (let i = 0; i < 6; i += 1) {
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      },
+    });
+    const tooBigStream = await resolveExpertRecipeWithCache({
+      recipeRef: "code-review@v1",
+      memberId: "jerry",
+      dataDir: tmpDir,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: async () => new Response(bigStream as never, { status: 200 }),
+    });
+    expect(tooBigStream.source).toBe("fallback");
+    expect(tooBigStream.fallbackReason).toBe("invalid_response");
+    expect(fs.existsSync(resolveExpertRecipeCacheRoot(tmpDir))).toBe(false);
+
+    // 4. Invalid hubUrl (userinfo) rejected inside performHubRequest
+    const badHubUrl = await fetchExpertRecipeDetail({
+      hub: { ...TEST_HUB, hubUrl: "https://user:pass@hub.example.test" },
+      memberId: "jerry",
+      recipeRef: "code-review@v1",
+      fetchImpl: async () => {
+        throw new Error("should not fetch");
+      },
+    });
+    expect(badHubUrl.kind).toBe("invalid_response");
+  });
+
+  it("rejects version/slug/recipeId downgrade mismatch and non-hex 304 ETag / cache etag mismatch", async () => {
+    const v1 = makeVersionDto({ version: 1, versionLabel: "v1" });
+    const v2 = makeVersionDto({ version: 2, versionLabel: "v2" });
+    const recipe = makeRecipeDto({
+      activeVersion: 2,
+      versionLabel: "v2",
+      recipeRef: "code-review@v2",
+    });
+
+    // Seed valid v2 cache
+    const seed = await resolveExpertRecipeWithCache({
+      recipeRef: "code-review@v2",
+      memberId: "jerry",
+      scope: "host",
+      dataDir: tmpDir,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: async () =>
+        jsonResponse({ ok: true, recipe, version: v2 }, 200, { ETag: `"${v2.content_sha256}"` }),
+    });
+    expect(seed.ok).toBe(true);
+    expect(seed.source).toBe("hub");
+
+    // Request v2 but Hub returns validly signed v1 -> rejected & cache untouched
+    const downgradeRes = await resolveExpertRecipeWithCache({
+      recipeRef: "code-review@v2",
+      memberId: "jerry",
+      scope: "host",
+      dataDir: tmpDir,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: async () =>
+        jsonResponse({ ok: true, recipe, version: v1 }, 200, { ETag: `"${v1.content_sha256}"` }),
+    });
+    expect(downgradeRes.ok).toBe(false);
+    expect(downgradeRes.fallbackReason).toBe("recipe_ref_mismatch");
+
+    // Non-hex ETag on 304 -> digest_mismatch
+    const nonHex304 = await resolveExpertRecipeWithCache({
+      recipeRef: "code-review@v2",
+      memberId: "jerry",
+      scope: "host",
+      dataDir: tmpDir,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: async () =>
+        new Response(null, { status: 304, headers: { ETag: '"not-a-hex-digest"' } }),
+    });
+    expect(nonHex304.ok).toBe(false);
+    expect(nonHex304.status).toBe("digest_mismatch");
+    expect(nonHex304.fallbackReason).toBe("etag_digest_mismatch");
+
+    // Non-string content_sha256 -> invalid_digest
+    expect(verifyRecipeVersionIntegrity({ ...v2, content_sha256: 12345 })).toEqual({
+      ok: false,
+      reason: "invalid_digest",
+    });
+
+    // Tampered cache file etag !== contentSha256 -> cache skipped
+    const cacheRoot = resolveExpertRecipeCacheRoot(tmpDir);
+    const scopeDir = fs.readdirSync(cacheRoot)[0]!;
+    const cacheFile = path.join(cacheRoot, scopeDir, "code-review@v2.json");
+    const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8")) as Record<string, unknown>;
+    expect((cached.version as Record<string, unknown>).version).toBe(2);
+    cached.etag = "b".repeat(64);
+    fs.writeFileSync(cacheFile, JSON.stringify(cached));
+
+    const badEtagCacheRes = await resolveExpertRecipeWithCache({
+      recipeRef: "code-review@v2",
+      memberId: "jerry",
+      scope: "host",
+      dataDir: tmpDir,
+      hubBinding: {
+        hubUrl: TEST_HUB.hubUrl,
+        envId: TEST_HUB.envId,
+        envSlug: TEST_HUB.envSlug,
+        blueprintId: "bp-1",
+        state: "attached",
+        lastSyncedDigest: null,
+        lastSyncedDetailDigest: null,
+        lastSyncedAt: null,
+        lastSeenDigest: null,
+        lastSeenAt: null,
+      },
+      loadCredentials: () => ({ ok: false, reason: "file_missing" }),
+    });
+    expect(badEtagCacheRes.source).toBe("fallback");
+    expect(badEtagCacheRes.warning).toContain("cache_etag_mismatch");
+  });
+
+  it("isolates cache across hubUrl/envSlug and blocks detached/binding_mismatch cache reuse", async () => {
+    const version = makeVersionDto();
+    const recipe = makeRecipeDto();
+
+    // Seed cache for Hub A (envId=17, envSlug="dev-mac-01")
+    await resolveExpertRecipeWithCache({
+      recipeRef: "code-review@v1",
+      memberId: "jerry",
+      scope: "host",
+      dataDir: tmpDir,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: async () => jsonResponse({ ok: true, recipe, version }),
+    });
+
+    // Detached binding must NOT reuse Hub cache
+    const detachedRes = await resolveExpertRecipeWithCache({
+      recipeRef: "code-review@v1",
+      memberId: "jerry",
+      scope: "host",
+      dataDir: tmpDir,
+      hubBinding: {
+        hubUrl: TEST_HUB.hubUrl,
+        envId: TEST_HUB.envId,
+        envSlug: TEST_HUB.envSlug,
+        blueprintId: "bp-1",
+        state: "detached",
+        lastSyncedDigest: null,
+        lastSyncedDetailDigest: null,
+        lastSyncedAt: null,
+        lastSeenDigest: null,
+        lastSeenAt: null,
+      },
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+    });
+    expect(detachedRes.source).toBe("fallback");
+    expect(detachedRes.fallbackReason).toBe("hub_detached");
+
+    // binding_mismatch must NOT reuse credResult.hub cache
+    const mismatchRes = await resolveExpertRecipeWithCache({
+      recipeRef: "code-review@v1",
+      memberId: "jerry",
+      scope: "host",
+      dataDir: tmpDir,
+      hubBinding: {
+        hubUrl: "https://other-hub.example.test",
+        envId: TEST_HUB.envId,
+        envSlug: TEST_HUB.envSlug,
+        blueprintId: "bp-1",
+        state: "attached",
+        lastSyncedDigest: null,
+        lastSyncedDetailDigest: null,
+        lastSyncedAt: null,
+        lastSeenDigest: null,
+        lastSeenAt: null,
+      },
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+    });
+    expect(mismatchRes.source).toBe("fallback");
+    expect(mismatchRes.fallbackReason).toBe("binding_mismatch");
+
+    // Same envId=17 but different envSlug -> isolated cache miss
+    const diffSlugRes = await resolveExpertRecipeWithCache({
+      recipeRef: "code-review@v1",
+      memberId: "jerry",
+      scope: "host",
+      dataDir: tmpDir,
+      loadCredentials: () => ({
+        ok: true,
+        hub: { ...TEST_HUB, envSlug: "other-env-slug" },
+      }),
+      fetchImpl: async () => jsonResponse({ ok: false }, 500),
+    });
+    expect(diffSlugRes.source).toBe("fallback");
+    expect(diffSlugRes.fallbackReason).toBe("http_500");
+
+    // Same envId=17 & envSlug but different hubUrl -> isolated cache miss
+    const diffUrlRes = await resolveExpertRecipeWithCache({
+      recipeRef: "code-review@v1",
+      memberId: "jerry",
+      scope: "host",
+      dataDir: tmpDir,
+      loadCredentials: () => ({
+        ok: true,
+        hub: { ...TEST_HUB, hubUrl: "https://hub-b.example.test" },
+      }),
+      fetchImpl: async () => jsonResponse({ ok: false }, 500),
+    });
+    expect(diffUrlRes.source).toBe("fallback");
+    expect(diffUrlRes.fallbackReason).toBe("http_500");
+
+    // Unknown future field in permission_template does not wipe known fields
+    const futurePermVersion = makeVersionDto({
+      permission_template: { readonly: true, maxToolCalls: 25, futureFlag: true },
+    });
+    const futurePermRes = await resolveExpertRecipeWithCache({
+      recipeRef: "code-review@v1",
+      memberId: "jerry",
+      scope: "host",
+      dataDir: tmpDir,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: async () => jsonResponse({ ok: true, recipe, version: futurePermVersion }),
+    });
+    expect(futurePermRes.ok).toBe(true);
+    expect(futurePermRes.permissionTemplate).toEqual({ readonly: true, maxToolCalls: 25 });
   });
 
   it("keeps SQLite schema user_version unchanged at 17", () => {
@@ -877,7 +1251,5 @@ describe("hub-expert-recipe-client (P2-3)", () => {
     } finally {
       db.close();
     }
-    // Sanity check hash helper import used
-    expect(crypto.createHash("sha256").update("ok").digest("hex")).toHaveLength(64);
   });
 });

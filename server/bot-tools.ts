@@ -1354,6 +1354,16 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         let recipeResolutionMeta: Record<string, unknown> | null = null;
         let recipeSummaryLine: string | null = null;
         if (input.recipe !== undefined) {
+          if (input.action === "send") {
+            return {
+              text: "Refused: 'recipe' is only supported when action='create'.",
+              isError: true,
+              structuredContent: {
+                ok: false,
+                errorCode: "recipe_unsupported_for_send",
+              },
+            };
+          }
           const parsedRecipe = parseDispatchRecipeRef(input.recipe);
           if (!parsedRecipe.ok) {
             return {
@@ -1407,15 +1417,15 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               botStore,
               hubBinding: liveBot.hubBinding,
             });
-            if (resolvedRecipe.status === "digest_mismatch") {
+            if (!resolvedRecipe.ok) {
               return {
-                text: `Refused: ${resolvedRecipe.warning ?? `Recipe '${parsedRecipe.ref.normalized}' failed digest verification.`}`,
+                text: `Refused: ${resolvedRecipe.warning ?? `Recipe '${parsedRecipe.ref.normalized}' could not be used (${resolvedRecipe.status}).`}`,
                 isError: true,
                 structuredContent: {
                   ok: false,
                   recipe: parsedRecipe.ref.normalized,
                   recipeSource: resolvedRecipe.source,
-                  errorCode: "digest_mismatch",
+                  errorCode: resolvedRecipe.status,
                   reason: resolvedRecipe.fallbackReason,
                 },
               };
@@ -1488,7 +1498,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                 callerAgentId: context.agent?.id ?? null,
                 paseo: context.paseo,
               });
-        if (!recipeResolutionMeta || !recipeSummaryLine) {
+        if (outcome.isError || !recipeResolutionMeta || !recipeSummaryLine) {
           return outcome;
         }
         return {

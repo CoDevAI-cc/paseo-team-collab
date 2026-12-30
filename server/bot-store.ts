@@ -205,7 +205,7 @@ export function assertRealpathInside(rootDir: string, candidatePath: string): st
   return resolvedCandidate;
 }
 
-function ensurePrivateDirTreeNoSymlink(baseRoot: string, leafDir: string): void {
+export function ensurePrivateDirTreeNoSymlink(baseRoot: string, leafDir: string): void {
   const resolvedBase = path.resolve(baseRoot);
   const resolvedLeaf = assertRealpathInside(resolvedBase, leafDir);
   const rel = path.relative(resolvedBase, resolvedLeaf);
