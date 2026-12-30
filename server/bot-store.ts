@@ -489,7 +489,14 @@ export class BotStore {
   private readonly knowledgeFileStatCache = new Map<string, CachedKnowledgeFileSummary>();
   private readonly avatarDataUriCache = new Map<
     string,
-    { filePath: string | null; mtimeMs: number; size: number; dataUri: string | null }
+    {
+      filePath: string | null;
+      mtimeMs: number;
+      ctimeMs: number;
+      ino: number;
+      size: number;
+      dataUri: string | null;
+    }
   >();
   private static readonly AVATAR_CACHE_MAX_ENTRIES = 256;
 
@@ -1769,16 +1776,27 @@ export class BotStore {
     let foundPath: string | null = null;
     let foundExt: string | null = null;
     let foundMtimeMs = -1;
+    let foundCtimeMs = -1;
+    let foundIno = -1;
     let foundSize = -1;
 
     for (const ext of AVATAR_EXT_CANDIDATES) {
       const candidate = path.join(botDir, `avatar${ext}`);
       try {
-        const stat = fs.statSync(candidate);
-        if (!stat.isFile()) continue;
+        const stat = fs.lstatSync(candidate);
+        if (
+          stat.isSymbolicLink() ||
+          !stat.isFile() ||
+          stat.size === 0 ||
+          stat.size > BOT_AVATAR_MAX_BYTES
+        ) {
+          continue;
+        }
         foundPath = candidate;
         foundExt = ext;
         foundMtimeMs = stat.mtimeMs;
+        foundCtimeMs = stat.ctimeMs;
+        foundIno = stat.ino;
         foundSize = stat.size;
         break;
       } catch {
@@ -1791,21 +1809,27 @@ export class BotStore {
       cached &&
       cached.filePath === foundPath &&
       cached.mtimeMs === foundMtimeMs &&
+      cached.ctimeMs === foundCtimeMs &&
+      cached.ino === foundIno &&
       cached.size === foundSize
     ) {
       return cached.dataUri;
     }
 
     let dataUri: string | null = null;
-    if (foundPath && foundExt && foundSize > 0 && foundSize <= BOT_AVATAR_MAX_BYTES) {
+    if (foundPath && foundExt) {
       try {
         const buf = fs.readFileSync(foundPath);
-        if (buf.length > 0 && buf.length <= BOT_AVATAR_MAX_BYTES) {
-          const mime = AVATAR_MIME_BY_EXT[foundExt] ?? "image/png";
-          dataUri = `data:${mime};base64,${buf.toString("base64")}`;
+        if (buf.length === 0 || buf.length > BOT_AVATAR_MAX_BYTES) {
+          this.avatarDataUriCache.delete(botId);
+          return null;
         }
+        const mime = AVATAR_MIME_BY_EXT[foundExt] ?? "image/png";
+        dataUri = `data:${mime};base64,${buf.toString("base64")}`;
       } catch {
-        dataUri = null;
+        // Do not poison cache on transient read errors
+        this.avatarDataUriCache.delete(botId);
+        return null;
       }
     }
 
@@ -1821,6 +1845,8 @@ export class BotStore {
     this.avatarDataUriCache.set(botId, {
       filePath: foundPath,
       mtimeMs: foundMtimeMs,
+      ctimeMs: foundCtimeMs,
+      ino: foundIno,
       size: foundSize,
       dataUri,
     });

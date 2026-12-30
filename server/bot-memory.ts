@@ -5991,8 +5991,10 @@ export class BotMemoryStore {
     limit = 100,
   ): BotTriggerRunRecord[] {
     if (this.closed || botIds.length === 0) return [];
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
     const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
-    const placeholders = botIds.map(() => "?").join(", ");
+    const placeholders = unique.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
         `SELECT run_id, bot_id, source, trigger_id, status, summary, delivery, fallback_reason, thread_id, task_id, created_at
@@ -6002,10 +6004,10 @@ export class BotMemoryStore {
            AND (trigger_id IS NULL OR trigger_id NOT LIKE 'dispatch:%')
            AND source NOT LIKE 'dispatch:%'
            AND created_at >= ?
-         ORDER BY created_at DESC
+         ORDER BY created_at DESC, rowid DESC
          LIMIT ?`,
       )
-      .all(...botIds, sinceIso, bounded) as Array<{
+      .all(...unique, sinceIso, bounded) as Array<{
       run_id: string;
       bot_id: string;
       source: string;
@@ -8178,8 +8180,10 @@ export class BotMemoryStore {
     offset: number,
   ): boolean {
     if (this.closed || botIds.length === 0) return false;
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return false;
     const safeOffset = Math.max(0, Math.floor(offset));
-    const placeholders = botIds.map(() => "?").join(", ");
+    const placeholders = unique.map(() => "?").join(", ");
     const row = this.db
       .prepare(
         `SELECT 1 AS found
@@ -8189,10 +8193,10 @@ export class BotMemoryStore {
            AND (trigger_id IS NULL OR trigger_id NOT LIKE 'dispatch:%')
            AND source NOT LIKE 'dispatch:%'
            AND created_at >= ?
-         ORDER BY created_at DESC
+         ORDER BY created_at DESC, rowid DESC
          LIMIT 1 OFFSET ?`,
       )
-      .get(...botIds, sinceIso, safeOffset) as { found?: number } | undefined;
+      .get(...unique, sinceIso, safeOffset) as { found?: number } | undefined;
     return row !== undefined;
   }
 

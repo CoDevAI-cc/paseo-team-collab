@@ -2946,4 +2946,365 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       readSpy.mockRestore();
     }
   });
+
+  it("excludes hidden team bot root tasks and threads when includeHidden=false, and exposes them when includeHidden=true", async () => {
+    const hiddenRootBot = makeBotDefinition({
+      id: "bot-hid-root",
+      name: "Hidden Root Owner",
+      scope: "team",
+      ownerMemberId: "alice",
+      hidden: true,
+    });
+    const visibleChildBot = makeTeamBot("bot-vis-child", "Visible Child Bot", "alice");
+    botStore.upsertBot(hiddenRootBot);
+    botStore.upsertBot(visibleChildBot);
+
+    memoryStore.upsertThread({
+      threadId: "thr_hid_root",
+      botId: hiddenRootBot.id,
+      agentId: "ag_hid_root",
+      title: "Secret Hidden Thread",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-20T09:00:00.000Z",
+      lastActivityAt: "2026-12-20T09:00:00.000Z",
+    });
+
+    const hiddenRootTask = memoryStore.createTask({
+      taskId: "tsk_hid_root",
+      ownerBotId: hiddenRootBot.id,
+      title: "Hidden Root Task Title",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T09:00:00.000Z",
+    });
+    const visibleChildTask = memoryStore.createTask({
+      taskId: "tsk_vis_child",
+      parentTaskId: hiddenRootTask.taskId,
+      ownerBotId: visibleChildBot.id,
+      title: "Visible Child Task",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T09:05:00.000Z",
+    });
+    memoryStore.addTaskLink({
+      taskId: visibleChildTask.taskId,
+      kind: "thread",
+      targetId: "thr_hid_root",
+      targetBotId: hiddenRootBot.id,
+      relation: "observes",
+    });
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+
+    const hiddenOff = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      includeHidden: false,
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(hiddenOff.bots.some((b) => b.botId === hiddenRootBot.id)).toBe(false);
+    expect(hiddenOff.tasks?.some((t) => t.taskId === hiddenRootTask.taskId)).toBe(false);
+    expect(hiddenOff.rootTaskChoices.some((c) => c.ownerBotId === hiddenRootBot.id)).toBe(false);
+    expect(hiddenOff.rootTaskChoices.some((c) => c.ownerBotName === hiddenRootBot.name)).toBe(
+      false,
+    );
+    expect(hiddenOff.rootTaskChoices.some((c) => c.title === hiddenRootTask.title)).toBe(false);
+    expect(
+      hiddenOff.rootTaskChoices.find((c) => c.rootTaskId === visibleChildTask.taskId)?.totalTasks,
+    ).toBe(1);
+    expect(hiddenOff.threads?.some((t) => t.threadId === "thr_hid_root")).toBe(false);
+    expect(
+      hiddenOff.edges.some(
+        (e) =>
+          e.fromNodeKey.includes("thr_hid_root") ||
+          e.toNodeKey.includes("thr_hid_root") ||
+          e.fromNodeKey.includes(hiddenRootTask.taskId) ||
+          e.toNodeKey.includes(hiddenRootTask.taskId),
+      ),
+    ).toBe(false);
+
+    // Confirm linkedThreads on hydrated child task does not leak hidden thread
+    const hiddenOffTasks = taskService.hydrateTasksForGraph({
+      rows: [memoryStore.getTask(visibleChildTask.taskId)!],
+      liveMap: null,
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+      canViewTask: (row) => !botStore.getBot(row.ownerBotId)?.hidden,
+      canViewThreadBot: (botId) => !botStore.getBot(botId)?.hidden,
+    });
+    expect(
+      (hiddenOffTasks[0]?.linkedThreads ?? []).some((t) => t.threadId === "thr_hid_root"),
+    ).toBe(false);
+
+    const hiddenOn = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      includeHidden: true,
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(hiddenOn.bots.some((b) => b.botId === hiddenRootBot.id)).toBe(true);
+    expect(hiddenOn.rootTaskChoices.some((c) => c.ownerBotId === hiddenRootBot.id)).toBe(true);
+    expect(hiddenOn.rootTaskChoices.some((c) => c.title === hiddenRootTask.title)).toBe(true);
+    expect(hiddenOn.threads?.some((t) => t.threadId === "thr_hid_root")).toBe(true);
+  });
+
+  it("emits zero dangling task:* edges in live and archived modes when parent/root/dep/event tasks are pruned", async () => {
+    const botA = makeTeamBot("bot-edge-a", "Edge Bot A", "alice");
+    const botB = makeTeamBot("bot-edge-b", "Edge Bot B", "alice");
+    botStore.upsertBot(botA);
+    botStore.upsertBot(botB);
+
+    const doneRoot = memoryStore.createTask({
+      taskId: "tsk_done_root",
+      ownerBotId: botA.id,
+      title: "Done Root Task",
+      status: "done",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-19T10:00:00.000Z",
+    });
+    const activeChild = memoryStore.createTask({
+      taskId: "tsk_active_child",
+      parentTaskId: doneRoot.taskId,
+      ownerBotId: botB.id,
+      title: "Active Child Task",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T09:00:00.000Z",
+    });
+    const activeRoot = memoryStore.createTask({
+      taskId: "tsk_active_root",
+      ownerBotId: botA.id,
+      title: "Active Root Task",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T09:01:00.000Z",
+    });
+    const doneChild = memoryStore.createTask({
+      taskId: "tsk_done_child",
+      parentTaskId: activeRoot.taskId,
+      ownerBotId: botB.id,
+      title: "Done Child Task",
+      status: "done",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T09:02:00.000Z",
+    });
+
+    memoryStore.createDelegation({
+      delegationId: "del_dangling_check",
+      callerAgentId: "ag_edge_a",
+      callerWorkspaceId: null,
+      callerBotId: botA.id,
+      callerTaskId: doneRoot.taskId,
+      callerTitle: "Edge Bot A",
+      botId: botB.id,
+      botName: botB.name,
+      botThreadId: "thr_edge_b",
+      botAgentId: "ag_edge_b",
+      actorMemberId: "alice",
+      taskSummary: "Check dangling",
+      intent: "task",
+      mode: "auto",
+      status: "running",
+      resultSummary: null,
+      callbackDelivered: false,
+      createdAt: "2026-12-20T09:10:00.000Z",
+      updatedAt: "2026-12-20T09:10:00.000Z",
+      completedAt: null,
+    });
+    memoryStore.appendTaskEvent({
+      taskId: activeRoot.taskId,
+      eventKind: "reassigned",
+      actorKind: "member",
+      actorId: "alice",
+      fromBotId: botA.id,
+      toBotId: botB.id,
+      summary: "Reassigned active root",
+      createdAt: "2026-12-20T09:11:00.000Z",
+    });
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+    const assertNoDanglingTaskEdges = (
+      topo: Awaited<ReturnType<BotGraphService["getTopology"]>>,
+    ) => {
+      const taskKeys = new Set((topo.tasks ?? []).map((t) => t.nodeKey));
+      for (const edge of topo.edges) {
+        if (edge.fromNodeKey.startsWith("task:")) {
+          expect(taskKeys.has(edge.fromNodeKey)).toBe(true);
+        }
+        if (edge.toNodeKey.startsWith("task:")) {
+          expect(taskKeys.has(edge.toNodeKey)).toBe(true);
+        }
+      }
+    };
+
+    const liveTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(liveTopo.tasks?.some((t) => t.taskId === activeChild.taskId)).toBe(true);
+    expect(liveTopo.tasks?.some((t) => t.taskId === doneRoot.taskId)).toBe(false);
+    assertNoDanglingTaskEdges(liveTopo);
+
+    const archTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "archived",
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(archTopo.tasks?.some((t) => t.taskId === doneChild.taskId)).toBe(true);
+    expect(archTopo.tasks?.some((t) => t.taskId === activeRoot.taskId)).toBe(false);
+    assertNoDanglingTaskEdges(archTopo);
+  });
+
+  it("does not leave empty workspace groups in live mode when an active task links to a completed dispatch", async () => {
+    const bot = makeTeamBot("bot-live-ws", "Live WS Bot", "alice");
+    botStore.upsertBot(bot);
+
+    const activeTask = memoryStore.createTask({
+      taskId: "tsk_live_ws",
+      ownerBotId: bot.id,
+      title: "Active Task With Completed Dispatch",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-20T09:00:00.000Z",
+    });
+    const closedDispatch = memoryStore.createBotDispatch({
+      dispatchId: "dsp_live_done_ws",
+      sourceBotId: bot.id,
+      targetAgentId: "ag_live_done_ws",
+      action: "create",
+      workspaceId: "ws_completed_only",
+      promptPreview: "Done work",
+      createdAt: "2026-12-20T08:00:00.000Z",
+    });
+    memoryStore.updateBotDispatchStatus(closedDispatch.dispatchId, {
+      status: "completed",
+      completedAt: "2026-12-20T08:10:00.000Z",
+      updatedAt: "2026-12-20T08:10:00.000Z",
+    });
+    memoryStore.addTaskLink({
+      taskId: activeTask.taskId,
+      kind: "dispatch",
+      targetId: closedDispatch.dispatchId,
+      relation: "executes",
+    });
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [{ id: "ws_completed_only", name: "old-ws", branch: "main" }],
+    });
+
+    const liveTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(liveTopo.workspaceGroups.some((w) => w.workspaceId === "ws_completed_only")).toBe(false);
+  });
+
+  it("rejects symlink avatars, falls through zero-byte extensions, avoids poisoning cache on transient read errors, and dedupes/tie-breaks trigger run queries", () => {
+    const bot = makeTeamBot("bot-avatar-harden", "Avatar Harden Bot", "alice");
+    botStore.upsertBot(bot);
+    const botDir = path.join(botStore.botsRootDir, bot.id);
+    fs.mkdirSync(botDir, { recursive: true });
+
+    const webpBuf = Buffer.from(
+      "RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+      "latin1",
+    );
+    const realOutside = path.join(tmpDir, "outside-secret.png");
+    fs.writeFileSync(realOutside, webpBuf);
+
+    // 1) Symlink avatar is rejected
+    const pngLink = path.join(botDir, "avatar.png");
+    fs.symlinkSync(realOutside, pngLink);
+    expect(botStore.readAvatarDataUri(bot.id)).toBeNull();
+
+    // 2) Zero-byte avatar.png falls through to valid avatar.webp
+    fs.unlinkSync(pngLink);
+    fs.writeFileSync(path.join(botDir, "avatar.png"), Buffer.alloc(0));
+    const webpPath = path.join(botDir, "avatar.webp");
+    fs.writeFileSync(webpPath, webpBuf);
+    expect(botStore.readAvatarDataUri(bot.id)).toBe(
+      `data:image/webp;base64,${webpBuf.toString("base64")}`,
+    );
+
+    // 3) Transient readFileSync error does not poison cache
+    const freshBot = makeTeamBot("bot-avatar-transient", "Avatar Transient", "alice");
+    botStore.upsertBot(freshBot);
+    const png1 = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    );
+    botStore.saveAvatarDataUri(freshBot.id, `data:image/png;base64,${png1.toString("base64")}`);
+    const origRead = fs.readFileSync.bind(fs);
+    const readSpy = vi.spyOn(fs, "readFileSync").mockImplementationOnce(() => {
+      throw new Error("EIO transient");
+    });
+    try {
+      expect(botStore.readAvatarDataUri(freshBot.id)).toBeNull();
+      readSpy.mockImplementation(origRead);
+      expect(botStore.readAvatarDataUri(freshBot.id)).toBe(
+        `data:image/png;base64,${png1.toString("base64")}`,
+      );
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    // 4) Trigger runs dedupe botIds and tie-break by rowid DESC on identical created_at
+    const sameTs = "2026-12-20T09:30:00.000Z";
+    memoryStore.recordTriggerRun({
+      runId: "run_tie_first",
+      botId: bot.id,
+      source: "schedule",
+      triggerId: "sch_tie",
+      status: "completed",
+      summary: "First",
+      createdAt: sameTs,
+    });
+    memoryStore.recordTriggerRun({
+      runId: "run_tie_second",
+      botId: bot.id,
+      source: "schedule",
+      triggerId: "sch_tie",
+      status: "completed",
+      summary: "Second",
+      createdAt: sameTs,
+    });
+    const tied = memoryStore.listRecentTriggerRunsForBots(
+      [bot.id, ` ${bot.id} `, ""],
+      "2026-12-20T00:00:00.000Z",
+      10,
+    );
+    expect(tied.map((r) => r.runId)).toEqual(["run_tie_second", "run_tie_first"]);
+    expect(
+      memoryStore.hasMoreRecentTriggerRunsForBots([bot.id, bot.id], "2026-12-20T00:00:00.000Z", 1),
+    ).toBe(true);
+    expect(
+      memoryStore.hasMoreRecentTriggerRunsForBots([bot.id, bot.id], "2026-12-20T00:00:00.000Z", 2),
+    ).toBe(false);
+  });
 });
