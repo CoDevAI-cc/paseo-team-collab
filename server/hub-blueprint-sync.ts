@@ -4,7 +4,7 @@ import {
   threeWayMergeMarkdown,
   type ThreeWayMergeResult,
 } from "../shared/hub-three-way-merge.js";
-import type { BotStore, HubBaselineSnapshot } from "./bot-store.js";
+import { assertSoulMaxBytes, type BotStore, type HubBaselineSnapshot } from "./bot-store.js";
 import {
   doesHubMatchBinding,
   fetchTeamBotBlueprintDetail,
@@ -692,6 +692,8 @@ export async function applyBlueprintForBot(
   const agentsUpdated = resolvedAgents.content !== normLocalAgents;
 
   if (soulUpdated) {
+    // Validate SOUL.md size before writing either file so AGENTS.md is never partially updated.
+    assertSoulMaxBytes(resolvedSoul.content);
     botStore.writeSoul(pre.resolvedBotId, resolvedSoul.content);
   }
   if (agentsUpdated) {

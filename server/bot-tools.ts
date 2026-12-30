@@ -12,6 +12,7 @@ type PaseoApi = PluginHookContext["paseo"];
 import {
   AuditCategorySchema,
   AuditRiskLevelSchema,
+  BOT_SOUL_MAX_BYTES,
   BotEvolutionStatusSchema,
   BotEvolutionTargetSchema,
   BotHubBindingSchema,
@@ -67,6 +68,7 @@ import {
   resolveBotKnowledgeAccess,
 } from "./bot-knowledge-access.js";
 import {
+  assertSoulMaxBytes,
   normalizeKnowledgeRelPath,
   normalizeSkillReferenceRelPath,
   type BotStore,
@@ -3848,47 +3850,91 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
   }
 
   if (botStore && memoryStore) {
+    const PROPOSE_EVOLUTION_ALLOWED_KEYS = new Set([
+      "target",
+      "skillId",
+      "scope",
+      "targetPath",
+      "title",
+      "rationale",
+      "proposedMarkdown",
+    ]);
+    const formatUnknownProposeEvolutionKeysError = (keys: readonly string[]): string => {
+      if (keys.includes("targetRelPath")) {
+        return `Refused: unrecognized parameter 'targetRelPath' — use 'targetPath' instead (unknown: ${keys.join(", ")}).`;
+      }
+      return `Refused: unrecognized parameter(s): ${keys.join(", ")}. Allowed parameters: ${Array.from(PROPOSE_EVOLUTION_ALLOWED_KEYS).join(", ")}.`;
+    };
     const proposeEvolutionTool = defineAgentTool({
       name: "bot_propose_evolution",
       title: "Propose SOUL, AGENTS, USER Override, Skill, or Knowledge Evolution",
       description:
         "Submit a complete replacement improvement to one of the 5 protected bot layers for human approval: soul (SOUL.md: identity/tone/values), agents (AGENTS.md: boot/collaboration/tool/output rules), user_override (USER.md: bot-private supplement/override to the inherited shared profile ONLY — never duplicate shared profile facts), private_skill (skills/<skillId>/SKILL.md or references/*.md: repeatable multi-step SOP, requires skillId), or knowledge (knowledge/<slug>.md: static reference doc). Shared profiles (profiles/members|teams) are human-owned and forbidden.",
-      input: z.object({
-        target: BotEvolutionTargetSchema.describe(
-          "Single target layer: 'soul' (identity/tone/values ONLY), 'agents' (operating/collaboration/tool/output manual ONLY), 'user_override' (bot-private USER.md supplement/override to shared profile ONLY), 'private_skill' (repeatable SOP, requires skillId), or 'knowledge' (static read-only reference doc). Shared profiles/ are human-owned — never propose them.",
-        ),
-        skillId: BotIdSchema.optional(),
-        scope: BotKnowledgeScopeSchema.optional().describe(
-          "For target='knowledge' ONLY: 'bot' (default) or 'member' (personal bot proposing to its owner's member knowledge after owner approval). 'host'/'shared' and 'team' are forbidden.",
-        ),
-        targetPath: z
-          .string()
-          .trim()
-          .max(200)
-          .optional()
-          .describe(
-            "Optional relative path for target='knowledge' (e.g. 'knowledge/runbook.md') or target='private_skill' (e.g. 'references/guide.md'). scripts/ and profiles/ are forbidden.",
+      input: z.strictObject(
+        {
+          target: BotEvolutionTargetSchema.describe(
+            "Single target layer: 'soul' (identity/tone/values ONLY), 'agents' (operating/collaboration/tool/output manual ONLY), 'user_override' (bot-private USER.md supplement/override to shared profile ONLY), 'private_skill' (repeatable SOP, requires skillId), or 'knowledge' (static read-only reference doc). Shared profiles/ are human-owned — never propose them.",
           ),
-        title: z.string().trim().min(1).max(120),
-        rationale: z
-          .string()
-          .trim()
-          .min(1)
-          .max(2000)
-          .describe(
-            "Why this improvement belongs in the chosen layer. For target='user_override', state why it is specific to this bot rather than the shared profile and confirm it does not duplicate facts already in the shared profile.",
+          skillId: BotIdSchema.optional(),
+          scope: BotKnowledgeScopeSchema.optional().describe(
+            "For target='knowledge' ONLY: 'bot' (default) or 'member' (personal bot proposing to its owner's member knowledge after owner approval). 'host'/'shared' and 'team' are forbidden.",
           ),
-        proposedMarkdown: z
-          .string()
-          .trim()
-          .min(1)
-          .max(65536)
-          .describe(
-            "Complete updated Markdown content to replace the target file (never submit partial diff snippets).",
-          ),
-      }),
+          targetPath: z
+            .string()
+            .trim()
+            .max(200)
+            .optional()
+            .describe(
+              "Optional relative path for target='knowledge' (e.g. 'knowledge/runbook.md') or target='private_skill' (e.g. 'references/guide.md'). scripts/ and profiles/ are forbidden.",
+            ),
+          title: z.string().trim().min(1).max(120),
+          rationale: z
+            .string()
+            .trim()
+            .min(1)
+            .max(2000)
+            .describe(
+              "Why this improvement belongs in the chosen layer. For target='user_override', state why it is specific to this bot rather than the shared profile and confirm it does not duplicate facts already in the shared profile.",
+            ),
+          proposedMarkdown: z
+            .string()
+            .trim()
+            .min(1)
+            .max(65536)
+            .describe(
+              "Complete updated Markdown content to replace the target file (never submit partial diff snippets).",
+            ),
+        },
+        {
+          error: (issue) => {
+            if (issue.code === "unrecognized_keys" && Array.isArray(issue.keys)) {
+              return formatUnknownProposeEvolutionKeysError(issue.keys);
+            }
+            return undefined;
+          },
+        },
+      ),
       execute: async (input, context) => {
+        const unknownKeys = Object.keys(input as Record<string, unknown>).filter(
+          (key) => !PROPOSE_EVOLUTION_ALLOWED_KEYS.has(key),
+        );
+        if (unknownKeys.length > 0) {
+          return {
+            text: formatUnknownProposeEvolutionKeysError(unknownKeys),
+            isError: true,
+          };
+        }
         const liveBot = getLiveBot();
+        if (input.target === "soul") {
+          try {
+            assertSoulMaxBytes(input.proposedMarkdown, BOT_SOUL_MAX_BYTES);
+          } catch (err) {
+            return {
+              text: err instanceof Error ? err.message : String(err),
+              isError: true,
+            };
+          }
+        }
         const rawTargetPath = input.targetPath?.trim() ?? "";
         if (
           rawTargetPath &&
