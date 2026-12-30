@@ -90,6 +90,14 @@ import {
 import { doesHubMatchBinding, syncBaselineForBot } from "./hub-baseline-client.js";
 import { applyBlueprintForBot, previewBlueprintForBot } from "./hub-blueprint-sync.js";
 import { loadHubCredentials, toHubIdentitySummary } from "./hub-credentials.js";
+import {
+  formatRecipeDispatchSummary,
+  parseDispatchRecipeRef,
+  RECIPE_REF_LABEL_KEY,
+  resolveExpertRecipeWithCache,
+  type ResolveExpertRecipeWithCacheOptions,
+  type ResolveExpertRecipeWithCacheResult,
+} from "./hub-expert-recipe-client.js";
 import { promoteSkillForBot } from "./hub-skill-promoter.js";
 import { createBotProgressReportTool } from "./progress-report.js";
 import type { TriageMonitor } from "./triage-monitor.js";
@@ -131,6 +139,9 @@ export interface BotBuiltinToolsOptions {
     paseo: PaseoApi | null | undefined,
   ) => Promise<SwitchAgentModelTierResult>;
   getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
+  resolveExpertRecipe?: (
+    options: ResolveExpertRecipeWithCacheOptions,
+  ) => Promise<ResolveExpertRecipeWithCacheResult>;
 }
 
 export function resolveLocalDateWindow(
@@ -365,6 +376,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     routingKernel,
     switchAgentModelTier,
     getHostModelRoutingSettings,
+    resolveExpertRecipe,
   } = options;
   const getLiveBot = () => botStore?.getBot(bot.id) ?? bot;
   const activeSnapshotService = hostSnapshotService ?? new HostSnapshotService();
@@ -1265,6 +1277,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         thinkingOptionId: z.string().trim().min(1).max(120).optional(),
         systemPrompt: z.string().trim().min(1).max(16384).optional(),
         labels: z.record(z.string().trim().min(1).max(120), z.string().max(500)).optional(),
+        recipe: z.string().trim().min(1).max(160).optional(),
         allowInteractiveMode: z.boolean().optional(),
         profile: z.string().trim().min(1).max(64).optional(),
         risk: RoutingRiskLevelSchema.optional(),
@@ -1337,45 +1350,156 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           }
         }
 
-        if (input.action === "send") {
-          return dispatchExecutor.executeSend({
-            agentId: input.agentId,
-            prompt: input.prompt,
-            title: input.title,
-            taskId: input.taskId ?? null,
-            taskTitle: input.taskTitle ?? null,
-            notifyOnComplete: input.notifyOnComplete,
-            sourceThreadId: sourceThreadId ?? null,
-            paseo: context.paseo,
-          });
+        let effectiveLabels = input.labels;
+        let recipeResolutionMeta: Record<string, unknown> | null = null;
+        let recipeSummaryLine: string | null = null;
+        if (input.recipe !== undefined) {
+          const parsedRecipe = parseDispatchRecipeRef(input.recipe);
+          if (!parsedRecipe.ok) {
+            return {
+              text: `Refused: invalid 'recipe' parameter (${parsedRecipe.reason}). Expected '<recipeId>@v<N>' or 'adhoc:<shortName>'.`,
+              isError: true,
+              structuredContent: {
+                ok: false,
+                errorCode: "invalid_recipe",
+                reason: parsedRecipe.reason,
+              },
+            };
+          }
+          const existingLabelRecipe = input.labels?.[RECIPE_REF_LABEL_KEY];
+          if (
+            existingLabelRecipe !== undefined &&
+            existingLabelRecipe.trim() !== parsedRecipe.ref.normalized
+          ) {
+            return {
+              text: `Refused: conflicting 'recipe' parameter ('${parsedRecipe.ref.normalized}') and 'labels.recipe' ('${existingLabelRecipe}').`,
+              isError: true,
+              structuredContent: {
+                ok: false,
+                errorCode: "recipe_label_conflict",
+              },
+            };
+          }
+          effectiveLabels = {
+            ...input.labels,
+            [RECIPE_REF_LABEL_KEY]: parsedRecipe.ref.normalized,
+          };
+
+          if (parsedRecipe.ref.kind === "adhoc") {
+            recipeResolutionMeta = {
+              recipe: parsedRecipe.ref.normalized,
+              source: "adhoc",
+            };
+            recipeSummaryLine = formatRecipeDispatchSummary({
+              recipe: parsedRecipe.ref.normalized,
+              source: "adhoc",
+            });
+          } else {
+            const effectiveMemberId =
+              options.triggeredByMemberId?.trim() || liveBot.ownerMemberId?.trim() || null;
+            const resolveFn = resolveExpertRecipe ?? resolveExpertRecipeWithCache;
+            const resolvedRecipe = await resolveFn({
+              recipeRef: parsedRecipe.ref.normalized,
+              memberId: effectiveMemberId,
+              teamSlug: liveBot.teamSlug ?? undefined,
+              botId: liveBot.id,
+              dataDir: botStore?.dataDir,
+              botStore,
+              hubBinding: liveBot.hubBinding,
+            });
+            if (resolvedRecipe.status === "digest_mismatch") {
+              return {
+                text: `Refused: ${resolvedRecipe.warning ?? `Recipe '${parsedRecipe.ref.normalized}' failed digest verification.`}`,
+                isError: true,
+                structuredContent: {
+                  ok: false,
+                  recipe: parsedRecipe.ref.normalized,
+                  recipeSource: resolvedRecipe.source,
+                  errorCode: "digest_mismatch",
+                  reason: resolvedRecipe.fallbackReason,
+                },
+              };
+            }
+            recipeResolutionMeta = {
+              recipe: resolvedRecipe.recipeRef,
+              source: resolvedRecipe.source,
+              notModified: resolvedRecipe.notModified,
+              contentSha256: resolvedRecipe.contentSha256,
+              etag: resolvedRecipe.etag,
+              ...(resolvedRecipe.suggestedModelDefaults
+                ? { suggestedModelDefaults: resolvedRecipe.suggestedModelDefaults }
+                : {}),
+              ...(resolvedRecipe.permissionTemplate
+                ? { permissionTemplate: resolvedRecipe.permissionTemplate }
+                : {}),
+              ...(resolvedRecipe.localExcerpt ? { localExcerpt: resolvedRecipe.localExcerpt } : {}),
+              ...(resolvedRecipe.fallbackReason
+                ? { fallbackReason: resolvedRecipe.fallbackReason }
+                : {}),
+              ...(resolvedRecipe.warning ? { warning: resolvedRecipe.warning } : {}),
+            };
+            recipeSummaryLine = formatRecipeDispatchSummary({
+              recipe: resolvedRecipe.recipeRef,
+              source: resolvedRecipe.source,
+              notModified: resolvedRecipe.notModified,
+              contentSha256: resolvedRecipe.contentSha256,
+              suggestedModelDefaults: resolvedRecipe.suggestedModelDefaults,
+              warning: resolvedRecipe.warning,
+            });
+          }
         }
-        return dispatchExecutor.executeCreate({
-          workspaceId: input.workspaceId,
-          prompt: input.prompt,
-          title: input.title,
-          provider: input.provider,
-          modeId: input.modeId,
-          thinkingOptionId: input.thinkingOptionId,
-          systemPrompt: input.systemPrompt,
-          labels: input.labels,
-          allowInteractiveMode: input.allowInteractiveMode,
-          profile: input.profile,
-          risk: input.risk,
-          targetPaths: input.targetPaths,
-          producerProvider: input.producerProvider,
-          producerFamily: input.producerFamily,
-          readonly: input.readonly,
-          leaf: input.leaf,
-          lazyToolConfig: input.lazyToolConfig,
-          requiredCaps: input.requiredCaps,
-          reviewMode: input.reviewMode,
-          taskId: input.taskId ?? null,
-          taskTitle: input.taskTitle ?? null,
-          notifyOnComplete: input.notifyOnComplete,
-          sourceThreadId: sourceThreadId ?? null,
-          callerAgentId: context.agent?.id ?? null,
-          paseo: context.paseo,
-        });
+
+        const outcome =
+          input.action === "send"
+            ? await dispatchExecutor.executeSend({
+                agentId: input.agentId,
+                prompt: input.prompt,
+                title: input.title,
+                taskId: input.taskId ?? null,
+                taskTitle: input.taskTitle ?? null,
+                notifyOnComplete: input.notifyOnComplete,
+                sourceThreadId: sourceThreadId ?? null,
+                paseo: context.paseo,
+              })
+            : await dispatchExecutor.executeCreate({
+                workspaceId: input.workspaceId,
+                prompt: input.prompt,
+                title: input.title,
+                provider: input.provider,
+                modeId: input.modeId,
+                thinkingOptionId: input.thinkingOptionId,
+                systemPrompt: input.systemPrompt,
+                labels: effectiveLabels,
+                allowInteractiveMode: input.allowInteractiveMode,
+                profile: input.profile,
+                risk: input.risk,
+                targetPaths: input.targetPaths,
+                producerProvider: input.producerProvider,
+                producerFamily: input.producerFamily,
+                readonly: input.readonly,
+                leaf: input.leaf,
+                lazyToolConfig: input.lazyToolConfig,
+                requiredCaps: input.requiredCaps,
+                reviewMode: input.reviewMode,
+                taskId: input.taskId ?? null,
+                taskTitle: input.taskTitle ?? null,
+                notifyOnComplete: input.notifyOnComplete,
+                sourceThreadId: sourceThreadId ?? null,
+                callerAgentId: context.agent?.id ?? null,
+                paseo: context.paseo,
+              });
+        if (!recipeResolutionMeta || !recipeSummaryLine) {
+          return outcome;
+        }
+        return {
+          ...outcome,
+          text: `${outcome.text}\n${recipeSummaryLine}`,
+          structuredContent: {
+            ...outcome.structuredContent,
+            recipe: recipeResolutionMeta.recipe,
+            recipeResolution: recipeResolutionMeta,
+          },
+        };
       },
     });
 
