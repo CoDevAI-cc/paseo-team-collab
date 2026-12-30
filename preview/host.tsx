@@ -476,6 +476,168 @@ function savePreviewMemberPrefs(
   return merged;
 }
 
+type PreviewHeaderState = "linked" | "archiving" | "both" | "empty";
+
+function resolvePreviewHeaderState(): {
+  state: PreviewHeaderState;
+  botId: string | null;
+  threadId: string | null;
+} | null {
+  const rawSearch = getBrowserWindow()?.location?.search ?? "";
+  if (!rawSearch) return null;
+  const params = new URLSearchParams(rawSearch);
+  const rawState = params.get("headerState")?.trim() ?? "";
+  if (
+    rawState !== "linked" &&
+    rawState !== "archiving" &&
+    rawState !== "both" &&
+    rawState !== "empty"
+  ) {
+    return null;
+  }
+  return {
+    state: rawState,
+    botId: params.get("botId")?.trim() || null,
+    threadId: params.get("threadId")?.trim() || null,
+  };
+}
+
+function buildPreviewHeaderTaskSummary(
+  state: PreviewHeaderState,
+  botId: string,
+): BotThreadTaskSummary | null {
+  if (state === "empty") return null;
+  const now = Date.now();
+  const pastIso = new Date(now - 90 * 60_000).toISOString();
+  const futureIso = new Date(now + (21 * 60 + 45) * 60_000).toISOString();
+  if (state === "linked") {
+    return {
+      totalCount: 3,
+      activeCount: 2,
+      terminalCount: 1,
+      allTasksTerminal: false,
+      readyToArchive: false,
+      cooldownBaseAt: null,
+      cooldownHours: 24,
+      autoArchiveAt: null,
+      autoArchivePausedReason: null,
+      directTasks: [
+        {
+          taskId: "tsk_hdr_linked_1",
+          title: "Verify staging JWKS rotation",
+          status: "in_progress",
+          ownerBotId: botId,
+          isDirect: true,
+        },
+        {
+          taskId: "tsk_hdr_linked_2",
+          title: "Check webhook retry latency",
+          status: "waiting",
+          ownerBotId: botId,
+          isDirect: true,
+        },
+        {
+          taskId: "tsk_hdr_linked_3",
+          title: "Publish v2.4 release notes",
+          status: "done",
+          ownerBotId: botId,
+          isDirect: true,
+        },
+      ],
+    };
+  }
+  if (state === "archiving") {
+    return {
+      totalCount: 0,
+      activeCount: 0,
+      terminalCount: 0,
+      allTasksTerminal: true,
+      readyToArchive: true,
+      cooldownBaseAt: pastIso,
+      cooldownHours: 24,
+      autoArchiveAt: futureIso,
+      autoArchivePausedReason: null,
+      directTasks: [],
+    };
+  }
+  return {
+    totalCount: 5,
+    activeCount: 0,
+    terminalCount: 5,
+    allTasksTerminal: true,
+    readyToArchive: true,
+    cooldownBaseAt: pastIso,
+    cooldownHours: 24,
+    autoArchiveAt: futureIso,
+    autoArchivePausedReason: null,
+    directTasks: [
+      {
+        taskId: "tsk_hdr_both_1",
+        title: "Verify Safari Pay replay suite",
+        status: "done",
+        ownerBotId: botId,
+        isDirect: true,
+      },
+      {
+        taskId: "tsk_hdr_both_2",
+        title: "Reconcile settlement ledger",
+        status: "done",
+        ownerBotId: botId,
+        isDirect: true,
+      },
+      {
+        taskId: "tsk_hdr_both_3",
+        title: "Rotate staging webhook secret",
+        status: "done",
+        ownerBotId: botId,
+        isDirect: true,
+      },
+      {
+        taskId: "tsk_hdr_both_4",
+        title: "Confirm canary error budget",
+        status: "done",
+        ownerBotId: botId,
+        isDirect: true,
+      },
+      {
+        taskId: "tsk_hdr_both_5",
+        title: "Post release sign-off digest",
+        status: "done",
+        ownerBotId: botId,
+        isDirect: true,
+      },
+    ],
+  };
+}
+
+function applyPreviewHeaderStateOverride(bots: BotRuntimeSummary[]): BotRuntimeSummary[] {
+  const override = resolvePreviewHeaderState();
+  if (!override) return bots;
+  const targetBotId = override.botId ?? "release-conductor";
+  return bots.map((summary) => {
+    if (summary.bot.id !== targetBotId) return summary;
+    const targetThreadId =
+      override.threadId ??
+      summary.threads.find((thr) => thr.isPrimary)?.threadId ??
+      summary.threads[0]?.threadId ??
+      null;
+    if (!targetThreadId) return summary;
+    const nextTaskSummary = buildPreviewHeaderTaskSummary(override.state, summary.bot.id);
+    return {
+      ...summary,
+      threads: summary.threads.map((thr) =>
+        thr.threadId === targetThreadId
+          ? {
+              ...thr,
+              pinnedAt: null,
+              taskSummary: nextTaskSummary,
+            }
+          : thr,
+      ),
+    };
+  });
+}
+
 export function initShowcaseHostRegistry(): void {
   if (hostsInitialized && getTeamCollabHosts().length > 0) return;
   hostsInitialized = true;
@@ -508,12 +670,12 @@ export function initShowcaseHostRegistry(): void {
     const triage = buildShowcaseTriageSnapshot(hostId);
     const usage = buildShowcaseUsageOutput(hostId);
     const audit = buildShowcaseAuditOutput(hostId);
-    let previewBots: BotRuntimeSummary[] = SHOWCASE_BOTS.filter((b) => b.hostId === hostId).map(
-      (b) => ({
+    let previewBots: BotRuntimeSummary[] = applyPreviewHeaderStateOverride(
+      SHOWCASE_BOTS.filter((b) => b.hostId === hostId).map((b) => ({
         ...b,
         bot: { ...b.bot },
         threads: b.threads.map((thr) => ({ ...thr })),
-      }),
+      })),
     );
     const previewArchivedByBot = new Map<string, BotThreadSummary[]>(
       previewBots.map((b) => [

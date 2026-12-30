@@ -47,6 +47,7 @@ import {
   registerTeamCollabHost,
   resetTeamCollabHostRegistry,
 } from "../client/host-registry.js";
+import { getSharedNavHistory } from "../client/sidebar-history.js";
 import {
   getSidebarPreferences,
   makeBotWorkbenchThreadDraftKey,
@@ -6719,6 +6720,346 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
         await act(async () => renderer!.unmount());
       }
       vi.useRealTimers();
+      reg.dispose();
+    }
+  });
+
+  it("hides nav source pill, drops Model prefix on clickable pill, adapts header breakpoints, and merges status strip across 4 states", async () => {
+    setPlatformOs("web");
+    resetSidebarPreferencesForTests();
+    const navHistory = getSharedNavHistory();
+    navHistory.clear();
+    navHistory.visit({
+      kind: "bot-thread",
+      key: "bot:m4:other-bot:thr-prev",
+      hostId: "m4",
+      botId: "other-bot",
+      botName: "Ops",
+      threadId: "thr-prev",
+      title: "Previous thread",
+    });
+    navHistory.visit({
+      kind: "bot-thread",
+      key: "bot:m4:hdr-redesign-bot:thr_hdr_1",
+      hostId: "m4",
+      botId: "hdr-redesign-bot",
+      botName: "COO",
+      threadId: "thr_hdr_1",
+      title: "Header thread",
+    });
+
+    const bot = {
+      ...SAMPLE_BOT_SUMMARY.bot,
+      id: "hdr-redesign-bot",
+      name: "COO",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+    };
+    const updateThreadCalls: Array<Record<string, unknown>> = [];
+    let currentTaskSummary: BotThreadSummary["taskSummary"] = null;
+
+    const makeThread = (): BotThreadSummary => ({
+      threadId: "thr_hdr_1",
+      botId: bot.id,
+      agentId: "ag_hdr_1",
+      title: "Header thread",
+      kind: "human",
+      isPrimary: false,
+      pinnedAt: null,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-20T00:00:00.000Z",
+      lastActivityAt: "2026-12-20T00:00:00.000Z",
+      taskSummary: currentTaskSummary,
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listProviders: async () => [
+        {
+          provider: "antigravity",
+          label: "Antigravity",
+          available: true,
+          models: ["gemini-4-neon"],
+          modelOptions: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }],
+        },
+      ],
+      getBot: async () => ({
+        found: true,
+        summary: {
+          ...SAMPLE_BOT_SUMMARY,
+          hostId: "m4",
+          bot,
+          threads: [makeThread()],
+          activeThreadCount: 1,
+          canEdit: true,
+        },
+      }),
+      readBotBrain: async () =>
+        ({
+          bot,
+          hostId: "m4",
+          avatarDataUri: null,
+          soulMarkdown: "",
+          coreMemoryMarkdown: "",
+          coreMemoryBytes: 0,
+          memoryDocs: [],
+          mcpTemplates: [],
+          configuredSecretKeys: [],
+          skills: [],
+          evolutionProposals: [],
+          recentRuns: [],
+          threads: [makeThread()],
+          archivedThreads: [],
+          canEdit: true,
+        }) as never,
+      updateBotThread: async (input) => {
+        updateThreadCalls.push(input as unknown as Record<string, unknown>);
+        return {
+          ok: true,
+          thread: makeThread(),
+          activeThreads: [makeThread()],
+          archivedThreads: [],
+        } as never;
+      },
+      listBotTasks: async () => ({
+        hostId: "m4",
+        tasks: [],
+        counts: {
+          total: 0,
+          active: 0,
+          pending: 0,
+          inProgress: 0,
+          waiting: 0,
+          blocked: 0,
+          done: 0,
+          cancelled: 0,
+          driftAlert: 0,
+          pendingConfirm: 0,
+          waitingPermission: 0,
+        },
+        nextCursor: null,
+      }),
+    });
+
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    const mount = async (width: number, compact = false) => {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+        renderer = null;
+      }
+      await act(async () => {
+        renderer = TestRenderer.create(
+          React.createElement(BotWorkbenchScreen, {
+            theme: TEST_THEME,
+            host: { id: "m4", label: "m4" },
+            layout: { compact, platform: compact ? "ios" : "web", width } as never,
+            params: {
+              hostId: "m4",
+              botId: bot.id,
+              threadId: "thr_hdr_1",
+              actorMemberId: "jerry",
+            },
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+    };
+
+    const hasId = (id: string) => renderer!.root.findAll((n) => n.props?.testID === id).length > 0;
+    const pressId = async (id: string) => {
+      const node = renderer!.root.find(
+        (n) => n.props?.testID === id && typeof n.props?.onPress === "function",
+      );
+      await act(async () => {
+        await node.props.onPress();
+      });
+    };
+
+    try {
+      // 1. Empty state: strip hidden, source pill hidden, model pill drops prefix & stays clickable
+      currentTaskSummary = null;
+      await mount(1440);
+      expect(hasId("bot-workbench-nav-source-pill")).toBe(false);
+      expect(hasId("bot-workbench-status-strip")).toBe(false);
+      expect(hasId("bot-workbench-linked-tasks-strip")).toBe(false);
+      expect(hasId("bot-workbench-ready-to-archive-banner")).toBe(false);
+
+      const headerBarWide = renderer!.root.find(
+        (n) => n.props?.testID === "bot-workbench-header-bar",
+      );
+      const wideHeaderStyle = StyleSheet.flatten(headerBarWide.props.style as never) as Record<
+        string,
+        unknown
+      >;
+      expect(wideHeaderStyle.flexWrap).toBe("nowrap");
+      const identityWide = renderer!.root.find(
+        (n) => n.props?.testID === "bot-workbench-header-identity",
+      );
+      const identityWideStyle = StyleSheet.flatten(identityWide.props.style as never) as Record<
+        string,
+        unknown
+      >;
+      expect(identityWideStyle.flexDirection).toBe("row");
+
+      const modelPill = renderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-model-pill",
+      );
+      expect(modelPill.props.accessibilityLabel).toBe("bots.workbenchModelBadgeLabel");
+      const pillText = collectTextContent(modelPill).join("");
+      expect(pillText).not.toContain("bots.workbenchModelBadgeLabel");
+      expect(pillText).toMatch(/Gemini 4 Neon|gemini-4-neon/);
+
+      // 2. Narrow vs desktop breakpoint boundary (1179 wraps, 1180 stays single-bar 2-line identity)
+      await mount(1179);
+      expect(hasId("bot-workbench-nav-source-pill")).toBe(false);
+      const headerBarNarrow = renderer!.root.find(
+        (n) => n.props?.testID === "bot-workbench-header-bar",
+      );
+      const narrowHeaderStyle = StyleSheet.flatten(headerBarNarrow.props.style as never) as Record<
+        string,
+        unknown
+      >;
+      expect(narrowHeaderStyle.flexWrap).toBe("wrap");
+
+      await mount(1180);
+      const headerBar1180 = renderer!.root.find(
+        (n) => n.props?.testID === "bot-workbench-header-bar",
+      );
+      const header1180Style = StyleSheet.flatten(headerBar1180.props.style as never) as Record<
+        string,
+        unknown
+      >;
+      expect(header1180Style.flexWrap).toBe("nowrap");
+      const identity1180 = renderer!.root.find(
+        (n) => n.props?.testID === "bot-workbench-header-identity",
+      );
+      const identity1180Style = StyleSheet.flatten(identity1180.props.style as never) as Record<
+        string,
+        unknown
+      >;
+      expect(identity1180Style.flexDirection).not.toBe("row");
+
+      // 3. Linked-only state: single strip renders only linked tasks side
+      currentTaskSummary = {
+        totalCount: 2,
+        activeCount: 1,
+        terminalCount: 1,
+        allTasksTerminal: false,
+        readyToArchive: false,
+        cooldownBaseAt: null,
+        cooldownHours: 24,
+        autoArchiveAt: null,
+        autoArchivePausedReason: null,
+        directTasks: [
+          {
+            taskId: "tsk_hdr_1",
+            title: "Verify API schema",
+            status: "in_progress",
+            ownerBotId: bot.id,
+            isDirect: true,
+          },
+          {
+            taskId: "tsk_hdr_2",
+            title: "Publish release notes",
+            status: "done",
+            ownerBotId: bot.id,
+            isDirect: true,
+          },
+        ],
+      };
+      await mount(1280);
+      expect(hasId("bot-workbench-status-strip")).toBe(true);
+      expect(hasId("bot-workbench-linked-tasks-strip")).toBe(true);
+      expect(hasId("bot-workbench-ready-to-archive-banner")).toBe(false);
+      expect(hasId("bot-workbench-tasks-drawer-header")).toBe(false);
+      await pressId("bot-workbench-linked-task-tsk_hdr_1");
+      expect(hasId("bot-workbench-tasks-drawer-header")).toBe(true);
+
+      // 4. Archiving-only state: single strip renders only archive side
+      currentTaskSummary = {
+        totalCount: 0,
+        activeCount: 0,
+        terminalCount: 0,
+        allTasksTerminal: true,
+        readyToArchive: true,
+        cooldownBaseAt: "2026-12-20T00:00:00.000Z",
+        cooldownHours: 24,
+        autoArchiveAt: new Date(Date.now() + 3 * 3_600_000).toISOString(),
+        autoArchivePausedReason: null,
+        directTasks: [],
+      };
+      await mount(1280);
+      expect(hasId("bot-workbench-status-strip")).toBe(true);
+      expect(hasId("bot-workbench-linked-tasks-strip")).toBe(false);
+      expect(hasId("bot-workbench-ready-to-archive-banner")).toBe(true);
+
+      // 5. Dual state (both): single strip renders both sides without duplicating container
+      currentTaskSummary = {
+        totalCount: 5,
+        activeCount: 0,
+        terminalCount: 5,
+        allTasksTerminal: true,
+        readyToArchive: true,
+        cooldownBaseAt: "2026-12-20T00:00:00.000Z",
+        cooldownHours: 24,
+        autoArchiveAt: new Date(Date.now() + 3 * 3_600_000).toISOString(),
+        autoArchivePausedReason: null,
+        directTasks: Array.from({ length: 5 }, (_, idx) => ({
+          taskId: `tsk_dual_${idx + 1}`,
+          title: `Done task ${idx + 1}`,
+          status: "done" as const,
+          ownerBotId: bot.id,
+          isDirect: true,
+        })),
+      };
+      await mount(1280);
+      expect(
+        renderer!.root.findAll((n) => n.props?.testID === "bot-workbench-status-strip").length,
+      ).toBe(1);
+      expect(hasId("bot-workbench-linked-tasks-strip")).toBe(true);
+      expect(hasId("bot-workbench-ready-to-archive-banner")).toBe(true);
+      expect(hasId("bot-workbench-linked-tasks-overflow")).toBe(true);
+      // Overflow badge must sit outside horizontal ScrollView so it never clips behind divider
+      const overflowBtn = renderer!.root.find(
+        (n) => n.type === Pressable && n.props?.testID === "bot-workbench-linked-tasks-overflow",
+      );
+      const ancestorHasScroll = (() => {
+        let cur = overflowBtn.parent;
+        while (cur) {
+          if (cur.props?.testID === "bot-workbench-linked-tasks-strip") return false;
+          if (cur.props?.horizontal === true) return true;
+          cur = cur.parent;
+        }
+        return true;
+      })();
+      expect(ancestorHasScroll).toBe(false);
+      await pressId("bot-workbench-archive-now-btn");
+      await pressId("bot-workbench-pin-keep-btn");
+      expect(updateThreadCalls.some((c) => c.archived === true)).toBe(true);
+      expect(updateThreadCalls.some((c) => c.pinned === true)).toBe(true);
+
+      // 6. Compact dual state prioritizes archive controls over linked tasks strip
+      await mount(390, true);
+      expect(hasId("bot-workbench-ready-to-archive-banner")).toBe(true);
+      expect(hasId("bot-workbench-archive-now-btn")).toBe(true);
+      expect(hasId("bot-workbench-pin-keep-btn")).toBe(true);
+      expect(hasId("bot-workbench-linked-tasks-strip")).toBe(false);
+    } finally {
+      navHistory.clear();
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
       reg.dispose();
     }
   });

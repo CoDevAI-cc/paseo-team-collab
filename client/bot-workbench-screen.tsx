@@ -293,6 +293,7 @@ export function BotWorkbenchScreen({
   const [desktopSplitWidth, setDesktopSplitWidth] = useState(
     () => sidebarPrefs.botWorkbenchUi.splitWidth,
   );
+  const [hasMeasuredSplitLayout, setHasMeasuredSplitLayout] = useState(false);
 
   const [newThreadOpen, setNewThreadOpen] = useState(false);
   const [newThreadTitle, setNewThreadTitle] = useState("");
@@ -552,6 +553,7 @@ export function BotWorkbenchScreen({
   const handleDesktopSplitLayout = useCallback((event: LayoutChangeEvent) => {
     const nextWidth = Math.round(event.nativeEvent.layout.width);
     if (nextWidth > 0) {
+      setHasMeasuredSplitLayout(true);
       setDesktopSplitWidth((prev) => (prev === nextWidth ? prev : nextWidth));
       updateBotWorkbenchSplitWidth(nextWidth);
     }
@@ -1932,11 +1934,7 @@ export function BotWorkbenchScreen({
             isEntryAvailable={isNavEntryAvailable}
             theme={theme}
             compact={false}
-            compactSourcePill={
-              ((layout as { width?: number }).width ?? 0) > 0 &&
-              ((layout as { width?: number }).width ?? 0) < 1180
-            }
-            showSourcePill
+            showSourcePill={false}
             showHistoryMenu
             useBracketShortcuts
             testIDPrefix="bot-workbench-nav"
@@ -2157,227 +2155,189 @@ export function BotWorkbenchScreen({
     }
   };
 
-  const renderReadyToArchiveBanner = (compactMode: boolean) => {
-    if (viewingArchivedThread || !activeThread?.taskSummary?.readyToArchive) {
+  const renderContextStatusStrip = (compactMode: boolean) => {
+    if (viewingArchivedThread || !activeThread?.taskSummary) {
       return null;
     }
     const ts = activeThread.taskSummary;
-    let remaining = t("bots.threadCountdownSoon");
-    if (!ts.autoArchivePausedReason && ts.cooldownHours > 0 && ts.autoArchiveAt) {
-      const targetMs = Date.parse(ts.autoArchiveAt);
-      const diffMins = Number.isFinite(targetMs)
-        ? Math.max(0, Math.floor((targetMs - countdownNowMs) / 60_000))
-        : 0;
-      if (diffMins >= 60) {
-        remaining = t("bots.threadCountdownHoursMinutes", {
-          hours: Math.floor(diffMins / 60),
-          minutes: diffMins % 60,
-        });
-      } else if (diffMins >= 1) {
-        remaining = t("bots.threadCountdownMinutes", { minutes: diffMins });
+    const hasLinkedTasks = ts.totalCount > 0;
+    const hasReadyToArchive = Boolean(ts.readyToArchive);
+    if (!hasLinkedTasks && !hasReadyToArchive) {
+      return null;
+    }
+    const showLinked = compactMode ? hasLinkedTasks && !hasReadyToArchive : hasLinkedTasks;
+    const showArchive = hasReadyToArchive;
+    const isDual = showLinked && showArchive;
+    const useConciseArchiveCopy = compactMode || isDual;
+
+    let archiveSection: React.ReactNode = null;
+    if (showArchive) {
+      let remaining = t("bots.threadCountdownSoon");
+      if (!ts.autoArchivePausedReason && ts.cooldownHours > 0 && ts.autoArchiveAt) {
+        const targetMs = Date.parse(ts.autoArchiveAt);
+        const diffMins = Number.isFinite(targetMs)
+          ? Math.max(0, Math.floor((targetMs - countdownNowMs) / 60_000))
+          : 0;
+        if (diffMins >= 60) {
+          remaining = t("bots.threadCountdownHoursMinutes", {
+            hours: Math.floor(diffMins / 60),
+            minutes: diffMins % 60,
+          });
+        } else if (diffMins >= 1) {
+          remaining = t("bots.threadCountdownMinutes", { minutes: diffMins });
+        }
       }
-    }
-    let bannerText = compactMode
-      ? t("bots.threadReadyCompactManual")
-      : t("bots.threadReadyBannerManual");
-    if (ts.autoArchivePausedReason) {
-      const reason = t(getAutoArchivePauseReasonLabelKey(ts.autoArchivePausedReason));
-      bannerText = compactMode
-        ? t("bots.threadReadyCompactPaused", { reason })
-        : t("bots.threadReadyBannerPaused", { reason });
-    } else if (ts.cooldownHours > 0 && ts.autoArchiveAt) {
-      bannerText = compactMode
-        ? t("bots.threadReadyCompactCountdown", { remaining })
-        : t("bots.threadReadyBannerCountdown", { remaining });
-    }
-    if (compactMode) {
-      return (
-        <View
-          testID="bot-workbench-ready-to-archive-banner"
-          style={[
-            styles.compactRibbonRow,
-            styles.compactRibbonReady,
-            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-          ]}
-        >
-          <Icon name="Clock" size={12} color={theme.colors.statusWarning} />
-          <Text
-            numberOfLines={1}
-            style={{ color: theme.colors.foreground, fontSize: 11, flex: 1, minWidth: 0 }}
-          >
-            {bannerText}
-          </Text>
-          <Pressable
-            testID="bot-workbench-archive-now-btn"
-            accessibilityRole="button"
-            disabled={threadBusy}
-            hitSlop={4}
-            onPress={() => void handleArchiveThread(activeThread)}
-            style={[
-              styles.compactRibbonBtn,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.statusWarning,
-                opacity: threadBusy ? 0.5 : 1,
-              },
-            ]}
-          >
+      let bannerText = useConciseArchiveCopy
+        ? t("bots.threadReadyCompactManual")
+        : t("bots.threadReadyBannerManual");
+      if (ts.autoArchivePausedReason) {
+        const reason = t(getAutoArchivePauseReasonLabelKey(ts.autoArchivePausedReason));
+        bannerText = useConciseArchiveCopy
+          ? t("bots.threadReadyCompactPaused", { reason })
+          : t("bots.threadReadyBannerPaused", { reason });
+      } else if (ts.cooldownHours > 0 && ts.autoArchiveAt) {
+        bannerText = useConciseArchiveCopy
+          ? t("bots.threadReadyCompactCountdown", { remaining })
+          : t("bots.threadReadyBannerCountdown", { remaining });
+      }
+
+      let archiveSectionStyle: ViewStyle = styles.archiveSectionSolo;
+      if (compactMode) archiveSectionStyle = styles.compactArchiveSection;
+      else if (isDual) archiveSectionStyle = styles.archiveSectionDual;
+
+      archiveSection = (
+        <View testID="bot-workbench-ready-to-archive-banner" style={archiveSectionStyle}>
+          <View style={isDual ? styles.archiveTextRowDual : styles.archiveTextRowSolo}>
+            <Icon name="Clock" size={12} color={theme.colors.statusWarning} />
             <Text
               numberOfLines={1}
-              style={{ color: theme.colors.statusWarning, fontSize: 11, fontWeight: "600" }}
+              style={{
+                color: theme.colors.foreground,
+                fontSize: 11,
+                flex: isDual ? undefined : 1,
+                minWidth: 0,
+              }}
             >
-              {t("bots.threadArchiveCompactAction")}
+              {bannerText}
             </Text>
-          </Pressable>
-          <Pressable
-            testID="bot-workbench-pin-keep-btn"
-            accessibilityRole="button"
-            disabled={threadBusy}
-            hitSlop={4}
-            onPress={() => void handleTogglePinThread(activeThread)}
-            style={[
-              styles.compactRibbonBtn,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.border,
-                opacity: threadBusy ? 0.5 : 1,
-              },
-            ]}
-          >
-            <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11 }}>
-              {t("bots.threadKeepCompactAction")}
-            </Text>
-          </Pressable>
+          </View>
+          <View style={styles.readyBannerActions}>
+            <Pressable
+              testID="bot-workbench-archive-now-btn"
+              accessibilityRole="button"
+              disabled={threadBusy}
+              hitSlop={4}
+              onPress={() => void handleArchiveThread(activeThread)}
+              style={[
+                compactMode ? styles.compactRibbonBtn : styles.statusStripActionBtn,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.statusWarning,
+                  opacity: threadBusy ? 0.5 : 1,
+                },
+              ]}
+            >
+              {compactMode ? null : (
+                <Icon name="Archive" size={11} color={theme.colors.statusWarning} />
+              )}
+              <Text
+                numberOfLines={1}
+                style={{ color: theme.colors.statusWarning, fontSize: 11, fontWeight: "600" }}
+              >
+                {compactMode
+                  ? t("bots.threadArchiveCompactAction")
+                  : t("bots.threadArchiveNowAction")}
+              </Text>
+            </Pressable>
+            <Pressable
+              testID="bot-workbench-pin-keep-btn"
+              accessibilityRole="button"
+              disabled={threadBusy}
+              hitSlop={4}
+              onPress={() => void handleTogglePinThread(activeThread)}
+              style={[
+                compactMode ? styles.compactRibbonBtn : styles.statusStripActionBtn,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  opacity: threadBusy ? 0.5 : 1,
+                },
+              ]}
+            >
+              {compactMode ? null : <Icon name="Pin" size={11} color={theme.colors.foreground} />}
+              <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                {compactMode ? t("bots.threadKeepCompactAction") : t("bots.threadPinToKeepAction")}
+              </Text>
+            </Pressable>
+          </View>
         </View>
       );
     }
-    return (
-      <View
-        testID="bot-workbench-ready-to-archive-banner"
-        style={[
-          styles.readyBanner,
-          {
-            backgroundColor: theme.colors.surface1,
-            borderBottomColor: theme.colors.border,
-          },
-        ]}
-      >
-        <View style={styles.readyBannerTextRow}>
-          <Icon name="Clock" size={12} color={theme.colors.statusWarning} />
-          <Text numberOfLines={2} style={{ color: theme.colors.foreground, fontSize: 11, flex: 1 }}>
-            {bannerText}
-          </Text>
-        </View>
-        <View style={styles.readyBannerActions}>
-          <Pressable
-            testID="bot-workbench-archive-now-btn"
-            accessibilityRole="button"
-            disabled={threadBusy}
-            hitSlop={4}
-            onPress={() => void handleArchiveThread(activeThread)}
-            style={[
-              styles.smallPillBtn,
-              styles.readyActionBtn,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.statusWarning,
-                opacity: threadBusy ? 0.5 : 1,
-              },
-            ]}
-          >
-            <Icon name="Archive" size={11} color={theme.colors.statusWarning} />
-            <Text
-              style={{
-                color: theme.colors.statusWarning,
-                fontSize: 11,
-                fontWeight: "600",
-              }}
-            >
-              {t("bots.threadArchiveNowAction")}
-            </Text>
-          </Pressable>
-          <Pressable
-            testID="bot-workbench-pin-keep-btn"
-            accessibilityRole="button"
-            disabled={threadBusy}
-            hitSlop={4}
-            onPress={() => void handleTogglePinThread(activeThread)}
-            style={[
-              styles.smallPillBtn,
-              styles.readyActionBtn,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.border,
-                opacity: threadBusy ? 0.5 : 1,
-              },
-            ]}
-          >
-            <Icon name="Pin" size={11} color={theme.colors.foreground} />
-            <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
-              {t("bots.threadPinToKeepAction")}
-            </Text>
-          </Pressable>
-        </View>
-      </View>
-    );
-  };
 
-  const renderLinkedTasksStrip = (compactMode: boolean) => {
-    if (
-      viewingArchivedThread ||
-      !activeThread?.taskSummary ||
-      activeThread.taskSummary.totalCount <= 0
-    ) {
-      return null;
-    }
-    return (
-      <View
-        testID="bot-workbench-linked-tasks-strip"
-        style={[
-          compactMode ? styles.compactLinkedTasksStrip : styles.linkedTasksStrip,
-          { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-        ]}
-      >
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.linkedTasksStripContent}
-        >
-          {compactMode ? (
-            <Icon name="List" size={12} color={theme.colors.foregroundMuted} />
-          ) : (
-            <Text style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foregroundMuted }}>
-              {t("bots.threadLinkedTasksLabel")}
-            </Text>
-          )}
-          {activeThread.taskSummary.directTasks.slice(0, 4).map((item) => {
-            const dotColor = getBotTaskStatusTone(item.status, theme);
-            return (
-              <Pressable
-                key={item.taskId}
-                testID={`bot-workbench-linked-task-${item.taskId}`}
-                accessibilityRole="button"
-                hitSlop={4}
-                onPress={() => {
-                  setFocusedTaskId(item.taskId);
-                  openTasksPane();
-                }}
+    let linkedSection: React.ReactNode = null;
+    if (showLinked) {
+      linkedSection = (
+        <View testID="bot-workbench-linked-tasks-strip" style={styles.linkedTasksSection}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.linkedTasksScroll}
+            contentContainerStyle={styles.linkedTasksStripContent}
+          >
+            {compactMode ? (
+              <Icon name="List" size={12} color={theme.colors.foregroundMuted} />
+            ) : (
+              <Text
+                style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foregroundMuted }}
+              >
+                {t("bots.threadLinkedTasksLabel")}
+              </Text>
+            )}
+            {ts.directTasks.slice(0, 4).map((item) => {
+              const dotColor = getBotTaskStatusTone(item.status, theme);
+              return (
+                <Pressable
+                  key={item.taskId}
+                  testID={`bot-workbench-linked-task-${item.taskId}`}
+                  accessibilityRole="button"
+                  hitSlop={4}
+                  onPress={() => {
+                    setFocusedTaskId(item.taskId);
+                    openTasksPane();
+                  }}
+                  style={[
+                    styles.linkedTaskChip,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <View style={[styles.linkedTaskDot, { backgroundColor: dotColor }]} />
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontSize: 11, color: theme.colors.foreground, maxWidth: 140 }}
+                  >
+                    {item.title}
+                  </Text>
+                </Pressable>
+              );
+            })}
+            {ts.activeCount > 0 &&
+            ts.directTasks.every(
+              (item) => item.status === "done" || item.status === "cancelled",
+            ) ? (
+              <View
+                testID="bot-workbench-subtasks-active-pill"
                 style={[
                   styles.linkedTaskChip,
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
                 ]}
               >
-                <View style={[styles.linkedTaskDot, { backgroundColor: dotColor }]} />
-                <Text
-                  numberOfLines={1}
-                  style={{ fontSize: 11, color: theme.colors.foreground, maxWidth: 140 }}
-                >
-                  {item.title}
+                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                  {t("bots.threadSubtasksActivePill")}
                 </Text>
-              </Pressable>
-            );
-          })}
-          {activeThread.taskSummary.directTasks.length > 4 ? (
+              </View>
+            ) : null}
+          </ScrollView>
+          {ts.directTasks.length > 4 ? (
             <Pressable
               testID="bot-workbench-linked-tasks-overflow"
               accessibilityRole="button"
@@ -2391,27 +2351,27 @@ export function BotWorkbenchScreen({
               ]}
             >
               <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                {`+${activeThread.taskSummary.directTasks.length - 4}`}
+                {`+${ts.directTasks.length - 4}`}
               </Text>
             </Pressable>
           ) : null}
-          {activeThread.taskSummary.activeCount > 0 &&
-          activeThread.taskSummary.directTasks.every(
-            (item) => item.status === "done" || item.status === "cancelled",
-          ) ? (
-            <View
-              testID="bot-workbench-subtasks-active-pill"
-              style={[
-                styles.linkedTaskChip,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-              ]}
-            >
-              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                {t("bots.threadSubtasksActivePill")}
-              </Text>
-            </View>
-          ) : null}
-        </ScrollView>
+        </View>
+      );
+    }
+
+    return (
+      <View
+        testID="bot-workbench-status-strip"
+        style={[
+          compactMode ? styles.compactContextStatusStrip : styles.contextStatusStrip,
+          { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+        ]}
+      >
+        {linkedSection}
+        {isDual ? (
+          <View style={[styles.statusStripDivider, { backgroundColor: theme.colors.border }]} />
+        ) : null}
+        {archiveSection}
       </View>
     );
   };
@@ -2550,16 +2510,12 @@ export function BotWorkbenchScreen({
         </View>
       );
     }
-    if (compactContextRibbonKind === "ready_to_archive") {
+    if (
+      compactContextRibbonKind === "ready_to_archive" ||
+      compactContextRibbonKind === "linked_tasks"
+    ) {
       return (
-        <View testID="bot-workbench-compact-context-ribbon">
-          {renderReadyToArchiveBanner(true)}
-        </View>
-      );
-    }
-    if (compactContextRibbonKind === "linked_tasks") {
-      return (
-        <View testID="bot-workbench-compact-context-ribbon">{renderLinkedTasksStrip(true)}</View>
+        <View testID="bot-workbench-compact-context-ribbon">{renderContextStatusStrip(true)}</View>
       );
     }
     if (compactContextRibbonKind === "model_drift") {
@@ -2853,8 +2809,7 @@ export function BotWorkbenchScreen({
             </View>
           ) : null}
 
-          {renderLinkedTasksStrip(false)}
-          {renderReadyToArchiveBanner(false)}
+          {renderContextStatusStrip(false)}
         </>
       )}
 
@@ -2963,11 +2918,14 @@ export function BotWorkbenchScreen({
 
   const modelBadgeNode = brain.canEdit ? (
     <Pressable
+      testID="bot-workbench-model-pill"
       accessibilityRole="button"
+      accessibilityLabel={modelBadgeText}
       hitSlop={6}
       onPress={() => openSettingsSection("general")}
       style={[
         styles.modelBadgeRow,
+        webNoOutlineStyle,
         { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
       ]}
     >
@@ -2976,11 +2934,13 @@ export function BotWorkbenchScreen({
         numberOfLines={1}
         style={[styles.modelBadgeText, { color: theme.colors.foregroundMuted }]}
       >
-        {modelBadgeText}
+        {modelSummaryText}
       </Text>
     </Pressable>
   ) : (
     <View
+      testID="bot-workbench-model-pill"
+      accessibilityLabel={modelBadgeText}
       style={[
         styles.modelBadgeRow,
         { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -2991,32 +2951,58 @@ export function BotWorkbenchScreen({
         numberOfLines={1}
         style={[styles.modelBadgeText, { color: theme.colors.foregroundMuted }]}
       >
-        {modelBadgeText}
+        {modelSummaryText}
       </Text>
     </View>
   );
 
-  const renderHeaderIdentity = (compactMode: boolean) => (
+  const renderHeaderIdentity = (compactMode: boolean, singleLine = false) => (
     <View style={compactMode ? styles.headerLeftCompact : styles.headerLeft}>
       <BotAvatar
         avatar={bot.avatar}
         avatarDataUri={summary.avatarDataUri}
-        size={34}
+        size={28}
         status={summary.status}
         scope={bot.scope}
         hostId={targetHostId}
         showBadges={false}
         theme={theme}
       />
-      <View style={compactMode ? styles.headerMetaCompact : styles.headerMeta}>
-        <Text numberOfLines={1} style={[styles.headerName, { color: theme.colors.foreground }]}>
-          {bot.name}
-        </Text>
-        <Text numberOfLines={1} style={[styles.headerSub, { color: theme.colors.foregroundMuted }]}>
-          {scopeLabel} · {hostDisplayName} · {statusLabel}
-        </Text>
-        {modelBadgeNode}
-      </View>
+      {singleLine && !compactMode ? (
+        <View testID="bot-workbench-header-identity" style={styles.headerMetaSingleLine}>
+          <Text
+            numberOfLines={1}
+            style={[styles.headerNameSingleLine, { color: theme.colors.foreground }]}
+          >
+            {bot.name}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={[styles.headerSubSingleLine, { color: theme.colors.foregroundMuted }]}
+          >
+            · {scopeLabel} · {hostDisplayName} · {statusLabel}
+          </Text>
+          {modelBadgeNode}
+        </View>
+      ) : (
+        <View
+          testID="bot-workbench-header-identity"
+          style={compactMode ? styles.headerMetaCompact : styles.headerMeta}
+        >
+          <View style={styles.headerNameRow}>
+            <Text numberOfLines={1} style={[styles.headerName, { color: theme.colors.foreground }]}>
+              {bot.name}
+            </Text>
+            {modelBadgeNode}
+          </View>
+          <Text
+            numberOfLines={1}
+            style={[styles.headerSub, { color: theme.colors.foregroundMuted }]}
+          >
+            {scopeLabel} · {hostDisplayName} · {statusLabel}
+          </Text>
+        </View>
+      )}
     </View>
   );
 
@@ -3340,19 +3326,29 @@ export function BotWorkbenchScreen({
       );
     }
 
-    const headerLayoutWidth =
-      desktopSplitWidth > 0 ? desktopSplitWidth : ((layout as { width?: number }).width ?? 0);
-    const useCompactSourcePill = headerLayoutWidth > 0 && headerLayoutWidth < 1180;
+    const propLayoutWidth = (layout as { width?: number }).width ?? 0;
+    let headerLayoutWidth = desktopSplitWidth;
+    if (!hasMeasuredSplitLayout && propLayoutWidth > 0) {
+      headerLayoutWidth = propLayoutWidth;
+    }
+    const isNarrowDesktopHeader = headerLayoutWidth > 0 && headerLayoutWidth < 1180;
+    const isWideSingleLineHeader = headerLayoutWidth >= 1360;
 
     return (
       <View
         testID="bot-workbench-header-bar"
         style={[
           styles.headerBar,
+          isNarrowDesktopHeader ? styles.headerBarWrap : styles.headerBarNoWrap,
           { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
         ]}
       >
-        <View style={styles.headerLeftCluster}>
+        <View
+          style={[
+            styles.headerLeftCluster,
+            isNarrowDesktopHeader ? styles.headerLeftClusterNarrow : undefined,
+          ]}
+        >
           <NavHistoryControls
             canGoBack={navHistory.canGoBack}
             canGoForward={navHistory.canGoForward}
@@ -3366,8 +3362,7 @@ export function BotWorkbenchScreen({
             isEntryAvailable={isNavEntryAvailable}
             theme={theme}
             compact={false}
-            compactSourcePill={useCompactSourcePill}
-            showSourcePill
+            showSourcePill={false}
             showHistoryMenu
             useBracketShortcuts
             testIDPrefix="bot-workbench-nav"
@@ -3375,9 +3370,14 @@ export function BotWorkbenchScreen({
             onForward={handleNavForward}
             onGoTo={handleNavGoTo}
           />
-          {renderHeaderIdentity(false)}
+          {renderHeaderIdentity(false, isWideSingleLineHeader)}
         </View>
-        <View style={styles.headerRight}>
+        <View
+          style={[
+            styles.headerRight,
+            isNarrowDesktopHeader ? styles.headerRightWrap : styles.headerRightNoWrap,
+          ]}
+        >
           {renderThreadPickerTrigger(false)}
           <View testID="bot-workbench-topbar-bot-actions" style={styles.headerRightActions}>
             {desktopBotActionNodes}
@@ -4766,22 +4766,31 @@ const styles = StyleSheet.create({
   },
   headerBar: {
     flexDirection: "row",
-    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
+    minHeight: 48,
     gap: 10,
     paddingHorizontal: 14,
-    paddingVertical: 10,
+    paddingVertical: 8,
     borderBottomWidth: 1,
     zIndex: 30,
   },
+  headerBarWrap: {
+    flexWrap: "wrap",
+  },
+  headerBarNoWrap: {
+    flexWrap: "nowrap",
+  },
   headerLeftCluster: {
+    flex: 1,
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
     minWidth: 0,
-    flexShrink: 1,
     zIndex: 40,
+  },
+  headerLeftClusterNarrow: {
+    minWidth: 220,
   },
   headerBarCompact: {
     flexDirection: "column",
@@ -4798,11 +4807,11 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   headerLeft: {
+    flex: 1,
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
+    gap: 8,
     minWidth: 0,
-    flexShrink: 1,
   },
   headerLeftCompact: {
     flex: 1,
@@ -4812,14 +4821,27 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   headerMeta: {
-    gap: 3,
-    maxWidth: 260,
-    flexShrink: 1,
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  headerMetaSingleLine: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  headerNameRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minWidth: 0,
   },
   headerMetaCompact: {
     flex: 1,
     minWidth: 0,
-    gap: 3,
+    gap: 2,
   },
   headerCompactActions: {
     flexDirection: "row",
@@ -4828,22 +4850,34 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   headerName: {
-    fontSize: 15,
+    fontSize: 14,
     fontWeight: "600",
+    flexShrink: 1,
+  },
+  headerNameSingleLine: {
+    fontSize: 14,
+    fontWeight: "600",
+    flexShrink: 0,
   },
   headerSub: {
     fontSize: 11,
   },
+  headerSubSingleLine: {
+    fontSize: 11,
+    flexShrink: 1,
+    minWidth: 0,
+  },
   modelBadgeRow: {
     flexDirection: "row",
     alignItems: "center",
-    alignSelf: "flex-start",
+    alignSelf: "center",
     gap: 4,
-    maxWidth: "100%",
+    height: 22,
+    maxWidth: 200,
     paddingHorizontal: 6,
-    paddingVertical: 2,
     borderRadius: 6,
     borderWidth: 1,
+    flexShrink: 1,
   },
   modelBadgeText: {
     fontSize: 10,
@@ -4852,10 +4886,15 @@ const styles = StyleSheet.create({
   headerRight: {
     flexDirection: "row",
     alignItems: "center",
-    flexWrap: "wrap",
     gap: 6,
-    flexShrink: 1,
+    flexShrink: 0,
     minWidth: 0,
+  },
+  headerRightWrap: {
+    flexWrap: "wrap",
+  },
+  headerRightNoWrap: {
+    flexWrap: "nowrap",
   },
   headerRightActions: {
     flexDirection: "row",
@@ -4871,10 +4910,10 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    maxWidth: 260,
+    height: 28,
+    maxWidth: 220,
     minWidth: 0,
     paddingHorizontal: 10,
-    paddingVertical: 5,
     borderRadius: 7,
     borderWidth: 1,
   },
@@ -5070,9 +5109,6 @@ const styles = StyleSheet.create({
     gap: 6,
     borderBottomWidth: 1,
   },
-  compactRibbonReady: {
-    height: 34,
-  },
   compactRibbonInnerRow: {
     flex: 1,
     minWidth: 0,
@@ -5096,12 +5132,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     flexShrink: 0,
-  },
-  compactLinkedTasksStrip: {
-    height: 32,
-    justifyContent: "center",
-    paddingHorizontal: 10,
-    borderBottomWidth: 1,
   },
   overviewBody: {
     gap: 10,
@@ -5156,10 +5186,12 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   headerBtn: {
+    height: 28,
     paddingHorizontal: 9,
-    paddingVertical: 5,
     borderRadius: 7,
     borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
   },
   inspectorToggleInner: {
     flexDirection: "row",
@@ -5289,10 +5321,40 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderBottomWidth: 1,
   },
-  linkedTasksStrip: {
+  contextStatusStrip: {
+    flexDirection: "row",
+    flexWrap: "nowrap",
+    alignItems: "center",
+    minHeight: 34,
+    gap: 10,
     paddingHorizontal: 14,
-    paddingVertical: 5,
+    paddingVertical: 4,
     borderBottomWidth: 1,
+  },
+  compactContextStatusStrip: {
+    height: 34,
+    flexDirection: "row",
+    flexWrap: "nowrap",
+    alignItems: "center",
+    paddingHorizontal: 10,
+    gap: 6,
+    borderBottomWidth: 1,
+  },
+  statusStripDivider: {
+    width: 1,
+    height: 16,
+    flexShrink: 0,
+  },
+  linkedTasksSection: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  linkedTasksScroll: {
+    flex: 1,
+    minWidth: 0,
   },
   linkedTasksStripContent: {
     flexDirection: "row",
@@ -5307,39 +5369,66 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     paddingHorizontal: 8,
     paddingVertical: 3,
+    flexShrink: 0,
   },
   linkedTaskDot: {
     width: 6,
     height: 6,
     borderRadius: 3,
   },
-  readyBanner: {
+  archiveSectionSolo: {
+    flex: 1,
+    minWidth: 0,
     flexDirection: "row",
-    flexWrap: "wrap",
+    flexWrap: "nowrap",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderBottomWidth: 1,
   },
-  readyBannerTextRow: {
+  archiveSectionDual: {
+    flexShrink: 0,
+    flexDirection: "row",
+    flexWrap: "nowrap",
+    alignItems: "center",
+    gap: 8,
+  },
+  compactArchiveSection: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    flexWrap: "nowrap",
+    alignItems: "center",
+    gap: 6,
+  },
+  archiveTextRowSolo: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
     flex: 1,
-    minWidth: 180,
+    minWidth: 0,
+  },
+  archiveTextRowDual: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    flexShrink: 0,
   },
   readyBannerActions: {
     flexDirection: "row",
-    flexWrap: "wrap",
+    flexWrap: "nowrap",
     alignItems: "center",
     gap: 6,
+    flexShrink: 0,
   },
-  readyActionBtn: {
+  statusStripActionBtn: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
+    height: 24,
+    paddingHorizontal: 8,
+    borderRadius: 6,
+    borderWidth: 1,
+    flexShrink: 0,
   },
   chatBody: {
     flex: 1,

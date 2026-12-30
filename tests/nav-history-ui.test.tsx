@@ -590,4 +590,53 @@ describe("NavHistoryControls overlay, host labels & prefix dedup", () => {
       });
     }
   });
+
+  it("in compact mode shows back/forward arrows only when actionable and returns null when neither", async () => {
+    setPlatformOs("ios");
+
+    const mountCompact = async (canGoBack: boolean, canGoForward: boolean) => {
+      let renderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <NavHistoryControls
+            canGoBack={canGoBack}
+            canGoForward={canGoForward}
+            backEntry={canGoBack ? SAMPLE_ENTRIES[2] : null}
+            forwardEntry={canGoForward ? SAMPLE_ENTRIES[3] : null}
+            theme={TEST_BOT_THEME}
+            compact
+            testIDPrefix="compact-nav"
+            onBack={() => {}}
+            onForward={() => {}}
+          />,
+        );
+      });
+      return renderer;
+    };
+
+    const hasId = (r: TestRenderer.ReactTestRenderer, id: string) =>
+      r.root.findAll((n) => n.props?.testID === id).length > 0;
+
+    const rNone = await mountCompact(false, false);
+    expect(hasId(rNone, "compact-nav-controls")).toBe(false);
+    await act(async () => rNone.unmount());
+
+    const rBackOnly = await mountCompact(true, false);
+    expect(hasId(rBackOnly, "compact-nav-back-btn")).toBe(true);
+    expect(hasId(rBackOnly, "compact-nav-forward-btn")).toBe(false);
+    expect(collectNativeViolations(rBackOnly.root)).toEqual([]);
+    await act(async () => rBackOnly.unmount());
+
+    const rFwdOnly = await mountCompact(false, true);
+    expect(hasId(rFwdOnly, "compact-nav-back-btn")).toBe(false);
+    expect(hasId(rFwdOnly, "compact-nav-forward-btn")).toBe(true);
+    expect(collectNativeViolations(rFwdOnly.root)).toEqual([]);
+    await act(async () => rFwdOnly.unmount());
+
+    const rBoth = await mountCompact(true, true);
+    expect(hasId(rBoth, "compact-nav-back-btn")).toBe(true);
+    expect(hasId(rBoth, "compact-nav-forward-btn")).toBe(true);
+    expect(collectNativeViolations(rBoth.root)).toEqual([]);
+    await act(async () => rBoth.unmount());
+  });
 });

@@ -1197,10 +1197,17 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 25));
       });
-      const badgeBtn = findPressable(wbRenderer.root, "bots.workbenchModelBadgeLabel");
+      const badgeBtn = wbRenderer.root.find(
+        (n) =>
+          n.type === Pressable &&
+          n.props?.testID === "bot-workbench-model-pill" &&
+          typeof n.props?.onPress === "function",
+      );
       expect(badgeBtn).toBeDefined();
+      expect(badgeBtn.props.accessibilityLabel).toBe("bots.workbenchModelBadgeLabel");
+      expect(collectText(badgeBtn)).not.toContain("bots.workbenchModelBadgeLabel");
       await act(async () => {
-        badgeBtn!.props.onPress();
+        badgeBtn.props.onPress();
         await new Promise((resolve) => setTimeout(resolve, 15));
       });
       expect(collectText(wbRenderer.root)).toContain("bots.modelModeCustom");
@@ -1259,8 +1266,12 @@ describe("BotEditorModal UI safety & provider/model catalog", () => {
         await act(async () => {
           await new Promise((resolve) => setTimeout(resolve, 25));
         });
-        expect(collectText(wbRenderer.root)).toContain("bots.workbenchModelBadgeLabel");
-        expect(findPressable(wbRenderer.root, "bots.workbenchModelBadgeLabel")).toBeUndefined();
+        const readOnlyBadge = wbRenderer.root.find(
+          (n) => n.props?.testID === "bot-workbench-model-pill",
+        );
+        expect(readOnlyBadge.type).not.toBe(Pressable);
+        expect(readOnlyBadge.props.accessibilityLabel).toBe("bots.workbenchModelBadgeLabel");
+        expect(collectText(readOnlyBadge)).not.toContain("bots.workbenchModelBadgeLabel");
         await act(async () => wbRenderer.unmount());
       } finally {
         readOnlyReg.dispose();
