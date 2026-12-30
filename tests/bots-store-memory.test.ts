@@ -5,7 +5,11 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BotMemoryStore } from "../server/bot-memory.js";
+import {
+  BotMemoryStore,
+  computeMemorySearchScore,
+  memoryPathWeight,
+} from "../server/bot-memory.js";
 import { BotStore, normalizeArchiveMemoryRelPath } from "../server/bot-store.js";
 import { BotThreadSummarySchema, DEFAULT_BOT_MEMORY_POLICY } from "../shared/contracts.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
@@ -4167,5 +4171,132 @@ describe("BotStore and BotMemoryStore", () => {
       "memory/private/alice/secret.md",
     ]);
     expect(aliceMixed.every((h) => h.snippet.length > 0)).toBe(true);
+  });
+
+  it("scores memory paths and time decay accurately with safe fallback for invalid timestamps", () => {
+    expect(memoryPathWeight("MEMORY.md")).toBe(3.0);
+    expect(memoryPathWeight("memory/topics/deploy.md")).toBe(2.0);
+    expect(memoryPathWeight("memory/daily/2026-12-30.md")).toBe(1.2);
+    expect(memoryPathWeight("memory/learned-2026-12.md")).toBe(0.7);
+    expect(memoryPathWeight("memory/digest-2026-12.md")).toBe(0.9);
+    expect(memoryPathWeight("memory/private/alice/note.md")).toBe(0.9);
+
+    const nowMs = Date.parse("2026-12-30T00:00:00.000Z");
+    const freshScore = computeMemorySearchScore({
+      relPath: "MEMORY.md",
+      updatedAt: "2026-12-30T00:00:00.000Z",
+      relevance: 2.0,
+      nowMs,
+    });
+    expect(freshScore).toBeCloseTo(2.0 * 3.0 * 1.0, 6);
+
+    const oldScore = computeMemorySearchScore({
+      relPath: "MEMORY.md",
+      updatedAt: "2026-11-30T00:00:00.000Z",
+      relevance: 2.0,
+      nowMs,
+    });
+    expect(oldScore).toBeCloseTo(2.0 * 3.0 * (0.6 + 0.4 * Math.exp(-1)), 6);
+
+    const invalidScore = computeMemorySearchScore({
+      relPath: "memory/topics/ops.md",
+      updatedAt: "not-a-timestamp",
+      relevance: 1.0,
+      nowMs,
+    });
+    expect(invalidScore).toBeCloseTo(1.0 * 2.0 * 0.6, 6);
+  });
+
+  it("ranks FTS and LIKE hits by path weight and time decay while keeping empty query sorted by updatedAt", () => {
+    const botId = "search-ranking-bot";
+    const sharedText = "发布规则：deploygate 必须通过值守复核。";
+    const now = new Date();
+    const sixtyDaysAgo = new Date(now.getTime() - 60 * 86_400_000);
+    const botDir = store.ensureBotDir(botId, "# Soul", sharedText);
+
+    const setMtime = (relPath: string, date: Date) => {
+      fs.utimesSync(path.join(botDir, relPath), date, date);
+    };
+
+    store.writeArchiveMemory(botId, "memory/topics/a.md", sharedText);
+    store.writeArchiveMemory(botId, "memory/daily/2026-12-30.md", sharedText);
+    store.writeArchiveMemory(botId, "memory/learned-2026-12.md", sharedText);
+    store.writeArchiveMemory(botId, "memory/digest-2026-12.md", sharedText);
+
+    // Same timestamp -> pure path weight ordering for both FTS and LIKE.
+    for (const rel of [
+      "MEMORY.md",
+      "memory/topics/a.md",
+      "memory/daily/2026-12-30.md",
+      "memory/learned-2026-12.md",
+      "memory/digest-2026-12.md",
+    ]) {
+      setMtime(rel, now);
+    }
+
+    const expectedOrder = [
+      "MEMORY.md",
+      "memory/topics/a.md",
+      "memory/daily/2026-12-30.md",
+      "memory/digest-2026-12.md",
+      "memory/learned-2026-12.md",
+    ];
+    expect(memoryStore.searchMemory(botId, "deploygate", 10).map((h) => h.relPath)).toEqual(
+      expectedOrder,
+    );
+    expect(memoryStore.searchMemory(botId, "值守", 10).map((h) => h.relPath)).toEqual(
+      expectedOrder,
+    );
+
+    // Same path class: recent daily doc beats 60-day-old daily doc in both FTS and LIKE.
+    store.writeArchiveMemory(botId, "memory/daily/2026-10-31.md", sharedText);
+    setMtime("memory/daily/2026-10-31.md", sixtyDaysAgo);
+
+    const ftsDaily = memoryStore
+      .searchMemory(botId, "deploygate", 10)
+      .filter((h) => h.relPath.startsWith("memory/daily/"))
+      .map((h) => h.relPath);
+    expect(ftsDaily).toEqual(["memory/daily/2026-12-30.md", "memory/daily/2026-10-31.md"]);
+
+    const likeDaily = memoryStore
+      .searchMemory(botId, "值守", 10)
+      .filter((h) => h.relPath.startsWith("memory/daily/"))
+      .map((h) => h.relPath);
+    expect(likeDaily).toEqual(["memory/daily/2026-12-30.md", "memory/daily/2026-10-31.md"]);
+
+    // Candidate pool: even with 20 newer daily docs, older MEMORY.md still ranks #1 with limit=3.
+    const poolBotId = "search-ranking-pool-bot";
+    const poolBotDir = store.ensureBotDir(poolBotId, "# Soul", "核心规范：poolterm 与值守。");
+    fs.utimesSync(path.join(poolBotDir, "MEMORY.md"), sixtyDaysAgo, sixtyDaysAgo);
+    for (let i = 0; i < 20; i += 1) {
+      const rel = `memory/daily/2026-12-${String(i + 1).padStart(2, "0")}.md`;
+      store.writeArchiveMemory(poolBotId, rel, "日志：poolterm poolterm 值守记录。");
+      const docTime = new Date(now.getTime() - i * 3_600_000);
+      fs.utimesSync(path.join(poolBotDir, rel), docTime, docTime);
+    }
+
+    expect(memoryStore.searchMemory(poolBotId, "poolterm", 3)[0]?.relPath).toBe("MEMORY.md");
+    expect(memoryStore.searchMemory(poolBotId, "值守", 3)[0]?.relPath).toBe("MEMORY.md");
+
+    // Empty query preserves updated_at DESC ordering (newest daily doc before old MEMORY.md).
+    expect(memoryStore.searchMemory(poolBotId, "", 3)[0]?.relPath).toBe(
+      "memory/daily/2026-12-01.md",
+    );
+  });
+
+  it("centers snippet around the earliest matching token for non-adjacent multi-word queries", () => {
+    const botId = "snippet-center-bot";
+    const filler = "背景说明段落内容。".repeat(30); // > 240 chars before the match
+    const doc = `${filler} 线上 OCR 服务需要关注 并发 阈值，超过 限制 会触发退避重试。`;
+    store.ensureBotDir(botId, "# Soul", doc);
+
+    const hits = memoryStore.searchMemory(botId, "OCR 并发 限制", 5);
+    expect(hits).toHaveLength(1);
+    const snippet = hits[0]!.snippet;
+    expect(snippet.startsWith("…")).toBe(true);
+    expect(snippet).toContain("OCR");
+    expect(snippet).toContain("并发");
+    expect(snippet).toContain("限制");
+    expect(snippet).not.toContain(doc.slice(0, 60));
   });
 });
