@@ -10,7 +10,7 @@ import {
   type BotGraphTopologyPayload,
   type BotGraphTopologyWorkspaceGroup,
 } from "../shared/contracts.js";
-import { withColorAlpha } from "./appearance.js";
+import { ensureContrastColor, withColorAlpha } from "./appearance.js";
 import type { BotGraphSelection } from "./bot-graph-detail-drawer.js";
 import {
   computeHistoryCountsByBot,
@@ -18,11 +18,14 @@ import {
   computeLiveGraphLayout,
   computeLiveRunningAgentCount,
   computeLiveWorkspaceStatus,
+  computeP1ScrollHintInfo,
   filterLiveWorkspaces,
   formatOutgoingSummaryLabel,
   getBotDisplayShortLabel,
   isSilentIdleBot,
+  resolveOutgoingSummaryKind,
   sanitizeLiveText,
+  shouldShowBotSubtitle,
   sortRootTasksByUrgency,
   type LiveBusinessStage,
 } from "./bot-graph-live-model.js";
@@ -47,6 +50,7 @@ export interface BotGraphLiveViewProps {
   onToggleIdleBots(): void;
   onSelect(selection: BotGraphSelection): void;
   onOpenBotSchedules(bot: BotGraphTopologyBotNode): void;
+  onOpenBotBlockedTasks?(bot: BotGraphTopologyBotNode): void;
   onOpenRootTask(rootTaskId: string): void;
   onJumpToTriggers(): void;
   onJumpToArchivedWorkspaces(): void;
@@ -206,6 +210,7 @@ export function BotGraphLiveView({
   onToggleIdleBots,
   onSelect,
   onOpenBotSchedules,
+  onOpenBotBlockedTasks,
   onOpenRootTask,
   onJumpToTriggers,
   onJumpToArchivedWorkspaces,
@@ -213,6 +218,10 @@ export function BotGraphLiveView({
   const { t } = useTeamCollabTranslation();
   const fallbackBotLabel = t("botGraph.liveFallbackBot");
   const fallbackWorkspaceLabel = t("botGraph.liveFallbackWorkspace");
+  const readableAccentOnSurface1 = useMemo(
+    () => ensureContrastColor(theme.colors.accent, theme.colors.surface1, 4.5),
+    [theme.colors.accent, theme.colors.surface1],
+  );
   const outgoingFormatters = useMemo(
     () => ({
       wsAgents: (ws: number, agents: number) =>
@@ -225,10 +234,19 @@ export function BotGraphLiveView({
           "botGraph.liveOutSummaryAgents",
         ),
       blocked: (count: number) => t("botGraph.liveOutSummaryBlocked", { count }),
+      activeTasks: (count: number) =>
+        translateCount(
+          t,
+          count,
+          "botGraph.liveOutSummaryActiveTasksOne",
+          "botGraph.liveOutSummaryActiveTasks",
+        ),
     }),
     [t],
   );
   const [hoveredEdgeKey, setHoveredEdgeKey] = useState<string | null>(null);
+  const [p1ViewportHeight, setP1ViewportHeight] = useState(0);
+  const [p1ContentHeight, setP1ContentHeight] = useState(0);
 
   const isWideSplit = containerWidth >= 1020 && !hideRightRail;
   const isCompactHeader = containerWidth < 760;
@@ -275,6 +293,15 @@ export function BotGraphLiveView({
   const stoppedMismatchCount = useMemo(
     () => sortedRootTasks.filter((item) => item.progress.isRunsStoppedWithOpenTasks).length,
     [sortedRootTasks],
+  );
+  const p1ScrollHint = useMemo(
+    () =>
+      computeP1ScrollHintInfo({
+        total: sortedRootTasks.length,
+        containerHeight: p1ViewportHeight,
+        contentHeight: p1ContentHeight,
+      }),
+    [sortedRootTasks.length, p1ViewportHeight, p1ContentHeight],
   );
 
   const graphLayoutWidth = isWideSplit
@@ -638,55 +665,19 @@ export function BotGraphLiveView({
           </View>
           <View testID="bot-live-badge-legend" style={styles.badgeKeyRow}>
             <View style={styles.badgeKeyItem}>
-              <View
-                style={[
-                  styles.badgeKeyChip,
-                  {
-                    borderColor: withColorAlpha(theme.colors.accent, 0.45),
-                    backgroundColor: withColorAlpha(theme.colors.accent, 0.1),
-                  },
-                ]}
-              >
-                <Text style={[styles.badgeKeyChipText, { color: theme.colors.accent }]}>
-                  {t("botGraph.liveLegendCornerIn")}
-                </Text>
-              </View>
+              <View style={[styles.legendDot, { backgroundColor: readableAccentOnSurface1 }]} />
               <Text style={[styles.badgeKeyLabel, { color: theme.colors.foregroundMuted }]}>
                 {t("botGraph.liveLegendIn")}
               </Text>
             </View>
             <View style={styles.badgeKeyItem}>
-              <View
-                style={[
-                  styles.badgeKeyChip,
-                  {
-                    borderColor: theme.colors.statusWarning,
-                    backgroundColor: theme.colors.statusWarning,
-                  },
-                ]}
-              >
-                <Text style={[styles.badgeKeyChipText, { color: theme.colors.surface0 }]}>
-                  {t("botGraph.liveLegendCornerStatus")}
-                </Text>
-              </View>
+              <View style={[styles.legendDot, { backgroundColor: theme.colors.statusWarning }]} />
               <Text style={[styles.badgeKeyLabel, { color: theme.colors.foregroundMuted }]}>
                 {t("botGraph.liveLegendStatus")}
               </Text>
             </View>
             <View style={styles.badgeKeyItem}>
-              <View
-                style={[
-                  styles.badgeKeyChip,
-                  {
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface2,
-                  },
-                ]}
-              >
-                <Text style={[styles.badgeKeyChipText, { color: theme.colors.foreground }]}>
-                  {t("botGraph.liveLegendCornerOut")}
-                </Text>
-              </View>
+              <View style={[styles.legendDot, { backgroundColor: theme.colors.foregroundMuted }]} />
               <Text style={[styles.badgeKeyLabel, { color: theme.colors.foregroundMuted }]}>
                 {t("botGraph.liveLegendOut")}
               </Text>
@@ -913,6 +904,14 @@ export function BotGraphLiveView({
                 statusText = t("botGraph.liveStatusRunning");
               }
 
+              const botShortLabel = getBotDisplayShortLabel(bot, fallbackBotLabel);
+              const showBotSub = shouldShowBotSubtitle(bot, fallbackBotLabel);
+              const botFullName = sanitizeLiveText(bot.name);
+              const outKind = resolveOutgoingSummaryKind(bot.outgoingSummary);
+              const outText = formatOutgoingSummaryLabel(bot.outgoingSummary, outgoingFormatters);
+              const isBlockedOut =
+                outKind === "blocked" && (bot.outgoingSummary?.blockedCount ?? 0) > 0;
+
               return (
                 <View
                   key={rect.nodeKey}
@@ -940,14 +939,17 @@ export function BotGraphLiveView({
                       numberOfLines={1}
                       style={[styles.nodeTitle, { color: theme.colors.foreground }]}
                     >
-                      {getBotDisplayShortLabel(bot, fallbackBotLabel)}
+                      {botShortLabel}
                     </Text>
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
-                    >
-                      {sanitizeLiveText(bot.name) || getBotDisplayShortLabel(bot, fallbackBotLabel)}
-                    </Text>
+                    {showBotSub ? (
+                      <Text
+                        testID={`bot-node-sub-${bot.botId}`}
+                        numberOfLines={1}
+                        style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
+                      >
+                        {botFullName}
+                      </Text>
+                    ) : null}
                   </Pressable>
 
                   {/* Top-Left Corner Badge: IN (upcoming schedule) */}
@@ -961,12 +963,12 @@ export function BotGraphLiveView({
                         styles.portTopLeft,
                         {
                           backgroundColor: theme.colors.surface1,
-                          borderColor: withColorAlpha(theme.colors.accent, 0.5),
+                          borderColor: withColorAlpha(readableAccentOnSurface1, 0.7),
                         },
                       ]}
                     >
-                      <Icon name="Clock" size={10} color={theme.colors.accent} />
-                      <Text style={[styles.portBadgeText, { color: theme.colors.accent }]}>
+                      <Icon name="Clock" size={10} color={readableAccentOnSurface1} />
+                      <Text style={[styles.portBadgeText, { color: readableAccentOnSurface1 }]}>
                         {corners.extraScheduleCount > 0
                           ? `${corners.firstScheduleTime} (${t("botGraph.liveScheduleMoreCount", { count: corners.extraScheduleCount })})`
                           : corners.firstScheduleTime}
@@ -994,36 +996,59 @@ export function BotGraphLiveView({
                   </Pressable>
 
                   {/* Bottom-Right Corner Badge: OUT */}
-                  {(() => {
-                    const outText = formatOutgoingSummaryLabel(
-                      bot.outgoingSummary,
-                      outgoingFormatters,
-                    );
-                    if (!outText) return null;
-                    return (
-                      <Pressable
-                        testID={`bot-badge-out-${bot.botId}`}
-                        accessibilityRole="button"
-                        onPress={() => onSelect({ kind: "bot", bot })}
+                  {outText ? (
+                    <Pressable
+                      testID={`bot-badge-out-${bot.botId}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        isBlockedOut
+                          ? t("botGraph.liveOpenBotBlockedA11y", {
+                              name: botShortLabel,
+                              count: bot.outgoingSummary?.blockedCount ?? 0,
+                            })
+                          : outText
+                      }
+                      onPress={(ev?: { stopPropagation?: () => void }) => {
+                        ev?.stopPropagation?.();
+                        if (isBlockedOut && onOpenBotBlockedTasks) {
+                          onOpenBotBlockedTasks(bot);
+                        } else {
+                          onSelect({ kind: "bot", bot });
+                        }
+                      }}
+                      style={[
+                        styles.portBadge,
+                        styles.portBottomRight,
+                        {
+                          backgroundColor: isBlockedOut
+                            ? withColorAlpha(theme.colors.statusDanger, 0.14)
+                            : theme.colors.surface2,
+                          borderColor: isBlockedOut
+                            ? withColorAlpha(theme.colors.statusDanger, 0.55)
+                            : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Icon
+                        name="ArrowUpRight"
+                        size={10}
+                        color={isBlockedOut ? theme.colors.statusDanger : theme.colors.foreground}
+                      />
+                      <Text
+                        numberOfLines={1}
                         style={[
-                          styles.portBadge,
-                          styles.portBottomRight,
+                          styles.portBadgeText,
                           {
-                            backgroundColor: theme.colors.surface2,
-                            borderColor: theme.colors.border,
+                            color: isBlockedOut
+                              ? theme.colors.statusDanger
+                              : theme.colors.foreground,
                           },
                         ]}
                       >
-                        <Icon name="ArrowUpRight" size={10} color={theme.colors.foreground} />
-                        <Text
-                          numberOfLines={1}
-                          style={[styles.portBadgeText, { color: theme.colors.foreground }]}
-                        >
-                          {outText}
-                        </Text>
-                      </Pressable>
-                    );
-                  })()}
+                        {outText}
+                      </Text>
+                    </Pressable>
+                  ) : null}
 
                   {/* Bottom-Left Corner Badge: 30d HISTORY (hidden by default!) */}
                   {show30dOverlay ? (
@@ -1056,7 +1081,7 @@ export function BotGraphLiveView({
               const { repo, branch } = formatWorkspaceParts(wg, fallbackWorkspaceLabel);
               const ownerName = sanitizeLiveText(wg.ownerName);
               let statusKind: "blocked" | "running" | "idle" = "idle";
-              let wsStatusText = t("botGraph.liveStatusIdle");
+              let wsStatusText = t("botGraph.liveStatusSettled");
               if (wsStatus.state === "attention") {
                 statusKind = "blocked";
                 wsStatusText = t("botGraph.liveStatusAttention");
@@ -1065,16 +1090,10 @@ export function BotGraphLiveView({
                 wsStatusText = t("botGraph.liveStatusRunning");
               }
               const statusColors = resolveBotStatusBadgeColors(statusKind, theme);
-              const wsRunLabel =
-                wsStatus.state === "running"
-                  ? t("botGraph.liveStatusRunning")
-                  : t("botGraph.liveStatusSettled");
               const wsSubtitle = ownerName
-                ? `${t("botGraph.liveWsOwnerPrefix", { owner: ownerName })} · ${wsRunLabel}`
-                : wsRunLabel;
-              const wsOutLabel =
-                formatOutgoingSummaryLabel(wg.outgoingSummary, outgoingFormatters) ??
-                t("botGraph.liveWsOutPending");
+                ? t("botGraph.liveWsOwnerPrefix", { owner: ownerName })
+                : null;
+              const wsBlockedCount = wg.outgoingSummary?.blockedCount ?? 0;
 
               return (
                 <View
@@ -1110,12 +1129,14 @@ export function BotGraphLiveView({
                         {branch}
                       </Text>
                     ) : null}
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
-                    >
-                      {wsSubtitle}
-                    </Text>
+                    {wsSubtitle ? (
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
+                      >
+                        {wsSubtitle}
+                      </Text>
+                    ) : null}
                   </Pressable>
 
                   {/* Top-Left: IN agents count */}
@@ -1128,12 +1149,12 @@ export function BotGraphLiveView({
                       styles.portTopLeft,
                       {
                         backgroundColor: theme.colors.surface1,
-                        borderColor: withColorAlpha(theme.colors.accent, 0.45),
+                        borderColor: withColorAlpha(readableAccentOnSurface1, 0.7),
                       },
                     ]}
                   >
-                    <Icon name="ArrowRight" size={10} color={theme.colors.accent} />
-                    <Text style={[styles.portBadgeText, { color: theme.colors.accent }]}>
+                    <Icon name="ArrowRight" size={10} color={readableAccentOnSurface1} />
+                    <Text style={[styles.portBadgeText, { color: readableAccentOnSurface1 }]}>
                       {translateCount(
                         t,
                         wsStatus.totalAgents,
@@ -1157,25 +1178,30 @@ export function BotGraphLiveView({
                     </Text>
                   </View>
 
-                  {/* Bottom-Right: OUT */}
-                  <Pressable
-                    testID={`ws-badge-out-${wg.workspaceId ?? wg.nodeKey}`}
-                    accessibilityRole="button"
-                    onPress={() => onSelect({ kind: "workspace", workspace: wg })}
-                    style={[
-                      styles.portBadge,
-                      styles.portBottomRight,
-                      { backgroundColor: theme.colors.surface2, borderColor: theme.colors.border },
-                    ]}
-                  >
-                    <Icon name="ArrowUpRight" size={10} color={theme.colors.foreground} />
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.portBadgeText, { color: theme.colors.foreground }]}
+                  {/* Bottom-Right: only render when workspace has blocked items (avoids duplicate agents pill) */}
+                  {wsBlockedCount > 0 ? (
+                    <Pressable
+                      testID={`ws-badge-out-${wg.workspaceId ?? wg.nodeKey}`}
+                      accessibilityRole="button"
+                      onPress={() => onSelect({ kind: "workspace", workspace: wg })}
+                      style={[
+                        styles.portBadge,
+                        styles.portBottomRight,
+                        {
+                          backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.14),
+                          borderColor: withColorAlpha(theme.colors.statusDanger, 0.55),
+                        },
+                      ]}
                     >
-                      {wsOutLabel}
-                    </Text>
-                  </Pressable>
+                      <Icon name="ArrowUpRight" size={10} color={theme.colors.statusDanger} />
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.portBadgeText, { color: theme.colors.statusDanger }]}
+                      >
+                        {t("botGraph.liveOutSummaryBlocked", { count: wsBlockedCount })}
+                      </Text>
+                    </Pressable>
+                  ) : null}
 
                   {/* Bottom-Left: 30d history (hidden by default) */}
                   {show30dOverlay && wg.archivedCount > 0 ? (
@@ -1303,7 +1329,18 @@ export function BotGraphLiveView({
             </Text>
           </View>
         </View>
-        <ScrollView style={styles.sideScroll} contentContainerStyle={styles.sideScrollContent}>
+        <ScrollView
+          style={styles.sideScroll}
+          contentContainerStyle={styles.sideScrollContent}
+          onLayout={(ev) => {
+            const h = Math.round(ev.nativeEvent.layout.height);
+            if (h > 0) setP1ViewportHeight(h);
+          }}
+          onContentSizeChange={(_, h) => {
+            const rounded = Math.round(h);
+            if (rounded > 0) setP1ContentHeight(rounded);
+          }}
+        >
           <View
             testID="bot-live-p1-note"
             style={[
@@ -1312,9 +1349,19 @@ export function BotGraphLiveView({
             ]}
           >
             <Text style={[styles.stageNoteText, { color: theme.colors.foregroundMuted }]}>
-              {`${t("botGraph.liveP1NoteActive", { running: runningAgentCount })} ${
+              {`${t(
+                runningAgentCount === 1
+                  ? "botGraph.liveP1NoteActiveOne"
+                  : "botGraph.liveP1NoteActive",
+                { running: runningAgentCount },
+              )} ${
                 stoppedMismatchCount > 0
-                  ? t("botGraph.liveP1NoteStoppedMismatch", { count: stoppedMismatchCount })
+                  ? translateCount(
+                      t,
+                      stoppedMismatchCount,
+                      "botGraph.liveP1NoteStoppedMismatchOne",
+                      "botGraph.liveP1NoteStoppedMismatch",
+                    )
                   : t("botGraph.liveP1NoteAllClear")
               }`}
             </Text>
@@ -1329,6 +1376,23 @@ export function BotGraphLiveView({
             )
           )}
         </ScrollView>
+        {p1ScrollHint ? (
+          <View
+            testID="bot-live-p1-scroll-hint"
+            style={[
+              styles.p1ScrollHintBar,
+              { borderTopColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+            ]}
+          >
+            <Text style={[styles.p1ScrollHintText, { color: theme.colors.foregroundMuted }]}>
+              {t("botGraph.liveP1ScrollHint", {
+                shown: p1ScrollHint.shown,
+                total: p1ScrollHint.total,
+              })}
+            </Text>
+            <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+          </View>
+        ) : null}
       </View>
 
       {/* Card 2: Active / Settled Workspaces */}
@@ -1493,15 +1557,10 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 4,
   },
-  badgeKeyChip: {
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-  },
-  badgeKeyChipText: {
-    fontSize: 10,
-    fontWeight: "600",
+  legendDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   badgeKeyLabel: {
     fontSize: 11,
@@ -1740,5 +1799,18 @@ const styles = StyleSheet.create({
     fontSize: 12,
     paddingVertical: 12,
     textAlign: "center",
+  },
+  p1ScrollHintBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderTopWidth: 1,
+  },
+  p1ScrollHintText: {
+    fontSize: 11,
+    fontVariant: ["tabular-nums"],
   },
 });

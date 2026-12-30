@@ -699,6 +699,7 @@ describe("BotGraph PR-A live redlines and badge metadata", () => {
       workspaceCount: 0,
       agentCount: 1,
       blockedCount: 0,
+      activeTaskCount: 1,
       label: "1 代理",
     });
 
@@ -727,5 +728,79 @@ describe("BotGraph PR-A live redlines and badge metadata", () => {
       nowMs,
     });
     expect(liveAllowedOne.hiddenSummary?.omittedTriggers).toBe(2);
+  });
+
+  it("counts bots with needsReplyThreadCount > 0 even when status is preempted by running, and includes outgoingSummary.activeTaskCount", async () => {
+    const nowMs = Date.parse("2026-12-30T10:00:00.000Z");
+    const opsBot = makeTeamBot("preempted-ops", "OPS", "alice");
+    botStore.upsertBot(opsBot);
+    memoryStore.upsertThread({
+      threadId: "thr_preempt_run",
+      botId: opsBot.id,
+      agentId: "ag_preempt_run",
+      title: "Running thread",
+      kind: "human",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-30T09:00:00.000Z",
+      lastActivityAt: "2026-12-30T09:30:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_preempt_reply",
+      botId: opsBot.id,
+      agentId: "ag_preempt_reply",
+      title: "Pending reply thread",
+      kind: "human",
+      isPrimary: false,
+      lastTurnAsksUser: true,
+      lastTurnStopKind: "asks_user",
+      createdByMemberId: "alice",
+      createdAt: "2026-12-30T09:05:00.000Z",
+      lastActivityAt: "2026-12-30T09:35:00.000Z",
+    });
+    memoryStore.createTask({
+      taskId: "tsk_preempt_active",
+      ownerBotId: opsBot.id,
+      title: "Open delegated task",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "alice",
+      nowIso: "2026-12-30T09:10:00.000Z",
+    });
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "test-host",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+
+    const live = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      paseo: {
+        agents: {
+          list: async () => ({
+            entries: [
+              { id: "ag_preempt_run", title: "Running", status: "running", workspaceId: null },
+              { id: "ag_preempt_reply", title: "Waiting", status: "idle", workspaceId: null },
+            ],
+          }),
+        },
+      },
+      nowMs,
+    });
+
+    const opsNode = live.bots.find((b) => b.botId === opsBot.id)!;
+    expect(opsNode.status).toBe("running");
+    expect(opsNode.needsReplyThreadCount).toBe(1);
+    expect(live.needsReplyBotCount).toBe(1);
+    expect(live.needsReplyThreadCount).toBe(1);
+    const aliceMember = live.members.find((m) => m.memberId === "alice")!;
+    expect(aliceMember.lifecycleSummary.needsReplyBotCount).toBe(1);
+    expect(aliceMember.lifecycleSummary.needsReplyThreadCount).toBe(1);
+    expect(opsNode.outgoingSummary?.activeTaskCount).toBe(1);
   });
 });

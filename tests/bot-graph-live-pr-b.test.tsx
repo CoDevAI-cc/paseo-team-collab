@@ -32,17 +32,24 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 import {
   BARE_TOPOLOGY_ID_REGEX,
   BARE_WORKSPACE_ID_REGEX,
+  computeTopologyNeedsReplySummary,
   type BotGraphTopologyEdge,
   type BotGraphTopologyPayload,
 } from "../shared/contracts.js";
+import { computeContrastRatio, ensureContrastColor } from "../client/appearance.js";
 import {
   computeLiveGraphLayout,
+  computeP1ScrollHintInfo,
   deriveRootTaskBusinessStage,
   filterCleanUpcomingSchedules,
   filterLiveWorkspaces,
   formatOutgoingSummaryLabel,
+  resolveOutgoingSummaryKind,
+  shouldShowBotSubtitle,
   sortRootTasksByUrgency,
 } from "../client/bot-graph-live-model.js";
+import enLocale from "../client/locales/en.json" with { type: "json" };
+import zhLocale from "../client/locales/zh-CN.json" with { type: "json" };
 import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
 import { registerTeamCollabHost } from "../client/host-registry.js";
@@ -893,6 +900,287 @@ describe("PR-B Live Redesign", () => {
           (n) => n.props?.testID === "bot-live-edge-cap-bot:acme-ops->bot:acme-eng:h",
         ),
       ).toHaveLength(0);
+
+      await act(async () => tree.unmount());
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("PR-B2 regressions: needsReplyBotCount fallback, EN activeTaskCount with zero CJK, duplicate subtitle suppression, workspace single status & no duplicate agents, clickable blocked badge, singular/plural locales, P1 scroll hint, edge stagger, and WCAG AA contrast", async () => {
+    const prodLive = makeProdLive();
+
+    // 1. computeTopologyNeedsReplySummary guards stale payload needsReplyBotCount=0 when needsReplyThreadCount>0
+    const preemptedPayload: BotGraphTopologyPayload = {
+      ...prodLive,
+      needsReplyBotCount: 0,
+      needsReplyThreadCount: 5,
+      bots: prodLive.bots.map((b) =>
+        b.botId === "acme-ops"
+          ? { ...b, status: "running" as const, needsReplyThreadCount: 5 }
+          : { ...b, status: "idle" as const, needsReplyThreadCount: 0 },
+      ),
+    };
+    expect(computeTopologyNeedsReplySummary(preemptedPayload)).toEqual({
+      botCount: 1,
+      threadCount: 5,
+    });
+
+    // 2. EN activeTaskCount formats without CJK (both structured and legacy fallback)
+    const enFmt = {
+      wsAgents: (ws: number, agents: number) => `${ws} ws · ${agents} agents`,
+      agents: (agents: number) => `${agents} agents`,
+      blocked: (count: number) => `${count} blocked`,
+      activeTasks: (count: number) => (count === 1 ? "1 active task" : `${count} active tasks`),
+    };
+    expect(
+      formatOutgoingSummaryLabel(
+        {
+          label: "8 进行中任务",
+          activeTaskCount: 8,
+          workspaceCount: 0,
+          agentCount: 0,
+          blockedCount: 0,
+        },
+        enFmt,
+      ),
+    ).toBe("8 active tasks");
+    expect(
+      formatOutgoingSummaryLabel(
+        { label: "8 进行中任务", workspaceCount: 0, agentCount: 0, blockedCount: 0 },
+        enFmt,
+      ),
+    ).toBe("8 active tasks");
+    expect(resolveOutgoingSummaryKind({ workspaceCount: 0, agentCount: 0, blockedCount: 3 })).toBe(
+      "blocked",
+    );
+
+    // 3. Duplicate bot subtitle helper ignores case & surrounding whitespace
+    expect(shouldShowBotSubtitle({ name: "OPS", shortName: "OPS" })).toBe(false);
+    expect(shouldShowBotSubtitle({ name: " cto ", shortName: "CTO" })).toBe(false);
+    expect(shouldShowBotSubtitle({ name: "Acme Ops", shortName: "OPS" })).toBe(true);
+
+    // 4. Locale checks: no (s), singular/plural keys exist symmetrically, no bare wks_* or coordinate words
+    const enBotGraph = enLocale.botGraph;
+    const zhBotGraph = zhLocale.botGraph;
+    expect(enBotGraph.liveP1NoteStoppedMismatchOne).toContain("root task");
+    expect(enBotGraph.liveP1NoteStoppedMismatchOne).not.toContain("(s)");
+    expect(enBotGraph.liveP1NoteStoppedMismatch).toContain("root tasks");
+    expect(enBotGraph.liveP1NoteStoppedMismatch).not.toContain("(s)");
+    expect(enBotGraph.liveFooterEmptyWs).not.toContain("wks_*");
+    expect(zhBotGraph.liveFooterEmptyWs).not.toContain("wks_*");
+    expect(enBotGraph.liveP1NoteActiveOne).toBeDefined();
+    expect(zhBotGraph.liveP1NoteActiveOne).toBeDefined();
+    expect(enBotGraph.liveOutSummaryActiveTasksOne).toBeDefined();
+    expect(zhBotGraph.liveOutSummaryActiveTasksOne).toBeDefined();
+    expect(enBotGraph.liveP1ScrollHint).toBeDefined();
+    expect(zhBotGraph.liveP1ScrollHint).toBeDefined();
+    expect(enBotGraph.runningSummary).toContain("bots");
+    expect(enBotGraph.runningSummary).toContain("agents");
+
+    // 5. P1 scroll hint helper
+    expect(computeP1ScrollHintInfo({ total: 3, containerHeight: 0, contentHeight: 0 })).toBeNull();
+    expect(computeP1ScrollHintInfo({ total: 13, containerHeight: 0, contentHeight: 0 })).toEqual({
+      shown: 4,
+      total: 13,
+    });
+    expect(
+      computeP1ScrollHintInfo({ total: 13, containerHeight: 360, contentHeight: 980 }),
+    ).toMatchObject({ total: 13 });
+    expect(
+      computeP1ScrollHintInfo({ total: 13, containerHeight: 1000, contentHeight: 980 }),
+    ).toBeNull();
+
+    // 6. WCAG AA contrast boost for dim green accent on dark and light surfaces
+    const boostedDark = ensureContrastColor("#16a34a", "#181a1b", 4.5);
+    expect(computeContrastRatio(boostedDark, "#181a1b")).toBeGreaterThanOrEqual(4.5);
+    const boostedLight = ensureContrastColor("#22c55e", "#ffffff", 4.5);
+    expect(computeContrastRatio(boostedLight, "#ffffff")).toBeGreaterThanOrEqual(4.5);
+
+    // 7. Adjacent sibling edge capsules stagger horizontally & clear node borders
+    const dualFanPayload: BotGraphTopologyPayload = {
+      ...prodLive,
+      edges: [
+        ...prodLive.edges,
+        {
+          edgeKey: "delegation:active:bot:acme-coord->bot:acme-ops",
+          kind: "delegation",
+          layer: "active",
+          fromNodeKey: "bot:acme-coord",
+          toNodeKey: "bot:acme-ops",
+          count: 10,
+          severity: "normal",
+          rootTaskIds: [],
+          items: [],
+        },
+        {
+          edgeKey: "delegation:active:bot:acme-coord->bot:acme-eng",
+          kind: "delegation",
+          layer: "active",
+          fromNodeKey: "bot:acme-coord",
+          toNodeKey: "bot:acme-eng",
+          count: 12,
+          severity: "normal",
+          rootTaskIds: [],
+          items: [],
+        },
+      ],
+    };
+    const fanVisibleBots = dualFanPayload.bots.filter((b) =>
+      ["acme-coord", "acme-ops", "acme-eng"].includes(b.botId),
+    );
+    const fanLayout = computeLiveGraphLayout({
+      topology: dualFanPayload,
+      visibleBots: fanVisibleBots,
+      visibleWorkspaces: dualFanPayload.workspaceGroups,
+      show30dOverlay: false,
+      width: 960,
+    });
+    const cooRect = fanLayout.botRects.find((r) => r.nodeKey === "bot:acme-coord")!;
+    const eOps = fanLayout.edgePaths.find(
+      (e) => e.fromNodeKey === "bot:acme-coord" && e.toNodeKey === "bot:acme-ops",
+    )!;
+    const eEng = fanLayout.edgePaths.find(
+      (e) => e.fromNodeKey === "bot:acme-coord" && e.toNodeKey === "bot:acme-eng",
+    )!;
+    expect(eOps.midX).not.toBe(eEng.midX);
+    expect(eOps.midX).toBeGreaterThanOrEqual(cooRect.x + cooRect.width + 20);
+    expect(eEng.midX).toBeGreaterThanOrEqual(cooRect.x + cooRect.width + 20);
+
+    // 8. Live UI integration: duplicate subtitle hidden, workspace deduplicated, clickable blocked badge, truncated neutral pill, P1 overflow hint
+    const uiPayload: BotGraphTopologyPayload = {
+      ...preemptedPayload,
+      truncated: {
+        tasks: true,
+        dispatches: true,
+        delegations: true,
+        triggerRuns: false,
+        taskEvents: false,
+      },
+      bots: prodLive.bots.map((b) => {
+        if (b.botId === "acme-ops") {
+          return {
+            ...b,
+            name: "OPS",
+            shortName: "OPS",
+            status: "running" as const,
+            needsReplyThreadCount: 5,
+            outgoingSummary: { workspaceCount: 0, agentCount: 0, blockedCount: 3 },
+          };
+        }
+        if (b.botId === "acme-coord") {
+          return {
+            ...b,
+            name: " cto ",
+            shortName: "CTO",
+            outgoingSummary: {
+              label: "8 进行中任务",
+              activeTaskCount: 8,
+              workspaceCount: 0,
+              agentCount: 0,
+              blockedCount: 0,
+            },
+          };
+        }
+        return b;
+      }),
+      tasks: [
+        {
+          nodeKey: "task:tsk_ops_blk_1",
+          taskId: "tsk_ops_blk_1",
+          rootTaskId: "tsk_acme_funnel",
+          threadId: null,
+          ownerBotId: "acme-ops",
+          title: "Fix blocked deploy token",
+          status: "blocked",
+          driftState: "none",
+          executorKind: "self",
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 0,
+          reopenCount: 0,
+          isExpanded: true,
+        },
+      ],
+      rootTaskChoices: [
+        ...prodLive.rootTaskChoices,
+        { ...prodLive.rootTaskChoices[0]!, rootTaskId: "tsk_extra_4", title: "Extra task 4" },
+        { ...prodLive.rootTaskChoices[0]!, rootTaskId: "tsk_extra_5", title: "Extra task 5" },
+      ],
+    };
+
+    const reg = registerTeamCollabHost({
+      hostId: "prb2-host",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => uiPayload,
+      getBotTaskFlow: async (input) =>
+        buildShowcaseBotTaskFlow("mac-studio-01", input.rootTaskIds ?? [input.rootTaskId!]),
+    });
+
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "prb2-host", label: "Acme Studio" } as never}
+            layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+            params={{ hostId: "prb2-host", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "bot-graph-screen").props as {
+            onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+          }
+        ).onLayout({ nativeEvent: { layout: { width: 1440, height: 900 } } });
+        await flush();
+      });
+
+      // Duplicate subtitles suppressed on OPS/OPS and " cto "/CTO
+      expect(tree.root.findAll((n) => n.props?.testID === "bot-node-sub-acme-ops")).toHaveLength(0);
+      expect(tree.root.findAll((n) => n.props?.testID === "bot-node-sub-acme-coord")).toHaveLength(
+        0,
+      );
+
+      // Workspace card has no duplicate bottom-right agents badge and does not mix Idle + Settled
+      expect(
+        tree.root.findAll((n) => n.props?.testID === "ws-badge-out-ws-acme-funnel"),
+      ).toHaveLength(0);
+      const wsCardTokens = collectTextContent(
+        findByTestIdUnique(tree.root, "graph-node-ws:ws-acme-funnel"),
+      ).join(" ");
+      expect(wsCardTokens).not.toContain("liveStatusSettled");
+      const wsStatusBadgeTokens = collectTextContent(
+        findByTestIdUnique(tree.root, "ws-badge-status-ws-acme-funnel"),
+      ).join(" ");
+      expect(wsStatusBadgeTokens).toContain("liveStatusSettled");
+
+      // Truncated pill uses quiet neutral border (not bright amber statusWarning)
+      const truncStyle = StyleSheet.flatten(
+        findByTestIdUnique(tree.root, "bot-graph-truncated-pill").props.style as never,
+      ) as { borderColor?: string };
+      expect(truncStyle.borderColor).toBe(TEST_THEME.colors.border);
+
+      // P1 overflow scroll hint visible for 5 root tasks
+      expect(findByTestIdUnique(tree.root, "bot-live-p1-scroll-hint")).toBeDefined();
+
+      // Clicking OPS's blocked badge opens the dedicated blocked drawer with blocked task
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "bot-badge-out-acme-ops").props as {
+            onPress: (ev?: { stopPropagation?: () => void }) => void;
+          }
+        ).onPress({ stopPropagation: vi.fn() });
+        await flush();
+      });
+      const blockedDrawer = findByTestIdUnique(tree.root, "bot-graph-blocked-drawer-acme-ops");
+      expect(collectTextContent(blockedDrawer).join(" ")).toContain("Fix blocked deploy token");
 
       await act(async () => tree.unmount());
     } finally {

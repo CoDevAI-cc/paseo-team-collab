@@ -181,6 +181,7 @@ function getSelectionKey(selection: BotGraphSelection | null): string | null {
   if (selection.kind === "trigger") return selection.trigger.nodeKey;
   if (selection.kind === "bot") return selection.bot.nodeKey;
   if (selection.kind === "bot_schedules") return `${selection.bot.nodeKey}:schedules`;
+  if (selection.kind === "bot_blocked") return `${selection.bot.nodeKey}:blocked`;
   return selection.agent.nodeKey;
 }
 
@@ -882,6 +883,10 @@ export function BotGraphScreen({
     () => computeLiveRunningAgentCount(liveWorkspacesResult.visible),
     [liveWorkspacesResult.visible],
   );
+  const liveRunningBotsCount = useMemo(
+    () => (topology ? topology.bots.filter((b) => b.status === "running").length : 0),
+    [topology],
+  );
   const liveP0Items = useMemo(() => (topology ? extractLiveP0Items(topology) : []), [topology]);
   const liveIdleBotsCount = useMemo(
     () =>
@@ -1091,6 +1096,10 @@ export function BotGraphScreen({
       const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
       return fresh ? { kind: "bot_schedules", bot: fresh } : null;
     }
+    if (selection.kind === "bot_blocked") {
+      const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
+      return fresh ? { kind: "bot_blocked", bot: fresh } : null;
+    }
     if (selection.kind === "thread") {
       const fresh = (activeDrawerTopology.threads ?? []).find(
         (thr) => thr.nodeKey === selection.thread.nodeKey,
@@ -1272,45 +1281,63 @@ export function BotGraphScreen({
       </Pressable>
     ) : null;
 
-  const renderRunningPill = () => (
-    <View
-      testID="bot-graph-running-summary"
-      style={[
-        styles.summaryPill,
-        {
-          backgroundColor:
-            liveRunningCount > 0
+  const renderRunningPill = () => {
+    const anyRunning = liveRunningBotsCount > 0 || liveRunningCount > 0;
+    let runningKey:
+      | "botGraph.runningSummary"
+      | "botGraph.runningSummaryOneBot"
+      | "botGraph.runningSummaryOneAgent"
+      | "botGraph.runningSummaryOneBoth" = "botGraph.runningSummary";
+    if (liveRunningBotsCount === 1 && liveRunningCount === 1) {
+      runningKey = "botGraph.runningSummaryOneBoth";
+    } else if (liveRunningBotsCount === 1) {
+      runningKey = "botGraph.runningSummaryOneBot";
+    } else if (liveRunningCount === 1) {
+      runningKey = "botGraph.runningSummaryOneAgent";
+    }
+    return (
+      <View
+        testID="bot-graph-running-summary"
+        style={[
+          styles.summaryPill,
+          {
+            backgroundColor: anyRunning
               ? withColorAlpha(theme.colors.statusSuccess, 0.12)
               : theme.colors.surface2,
-          borderColor:
-            liveRunningCount > 0
+            borderColor: anyRunning
               ? withColorAlpha(theme.colors.statusSuccess, 0.45)
               : theme.colors.border,
-        },
-      ]}
-    >
-      <View
-        style={[
-          styles.summaryDot,
-          {
-            backgroundColor:
-              liveRunningCount > 0 ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
-          },
-        ]}
-      />
-      <Text
-        numberOfLines={1}
-        style={[
-          styles.summaryPillText,
-          {
-            color: liveRunningCount > 0 ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
           },
         ]}
       >
-        {t("botGraph.runningSummary", { count: liveRunningCount })}
-      </Text>
-    </View>
-  );
+        <View
+          style={[
+            styles.summaryDot,
+            {
+              backgroundColor: anyRunning
+                ? theme.colors.statusSuccess
+                : theme.colors.foregroundMuted,
+            },
+          ]}
+        />
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.summaryPillText,
+            {
+              color: anyRunning ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
+            },
+          ]}
+        >
+          {t(runningKey, {
+            bots: liveRunningBotsCount,
+            agents: liveRunningCount,
+            count: liveRunningCount,
+          })}
+        </Text>
+      </View>
+    );
+  };
 
   const handleToggle30dOverlay = useCallback(() => {
     updateSidebarPreferences({ botGraphShowHistory30d: !show30dOverlay });
@@ -1651,15 +1678,15 @@ export function BotGraphScreen({
           style={[
             styles.summaryPill,
             {
-              backgroundColor: theme.colors.surface1,
-              borderColor: theme.colors.statusWarning,
+              backgroundColor: showTruncatedPopover ? theme.colors.surface2 : theme.colors.surface1,
+              borderColor: theme.colors.border,
             },
           ]}
         >
-          <Icon name="AlertCircle" size={11} color={theme.colors.statusWarning} />
+          <Icon name="Info" size={11} color={theme.colors.foregroundMuted} />
           <Text
             numberOfLines={1}
-            style={[styles.summaryPillText, { color: theme.colors.statusWarning }]}
+            style={[styles.summaryPillText, { color: theme.colors.foregroundMuted }]}
           >
             {t("botGraph.truncatedPillLabel", { count: activeTruncationKeys.length })}
           </Text>
@@ -1936,6 +1963,7 @@ export function BotGraphScreen({
               onToggleIdleBots={() => setShowIdleBots((prev) => !prev)}
               onSelect={(nextSel) => setSelection(nextSel)}
               onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
+              onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
               onOpenRootTask={(rootTaskId) => handleOpenTaskFlow(rootTaskId)}
               onJumpToTriggers={() => {
                 setViewMode("triggers");
