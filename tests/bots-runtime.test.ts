@@ -4186,18 +4186,20 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     }
 
     // 7. All 5 BotEvolutionTarget (soul, agents, user_override, private_skill reference, knowledge) + reject anti-pref
+    const currentSoul = botStore.readSoul(teamBot.id).trimEnd();
+    const currentAgents = botStore.readAgents(teamBot.id).content.trimEnd();
     const evoPayloads = [
       {
         target: "soul" as const,
         title: "Soul v2",
         rationale: "Crisp tone",
-        proposedMarkdown: "# Soul v2\nStay brief.",
+        proposedMarkdown: `${currentSoul ? `${currentSoul}\n` : "# Soul v2\n"}Stay brief.`,
       },
       {
         target: "agents" as const,
         title: "Agents v2",
         rationale: "Check lint",
-        proposedMarkdown: "# AGENTS v2\nRun check:agent.",
+        proposedMarkdown: `${currentAgents ? `${currentAgents}\n` : "# AGENTS v2\n"}Run check:agent.`,
       },
       {
         target: "user_override" as const,
@@ -4318,15 +4320,17 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
       'Avoid user_override proposal "User Override v3"',
     );
 
+    const updatedAgents = botStore.readAgents(teamBot.id).content.trimEnd();
     const rejectQueued = await primaryTools.get("bot_propose_evolution")!.execute(
       {
         target: "agents",
         title: "Noisy Verbose Output",
         rationale: "Test rejection logging",
-        proposedMarkdown: "Write essays everywhere.",
+        proposedMarkdown: `${updatedAgents}\nWrite essays everywhere.`,
       },
       toolCtx,
     );
+    expect(rejectQueued.isError).toBeUndefined();
     const rejectId = (rejectQueued.structuredContent as { proposal: { proposalId: string } })
       .proposal.proposalId;
     runtime.resolveEvolutionProposal({
