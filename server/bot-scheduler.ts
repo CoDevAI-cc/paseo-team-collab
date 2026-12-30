@@ -1040,8 +1040,7 @@ export class BotScheduler {
     const triggerId = `pr_watch:${params.task.taskId}`;
 
     if (latestBot.guardrails.pausedByGuardrail) {
-      const blocked = this.checkAutoRunGuardrails(latestBot, "event", triggerId, params.nowMs);
-      return { status: "blocked_paused", reason: blocked?.summary ?? "Bot paused by guardrail" };
+      return { status: "blocked_paused", reason: "Bot paused by guardrail" };
     }
     if (isBotWithinQuietHours(latestBot, nowDate)) {
       const rec: BotTriggerRunRecord = {

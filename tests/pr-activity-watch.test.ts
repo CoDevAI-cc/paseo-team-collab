@@ -14,6 +14,7 @@ import {
   probePrActivityDigest,
   type PrActivityProbeFn,
   type PrProbeExecFileFn,
+  type PrStateProbeFn,
 } from "../server/pr-state-prober.js";
 import { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
@@ -128,6 +129,7 @@ describe("PR activity watch", () => {
 
   function createHarness(options?: {
     activityWatchEnabled?: () => boolean;
+    prStateProber?: PrStateProbeFn;
     prActivityProber?: PrActivityProbeFn;
     agentStatusById?: Record<string, "idle" | "running">;
   }) {
@@ -178,6 +180,7 @@ describe("PR activity watch", () => {
       ],
       getPaseo: () => paseo as never,
       getPrActivityWatchEnabled: options?.activityWatchEnabled,
+      prStateProber: options?.prStateProber,
       prActivityProber: options?.prActivityProber,
     });
     taskService.setUsageLedger(usageLedger);
@@ -311,8 +314,10 @@ describe("PR activity watch", () => {
     ];
     let idx = 0;
     const calls: string[][] = [];
-    const execFileFn: PrProbeExecFileFn = async (_file, args) => {
+    const seenMaxBuffers: number[] = [];
+    const execFileFn: PrProbeExecFileFn = async (_file, args, options) => {
       calls.push([...args]);
+      seenMaxBuffers.push(options.maxBuffer);
       const data = payloads[idx]!;
       idx += 1;
       return { stdout: JSON.stringify(data) };
@@ -365,8 +370,57 @@ describe("PR activity watch", () => {
     }
 
     expect(calls[0]).toContain(
-      "state,mergedAt,url,headRefOid,reviewDecision,statusCheckRollup,reviews,comments,updatedAt",
+      "state,mergedAt,url,headRefOid,reviewDecision,statusCheckRollup,reviews,comments",
     );
+    expect(calls[0]).not.toContain("updatedAt");
+    expect(seenMaxBuffers[0]).toBe(4 * 1024 * 1024);
+  });
+
+  it("normalizes Gitea native review states (REQUEST_CHANGES and COMMENT)", async () => {
+    const pr = parseCanonicalPrUrl("https://gitea.corp.io/team/api/pulls/91")!;
+    const calls: string[][] = [];
+    const execFileFn: PrProbeExecFileFn = async (_file, args) => {
+      calls.push([...args]);
+      if (args[1] === "checks") {
+        return { stdout: "[]" };
+      }
+      return {
+        stdout: JSON.stringify({
+          state: "open",
+          merged: false,
+          head_sha: "cafebabe",
+          review_decision: "",
+          reviews: [
+            {
+              state: "COMMENT",
+              user: { login: "carol" },
+              submitted_at: "2026-12-30T10:00:00Z",
+            },
+            {
+              state: "REQUEST_CHANGES",
+              user: { login: "bob" },
+              submitted_at: "2026-12-30T10:05:00Z",
+            },
+          ],
+          comments: [],
+        }),
+      };
+    };
+
+    const res = await probePrActivityDigest(pr, {
+      execFileFn,
+      resolveCliBinary: (name) => (name === "gt" ? "/opt/homebrew/bin/gt" : null),
+    });
+    expect(res.state).toBe("open");
+    if (res.state === "open") {
+      expect(res.activityKind).toBe("changes_requested");
+      expect(res.activityEvents).toEqual(["changes_requested", "new_comment"]);
+      expect(res.reviewCount).toBe(2);
+    }
+    expect(calls[0]).toContain(
+      "state,merged,merged_at,url,head_sha,review_decision,reviews,comments",
+    );
+    expect(calls[0]).not.toContain("updated_at");
   });
 
   it("handles Gitea gt pr checks exit code 1 with JSON stdout and fails closed on invalid targets", async () => {
@@ -770,6 +824,16 @@ describe("PR activity watch", () => {
     expect(memoryStore.getTask(task.taskId)?.lastReconcileFingerprint).toBeNull();
     expect(botStore.getBot(bot.id)?.guardrails.pausedByGuardrail).toBe(true);
 
+    // 2b. Subsequent ticks while pausedByGuardrail return blocked_paused without spamming trigger runs
+    const runsBeforePausedRepeat = memoryStore.listTriggerRuns(bot.id).length;
+    const pausedRepeatRes = await taskService.reconcileWaitingPrTasks({
+      paseo: paseo as never,
+      nowMs: Date.parse(activeNowIso) + 60_000,
+    });
+    expect(pausedRepeatRes.activityWokenTaskIds).toEqual([]);
+    expect(pausedRepeatRes.activitySkippedByGuardrailTaskIds).toEqual([task.taskId]);
+    expect(memoryStore.listTriggerRuns(bot.id).length).toBe(runsBeforePausedRepeat);
+
     // 3. Daily budget exceeded: unpause and mock spend >= budget -> blocked, fingerprint stays null
     botStore.upsertBot({
       ...botStore.getBot(bot.id)!,
@@ -807,6 +871,135 @@ describe("PR activity watch", () => {
     expect(memoryStore.getTask(task.taskId)?.lastReconcileFingerprint).toBe(
       `${PR_WATCH_FINGERPRINT_PREFIX}9999aaaabbbbcccc`,
     );
+  });
+
+  it("falls back to lightweight merge-state prober when activity prober returns unknown", async () => {
+    const { bot, threadId, nowIso } = seedBotAndThread();
+    const task = memoryStore.createTask({
+      taskId: "tsk_fallback_merge",
+      title: "Large merged PR",
+      ownerBotId: bot.id,
+      status: "waiting",
+      sourceThreadId: threadId,
+      nowIso,
+    });
+    addPrDeliverable(task.taskId, "https://github.com/acme/web/pull/321");
+
+    const lightFallback = vi.fn<PrStateProbeFn>(async (pr) => ({
+      state: "merged",
+      mergedAt: nowIso,
+      canonicalWebUrl: pr.canonicalWebUrl,
+    }));
+    const oversizedActivity = vi.fn<PrActivityProbeFn>(async (pr) => ({
+      state: "unknown",
+      canonicalWebUrl: pr.canonicalWebUrl,
+      activityKind: "none",
+      activityEvents: [],
+      digest: null,
+      error: "stdout maxBuffer length exceeded",
+    }));
+
+    const { paseo, sendSpy, taskService } = createHarness({
+      activityWatchEnabled: () => true,
+      prStateProber: lightFallback,
+      prActivityProber: oversizedActivity,
+    });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const res = await taskService.reconcileWaitingPrTasks({
+        paseo: paseo as never,
+        nowMs: Date.parse(nowIso),
+      });
+      expect(oversizedActivity).toHaveBeenCalledTimes(1);
+      expect(lightFallback).toHaveBeenCalledTimes(1);
+      expect(res.completedTaskIds).toEqual([task.taskId]);
+      expect(memoryStore.getTask(task.taskId)?.status).toBe("done");
+      expect(sendSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("wakes at most one waiting task per thread per tick and re-verifies idle status before sending", async () => {
+    const { bot, threadId, nowIso } = seedBotAndThread();
+    const task1 = memoryStore.createTask({
+      taskId: "tsk_same_thr_1",
+      title: "First PR task",
+      ownerBotId: bot.id,
+      status: "waiting",
+      sourceThreadId: threadId,
+      nowIso: "2026-12-30T10:00:00.000Z",
+    });
+    const task2 = memoryStore.createTask({
+      taskId: "tsk_same_thr_2",
+      title: "Second PR task",
+      ownerBotId: bot.id,
+      status: "waiting",
+      sourceThreadId: threadId,
+      nowIso: "2026-12-30T10:01:00.000Z",
+    });
+    addPrDeliverable(task1.taskId, "https://github.com/acme/web/pull/201");
+    addPrDeliverable(task2.taskId, "https://github.com/acme/web/pull/202");
+
+    const { paseo, sendSpy, taskService } = createHarness({
+      activityWatchEnabled: () => true,
+      prActivityProber: async (pr) => ({
+        state: "open",
+        canonicalWebUrl: pr.canonicalWebUrl,
+        activityKind: "ci_failed",
+        activityEvents: ["ci_failed"],
+        digest: pr.number === 201 ? "1111aaaa1111aaaa" : "2222bbbb2222bbbb",
+        headSha: "sha",
+        reviewDecision: null,
+        failedChecks: ["test"],
+        commentCount: 0,
+        reviewCount: 0,
+        latestActivityAt: nowIso,
+        summary: "CI failed: test",
+      }),
+    });
+
+    // Tick 1: only one task on the shared thread wakes; the second keeps null fingerprint
+    const tick1 = await taskService.reconcileWaitingPrTasks({
+      paseo: paseo as never,
+      nowMs: Date.parse(nowIso),
+    });
+    expect(tick1.activityWokenTaskIds).toHaveLength(1);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    const remainingId =
+      tick1.activityWokenTaskIds[0] === task1.taskId ? task2.taskId : task1.taskId;
+    expect(memoryStore.getTask(remainingId)?.lastReconcileFingerprint).toBeNull();
+
+    // Tick 2: agent becomes busy right on the forceRefresh check before waking -> skipped!
+    let listCalls = 0;
+    const origList = paseo.agents.list;
+    paseo.agents.list = async () => {
+      listCalls += 1;
+      const base = await origList();
+      if (listCalls >= 2) {
+        return {
+          ...base,
+          entries: base.entries.map((e) => ({ ...e, status: "running" as const })),
+        };
+      }
+      return base;
+    };
+    const tick2Busy = await taskService.reconcileWaitingPrTasks({
+      paseo: paseo as never,
+      nowMs: Date.parse(nowIso) + 60_000,
+    });
+    expect(tick2Busy.activityWokenTaskIds).toEqual([]);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(memoryStore.getTask(remainingId)?.lastReconcileFingerprint).toBeNull();
+
+    // Tick 3: agent stays idle -> remaining task wakes once
+    paseo.agents.list = origList;
+    const tick3 = await taskService.reconcileWaitingPrTasks({
+      paseo: paseo as never,
+      nowMs: Date.parse(nowIso) + 120_000,
+    });
+    expect(tick3.activityWokenTaskIds).toEqual([remainingId]);
+    expect(sendSpy).toHaveBeenCalledTimes(2);
   });
 
   it("keeps fingerprint claimed (fail-closed) when sendAutomatedMessage throws after claim", async () => {

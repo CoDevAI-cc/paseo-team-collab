@@ -819,7 +819,10 @@ function buildPrActivityWatchPrompt(params: {
 }
 
 function computeCombinedPrWatchDigest(prSummaries: readonly PrActivityWatchPrSummary[]): string {
-  const sorted = [...prSummaries].sort((a, b) => a.canonicalKey.localeCompare(b.canonicalKey));
+  const sorted = [...prSummaries].sort((a, b) => {
+    if (a.canonicalKey === b.canonicalKey) return 0;
+    return a.canonicalKey < b.canonicalKey ? -1 : 1;
+  });
   if (sorted.length === 1) {
     return sorted[0]!.digest;
   }
@@ -9503,6 +9506,7 @@ export class BotTaskService {
     const notifiedAncestorTaskIds: string[] = [];
     const activityWokenTaskIds: string[] = [];
     const activitySkippedByGuardrailTaskIds: string[] = [];
+    const wokenThreadIds = new Set<string>();
     let probedPrCount = 0;
     let liveMap: Map<string, LiveAgentMeta> | null | undefined = undefined;
     let abortedDueToLiveMap = false;
@@ -9576,6 +9580,13 @@ export class BotTaskService {
                 state: "open",
                 canonicalWebUrl: activityRes.canonicalWebUrl,
               };
+            } else if (activityRes.state === "unknown") {
+              // Fall back to the lightweight merge-state probe so oversized activity payloads
+              // or activity CLI failures cannot block waiting PR merge convergence.
+              console.warn(
+                `[TeamCollab] Waiting PR activity probe returned unknown (${pr.canonicalKey}); falling back to merge-state probe: ${activityRes.error ?? "unknown"}`,
+              );
+              probeResult = await activeProber(pr);
             } else {
               probeResult = {
                 state: activityRes.state,
@@ -9657,37 +9668,51 @@ export class BotTaskService {
               const watchTarget = ownerBot
                 ? this.resolveWaitingPrWatchTarget(latestForWatch, ownerBot, liveMap)
                 : null;
-              if (ownerBot && watchTarget) {
-                const orderedEvents: PrActivityEventKind[] = (
-                  ["ci_failed", "changes_requested", "new_comment"] as const
-                ).filter((k) => eventSet.has(k));
-                const prompt = buildPrActivityWatchPrompt({
-                  taskId: latestForWatch.taskId,
-                  taskTitle: latestForWatch.title,
-                  prSummaries: activePrSummaries,
+              if (ownerBot && watchTarget && !wokenThreadIds.has(watchTarget.threadId)) {
+                // Re-fetch live agent state before waking so a thread that became busy
+                // earlier in the tick is never nudged mid-turn.
+                const freshWatchLiveMap = await this.fetchLiveAgentMetaMap(params.paseo, nowMs, {
+                  forceRefresh: true,
                 });
-                const outcome = await this.prActivityWatchHandler({
-                  bot: ownerBot,
-                  task: latestForWatch,
-                  targetThreadId: watchTarget.threadId,
-                  digest: combinedDigest,
-                  fingerprint: fullFingerprint,
-                  activityEvents: orderedEvents,
-                  prSummaries: activePrSummaries,
-                  prompt,
-                  paseo: params.paseo,
-                  nowMs,
-                  nowIso,
-                });
-                if (outcome.status === "woken") {
-                  activityWokenTaskIds.push(latestForWatch.taskId);
-                } else if (
-                  outcome.status === "skipped_quiet_hours" ||
-                  outcome.status === "blocked_paused" ||
-                  outcome.status === "blocked_budget" ||
-                  outcome.status === "blocked_rate_limit"
-                ) {
-                  activitySkippedByGuardrailTaskIds.push(latestForWatch.taskId);
+                const freshWatchTarget = freshWatchLiveMap
+                  ? this.resolveWaitingPrWatchTarget(latestForWatch, ownerBot, freshWatchLiveMap)
+                  : null;
+                if (freshWatchLiveMap) {
+                  liveMap = freshWatchLiveMap;
+                }
+                if (freshWatchTarget && !wokenThreadIds.has(freshWatchTarget.threadId)) {
+                  const orderedEvents: PrActivityEventKind[] = (
+                    ["ci_failed", "changes_requested", "new_comment"] as const
+                  ).filter((k) => eventSet.has(k));
+                  const prompt = buildPrActivityWatchPrompt({
+                    taskId: latestForWatch.taskId,
+                    taskTitle: latestForWatch.title,
+                    prSummaries: activePrSummaries,
+                  });
+                  const outcome = await this.prActivityWatchHandler({
+                    bot: ownerBot,
+                    task: latestForWatch,
+                    targetThreadId: freshWatchTarget.threadId,
+                    digest: combinedDigest,
+                    fingerprint: fullFingerprint,
+                    activityEvents: orderedEvents,
+                    prSummaries: activePrSummaries,
+                    prompt,
+                    paseo: params.paseo,
+                    nowMs,
+                    nowIso,
+                  });
+                  if (outcome.status === "woken") {
+                    wokenThreadIds.add(freshWatchTarget.threadId);
+                    activityWokenTaskIds.push(latestForWatch.taskId);
+                  } else if (
+                    outcome.status === "skipped_quiet_hours" ||
+                    outcome.status === "blocked_paused" ||
+                    outcome.status === "blocked_budget" ||
+                    outcome.status === "blocked_rate_limit"
+                  ) {
+                    activitySkippedByGuardrailTaskIds.push(latestForWatch.taskId);
+                  }
                 }
               }
             }

@@ -9,6 +9,7 @@ const execFileAsync = promisify(execFile);
 
 const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
 const DEFAULT_PROBE_MAX_BUFFER = 256 * 1024;
+const DEFAULT_ACTIVITY_PROBE_MAX_BUFFER = 4 * 1024 * 1024;
 const POSITIVE_INT_RE = /^[1-9]\d*$/;
 // oxlint-disable-next-line no-control-regex -- reject whitespace and ASCII control chars in CLI repo args
 const UNSAFE_CLI_ARG_RE = /[\s\x00-\x1f\x7f]/;
@@ -305,6 +306,19 @@ export async function probePrMergeState(
   return createPrStateProber(options)(parsed);
 }
 
+function compareCodePoints(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+function normalizeReviewState(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const upper = raw.trim().toUpperCase();
+  if (upper === "REQUEST_CHANGES") return "CHANGES_REQUESTED";
+  if (upper === "COMMENT") return "COMMENTED";
+  return upper;
+}
+
 function sanitizeActivityText(raw: string, maxLen: number): string {
   const singleLine = raw.replace(/\s+/g, " ").trim();
   if (!singleLine) return "";
@@ -373,7 +387,7 @@ function extractGithubFailedChecks(rollup: unknown): {
     latestCheckAt = pickLaterIso(latestCheckAt, rec.completedAt ?? rec.startedAt ?? rec.createdAt);
   }
   return {
-    failedChecks: Array.from(names).sort((a, b) => a.localeCompare(b)),
+    failedChecks: Array.from(names).sort(compareCodePoints),
     latestCheckAt,
   };
 }
@@ -398,7 +412,7 @@ function extractGiteaFailedChecks(checks: unknown): {
     latestCheckAt = pickLaterIso(latestCheckAt, rec.updated_at ?? rec.created_at);
   }
   return {
-    failedChecks: Array.from(names).sort((a, b) => a.localeCompare(b)),
+    failedChecks: Array.from(names).sort(compareCodePoints),
     latestCheckAt,
   };
 }
@@ -416,10 +430,8 @@ function analyzeReviewsAndComments(params: {
   latestCommentAt: string | null;
   latestReviewAt: string | null;
 } {
-  const reviewDecision =
-    typeof params.reviewDecisionRaw === "string" && params.reviewDecisionRaw.trim()
-      ? params.reviewDecisionRaw.trim().toUpperCase()
-      : null;
+  const normalizedDecision = normalizeReviewState(params.reviewDecisionRaw);
+  const reviewDecision = normalizedDecision.length > 0 ? normalizedDecision : null;
 
   let commentCount = 0;
   let latestCommentAt: string | null = null;
@@ -445,7 +457,7 @@ function analyzeReviewsAndComments(params: {
       order += 1;
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
       const rec = item as Record<string, unknown>;
-      const state = typeof rec.state === "string" ? rec.state.trim().toUpperCase() : "";
+      const state = normalizeReviewState(rec.state);
       if (state === "PENDING") continue;
       reviewCount += 1;
       const tsCandidate =
@@ -631,7 +643,7 @@ async function fetchGiteaChecks(
 export function createPrActivityProber(options?: PrStateProberOptions): PrActivityProbeFn {
   const execFn = options?.execFileFn ?? defaultExecFile;
   const timeoutMs = Math.max(100, Math.min(30_000, options?.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS));
-  const maxBuffer = Math.max(1024, options?.maxBuffer ?? DEFAULT_PROBE_MAX_BUFFER);
+  const maxBuffer = Math.max(1024, options?.maxBuffer ?? DEFAULT_ACTIVITY_PROBE_MAX_BUFFER);
   const resolveBin = (binaryName: "gh" | "gt"): string | null => {
     if (options?.resolveCliBinary) {
       return options.resolveCliBinary(binaryName);
@@ -688,7 +700,7 @@ export function createPrActivityProber(options?: PrStateProberOptions): PrActivi
             "--repo",
             repoArg,
             "--json",
-            "state,mergedAt,url,headRefOid,reviewDecision,statusCheckRollup,reviews,comments,updatedAt",
+            "state,mergedAt,url,headRefOid,reviewDecision,statusCheckRollup,reviews,comments",
           ]
         : [
             "pr",
@@ -697,7 +709,7 @@ export function createPrActivityProber(options?: PrStateProberOptions): PrActivi
             "--repo",
             repoArg,
             "--json",
-            "state,merged,merged_at,url,head_sha,review_decision,reviews,comments,updated_at",
+            "state,merged,merged_at,url,head_sha,review_decision,reviews,comments",
             "--no-input",
           ];
 
