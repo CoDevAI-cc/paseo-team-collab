@@ -2128,4 +2128,52 @@ describe("server/agent-turn-after.ts", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("isolates findDispatchIdForAgentTurn errors and still records turn_events and settles dispatch", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "tc-ata-dsp-err-"));
+    const ledger = new UsageLedger({ dataDir: tmpDir });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const dispatchAfterSpy = vi.fn().mockResolvedValue(undefined);
+    const recordTurnEndSpy = vi.spyOn(ledger, "recordTurnEnd");
+    try {
+      const h = createDepsHarness({
+        usageLedger: ledger,
+        botMemoryStore: {
+          getThreadByAgentId: vi.fn().mockReturnValue(null),
+          listThreads: vi.fn().mockReturnValue([]),
+          recordThreadTurnCompletion: vi.fn(),
+          getThread: vi.fn().mockReturnValue(null),
+          appendLearnedPreferenceIfNovel: vi.fn(),
+          findDispatchIdForAgentTurn: vi.fn(() => {
+            throw new Error("sqlite busy");
+          }),
+          deliveryGate: { claimEmittedPrEvent: vi.fn().mockReturnValue(true) },
+        } as unknown as AgentTurnAfterDeps["botMemoryStore"],
+        botRuntime: {
+          handleDispatchedAgentTurnAfter: dispatchAfterSpy,
+        } as unknown as AgentTurnAfterDeps["botRuntime"],
+      });
+
+      await handleAgentTurnAfter(
+        makePayload({
+          agent: { ...makePayload().agent!, id: "ag-dsp-err" },
+          turnId: "t-dsp-err",
+        }),
+        { paseo: h.contextPaseo, signal: new AbortController().signal },
+        h.deps,
+      );
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Failed to look up dispatchId for turn_events"),
+        expect.any(Error),
+      );
+      expect(recordTurnEndSpy).toHaveBeenCalledTimes(1);
+      expect(recordTurnEndSpy.mock.calls[0]![0].dispatchId).toBeUndefined();
+      expect(dispatchAfterSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+      ledger.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

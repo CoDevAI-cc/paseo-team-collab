@@ -9,6 +9,8 @@ export const MAX_RECIPE_REF_CHARS = 160;
 export const MAX_RECIPE_VERSION_CHARS = 32;
 export const MAX_MISS_TAGS = 10;
 export const MAX_MISS_TAG_CHARS = 64;
+const MAX_RAW_MISS_TAGS_SCAN = 200;
+const MAX_RAW_MISS_TAG_SCAN_CHARS = 2_048;
 
 const ADHOC_RECIPE_PREFIX = "adhoc:";
 const RECIPE_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -24,7 +26,12 @@ function hasControlChar(raw: string): boolean {
       code === 11 ||
       code === 12 ||
       (code >= 14 && code <= 31) ||
-      code === 127
+      (code >= 127 && code <= 159) ||
+      (code >= 0x200b && code <= 0x200f) ||
+      (code >= 0x202a && code <= 0x202e) ||
+      code === 0x2060 ||
+      (code >= 0x2066 && code <= 0x2069) ||
+      code === 0xfeff
     ) {
       return true;
     }
@@ -39,22 +46,23 @@ const FORBIDDEN_PATH_TOKENS = ["/", "\\", ".."] as const;
 
 /** Extra secret/token patterns beyond `redactSecrets` (aligned with `hub-skill-preflight.ts`). */
 const EXTRA_SECRET_PATTERNS: readonly RegExp[] = [
-  /\bcdah_(?:env|enroll|pat)_[A-Za-z0-9_-]{6,}\b/i,
+  /cdah_(?:env|enroll|pat)_[A-Za-z0-9_-]{6,}/i,
+  /sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}/,
   /\b(?:AIza[0-9A-Za-z_-]{20,80}|(?:AKIA|ASIA|AIDA)[0-9A-Z]{16,32}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,255}|github_pat_[A-Za-z0-9_]{20,255}|glpat[-_][A-Za-z0-9_-]{12,255}|gitea_[A-Za-z0-9_-]{12,255}|xox[baprs]-[A-Za-z0-9-]{12,255}|npm_[A-Za-z0-9]{20,255})\b/,
   /\beyJ[A-Za-z0-9_-]{8,512}\.eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,512}\b/,
   /\bBearer[ \t]+(?!\[REDACTED\])[A-Za-z0-9._~+/-]{8,512}={0,4}/i,
-  /\b(?:x-api-key|api-key|x-auth-token|api_key|access_token|refresh_token|secret_key|client_secret|private_key|aws_secret_access_key|password|passwd|token)[ \t]*[:=][ \t]*["']?(?!\[REDACTED\])[^\s"',;}{]{4,512}/i,
+  /[A-Za-z0-9_-]{0,64}(?:x-api-key|api-key|x-auth-token|api_key|access_token|refresh_token|secret_key|client_secret|private_key|aws_secret_access_key|password|passwd|token)[ \t]*[:=：][ \t]*["']?(?!\[REDACTED\])[^\s"',;}{]{4,512}/i,
   /(?:postgres(?:ql)?|mysql|mariadb|redis|rediss|mongodb(?:\+srv)?|amqp|amqps|https?):\/\/(?!\[REDACTED\]@)[^\s/@?#]{1,256}:[^\s/@?#]{1,256}@/i,
   /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----/,
 ];
 
 /** Sensitive absolute paths and internal memory/credential file references forbidden in score tags. */
 const SENSITIVE_PATH_OR_MEMORY_PATTERNS: readonly RegExp[] = [
-  /(?:^|[\s"'`(=:])\/Users\/[A-Za-z0-9._-]+/,
-  /(?:^|[\s"'`(=:])\/home\/[A-Za-z0-9._-]+/,
-  /(?:^|[\s"'`(=:])\/(?:root|etc|var\/lib|private\/etc)\/[^\s"'`,;)]+/,
-  /(?:^|[\s"'`(=:])[A-Za-z]:\\Users\\[^\s"'`]+/,
-  /(?:^|[\s"'`(=:])~\/\.(?:ssh|paseo|aws|gnupg|config)\b/,
+  /\/Users\/[A-Za-z0-9._-]+/,
+  /\/home\/[A-Za-z0-9._-]+/,
+  /\/(?:root|etc|var\/lib|private\/etc)\/[^\s"'`,;)]+/,
+  /[A-Za-z]:\\Users\\[^\s"'`]+/,
+  /~\/\.(?:ssh|paseo|aws|gnupg|config)\b/,
   /\b(?:bots|usage)\.sqlite(?:-wal|-shm)?\b/i,
   /\bsecrets\.json\b/i,
   /\bMEMORY\.md\b/i,
@@ -119,7 +127,10 @@ export function normalizeRecipeIdForStorage(raw: string | null | undefined): str
   if (lower === "memory.md" || lower === "secrets.json") return null;
   if (lower.startsWith(ADHOC_RECIPE_PREFIX)) {
     const shortName = trimmed.slice(ADHOC_RECIPE_PREFIX.length);
-    return ADHOC_SHORT_NAME_RE.test(shortName) ? `${ADHOC_RECIPE_PREFIX}${shortName}` : null;
+    if (!ADHOC_SHORT_NAME_RE.test(shortName)) return null;
+    const shortLower = shortName.toLowerCase();
+    if (shortLower === "memory.md" || shortLower === "secrets.json") return null;
+    return `${ADHOC_RECIPE_PREFIX}${shortName}`;
   }
   return RECIPE_SLUG_RE.test(trimmed) ? trimmed : null;
 }
@@ -196,16 +207,36 @@ export function parseScoreRecipeRef(raw: string): ParsedRecipeRefFields | null {
   };
 }
 
-function containsUnsafeTagContent(raw: string): boolean {
-  const redacted = redactSecrets(raw);
-  if (redacted !== raw || /\[REDACTED(?:_[A-Z]+)?\]/.test(raw)) {
+function matchesUnsafeCandidate(candidate: string): boolean {
+  const redacted = redactSecrets(candidate);
+  if (redacted !== candidate || /\[REDACTED(?:_[A-Z]+)?\]/.test(candidate)) {
     return true;
   }
   for (const pattern of EXTRA_SECRET_PATTERNS) {
-    if (pattern.test(raw)) return true;
+    if (pattern.test(candidate)) return true;
   }
   for (const pattern of SENSITIVE_PATH_OR_MEMORY_PATTERNS) {
-    if (pattern.test(raw)) return true;
+    if (pattern.test(candidate)) return true;
+  }
+  return false;
+}
+
+function containsUnsafeTagContent(raw: string): boolean {
+  if (matchesUnsafeCandidate(raw)) {
+    return true;
+  }
+  if (raw.includes("%")) {
+    let decoded = raw;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      return false;
+    }
+    if (decoded !== raw) {
+      if (hasControlChar(decoded) || matchesUnsafeCandidate(decoded)) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -214,10 +245,16 @@ export function sanitizeMissTags(rawTags: readonly string[]): SanitizedMissTagsR
   const deduped: string[] = [];
   const seen = new Set<string>();
   let droppedUnsafeCount = 0;
-  let truncated = false;
+  let truncated = rawTags.length > MAX_RAW_MISS_TAGS_SCAN;
+  const scanLimit = Math.min(rawTags.length, MAX_RAW_MISS_TAGS_SCAN);
 
-  for (const rawItem of rawTags) {
+  for (let i = 0; i < scanLimit; i += 1) {
+    const rawItem = rawTags[i];
     if (typeof rawItem !== "string") continue;
+    if (rawItem.length > MAX_RAW_MISS_TAG_SCAN_CHARS) {
+      droppedUnsafeCount += 1;
+      continue;
+    }
     const collapsed = rawItem.replace(/\s+/g, " ").trim();
     if (!collapsed) continue;
     if (EMPTY_MISS_TOKENS.has(collapsed.toLowerCase())) continue;
@@ -334,8 +371,17 @@ export function parseRecipeScoreLine(rawLine: string): RecipeScoreParseResult {
  */
 export function extractLatestRecipeScore(text: string): ParsedRecipeScore | null {
   if (typeof text !== "string" || !text) return null;
-  const bounded =
-    text.length > MAX_SCORE_SCAN_CHARS ? text.slice(text.length - MAX_SCORE_SCAN_CHARS) : text;
+  let bounded = text;
+  if (text.length > MAX_SCORE_SCAN_CHARS) {
+    const cutIdx = text.length - MAX_SCORE_SCAN_CHARS;
+    bounded = text.slice(cutIdx);
+    const prevChar = text[cutIdx - 1];
+    if (prevChar !== "\n" && prevChar !== "\r") {
+      const firstNewline = bounded.indexOf("\n");
+      if (firstNewline === -1) return null;
+      bounded = bounded.slice(firstNewline + 1);
+    }
+  }
   const lines = bounded.split("\n");
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]!;

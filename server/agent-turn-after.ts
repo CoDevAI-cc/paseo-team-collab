@@ -1200,10 +1200,14 @@ export async function handleAgentTurnAfter(
           deps,
         });
 
-    const linkedDispatchId =
-      !ownership.isManagedBotAfter && turnId && deps.botMemoryStore.findDispatchIdForAgentTurn
-        ? deps.botMemoryStore.findDispatchIdForAgentTurn(agent.id, turnId)
-        : null;
+    let linkedDispatchId: string | null = null;
+    if (!ownership.isManagedBotAfter && turnId && deps.botMemoryStore.findDispatchIdForAgentTurn) {
+      try {
+        linkedDispatchId = deps.botMemoryStore.findDispatchIdForAgentTurn(agent.id, turnId);
+      } catch (err) {
+        console.warn("[TeamCollab] Failed to look up dispatchId for turn_events:", err);
+      }
+    }
 
     try {
       deps.usageLedger.recordTurnEnd({

@@ -347,12 +347,18 @@ export function joinDispatchesWithTurnUsage(
     if (dispatch.turnId) {
       const byPair = lookup.byAgentTurn.get(`${dispatch.targetAgentId}\0${dispatch.turnId}`);
       if (byPair && byPair.length > 0) {
-        return {
-          dispatch,
-          joinQuality: "exact" as const,
-          joinSource: "agent_turn" as const,
-          usage: aggregate(byPair),
-        };
+        // Exclude rows explicitly linked to a different dispatch to prevent double attribution.
+        const eligible = byPair.filter(
+          (row) => row.dispatchId === null || row.dispatchId === dispatch.dispatchId,
+        );
+        if (eligible.length > 0) {
+          return {
+            dispatch,
+            joinQuality: "exact" as const,
+            joinSource: "agent_turn" as const,
+            usage: aggregate(eligible),
+          };
+        }
       }
     }
     return {
@@ -867,19 +873,60 @@ export class BotMemoryStore {
     if (size <= 0) {
       return;
     }
+    const dbDir = path.dirname(this.dbPath);
+    const dbBase = path.basename(this.dbPath);
+    const backupPrefix = `${dbBase}.pre-v${BOT_MEMORY_SCHEMA_VERSION}-`;
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const rand = globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 12);
     let backupPath = `${this.dbPath}.pre-v${BOT_MEMORY_SCHEMA_VERSION}-${stamp}.bak`;
     let suffix = 1;
     while (fs.existsSync(backupPath)) {
       backupPath = `${this.dbPath}.pre-v${BOT_MEMORY_SCHEMA_VERSION}-${stamp}-${suffix}.bak`;
       suffix += 1;
     }
-    const escapedBackupPath = backupPath.replaceAll("'", "''");
-    this.db.exec(`VACUUM INTO '${escapedBackupPath}';`);
+    const tmpDir = path.join(dbDir, `.${dbBase}.bak-tmp-${process.pid}-${rand}`);
+    const tmpFile = path.join(tmpDir, "snapshot.sqlite");
     try {
-      fs.chmodSync(backupPath, 0o600);
-    } catch {
-      // Ignore chmod error on non-POSIX filesystems
+      fs.mkdirSync(tmpDir, { mode: 0o700 });
+      try {
+        fs.chmodSync(tmpDir, 0o700);
+      } catch {
+        // Ignore chmod error on non-POSIX filesystems
+      }
+      const escapedTmpFile = tmpFile.replaceAll("'", "''");
+      this.db.exec(`VACUUM INTO '${escapedTmpFile}';`);
+      try {
+        fs.chmodSync(tmpFile, 0o600);
+      } catch {
+        // Ignore chmod error on non-POSIX filesystems
+      }
+      fs.renameSync(tmpFile, backupPath);
+
+      // Retain at most the 2 newest pre-vN backups to prevent crash-loop disk growth.
+      const backups = fs
+        .readdirSync(dbDir)
+        .filter((name) => name.startsWith(backupPrefix) && name.endsWith(".bak"))
+        .sort()
+        .reverse();
+      for (const stale of backups.slice(2)) {
+        try {
+          fs.unlinkSync(path.join(dbDir, stale));
+        } catch {
+          // Best-effort backup rotation
+        }
+      }
+    } catch (err) {
+      // All v18 changes are nullable additive columns/indexes; warn without blocking daemon startup.
+      console.warn(
+        `[TeamCollab] Pre-v${BOT_MEMORY_SCHEMA_VERSION} backup failed; continuing additive migration:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort temp directory cleanup
+      }
     }
   }
 
@@ -1393,11 +1440,14 @@ export class BotMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_running
         ON bot_dispatches(status, created_at ASC)
         WHERE status = 'running';
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_agent_turn
+        ON bot_dispatches(target_agent_id, turn_id)
+        WHERE turn_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_recipe_lookup
         ON bot_dispatches(recipe_id, recipe_version, created_at DESC)
         WHERE recipe_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_hub_report
-        ON bot_dispatches(hub_reported_at, status, updated_at ASC)
+        ON bot_dispatches(created_at DESC, status, updated_at ASC)
         WHERE recipe_id IS NOT NULL AND hub_reported_at IS NULL;
     `);
     if (existingDispatchCols.has("notify_on_complete")) {
@@ -4152,10 +4202,14 @@ export class BotMemoryStore {
     const queuedBehindTurnId = input.queuedBehindTurnId?.trim() || null;
     const recipeId = normalizeRecipeIdForStorage(input.recipeId);
     const isAdhocRecipe = recipeId !== null && recipeId.toLowerCase().startsWith("adhoc:");
-    const recipeVersion = isAdhocRecipe
-      ? null
-      : normalizeRecipeVersionForStorage(input.recipeVersion);
-    const recipeDigest = isAdhocRecipe ? null : normalizeRecipeDigestForStorage(input.recipeDigest);
+    const recipeVersion =
+      recipeId !== null && !isAdhocRecipe
+        ? normalizeRecipeVersionForStorage(input.recipeVersion)
+        : null;
+    const recipeDigest =
+      recipeId !== null && !isAdhocRecipe
+        ? normalizeRecipeDigestForStorage(input.recipeDigest)
+        : null;
     const modelTier = normalizeModelTierForStorage(input.modelTier);
     const record: BotDispatchRecord = {
       dispatchId,
@@ -4559,9 +4613,28 @@ export class BotMemoryStore {
     }
     const isIncomingAdhoc =
       incomingRecipeId !== null && incomingRecipeId.toLowerCase().startsWith("adhoc:");
-    const incomingVersion = isIncomingAdhoc
-      ? null
-      : normalizeRecipeVersionForStorage(input.recipeVersion);
+    const hasRawVersion =
+      input.recipeVersion !== undefined &&
+      input.recipeVersion !== null &&
+      String(input.recipeVersion).trim() !== "";
+    let incomingVersion: string | null = null;
+    if (hasRawVersion) {
+      if (isIncomingAdhoc) {
+        return {
+          ok: false,
+          errorCode: "invalid_recipe_ref",
+          message: "adhoc recipes must not specify recipeVersion.",
+        };
+      }
+      incomingVersion = normalizeRecipeVersionForStorage(input.recipeVersion);
+      if (!incomingVersion) {
+        return {
+          ok: false,
+          errorCode: "invalid_recipe_ref",
+          message: "Invalid recipeVersion for dispatch score.",
+        };
+      }
+    }
     const missResult = sanitizeMissTags(input.missTags ?? []);
     const missTagsJson = serializeMissTagsForStorage(missResult.tags);
     const updatedAt = input.updatedAt?.trim() || new Date().toISOString();
@@ -4575,6 +4648,8 @@ export class BotMemoryStore {
           message: `Dispatch '${cleanDispatchId}' not found.`,
         };
       }
+      const existingIsAdhoc =
+        existing.recipeId !== null && existing.recipeId.toLowerCase().startsWith("adhoc:");
       if (existing.recipeId !== null && incomingRecipeId !== null) {
         if (existing.recipeId !== incomingRecipeId) {
           return {
@@ -4583,17 +4658,24 @@ export class BotMemoryStore {
             message: `Score recipeId '${incomingRecipeId}' does not match dispatch recipeId '${existing.recipeId}'.`,
           };
         }
-        if (
-          existing.recipeVersion !== null &&
-          incomingVersion !== null &&
-          existing.recipeVersion !== incomingVersion
-        ) {
-          return {
-            ok: false,
-            errorCode: "recipe_mismatch",
-            message: `Score recipeVersion '${incomingVersion}' does not match dispatch recipeVersion '${existing.recipeVersion}'.`,
-          };
-        }
+      }
+      if (existingIsAdhoc && hasRawVersion) {
+        return {
+          ok: false,
+          errorCode: "recipe_mismatch",
+          message: `Score recipeVersion '${incomingVersion ?? input.recipeVersion}' does not match adhoc dispatch '${existing.recipeId}'.`,
+        };
+      }
+      if (
+        existing.recipeVersion !== null &&
+        incomingVersion !== null &&
+        existing.recipeVersion !== incomingVersion
+      ) {
+        return {
+          ok: false,
+          errorCode: "recipe_mismatch",
+          message: `Score recipeVersion '${incomingVersion}' does not match dispatch recipeVersion '${existing.recipeVersion}'.`,
+        };
       }
       const nextRecipeId = existing.recipeId ?? incomingRecipeId;
       const nextRecipeVersion = existing.recipeVersion ?? incomingVersion;

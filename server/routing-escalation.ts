@@ -749,9 +749,22 @@ export class RoutingEscalationService {
 
       // takeover MUST stop/archive old session BEFORE creating writable replacement to prevent dual writes.
       let archivedOldForTakeover = false;
+      let takeoverSourceDispatch: {
+        recipeId: string | null;
+        recipeVersion: string | null;
+        recipeDigest: string | null;
+      } | null = null;
       if (input.mode === "takeover" && sourceAgentId) {
         const activeDispatches =
           this.memoryStore.listActiveDispatchesByTargetAgentId(sourceAgentId);
+        const primaryTakeoverDispatch = activeDispatches[0] ?? null;
+        if (primaryTakeoverDispatch) {
+          takeoverSourceDispatch = {
+            recipeId: primaryTakeoverDispatch.recipeId,
+            recipeVersion: primaryTakeoverDispatch.recipeVersion,
+            recipeDigest: primaryTakeoverDispatch.recipeDigest,
+          };
+        }
         for (const dsp of activeDispatches) {
           this.memoryStore.updateBotDispatchStatus(dsp.dispatchId, {
             status: "aborted",
@@ -899,6 +912,10 @@ export class RoutingEscalationService {
           notifyOnComplete: true,
           promptPreview: redactSecrets(input.currentBlocker),
           taskId,
+          recipeId: takeoverSourceDispatch?.recipeId ?? null,
+          recipeVersion: takeoverSourceDispatch?.recipeVersion ?? null,
+          recipeDigest: takeoverSourceDispatch?.recipeDigest ?? null,
+          modelTier: finalDecision.tier ?? null,
         });
         newDispatchId = dispatch.dispatchId;
       }

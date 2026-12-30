@@ -17,13 +17,21 @@ import {
   type HubExpertRecipeDto,
   type HubExpertRecipeVersionDto,
 } from "../server/hub-expert-recipe-client.js";
+import { ModelRouter } from "../server/model-router.js";
+import { RoutingEscalationService } from "../server/routing-escalation.js";
+import { RoutingExecutionKernel } from "../server/routing-execution-kernel.js";
+import { ProviderCircuitBreaker, RoutingFailoverManager } from "../server/routing-failover.js";
 import { UsageLedger } from "../server/usage-ledger.js";
+import { cloneDefaultHostModelRoutingSettings } from "../shared/model-routing.js";
 import {
   extractLatestRecipeScore,
   MAX_MISS_TAG_CHARS,
   MAX_MISS_TAGS,
   MAX_SCORE_LINE_CHARS,
+  MAX_SCORE_SCAN_CHARS,
+  normalizeRecipeIdForStorage,
   parseRecipeScoreLine,
+  sanitizeMissTags,
 } from "../shared/recipe-score.js";
 import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
@@ -715,6 +723,428 @@ describe("bot_dispatch_agent minimal recipe persistence wiring", () => {
     expect(adhocRow?.recipeVersion).toBeNull();
     expect(adhocRow?.recipeDigest).toBeNull();
 
+    memoryStore.close();
+  });
+});
+
+describe("P3-1 R1 review regression guards", () => {
+  it("HIGH-1: blocks C1/zero-width/bidi controls, prefixed/fullwidth keys, key_sk-, percent-encoded secrets, and CJK-prefixed paths", () => {
+    // Control / invisible / bidi chars inside SCORE line are rejected
+    for (const ch of ["\u0085", "\u200b", "\u200f", "\u202e", "\u2060", "\u2066", "\ufeff"]) {
+      const ctrlRes = parseRecipeScoreLine(`SCORE: r@v1 | pass | 90 | miss=tag${ch}x`);
+      expect(ctrlRes.ok, `code=0x${ch.charCodeAt(0).toString(16)}`).toBe(false);
+    }
+
+    const encodedSk = encodeURIComponent(`sk-${"AbCdEf0123456789"}`);
+    const encodedPath = encodeURIComponent("/Users/alice/.ssh/id_rsa");
+    const res = parseRecipeScoreLine(
+      [
+        "SCORE: sec@v1 | rework | 50 | miss=clean_ok",
+        "OPENAI_API_KEY=AbCdEf012345",
+        "HUB_TOKEN=hub_tok_12345",
+        "GITHUB_TOKEN=gh_tok_12345",
+        "AUTH_TOKEN=auth_tok_12345",
+        "MY_SECRET_KEY=mysec_12345",
+        "token：fullwidth_secret_12",
+        "api_key：fullwidth_api_12",
+        "key_sk-AbCdEf0123456789",
+        encodedSk,
+        encodedPath,
+        "路径：/Users/jerry/.ssh/id_rsa",
+        "泄露/home/alice/.env",
+        "读取/etc/passwd",
+        "打开~/.paseo/config",
+        "正常标签",
+      ].join(", "),
+    );
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.score.missTags).toEqual(["clean_ok", "正常标签"]);
+      expect(res.score.droppedUnsafeTagCount).toBe(14);
+    }
+  });
+
+  it("LOW-2: rejects adhoc:MEMORY.md / secrets.json, drops truncated partial leading line, and bounds sanitizeMissTags", () => {
+    expect(normalizeRecipeIdForStorage("adhoc:MEMORY.md")).toBeNull();
+    expect(normalizeRecipeIdForStorage("adhoc:secrets.json")).toBeNull();
+
+    // Slice boundary lands inside "prose SCORE: r@v1 | pass | 90 | miss=none" — must NOT match partial line
+    const fakeBody = "prefix prose SCORE: r@v1 | pass | 90 | miss=none";
+    const padded = `${fakeBody}${"x".repeat(MAX_SCORE_SCAN_CHARS - fakeBody.length + "prefix prose ".length)}`;
+    expect(extractLatestRecipeScore(padded)).toBeNull();
+
+    // Oversized raw tag and oversized array are bounded cleanly
+    const hugeTag = "a".repeat(3_000);
+    const manyTags = [hugeTag, ...Array.from({ length: 220 }, (_, i) => `t-${i}`)];
+    const sanitized = sanitizeMissTags(manyTags);
+    expect(sanitized.tags).toHaveLength(MAX_MISS_TAGS);
+    expect(sanitized.droppedUnsafeCount).toBe(1);
+    expect(sanitized.truncated).toBe(true);
+  });
+
+  it("MEDIUM-1: rejects invalid/adhoc recipeVersion and strips orphaned version/digest on createBotDispatch", () => {
+    const dataDir = createTempDir("team-collab-m1-");
+    const botStore = new BotStore({ dataDir });
+    const mem = new BotMemoryStore(botStore);
+    const digest = crypto.createHash("sha256").update("orphan").digest("hex");
+
+    const orphan = mem.createBotDispatch({
+      dispatchId: "dsp_orphan",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag-o",
+      action: "create",
+      recipeId: null,
+      recipeVersion: "v2",
+      recipeDigest: digest,
+    });
+    expect(orphan.recipeId).toBeNull();
+    expect(orphan.recipeVersion).toBeNull();
+    expect(orphan.recipeDigest).toBeNull();
+
+    const formal = mem.createBotDispatch({
+      dispatchId: "dsp_formal",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag-f",
+      action: "create",
+      recipeId: "code-review",
+      recipeVersion: "v2",
+      recipeDigest: digest,
+    });
+    expect(formal.recipeVersion).toBe("v2");
+
+    // Non-empty invalid recipeVersion must return invalid_recipe_ref
+    const badVer = mem.recordDispatchScore("dsp_formal", {
+      recipeVersion: "not-a-version",
+      reviewScore: 80,
+      reviewOutcome: "pass",
+    });
+    expect(badVer.ok).toBe(false);
+    if (!badVer.ok) expect(badVer.errorCode).toBe("invalid_recipe_ref");
+
+    // Version mismatch checked even when incoming recipeId is omitted
+    const omittedIdMismatch = mem.recordDispatchScore("dsp_formal", {
+      recipeVersion: "v3",
+      reviewScore: 80,
+      reviewOutcome: "pass",
+    });
+    expect(omittedIdMismatch.ok).toBe(false);
+    if (!omittedIdMismatch.ok) expect(omittedIdMismatch.errorCode).toBe("recipe_mismatch");
+
+    // Adhoc dispatch rejects any non-empty recipeVersion
+    mem.createBotDispatch({
+      dispatchId: "dsp_adhoc",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag-a",
+      action: "create",
+      recipeId: "adhoc:quick",
+    });
+    const adhocVer = mem.recordDispatchScore("dsp_adhoc", {
+      recipeVersion: "v1",
+      reviewScore: 85,
+      reviewOutcome: "pass",
+    });
+    expect(adhocVer.ok).toBe(false);
+    if (!adhocVer.ok) expect(adhocVer.errorCode).toBe("recipe_mismatch");
+
+    mem.close();
+  });
+
+  it("MEDIUM-2: atomic backup retains max 2 backups, leaves no temp dir, and degrades cleanly with warn on failure", () => {
+    const dataDir = createTempDir("team-collab-m2-");
+    const botStore = new BotStore({ dataDir });
+    const dbPath = path.join(botStore.botsRootDir, "bots.sqlite");
+
+    const seedV17 = () => {
+      const db = new DatabaseSync(dbPath);
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bot_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          source_bot_id TEXT NOT NULL,
+          target_agent_id TEXT NOT NULL,
+          workspace_id TEXT,
+          action TEXT NOT NULL,
+          status TEXT NOT NULL,
+          prompt_preview TEXT NOT NULL DEFAULT '',
+          turn_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        PRAGMA user_version = 17;
+      `);
+      db.close();
+    };
+    seedV17();
+
+    // Seed 2 older backups to verify retention cap (max 2 newest kept)
+    fs.writeFileSync(`${dbPath}.pre-v18-2026-01-01T00-00-00-000Z.bak`, "old1", { mode: 0o600 });
+    fs.writeFileSync(`${dbPath}.pre-v18-2026-01-02T00-00-00-000Z.bak`, "old2", { mode: 0o600 });
+
+    const mem1 = new BotMemoryStore(botStore);
+    mem1.close();
+
+    const entries = fs.readdirSync(botStore.botsRootDir);
+    const baks = entries.filter((n) => n.startsWith("bots.sqlite.pre-v18-") && n.endsWith(".bak"));
+    const tmps = entries.filter((n) => n.includes(".bak-tmp-"));
+    expect(baks).toHaveLength(2);
+    expect(baks.some((n) => n.includes("2026-01-01"))).toBe(false);
+    expect(tmps).toHaveLength(0);
+
+    // Backup failure warns and does not block nullable additive migration
+    const failDir = createTempDir("team-collab-m2-fail-");
+    const failStore = new BotStore({ dataDir: failDir });
+    const failDbPath = path.join(failStore.botsRootDir, "bots.sqlite");
+    const legacy = new DatabaseSync(failDbPath);
+    legacy.exec(`
+      CREATE TABLE bot_dispatches (
+        dispatch_id TEXT PRIMARY KEY,
+        source_bot_id TEXT NOT NULL,
+        target_agent_id TEXT NOT NULL,
+        workspace_id TEXT,
+        action TEXT NOT NULL,
+        status TEXT NOT NULL,
+        prompt_preview TEXT NOT NULL DEFAULT '',
+        turn_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      PRAGMA user_version = 17;
+    `);
+    legacy.close();
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const realMkdir = fs.mkdirSync;
+    const mkdirSpy = vi.spyOn(fs, "mkdirSync").mockImplementation(((
+      p: fs.PathLike,
+      opts: never,
+    ) => {
+      if (String(p).includes(".bak-tmp-")) {
+        throw new Error("EACCES: simulated read-only");
+      }
+      return realMkdir(p, opts);
+    }) as typeof fs.mkdirSync);
+    try {
+      const memFail = new BotMemoryStore(failStore);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Pre-v18 backup failed"),
+        expect.stringContaining("EACCES"),
+      );
+      const checkDb = new DatabaseSync(failDbPath, { readOnly: true });
+      try {
+        expect(
+          (checkDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
+        ).toBe(18);
+      } finally {
+        checkDb.close();
+      }
+      expect(fs.readdirSync(failStore.botsRootDir).filter((n) => n.includes(".bak-tmp-"))).toEqual(
+        [],
+      );
+      memFail.close();
+    } finally {
+      mkdirSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("LOW-1: creates agent_turn & created_at-leading hub_report indexes and prevents cross-dispatch double attribution", () => {
+    const dataDir = createTempDir("team-collab-l1-");
+    const botStore = new BotStore({ dataDir });
+    const mem = new BotMemoryStore(botStore);
+
+    const inspectDb = new DatabaseSync(mem.dbPath, { readOnly: true });
+    try {
+      const indexes = inspectDb
+        .prepare(
+          "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'bot_dispatches'",
+        )
+        .all() as Array<{ name: string; sql: string }>;
+      const byName = new Map(indexes.map((r) => [r.name, r.sql ?? ""]));
+      expect(byName.has("idx_bot_dispatches_agent_turn")).toBe(true);
+      expect(byName.get("idx_bot_dispatches_hub_report")).toContain("(created_at DESC");
+    } finally {
+      inspectDb.close();
+    }
+
+    const dOther = mem.createBotDispatch({
+      dispatchId: "dsp_other",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag-shared",
+      action: "create",
+      turnId: "turn-shared",
+    });
+    const joined = joinDispatchesWithTurnUsage([dOther], {
+      byDispatchId: new Map(),
+      byAgentTurn: new Map([
+        [
+          "ag-shared\0turn-shared",
+          [
+            {
+              dispatchId: "dsp_different_owner",
+              agentId: "ag-shared",
+              turnId: "turn-shared",
+              provider: "codex",
+              model: "gpt-5",
+              durationMs: 999,
+              inputTokens: 500,
+              cachedInputTokens: 0,
+              outputTokens: 100,
+              costUsd: 0.1,
+              toolCallCount: 2,
+              outcome: "completed",
+              timestamp: "2026-12-25T10:00:00.000Z",
+            },
+          ],
+        ],
+      ]),
+    });
+    expect(joined[0]!.joinQuality).toBe("unlinked");
+    expect(joined[0]!.usage).toBeNull();
+
+    mem.close();
+  });
+
+  it("HIGH-2: propagates recipeId/version/digest and modelTier on post-turn relay and escalation takeover", async () => {
+    const dataDir = createTempDir("team-collab-h2-");
+    const botStore = new BotStore({ dataDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    const bot = makeBotDefinition({
+      id: "bot-relay",
+      ownerMemberId: "jerry",
+      provider: "claude",
+      model: "sonnet",
+      guardrails: {
+        dailyBudgetUsd: 50,
+        maxAutoRunsPerHour: 20,
+        eventCooldownSec: 60,
+        writePolicy: "auto",
+        allowedProjectKeys: ["ws-1"],
+        pausedByGuardrail: false,
+        taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "coerce",
+      },
+    });
+    botStore.upsertBot(bot);
+
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.tierModels.standard = ["claude/sonnet", "codex/gpt-5"];
+    settings.tierModels.plan = ["codex/gpt-5"];
+    settings.tierModels.max = ["codex/gpt-5"];
+    settings.escalation.maxAutoStepsPerTask = 2;
+    const breaker = new ProviderCircuitBreaker({ getSettings: () => settings.circuitBreaker });
+    const failover = new RoutingFailoverManager({ circuitBreaker: breaker });
+    const modelRouter = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+      circuitBreaker: breaker,
+      routingFailover: failover,
+    });
+    const kernel = new RoutingExecutionKernel({
+      botStore,
+      memoryStore,
+      modelRouter,
+      routingFailover: failover,
+      getHostModelRoutingSettings: () => settings,
+      getHostId: () => "host-test",
+    });
+
+    const digest = crypto.createHash("sha256").update("relay-recipe-v2").digest("hex");
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_relay_src",
+      sourceBotId: bot.id,
+      targetAgentId: "ag-src-1",
+      workspaceId: "ws-1",
+      action: "create",
+      recipeId: "code-review",
+      recipeVersion: "v2",
+      recipeDigest: digest,
+      modelTier: "standard",
+    });
+
+    let seq = 0;
+    const paseo = {
+      workspaces: {
+        ref: vi.fn((wsId: string) => ({
+          id: wsId,
+          refresh: vi.fn(async () => ({ id: wsId, workspaceDirectory: dataDir })),
+          current: vi.fn(() => ({ id: wsId, workspaceDirectory: dataDir })),
+          agents: {
+            create: vi.fn(async () => {
+              seq += 1;
+              return { id: `ag-relayed-${seq}`, current: () => null };
+            }),
+          },
+        })),
+      },
+      agents: {
+        ref: vi.fn(() => ({ archive: vi.fn(async () => {}) })),
+      },
+    } as never;
+
+    const relayRes = await kernel.relayDispatchedChild({
+      agentId: "ag-src-1",
+      workspaceId: "ws-1",
+      failedProvider: "claude/sonnet",
+      reason: "provider_error",
+      paseo,
+    });
+    expect(relayRes.relayed).toBe(true);
+    if (relayRes.relayed) {
+      expect(relayRes.newDispatchId).toBeDefined();
+      const relayedDispatch = memoryStore.getBotDispatch(relayRes.newDispatchId!);
+      expect(relayedDispatch?.recipeId).toBe("code-review");
+      expect(relayedDispatch?.recipeVersion).toBe("v2");
+      expect(relayedDispatch?.recipeDigest).toBe(digest);
+      expect(relayedDispatch?.modelTier).toBe(relayRes.decision?.tier);
+    }
+
+    // Escalation takeover from the relayed dispatch preserves recipe metadata and sets modelTier
+    const task = memoryStore.createTask({
+      title: "Fix flaky test",
+      ownerBotId: bot.id,
+      requesterKind: "member",
+      requesterId: "jerry",
+    });
+    const escSrc = memoryStore.createBotDispatch({
+      dispatchId: "dsp_esc_src",
+      sourceBotId: bot.id,
+      targetAgentId: "ag-esc-src",
+      workspaceId: "ws-1",
+      action: "create",
+      taskId: task.taskId,
+      recipeId: "bugfix-flow",
+      recipeVersion: "v1",
+      recipeDigest: digest,
+      modelTier: "standard",
+    });
+    expect(escSrc.recipeId).toBe("bugfix-flow");
+
+    const escalation = new RoutingEscalationService({
+      botStore,
+      memoryStore,
+      modelRouter,
+      getHostModelRoutingSettings: () => settings,
+      getHostId: () => "host-test",
+    });
+    const escRes = await escalation.escalateTask({
+      taskId: task.taskId,
+      mode: "takeover",
+      trigger: "repeated_failure",
+      botId: bot.id,
+      sourceAgentId: "ag-esc-src",
+      workspaceId: "ws-1",
+      cwd: dataDir,
+      sourceProvider: "claude/sonnet",
+      currentBlocker: "Still failing after 2 attempts",
+      paseo,
+    });
+    expect(escRes.escalated).toBe(true);
+    expect(escRes.newDispatchId).toBeDefined();
+    const escRow = memoryStore.getBotDispatch(escRes.newDispatchId!);
+    expect(escRow?.recipeId).toBe("bugfix-flow");
+    expect(escRow?.recipeVersion).toBe("v1");
+    expect(escRow?.recipeDigest).toBe(digest);
+    expect(escRow?.modelTier).toBe(escRes.decision?.tier);
+
+    failover.dispose();
     memoryStore.close();
   });
 });
