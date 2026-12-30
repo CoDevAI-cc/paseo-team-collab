@@ -38,9 +38,15 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 
 import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
+import {
+  buildHistoryEventsFromTopology,
+  groupArchivedWorkspacesByRepo,
+  resolveTriggerNextRunLabel,
+} from "../client/bot-graph-tabs.js";
 import { BotTaskFlowView, groupFlowTasksByBot } from "../client/bot-task-flow-view.js";
 import {
   BotTopologyView,
+  formatTriggerDisplayTitle,
   resolveTopologyEdgeCapsulePositions,
 } from "../client/bot-topology-view.js";
 import { withColorAlpha } from "../client/appearance.js";
@@ -5184,5 +5190,733 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       collectTextContent(findByTestIdUnique(hoverTree.root, "graph-edge-e_one")).join(""),
     ).toBe("");
     await act(async () => hoverTree.unmount());
+  });
+
+  it("lazy-loads Triggers and History/Archived tabs with per-tab caching, manual refresh, and stale-response race protection", async () => {
+    setPlatformOs("web");
+    const requestedModes: string[] = [];
+    let resolveSlowTriggers: ((val: ReturnType<typeof buildShowcaseBotTopology>) => void) | null =
+      null;
+    let delayFirstTriggers = false;
+
+    const reg = registerTeamCollabHost({
+      hostId: "tab-cache-host",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async (input) => {
+        const mode = input?.mode ?? "full";
+        requestedModes.push(mode);
+        const payload = buildShowcaseBotTopology("mac-studio-01", {
+          mode,
+          includeHidden: input?.includeHidden,
+          includeHistory30d: input?.includeHistory30d,
+        });
+        const scoped = { ...payload, hostId: "tab-cache-host" };
+        if (mode === "triggers" && delayFirstTriggers) {
+          delayFirstTriggers = false;
+          return new Promise((resolve) => {
+            resolveSlowTriggers = resolve;
+          });
+        }
+        return scoped;
+      },
+    });
+
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "tab-cache-host", label: "Tab Cache Host" } as never}
+            layout={{ compact: false, platform: "web", width: 1280, height: 820 } as never}
+            params={{ hostId: "tab-cache-host", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+
+      // Only default live mode fetched on mount
+      expect(requestedModes).toEqual(["live"]);
+
+      const clickTab = async (a11yLabel: string) => {
+        const btn = tree.root.find(
+          (n) => (n.props as { accessibilityLabel?: string }).accessibilityLabel === a11yLabel,
+        );
+        await act(async () => {
+          (btn.props as { onPress: () => void }).onPress();
+          await flush();
+        });
+      };
+
+      // Switch to Triggers -> lazy fetch
+      await clickTab("botGraph.tabTriggers");
+      expect(requestedModes).toEqual(["live", "triggers"]);
+      expect(findByTestIdUnique(tree.root, "bot-triggers-tab")).toBeDefined();
+
+      // Switch back to Live -> cache hit (no extra fetch)
+      await clickTab("botGraph.tabTopology");
+      expect(requestedModes).toEqual(["live", "triggers"]);
+
+      // Switch to History (default events_30d) -> lazy fetch history_30d
+      await clickTab("botGraph.tabHistory");
+      expect(requestedModes).toEqual(["live", "triggers", "history_30d"]);
+      expect(findByTestIdUnique(tree.root, "bot-history-tab")).toBeDefined();
+
+      // Switch to Archived sub-tab -> lazy fetch archived
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "bot-history-subtab-archived").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+      expect(requestedModes).toEqual(["live", "triggers", "history_30d", "archived"]);
+
+      // Switch back to Triggers -> cache hit (no extra fetch)
+      await clickTab("botGraph.tabTriggers");
+      expect(requestedModes).toEqual(["live", "triggers", "history_30d", "archived"]);
+
+      // Manual refresh invalidates active Triggers tab cache and refetches
+      delayFirstTriggers = true;
+      const refreshBtn = tree.root.find(
+        (n) =>
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          "botGraph.refreshAction",
+      );
+      await act(async () => {
+        (refreshBtn.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      expect(requestedModes).toEqual(["live", "triggers", "history_30d", "archived", "triggers"]);
+
+      // Race protection: switch to History while Triggers refresh is still in-flight
+      await clickTab("botGraph.tabHistory");
+      expect(findByTestIdUnique(tree.root, "bot-history-tab")).toBeDefined();
+      await act(async () => {
+        resolveSlowTriggers?.(
+          buildShowcaseBotTopology("mac-studio-01", { mode: "triggers", includeHidden: false }),
+        );
+        await flush();
+      });
+      // History stays active and is not overwritten by stale Triggers response
+      expect(findByTestIdUnique(tree.root, "bot-history-tab")).toBeDefined();
+      expect(tree.root.findAll((n) => n.props?.testID === "bot-triggers-tab")).toHaveLength(0);
+
+      await act(async () => tree.unmount());
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("hides task_reconcile by default in Triggers tab, renders Idle 30d for zero runs, and avoids fabricating next-run timestamps", async () => {
+    setPlatformOs("web");
+    const trigTopo = buildShowcaseBotTopology("mac-studio-01", {
+      mode: "triggers",
+      includeHidden: false,
+    });
+
+    // Helper checks for next-run graceful degradation
+    const refNowMs = Date.parse("2026-12-30T08:00:00.000Z");
+    const schedTr = trigTopo.triggers.find((tr) => tr.triggerId === "morning-release-check")!;
+    expect(resolveTriggerNextRunLabel(schedTr, refNowMs)).not.toBe("—");
+    const eventTr = trigTopo.triggers.find((tr) => tr.triggerId === "pr-created-triage")!;
+    expect(resolveTriggerNextRunLabel(eventTr, refNowMs)).toBe("—");
+    const disabledTr = trigTopo.triggers.find((tr) => tr.triggerId === "weekly-changelog-digest")!;
+    expect(resolveTriggerNextRunLabel(disabledTr, refNowMs)).toBe("—");
+    expect(
+      resolveTriggerNextRunLabel(
+        {
+          ...schedTr,
+          schedule: "every 30m",
+          lastRunAt: "2026-12-30T07:50:00.000Z",
+        },
+        refNowMs,
+      ),
+    ).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}$/);
+    expect(
+      resolveTriggerNextRunLabel(
+        {
+          ...schedTr,
+          schedule: "every 30m",
+          lastRunAt: null,
+        },
+        refNowMs,
+      ),
+    ).toBe("—");
+
+    const reg = registerTeamCollabHost({
+      hostId: "trig-host",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async (input) => ({
+        ...buildShowcaseBotTopology("mac-studio-01", {
+          mode: input?.mode ?? "triggers",
+          includeHidden: input?.includeHidden,
+        }),
+        hostId: "trig-host",
+      }),
+    });
+
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "trig-host", label: "Trig Host" } as never}
+            layout={{ compact: false, platform: "web", width: 1280, height: 820 } as never}
+            params={{ hostId: "trig-host", tab: "triggers", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+
+      const tableText = collectTextContent(
+        findByTestIdUnique(tree.root, "bot-triggers-table"),
+      ).join(" ");
+      expect(tableText).toContain("botGraph.triggersIdle30d");
+      expect(tableText).not.toContain("(Conductor)");
+      // task_reconcile hidden by default (unique nodeKey-based testID)
+      expect(
+        tree.root.findAll(
+          (n) =>
+            n.props?.testID === "bot-trigger-row-trig:schedule:release-conductor:task_reconcile",
+        ),
+      ).toHaveLength(0);
+
+      // Toggle system checks on -> task_reconcile appears
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "bot-triggers-reconcile-toggle").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+      expect(
+        findByTestIdUnique(
+          tree.root,
+          "bot-trigger-row-trig:schedule:release-conductor:task_reconcile",
+        ),
+      ).toBeDefined();
+
+      await act(async () => tree.unmount());
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("renders History 30d log in descending time order with type filters and Archived workspaces grouped by repo without empty buckets", async () => {
+    setPlatformOs("web");
+    const histTopo = buildShowcaseBotTopology("mac-studio-01", {
+      mode: "history_30d",
+      includeHidden: false,
+      includeHistory30d: true,
+    });
+    const fakeT = ((k: string) => k) as Parameters<typeof buildHistoryEventsFromTopology>[1];
+    const events = buildHistoryEventsFromTopology(histTopo, fakeT);
+    expect(events.length).toBeGreaterThan(2);
+    for (let i = 1; i < events.length; i += 1) {
+      expect(events[i - 1]!.timestampMs).toBeGreaterThanOrEqual(events[i]!.timestampMs);
+    }
+
+    const archTopo = buildShowcaseBotTopology("mac-studio-01", {
+      mode: "archived",
+      includeHidden: false,
+      includeHistory30d: true,
+    });
+    const repoGroups = groupArchivedWorkspacesByRepo(archTopo.workspaceGroups);
+    expect(repoGroups.map((g) => g.repoKey).sort()).toEqual(["auth-service", "storefront"]);
+    expect(repoGroups.find((g) => g.repoKey === "release-ops")).toBeUndefined();
+
+    const reg = registerTeamCollabHost({
+      hostId: "hist-host",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async (input) => ({
+        ...buildShowcaseBotTopology("mac-studio-01", {
+          mode: input?.mode ?? "history_30d",
+          includeHidden: input?.includeHidden,
+          includeHistory30d: input?.includeHistory30d,
+        }),
+        hostId: "hist-host",
+      }),
+    });
+
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "hist-host", label: "Hist Host" } as never}
+            layout={{ compact: false, platform: "web", width: 1280, height: 820 } as never}
+            params={{ hostId: "hist-host", tab: "history", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+
+      const allCount = tree.root.findAll(
+        (n) =>
+          typeof n.props?.testID === "string" &&
+          n.props.testID.startsWith("bot-history-event-row-"),
+      ).length;
+      expect(allCount).toBeGreaterThan(2);
+
+      // Filter by trigger -> narrower count
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "bot-history-filter-trigger").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+      const triggerCount = tree.root.findAll(
+        (n) =>
+          typeof n.props?.testID === "string" &&
+          n.props.testID.startsWith("bot-history-event-row-"),
+      ).length;
+      expect(triggerCount).toBeGreaterThan(0);
+      expect(triggerCount).toBeLessThan(allCount);
+
+      // Switch to Archived sub-tab -> non-empty repo accordions only, collapsible
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "bot-history-subtab-archived").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+      expect(findByTestIdUnique(tree.root, "bot-archived-repo-storefront")).toBeDefined();
+      expect(findByTestIdUnique(tree.root, "bot-archived-repo-auth-service")).toBeDefined();
+      expect(
+        tree.root.findAll((n) => n.props?.testID === "bot-archived-repo-release-ops"),
+      ).toHaveLength(0);
+
+      // Collapse storefront repo accordion -> archived agent rows hidden
+      expect(findByTestIdUnique(tree.root, "bot-archived-agent-ag-pay-arch-1")).toBeDefined();
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "bot-archived-repo-toggle-storefront").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+      expect(
+        tree.root.findAll((n) => n.props?.testID === "bot-archived-agent-ag-pay-arch-1"),
+      ).toHaveLength(0);
+
+      await act(async () => tree.unmount());
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("navigates from truncated popover view-details actions and shows workspace displayLabel + topology truncation in Task Flow", async () => {
+    setPlatformOs("web");
+    const reg = registerTeamCollabHost({
+      hostId: "jump-host",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async (input) => ({
+        ...buildShowcaseBotTopology("mac-studio-01", {
+          mode: input?.mode ?? "live",
+          includeHidden: input?.includeHidden,
+          includeHistory30d: input?.includeHistory30d,
+        }),
+        hostId: "jump-host",
+        truncated: {
+          tasks: true,
+          dispatches: true,
+          delegations: true,
+          triggerRuns: true,
+          taskEvents: true,
+        },
+      }),
+      getBotTaskFlow: async () => buildShowcaseBotTaskFlow("mac-studio-01", "tsk_checkout_cutover"),
+    });
+
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "jump-host", label: "Jump Host" } as never}
+            layout={{ compact: false, platform: "web", width: 1280, height: 820 } as never}
+            params={{ hostId: "jump-host", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+
+      const openPopoverAndJump = async (jumpTestId: string) => {
+        const liveTab = tree.root.find(
+          (n) =>
+            (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+            "botGraph.tabTopology",
+        );
+        await act(async () => {
+          (liveTab.props as { onPress: () => void }).onPress();
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-truncated-pill").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, jumpTestId).props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+      };
+
+      await openPopoverAndJump("bot-graph-truncated-jump-triggerRuns");
+      expect(findByTestIdUnique(tree.root, "bot-triggers-tab")).toBeDefined();
+
+      await openPopoverAndJump("bot-graph-truncated-jump-taskEvents");
+      expect(findByTestIdUnique(tree.root, "bot-history-tab")).toBeDefined();
+
+      await openPopoverAndJump("bot-graph-truncated-jump-delegations");
+      expect(
+        (
+          findByTestIdUnique(tree.root, "bot-history-filter-delegation").props as {
+            accessibilityState?: { selected?: boolean };
+          }
+        ).accessibilityState?.selected,
+      ).toBe(true);
+
+      await openPopoverAndJump("bot-graph-truncated-jump-dispatches");
+      expect(
+        (
+          findByTestIdUnique(tree.root, "bot-history-filter-dispatch").props as {
+            accessibilityState?: { selected?: boolean };
+          }
+        ).accessibilityState?.selected,
+      ).toBe(true);
+
+      await openPopoverAndJump("bot-graph-truncated-jump-tasks");
+      expect(findByTestIdUnique(tree.root, "bot-flow-topology-truncated-hint")).toBeDefined();
+      const wsLabels = tree.root.findAll(
+        (n) =>
+          typeof n.props?.testID === "string" &&
+          n.props.testID.startsWith("bot-flow-workspace-label-"),
+      );
+      expect(wsLabels.length).toBeGreaterThan(0);
+      expect(collectTextContent(wsLabels[0]!).join(" ")).toContain(
+        "storefront / feat/v2.4-cutover",
+      );
+
+      await act(async () => tree.unmount());
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("handles PR3 review regressions: accurate history edge categorization + trigger dedupe, i18n trigger labels, cache epoch invalidation, actorMemberId reset, and 820px topbar clamping", async () => {
+    setPlatformOs("web");
+    const fakeT = ((k: string) => k) as Parameters<typeof buildHistoryEventsFromTopology>[1];
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01", {
+      mode: "history_30d",
+      includeHidden: false,
+      includeHistory30d: true,
+    });
+    const recTrigger = {
+      nodeKey: "trig:event:release-conductor:task_reconcile",
+      kind: "event" as const,
+      sourceKind: "task_reconcile" as const,
+      triggerId: "task_reconcile",
+      name: "task_reconcile",
+      label: "Task Reconciliation (Conductor)",
+      botId: "release-conductor",
+      botName: "Conductor",
+      schedule: "every 30m",
+      enabled: true,
+      status: "idle" as const,
+      lastRunAt: "2026-12-30T07:00:00.000Z",
+      lastRunStatus: "ok",
+      runs: 5,
+      recentRunCount: 5,
+      activeTaskCount: 0,
+    };
+    expect(formatTriggerDisplayTitle(recTrigger, fakeT)).toBe("botGraph.triggerTaskReconcileKind");
+
+    const customHistTopo = {
+      ...baseTopo,
+      triggers: [recTrigger],
+      edges: [
+        {
+          edgeKey: "e_trig_thread",
+          kind: "trigger_thread" as const,
+          layer: "active" as const,
+          fromNodeKey: recTrigger.nodeKey,
+          toNodeKey: "bot:release-conductor",
+          count: 1,
+          severity: "normal" as const,
+          rootTaskIds: [],
+          items: [
+            {
+              kind: "event" as const,
+              id: "run_rec_1",
+              title: "Reconciled 1 task",
+              status: "ok",
+              rootTaskId: null,
+              createdAt: "2026-12-30T07:00:00.000Z",
+            },
+          ],
+        },
+        {
+          edgeKey: "e_agent_dispatch",
+          kind: "agent_dispatch" as const,
+          layer: "active" as const,
+          fromNodeKey: "bot:release-conductor",
+          toNodeKey: "agent:ag-pay-notes",
+          count: 1,
+          severity: "normal" as const,
+          rootTaskIds: [],
+          items: [
+            {
+              kind: "event" as const,
+              id: "dsp_ev_1",
+              title: "Dispatched smoke runner",
+              status: "completed",
+              rootTaskId: null,
+              createdAt: "2026-12-30T06:50:00.000Z",
+            },
+          ],
+        },
+        {
+          edgeKey: "e_task_ev",
+          kind: "task_event" as const,
+          layer: "active" as const,
+          fromNodeKey: "bot:release-conductor",
+          toNodeKey: "bot:qa-triage",
+          count: 1,
+          severity: "normal" as const,
+          rootTaskIds: [],
+          items: [
+            {
+              kind: "event" as const,
+              id: "tev_1",
+              title: "Task status moved to blocked",
+              status: "blocked",
+              rootTaskId: null,
+              createdAt: "2026-12-30T06:40:00.000Z",
+            },
+          ],
+        },
+        {
+          edgeKey: "e_del",
+          kind: "delegation" as const,
+          layer: "active" as const,
+          fromNodeKey: "bot:release-conductor",
+          toNodeKey: "bot:qa-triage",
+          count: 1,
+          severity: "normal" as const,
+          rootTaskIds: [],
+          items: [
+            {
+              kind: "delegation" as const,
+              id: "del_ev_1",
+              title: "Delegated verification",
+              status: "completed",
+              rootTaskId: null,
+              createdAt: "2026-12-30T06:30:00.000Z",
+            },
+          ],
+        },
+      ],
+    };
+
+    const classified = buildHistoryEventsFromTopology(customHistTopo, fakeT);
+    const trigRows = classified.filter((r) => r.category === "trigger");
+    expect(trigRows).toHaveLength(1);
+    expect(trigRows[0]?.targetLabel).toContain("botGraph.triggerTaskReconcileKind");
+    expect(trigRows[0]?.targetLabel).not.toContain("task_reconcile");
+    expect(classified.find((r) => r.title === "Dispatched smoke runner")?.category).toBe(
+      "dispatch",
+    );
+    expect(classified.find((r) => r.title === "Task status moved to blocked")?.category).toBe(
+      "status",
+    );
+    expect(classified.find((r) => r.title === "Delegated verification")?.category).toBe(
+      "delegation",
+    );
+
+    // Cache epoch invalidation + actorMemberId reset + stale response never poisons cache
+    const calls: Array<{ mode: string; actor: string | null | undefined }> = [];
+    let resolveSlowTrig: ((val: ReturnType<typeof buildShowcaseBotTopology>) => void) | null = null;
+    let holdNextTrig = false;
+    let trigCounter = 0;
+
+    const reg = registerTeamCollabHost({
+      hostId: "r1-fix-host",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async (input) => {
+        const mode = input?.mode ?? "full";
+        calls.push({ mode, actor: input?.actorMemberId });
+        const payload = {
+          ...buildShowcaseBotTopology("mac-studio-01", {
+            mode,
+            includeHidden: input?.includeHidden,
+            includeHistory30d: input?.includeHistory30d,
+          }),
+          hostId: "r1-fix-host",
+          truncated: {
+            tasks: true,
+            dispatches: false,
+            delegations: false,
+            triggerRuns: false,
+            taskEvents: false,
+          },
+        };
+        if (mode === "triggers") {
+          trigCounter += 1;
+          const labeled = {
+            ...payload,
+            triggers: [
+              {
+                ...recTrigger,
+                name: `trig-v${trigCounter}-${input?.actorMemberId ?? "none"}`,
+              },
+            ],
+          };
+          if (holdNextTrig) {
+            holdNextTrig = false;
+            return new Promise((resolve) => {
+              resolveSlowTrig = resolve;
+            });
+          }
+          return labeled;
+        }
+        return payload;
+      },
+    });
+
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "r1-fix-host", label: "R1 Host" } as never}
+            layout={{ compact: false, platform: "web", width: 820, height: 820 } as never}
+            params={{ hostId: "r1-fix-host", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+
+      // 820px medium viewport uses stacked narrow topBar (< 920) and clamps compact popover
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "bot-graph-screen").props as {
+            onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+          }
+        ).onLayout({ nativeEvent: { layout: { width: 820, height: 820 } } });
+        await flush();
+      });
+      const topBarStyle = StyleSheet.flatten(
+        findByTestIdUnique(tree.root, "bot-graph-topbar").props.style as never,
+      ) as { flexDirection?: string };
+      expect(topBarStyle.flexDirection).toBe("column");
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "bot-graph-truncated-pill").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+      const compactPopStyle = StyleSheet.flatten(
+        findByTestIdUnique(tree.root, "bot-graph-truncated-popover").props.style as never,
+      ) as { maxWidth?: number };
+      expect(compactPopStyle.maxWidth).toBe(320);
+
+      // Go to Triggers (caches trig-v1-alice)
+      const clickTab = async (a11yLabel: string) => {
+        const btn = tree.root.find(
+          (n) => (n.props as { accessibilityLabel?: string }).accessibilityLabel === a11yLabel,
+        );
+        await act(async () => {
+          (btn.props as { onPress: () => void }).onPress();
+          await flush();
+        });
+      };
+      await clickTab("botGraph.tabTriggers");
+      const callsAfterFirstTrig = calls.length;
+
+      // Refresh clears ALL cached tabs (not just active Triggers tab)
+      const refreshBtn = tree.root.find(
+        (n) =>
+          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
+          "botGraph.refreshAction",
+      );
+      holdNextTrig = true;
+      await act(async () => {
+        (refreshBtn.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      // Switch to Live -> must re-fetch live because global cache cleared
+      await clickTab("botGraph.tabTopology");
+      expect(calls.filter((c) => c.mode === "live").length).toBeGreaterThanOrEqual(2);
+
+      // Late stale triggers response resolves after refresh -> must NOT overwrite fresh cache
+      await act(async () => {
+        resolveSlowTrig?.({
+          ...baseTopo,
+          hostId: "r1-fix-host",
+          triggers: [{ ...recTrigger, name: "STALE-POISON" }],
+        });
+        await flush();
+      });
+      await clickTab("botGraph.tabTriggers");
+      expect(
+        collectTextContent(findByTestIdUnique(tree.root, "bot-triggers-tab")).join(" "),
+      ).not.toContain("STALE-POISON");
+      expect(calls.length).toBeGreaterThan(callsAfterFirstTrig);
+
+      // Switching actorMemberId while on Triggers clears stale data and re-fetches for bob
+      await act(async () => {
+        tree.update(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "r1-fix-host", label: "R1 Host" } as never}
+            layout={{ compact: false, platform: "web", width: 820, height: 820 } as never}
+            params={{ hostId: "r1-fix-host", actorMemberId: "bob" }}
+          />,
+        );
+        await flush();
+      });
+      expect(calls.some((c) => c.mode === "triggers" && c.actor === "bob")).toBe(true);
+
+      await act(async () => tree.unmount());
+    } finally {
+      reg.dispose();
+    }
   });
 });

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type LayoutChangeEvent, Pressable, StyleSheet, Text, View } from "react-native";
 import { useHosts, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { Icon, Loading } from "@getpaseo/plugin/client/ui";
+import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
 import {
   BOT_GRAPH_TASK_FLOW_DEFAULT_ROOTS,
   BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
@@ -12,11 +12,17 @@ import {
   type BotGraphRootTaskChoice,
   type BotGraphTaskFlowLayoutMode,
   type BotGraphTaskFlowPayload,
+  type BotGraphTopologyMode,
   type BotGraphTopologyPayload,
   type BotGraphTruncationKey,
-  type BotGraphViewMode,
 } from "../shared/contracts.js";
 import { BotGraphDetailDrawer, type BotGraphSelection } from "./bot-graph-detail-drawer.js";
+import {
+  BotHistoryTabView,
+  BotTriggersTabView,
+  type BotGraphHistoryEventCategory,
+  type BotGraphHistorySubTab,
+} from "./bot-graph-tabs.js";
 import { BotTaskFlowView } from "./bot-task-flow-view.js";
 import { BotTopologyView } from "./bot-topology-view.js";
 import {
@@ -57,8 +63,22 @@ const TRUNCATION_LABEL_KEYS: Readonly<
   taskEvents: "botGraph.truncatedTaskEvents",
 };
 
-function parseInitialViewMode(raw: unknown): BotGraphViewMode {
-  return raw === "task_flow" ? "task_flow" : "topology";
+export type BotGraphScreenTab = "topology" | "task_flow" | "triggers" | "history";
+
+function parseInitialViewMode(raw: unknown): BotGraphScreenTab {
+  if (raw === "task_flow") return "task_flow";
+  if (raw === "triggers") return "triggers";
+  if (raw === "history" || raw === "archived" || raw === "history_30d") return "history";
+  return "topology";
+}
+
+function buildTabCacheKey(
+  hostId: string,
+  actorMemberId: string | null,
+  mode: BotGraphTopologyMode,
+  includeHidden: boolean,
+): string {
+  return `${hostId}\0${actorMemberId ?? ""}\0${mode}\0${includeHidden ? "1" : "0"}`;
 }
 
 function normalizeRootIdList(
@@ -195,9 +215,13 @@ export function BotGraphScreen({
   const [selectedHostId, setSelectedHostId] = useState<string>(
     () => paramHostId ?? host?.id ?? hosts[0]?.hostId ?? "",
   );
-  const [viewMode, setViewMode] = useState<BotGraphViewMode>(() =>
+  const [viewMode, setViewMode] = useState<BotGraphScreenTab>(() =>
     parseInitialViewMode(params.tab),
   );
+  const [historySubTab, setHistorySubTab] = useState<BotGraphHistorySubTab>(() =>
+    params.tab === "archived" ? "archived" : "events_30d",
+  );
+  const [historyEventFilter, setHistoryEventFilter] = useState<BotGraphHistoryEventCategory>("all");
   const [selectedRootTaskIds, setSelectedRootTaskIds] = useState<string[]>(() => {
     const initHostId = paramHostId ?? host?.id ?? hosts[0]?.hostId ?? "";
     const saved = initHostId
@@ -223,17 +247,28 @@ export function BotGraphScreen({
   const [selection, setSelection] = useState<BotGraphSelection | null>(null);
 
   const [topology, setTopology] = useState<BotGraphTopologyPayload | null>(null);
+  const topologyRef = useRef<BotGraphTopologyPayload | null>(null);
+  topologyRef.current = topology;
+  const [triggersTopology, setTriggersTopology] = useState<BotGraphTopologyPayload | null>(null);
+  const [historyEventsTopology, setHistoryEventsTopology] =
+    useState<BotGraphTopologyPayload | null>(null);
+  const [archivedTopology, setArchivedTopology] = useState<BotGraphTopologyPayload | null>(null);
   const [flow, setFlow] = useState<BotGraphTaskFlowPayload | null>(null);
   const [includeHidden, setIncludeHidden] = useState(false);
   const [showTruncatedPopover, setShowTruncatedPopover] = useState(false);
   const [loadingTopo, setLoadingTopo] = useState(false);
+  const [loadingTab, setLoadingTab] = useState(false);
   const [loadingFlow, setLoadingFlow] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [tabErrorMsg, setTabErrorMsg] = useState<string | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(layout.compact ? 360 : 1200);
 
   const mountedRef = useRef(true);
   const topoSeqRef = useRef(0);
+  const tabSeqRef = useRef(0);
   const flowSeqRef = useRef(0);
+  const cacheEpochRef = useRef(0);
+  const tabCacheRef = useRef<Map<string, BotGraphTopologyPayload>>(new Map());
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rootFocusTickRef = useRef(100);
   const rootFocusTickByIdRef = useRef<Map<string, number>>(new Map());
@@ -317,51 +352,70 @@ export function BotGraphScreen({
   );
 
   const prevHostIdRef = useRef<string>(resolvedHostId);
+  const prevActorMemberIdRef = useRef<string | null>(effectiveActorMemberId);
+  const identityKey = `${resolvedHostId}\0${effectiveActorMemberId ?? ""}`;
+  const prevIdentityKeyRef = useRef<string>(identityKey);
   useEffect(() => {
-    if (prevHostIdRef.current === resolvedHostId) {
+    if (prevIdentityKeyRef.current === identityKey) {
       return;
     }
+    const hostChanged = prevHostIdRef.current !== resolvedHostId;
+    prevIdentityKeyRef.current = identityKey;
     prevHostIdRef.current = resolvedHostId;
+    prevActorMemberIdRef.current = effectiveActorMemberId;
     topoSeqRef.current += 1;
+    tabSeqRef.current += 1;
     flowSeqRef.current += 1;
-    userTouchedRootsRef.current = false;
-    rootFocusTickByIdRef.current.clear();
-
-    const matchesParamHost = Boolean(paramHostId && paramHostId === resolvedHostId);
-    const savedForNext = resolvedHostId
-      ? normalizeRootIdList(getSidebarPreferences().botGraphLastRootTaskIdsByHost[resolvedHostId])
-      : [];
-    let nextSelected = savedForNext;
-    if (matchesParamHost && paramRootTaskIds.length > 0) {
-      userTouchedRootsRef.current = true;
-      savedForNext.forEach((id, idx) => {
-        rootFocusTickByIdRef.current.set(id, idx);
-      });
-      nextSelected = mergeRootsWithLru(
-        savedForNext,
-        paramRootTaskIds,
-        rootFocusTickByIdRef.current,
-        nextFocusTick,
-      );
-    } else {
-      touchRootFocusTicks(savedForNext);
-    }
+    cacheEpochRef.current += 1;
+    tabCacheRef.current.clear();
 
     setSelection(null);
     setFlow(null);
+    topologyRef.current = null;
     setTopology(null);
+    setTriggersTopology(null);
+    setHistoryEventsTopology(null);
+    setArchivedTopology(null);
     setErrorMsg(null);
+    setTabErrorMsg(null);
+    setLoadingTab(false);
     setShowTruncatedPopover(false);
     setMaxRootsHintVisible(false);
-    setSelectedRootTaskIds(nextSelected);
-    selectedRootTaskIdsRef.current = nextSelected;
-    const nextFocus = matchesParamHost ? [...paramRootTaskIds] : [];
-    setFocusRootTaskIds(nextFocus);
-    focusRootTaskIdsRef.current = nextFocus;
-    setFocusNodeKey(matchesParamHost && paramFocusBotId ? `bot:${paramFocusBotId}` : null);
-    setPendingHighlightTaskId(matchesParamHost ? paramTaskId : null);
+
+    if (hostChanged) {
+      userTouchedRootsRef.current = false;
+      rootFocusTickByIdRef.current.clear();
+      const matchesParamHost = Boolean(paramHostId && paramHostId === resolvedHostId);
+      const savedForNext = resolvedHostId
+        ? normalizeRootIdList(getSidebarPreferences().botGraphLastRootTaskIdsByHost[resolvedHostId])
+        : [];
+      let nextSelected = savedForNext;
+      if (matchesParamHost && paramRootTaskIds.length > 0) {
+        userTouchedRootsRef.current = true;
+        savedForNext.forEach((id, idx) => {
+          rootFocusTickByIdRef.current.set(id, idx);
+        });
+        nextSelected = mergeRootsWithLru(
+          savedForNext,
+          paramRootTaskIds,
+          rootFocusTickByIdRef.current,
+          nextFocusTick,
+        );
+      } else {
+        touchRootFocusTicks(savedForNext);
+      }
+      setSelectedRootTaskIds(nextSelected);
+      selectedRootTaskIdsRef.current = nextSelected;
+      const nextFocus = matchesParamHost ? [...paramRootTaskIds] : [];
+      setFocusRootTaskIds(nextFocus);
+      focusRootTaskIdsRef.current = nextFocus;
+      setFocusNodeKey(matchesParamHost && paramFocusBotId ? `bot:${paramFocusBotId}` : null);
+      setPendingHighlightTaskId(matchesParamHost ? paramTaskId : null);
+    }
   }, [
+    identityKey,
     resolvedHostId,
+    effectiveActorMemberId,
     paramHostId,
     paramRootTaskIds,
     paramFocusBotId,
@@ -409,6 +463,11 @@ export function BotGraphScreen({
     }
     if (params.tab) {
       setViewMode(parseInitialViewMode(params.tab));
+      if (params.tab === "archived") {
+        setHistorySubTab("archived");
+      } else if (params.tab === "history" || params.tab === "history_30d") {
+        setHistorySubTab("events_30d");
+      }
     }
     const nextParamRoots = paramRootTaskIdsRef.current;
     if (nextParamRoots.length > 0) {
@@ -440,60 +499,156 @@ export function BotGraphScreen({
     persistRootTaskIdsForHost,
   ]);
 
-  const loadTopology = useCallback(async () => {
-    const seq = ++topoSeqRef.current;
-    if (!activeHostEntry?.getBotTopology) {
-      setTopology(null);
-      setLoadingTopo(false);
-      return;
-    }
-    const curFocusRoots = focusRootTaskIdsRef.current;
-    setLoadingTopo(true);
-    setErrorMsg(null);
-    try {
-      const payload = await activeHostEntry.getBotTopology({
-        actorMemberId: effectiveActorMemberId,
-        mode: showHistory30d ? "history_30d" : "live",
+  const loadTopology = useCallback(
+    async (options?: { force?: boolean }) => {
+      const seq = ++topoSeqRef.current;
+      if (!activeHostEntry?.getBotTopology) {
+        setTopology(null);
+        setLoadingTopo(false);
+        return;
+      }
+      const mode: BotGraphTopologyMode = showHistory30d ? "history_30d" : "live";
+      const curFocusRoots = focusRootTaskIdsRef.current;
+      const cacheKey = buildTabCacheKey(
+        resolvedHostId,
+        effectiveActorMemberId,
+        mode,
         includeHidden,
-        includeHistory30d: showHistory30d,
-        ...(curFocusRoots.length > 0
-          ? { focusRootTaskId: curFocusRoots[0], focusRootTaskIds: [...curFocusRoots] }
-          : {}),
-      });
-      if (!mountedRef.current || seq !== topoSeqRef.current) return;
-      setTopology(payload);
-      if (
-        !userTouchedRootsRef.current &&
-        selectedRootTaskIdsRef.current.length === 0 &&
-        payload.rootTaskChoices.length > 0
-      ) {
-        const savedNow = normalizeRootIdList(
-          getSidebarPreferences().botGraphLastRootTaskIdsByHost[resolvedHostId],
-        );
-        const autoIds =
-          savedNow.length > 0 ? savedNow : pickDefaultActiveRootTaskIds(payload.rootTaskChoices);
-        if (autoIds.length > 0) {
-          touchRootFocusTicks(autoIds);
-          selectedRootTaskIdsRef.current = autoIds;
-          setSelectedRootTaskIds(autoIds);
+      );
+      const canUseCache = !options?.force && curFocusRoots.length === 0;
+      if (canUseCache) {
+        const cached = tabCacheRef.current.get(cacheKey);
+        if (cached) {
+          setTopology(cached);
+          setLoadingTopo(false);
+          setErrorMsg(null);
+          return;
+        }
+      } else if (options?.force) {
+        tabCacheRef.current.delete(cacheKey);
+      }
+      const hostAtStart = resolvedHostId;
+      const actorAtStart = effectiveActorMemberId;
+      const epochAtStart = cacheEpochRef.current;
+      setLoadingTopo(true);
+      setErrorMsg(null);
+      try {
+        const payload = await activeHostEntry.getBotTopology({
+          actorMemberId: effectiveActorMemberId,
+          mode,
+          includeHidden,
+          includeHistory30d: showHistory30d,
+          ...(curFocusRoots.length > 0
+            ? { focusRootTaskId: curFocusRoots[0], focusRootTaskIds: [...curFocusRoots] }
+            : {}),
+        });
+        if (!mountedRef.current || seq !== topoSeqRef.current) return;
+        if (
+          curFocusRoots.length === 0 &&
+          epochAtStart === cacheEpochRef.current &&
+          hostAtStart === prevHostIdRef.current &&
+          actorAtStart === prevActorMemberIdRef.current
+        ) {
+          tabCacheRef.current.set(cacheKey, payload);
+        }
+        setTopology(payload);
+        if (
+          !userTouchedRootsRef.current &&
+          selectedRootTaskIdsRef.current.length === 0 &&
+          payload.rootTaskChoices.length > 0
+        ) {
+          const savedNow = normalizeRootIdList(
+            getSidebarPreferences().botGraphLastRootTaskIdsByHost[resolvedHostId],
+          );
+          const autoIds =
+            savedNow.length > 0 ? savedNow : pickDefaultActiveRootTaskIds(payload.rootTaskChoices);
+          if (autoIds.length > 0) {
+            touchRootFocusTicks(autoIds);
+            selectedRootTaskIdsRef.current = autoIds;
+            setSelectedRootTaskIds(autoIds);
+          }
+        }
+      } catch (err) {
+        if (!mountedRef.current || seq !== topoSeqRef.current) return;
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (mountedRef.current && seq === topoSeqRef.current) {
+          setLoadingTopo(false);
         }
       }
-    } catch (err) {
-      if (!mountedRef.current || seq !== topoSeqRef.current) return;
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (mountedRef.current && seq === topoSeqRef.current) {
-        setLoadingTopo(false);
+    },
+    [
+      activeHostEntry,
+      effectiveActorMemberId,
+      includeHidden,
+      showHistory30d,
+      resolvedHostId,
+      touchRootFocusTicks,
+    ],
+  );
+
+  const loadTabTopology = useCallback(
+    async (mode: "triggers" | "history_30d" | "archived", options?: { force?: boolean }) => {
+      const seq = ++tabSeqRef.current;
+      const setTarget = (payload: BotGraphTopologyPayload | null) => {
+        if (mode === "triggers") setTriggersTopology(payload);
+        else if (mode === "archived") setArchivedTopology(payload);
+        else setHistoryEventsTopology(payload);
+      };
+      if (!activeHostEntry?.getBotTopology) {
+        setTarget(null);
+        setLoadingTab(false);
+        return;
       }
-    }
-  }, [
-    activeHostEntry,
-    effectiveActorMemberId,
-    includeHidden,
-    showHistory30d,
-    resolvedHostId,
-    touchRootFocusTicks,
-  ]);
+      const cacheKey = buildTabCacheKey(
+        resolvedHostId,
+        effectiveActorMemberId,
+        mode,
+        includeHidden,
+      );
+      if (options?.force) {
+        tabCacheRef.current.delete(cacheKey);
+      } else {
+        const cached = tabCacheRef.current.get(cacheKey);
+        if (cached) {
+          setTarget(cached);
+          setLoadingTab(false);
+          setTabErrorMsg(null);
+          return;
+        }
+      }
+      const hostAtStart = resolvedHostId;
+      const actorAtStart = effectiveActorMemberId;
+      const epochAtStart = cacheEpochRef.current;
+      setLoadingTab(true);
+      setTabErrorMsg(null);
+      try {
+        const payload = await activeHostEntry.getBotTopology({
+          actorMemberId: effectiveActorMemberId,
+          mode,
+          includeHidden,
+          includeHistory30d: mode === "history_30d" || mode === "archived",
+        });
+        if (!mountedRef.current || seq !== tabSeqRef.current) return;
+        if (
+          epochAtStart === cacheEpochRef.current &&
+          hostAtStart === prevHostIdRef.current &&
+          actorAtStart === prevActorMemberIdRef.current
+        ) {
+          tabCacheRef.current.set(cacheKey, payload);
+        }
+        setTarget(payload);
+      } catch (err) {
+        if (!mountedRef.current || seq !== tabSeqRef.current) return;
+        setTabErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (mountedRef.current && seq === tabSeqRef.current) {
+          setLoadingTab(false);
+        }
+      }
+    },
+    [activeHostEntry, effectiveActorMemberId, includeHidden, resolvedHostId],
+  );
 
   const loadTaskFlow = useCallback(
     async (rootIds: readonly string[]) => {
@@ -527,14 +682,43 @@ export function BotGraphScreen({
   );
 
   useEffect(() => {
-    void loadTopology();
-  }, [loadTopology, focusRootTaskIdsKey]);
+    if (viewMode === "topology" || (viewMode === "task_flow" && !topologyRef.current)) {
+      void loadTopology();
+    }
+  }, [viewMode, loadTopology, focusRootTaskIdsKey]);
+
+  useEffect(() => {
+    if (viewMode === "triggers") {
+      void loadTabTopology("triggers");
+    } else if (viewMode === "history") {
+      void loadTabTopology(historySubTab === "archived" ? "archived" : "history_30d");
+    }
+  }, [viewMode, historySubTab, loadTabTopology]);
 
   useEffect(() => {
     if (viewMode === "task_flow") {
       void loadTaskFlow(selectedRootTaskIdsRef.current);
     }
   }, [viewMode, selectedRootTaskIdsKey, loadTaskFlow]);
+
+  const refreshActiveTab = useCallback(() => {
+    tabCacheRef.current.clear();
+    cacheEpochRef.current += 1;
+    if (viewMode === "triggers") {
+      void loadTabTopology("triggers", { force: true });
+      return;
+    }
+    if (viewMode === "history") {
+      void loadTabTopology(historySubTab === "archived" ? "archived" : "history_30d", {
+        force: true,
+      });
+      return;
+    }
+    void loadTopology({ force: true });
+    if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
+      void loadTaskFlow(selectedRootTaskIdsRef.current);
+    }
+  }, [viewMode, historySubTab, loadTabTopology, loadTopology, loadTaskFlow]);
 
   useEffect(() => {
     if (viewMode !== "task_flow" || !pendingHighlightTaskId || !flow) {
@@ -555,10 +739,7 @@ export function BotGraphScreen({
       refreshTimerRef.current = setTimeout(() => {
         refreshTimerRef.current = null;
         if (!mountedRef.current) return;
-        void loadTopology();
-        if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
-          void loadTaskFlow(selectedRootTaskIdsRef.current);
-        }
+        refreshActiveTab();
       }, BOT_GRAPH_REFRESH_DEBOUNCE_MS);
     });
     return () => {
@@ -568,7 +749,7 @@ export function BotGraphScreen({
         refreshTimerRef.current = null;
       }
     };
-  }, [loadTopology, loadTaskFlow, viewMode]);
+  }, [refreshActiveTab]);
 
   const handleToggleRootTask = useCallback(
     (rootTaskId: string) => {
@@ -700,8 +881,54 @@ export function BotGraphScreen({
     () => [
       { value: "topology" as const, label: t("botGraph.tabTopology") },
       { value: "task_flow" as const, label: t("botGraph.tabTaskFlow") },
+      { value: "triggers" as const, label: t("botGraph.tabTriggers") },
+      { value: "history" as const, label: t("botGraph.tabHistory") },
     ],
     [t],
+  );
+
+  const handleJumpFromTruncation = useCallback(
+    (key: BotGraphTruncationKey) => {
+      setShowTruncatedPopover(false);
+      setSelection(null);
+      setPendingHighlightTaskId(null);
+      if (key === "triggerRuns") {
+        setViewMode("triggers");
+        return;
+      }
+      if (key === "taskEvents") {
+        setHistorySubTab("events_30d");
+        setHistoryEventFilter("all");
+        setViewMode("history");
+        return;
+      }
+      if (key === "dispatches") {
+        setHistorySubTab("events_30d");
+        setHistoryEventFilter("dispatch");
+        setViewMode("history");
+        return;
+      }
+      if (key === "delegations") {
+        setHistorySubTab("events_30d");
+        setHistoryEventFilter("delegation");
+        setViewMode("history");
+        return;
+      }
+      setViewMode("task_flow");
+      if (
+        selectedRootTaskIdsRef.current.length === 0 &&
+        topology &&
+        topology.rootTaskChoices.length > 0
+      ) {
+        const autoIds = pickDefaultActiveRootTaskIds(topology.rootTaskChoices);
+        if (autoIds.length > 0) {
+          touchRootFocusTicks(autoIds);
+          selectedRootTaskIdsRef.current = autoIds;
+          setSelectedRootTaskIds(autoIds);
+        }
+      }
+    },
+    [topology, touchRootFocusTicks],
   );
 
   const needsReplySummary = useMemo(
@@ -730,6 +957,21 @@ export function BotGraphScreen({
     return subscribeWebEscapeKey(() => setShowTruncatedPopover(false));
   }, [showTruncatedPopover]);
 
+  const activeDrawerTopology = useMemo(() => {
+    if (viewMode === "triggers") return triggersTopology ?? topology;
+    if (viewMode === "history") {
+      return (historySubTab === "archived" ? archivedTopology : historyEventsTopology) ?? topology;
+    }
+    return topology;
+  }, [
+    viewMode,
+    historySubTab,
+    triggersTopology,
+    historyEventsTopology,
+    archivedTopology,
+    topology,
+  ]);
+
   const resolvedSelection = useMemo<BotGraphSelection | null>(() => {
     if (!selection) return null;
     if (selection.kind === "task_node") {
@@ -748,8 +990,8 @@ export function BotGraphScreen({
           }
         }
       }
-      if (topology) {
-        for (const wg of topology.workspaceGroups) {
+      if (activeDrawerTopology) {
+        for (const wg of activeDrawerTopology.workspaceGroups) {
           const found =
             wg.activeAgents.find((a) => a.agentId === selection.agent.agentId) ??
             wg.archivedAgents.find((a) => a.agentId === selection.agent.agentId);
@@ -770,45 +1012,51 @@ export function BotGraphScreen({
       }
       return null;
     }
-    if (!topology) return selection;
+    if (!activeDrawerTopology) return selection;
     if (selection.kind === "member") {
-      const fresh = topology.members.find((m) => m.nodeKey === selection.member.nodeKey);
+      const fresh = activeDrawerTopology.members.find(
+        (m) => m.nodeKey === selection.member.nodeKey,
+      );
       return fresh ? { kind: "member", member: fresh } : null;
     }
     if (selection.kind === "trigger") {
-      const fresh = topology.triggers.find((tr) => tr.nodeKey === selection.trigger.nodeKey);
+      const fresh = activeDrawerTopology.triggers.find(
+        (tr) => tr.nodeKey === selection.trigger.nodeKey,
+      );
       return fresh ? { kind: "trigger", trigger: fresh } : null;
     }
     if (selection.kind === "bot") {
-      const fresh = topology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
+      const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
       return fresh ? { kind: "bot", bot: fresh } : null;
     }
     if (selection.kind === "thread") {
-      const fresh = (topology.threads ?? []).find(
+      const fresh = (activeDrawerTopology.threads ?? []).find(
         (thr) => thr.nodeKey === selection.thread.nodeKey,
       );
       return fresh ? { kind: "thread", thread: fresh } : null;
     }
     if (selection.kind === "topology_task") {
-      const fresh = (topology.tasks ?? []).find((t) => t.nodeKey === selection.task.nodeKey);
+      const fresh = (activeDrawerTopology.tasks ?? []).find(
+        (t) => t.nodeKey === selection.task.nodeKey,
+      );
       return fresh ? { kind: "topology_task", task: fresh } : null;
     }
     if (selection.kind === "handoff_target") {
-      const fresh = (topology.handoffTargets ?? []).find(
+      const fresh = (activeDrawerTopology.handoffTargets ?? []).find(
         (ht) => ht.nodeKey === selection.target.nodeKey,
       );
       return fresh ? { kind: "handoff_target", target: fresh } : null;
     }
     if (selection.kind === "workspace" || selection.kind === "archived_agents") {
-      const fresh = topology.workspaceGroups.find(
+      const fresh = activeDrawerTopology.workspaceGroups.find(
         (wg) => wg.nodeKey === selection.workspace.nodeKey,
       );
       return fresh ? { kind: selection.kind, workspace: fresh } : null;
     }
-    const fresh = topology.edges.find((e) => e.edgeKey === selection.edge.edgeKey);
+    const fresh = activeDrawerTopology.edges.find((e) => e.edgeKey === selection.edge.edgeKey);
     if (selection.sourceEdges && selection.sourceEdges.length > 0) {
       const freshSources = selection.sourceEdges
-        .map((se) => topology.edges.find((e) => e.edgeKey === se.edgeKey))
+        .map((se) => activeDrawerTopology.edges.find((e) => e.edgeKey === se.edgeKey))
         .filter((e): e is NonNullable<typeof e> => Boolean(e));
       if (freshSources.length === 0) return null;
       if (freshSources.length === 1) {
@@ -847,10 +1095,10 @@ export function BotGraphScreen({
       };
     }
     return fresh ? { kind: "edge", edge: fresh } : null;
-  }, [selection, topology, flow, viewMode]);
+  }, [selection, activeDrawerTopology, flow, viewMode]);
 
   const wideDesktop = containerWidth >= 1100;
-  const isNarrowTopBar = layout.compact || containerWidth < 760;
+  const isNarrowTopBar = layout.compact || containerWidth < 920;
   const selectedKey = getSelectionKey(resolvedSelection);
   const selectableHostEntries = useMemo(
     () =>
@@ -976,21 +1224,45 @@ export function BotGraphScreen({
             <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
           </Pressable>
         </View>
-        <View style={styles.truncatedChipsRow}>
+        <View style={styles.truncatedList}>
           {activeTruncationKeys.map((key) => (
             <View
               key={key}
+              testID={`bot-graph-truncated-item-${key}`}
               style={[
-                styles.truncatedItemChip,
+                styles.truncatedItemRow,
                 {
                   backgroundColor: theme.colors.surface0,
-                  borderColor: theme.colors.statusWarning,
+                  borderColor: theme.colors.border,
                 },
               ]}
             >
-              <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.statusWarning }}>
+              <Text
+                numberOfLines={2}
+                style={{
+                  fontSize: 12,
+                  fontWeight: "500",
+                  color: theme.colors.statusWarning,
+                  flex: 1,
+                  flexShrink: 1,
+                }}
+              >
                 {t(TRUNCATION_LABEL_KEYS[key])}
               </Text>
+              <Pressable
+                testID={`bot-graph-truncated-jump-${key}`}
+                accessibilityRole="button"
+                onPress={() => handleJumpFromTruncation(key)}
+                style={[
+                  styles.truncatedJumpBtn,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                ]}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.accent }}>
+                  {t("botGraph.truncatedViewDetailAction")}
+                </Text>
+                <Icon name="ArrowRight" size={11} color={theme.colors.accent} />
+              </Pressable>
             </View>
           ))}
         </View>
@@ -1129,52 +1401,40 @@ export function BotGraphScreen({
                   {t("botGraph.screenTitle")}
                 </Text>
               </View>
-              <ActionButton
-                accessibilityLabel={t("botGraph.refreshAction")}
-                icon="RefreshCw"
-                variant="outline"
-                compactSize
-                hitSlop={layout.compact ? 5 : undefined}
-                theme={theme}
-                compactLayout
-                style={styles.compactRefreshBtn}
-                onPress={() => {
-                  void loadTopology();
-                  if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
-                    void loadTaskFlow(selectedRootTaskIdsRef.current);
-                  }
-                }}
-              />
-            </View>
-            {renderHostPills(layout.compact)}
-            <View
-              testID="bot-graph-controls-row"
-              style={[styles.controlsRow, styles.controlsRowCompact]}
-            >
-              <SegmentedTabs<BotGraphViewMode>
-                options={viewOptions}
-                value={viewMode}
-                onChange={(next) => {
-                  setViewMode(next);
-                  setSelection(null);
-                  setPendingHighlightTaskId(null);
-                }}
-                theme={theme}
-                compactLayout
-              />
-              {viewMode === "topology" ? (
-                <View style={styles.compactToggleGroup}>
-                  {renderHiddenToggle(layout.compact)}
-                  {renderHistoryToggle(layout.compact)}
-                </View>
-              ) : null}
-            </View>
-            {viewMode === "topology" && (needsReplyLabel || activeTruncationKeys.length > 0) ? (
-              <View style={styles.compactSummaryRow}>
-                {renderNeedsReplyPill()}
-                {renderTruncatedPill(true)}
+              <View style={styles.compactHeaderActions}>
+                {viewMode === "topology" ? renderTruncatedPill(true) : null}
+                <ActionButton
+                  accessibilityLabel={t("botGraph.refreshAction")}
+                  icon="RefreshCw"
+                  variant="outline"
+                  compactSize
+                  hitSlop={layout.compact ? 5 : undefined}
+                  theme={theme}
+                  compactLayout
+                  style={styles.compactRefreshBtn}
+                  onPress={refreshActiveTab}
+                />
               </View>
-            ) : null}
+            </View>
+            <View testID="bot-graph-controls-row" style={styles.controlsRowCompactScrollWrap}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.controlsTabsScrollContent}
+              >
+                <SegmentedTabs<BotGraphScreenTab>
+                  options={viewOptions}
+                  value={viewMode}
+                  onChange={(next) => {
+                    setViewMode(next);
+                    setSelection(null);
+                    setPendingHighlightTaskId(null);
+                  }}
+                  theme={theme}
+                  compactLayout
+                />
+              </ScrollView>
+            </View>
           </>
         ) : (
           <View style={styles.desktopTopBarStack}>
@@ -1198,7 +1458,7 @@ export function BotGraphScreen({
                 >
                   {t("botGraph.screenTitle")}
                 </Text>
-                <SegmentedTabs<BotGraphViewMode>
+                <SegmentedTabs<BotGraphScreenTab>
                   options={viewOptions}
                   value={viewMode}
                   onChange={(next) => {
@@ -1226,12 +1486,7 @@ export function BotGraphScreen({
                   compactSize
                   theme={theme}
                   compactLayout={false}
-                  onPress={() => {
-                    void loadTopology();
-                    if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
-                      void loadTaskFlow(selectedRootTaskIdsRef.current);
-                    }
-                  }}
+                  onPress={refreshActiveTab}
                 />
               </View>
             </View>
@@ -1264,7 +1519,7 @@ export function BotGraphScreen({
         />
       ) : null}
 
-      {errorMsg ? (
+      {errorMsg && (viewMode === "topology" || viewMode === "task_flow") ? (
         <View
           style={[
             styles.errorBanner,
@@ -1280,6 +1535,24 @@ export function BotGraphScreen({
 
       <View style={styles.mainBody}>
         <View style={styles.canvasPane}>
+          {isNarrowTopBar && (selectableHostEntries.length > 1 || viewMode === "topology") ? (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={styles.narrowFilterStrip}
+              contentContainerStyle={styles.narrowFilterStripContent}
+            >
+              {renderHostPills(layout.compact)}
+              {viewMode === "topology" ? (
+                <>
+                  {renderNeedsReplyPill()}
+                  {renderHiddenToggle(layout.compact)}
+                  {renderHistoryToggle(layout.compact)}
+                </>
+              ) : null}
+            </ScrollView>
+          ) : null}
+
           {viewMode === "topology" && loadingTopo && !topology ? <Loading /> : null}
           {viewMode === "topology" && topology ? (
             <BotTopologyView
@@ -1323,6 +1596,8 @@ export function BotGraphScreen({
               selectedRootTaskIds={selectedRootTaskIds}
               maxRootsHintVisible={maxRootsHintVisible}
               flow={flow}
+              workspaceGroups={topology?.workspaceGroups}
+              topologyTruncated={topology?.truncated}
               loading={loadingFlow}
               layoutMode={layoutMode}
               selectedTaskId={selectedKey ?? pendingHighlightTaskId}
@@ -1339,13 +1614,56 @@ export function BotGraphScreen({
               onSelectAgent={(ag) => setSelection({ kind: "agent", agent: ag })}
             />
           ) : null}
+
+          {viewMode === "triggers" ? (
+            <BotTriggersTabView
+              topology={triggersTopology}
+              loading={loadingTab}
+              errorMsg={tabErrorMsg}
+              containerWidth={
+                wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+              }
+              theme={theme}
+              onRetry={() => void loadTabTopology("triggers", { force: true })}
+              onSelectTrigger={(trigger) => setSelection({ kind: "trigger", trigger })}
+            />
+          ) : null}
+
+          {viewMode === "history" ? (
+            <BotHistoryTabView
+              subTab={historySubTab}
+              eventFilter={historyEventFilter}
+              eventsTopology={historyEventsTopology}
+              archivedTopology={archivedTopology}
+              loading={loadingTab}
+              errorMsg={tabErrorMsg}
+              containerWidth={
+                wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+              }
+              theme={theme}
+              onChangeSubTab={(next) => {
+                setHistorySubTab(next);
+                setSelection(null);
+              }}
+              onChangeEventFilter={setHistoryEventFilter}
+              onRetry={() =>
+                void loadTabTopology(historySubTab === "archived" ? "archived" : "history_30d", {
+                  force: true,
+                })
+              }
+              onSelectEdge={(edge) => setSelection({ kind: "edge", edge })}
+              onSelectTrigger={(trigger) => setSelection({ kind: "trigger", trigger })}
+              onSelectAgent={(agent) => setSelection({ kind: "agent", agent })}
+              onSelectWorkspace={(workspace) => setSelection({ kind: "workspace", workspace })}
+            />
+          ) : null}
         </View>
 
         <BotGraphDetailDrawer
           selection={resolvedSelection}
           hostId={resolvedHostId}
           actorMemberId={effectiveActorMemberId}
-          topology={topology}
+          topology={activeDrawerTopology}
           flow={flow}
           wideDesktop={wideDesktop}
           theme={theme}
@@ -1357,12 +1675,7 @@ export function BotGraphScreen({
           }}
           onOpenTaskFlow={handleOpenTaskFlow}
           onLocateInTopology={handleLocateInTopology}
-          onPermissionCompleted={() => {
-            void loadTopology();
-            if (selectedRootTaskIdsRef.current.length > 0) {
-              void loadTaskFlow(selectedRootTaskIdsRef.current);
-            }
-          }}
+          onPermissionCompleted={refreshActiveTab}
         />
       </View>
     </View>
@@ -1436,6 +1749,8 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   compactTitleRow: {
+    position: "relative",
+    zIndex: 80,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -1449,24 +1764,42 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
   },
+  compactHeaderActions: {
+    position: "relative",
+    zIndex: 85,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 0,
+  },
   compactScreenTitleText: {
     fontSize: 14,
     fontWeight: "600",
-    flexShrink: 0,
+    flexShrink: 1,
   },
-  compactSummaryRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 6,
+  controlsRowCompactScrollWrap: {
+    position: "relative",
+    zIndex: 10,
     width: "100%",
-    zIndex: 60,
+    maxWidth: "100%",
+    flexShrink: 1,
+    flexWrap: "wrap",
   },
-  compactToggleGroup: {
+  controlsTabsScrollContent: {
     flexDirection: "row",
     alignItems: "center",
-    flexWrap: "wrap",
+  },
+  narrowFilterStrip: {
+    flexGrow: 0,
+    flexShrink: 0,
+    marginBottom: 8,
+    maxWidth: "100%",
+  },
+  narrowFilterStripContent: {
+    flexDirection: "row",
+    alignItems: "center",
     gap: 6,
+    paddingBottom: 2,
   },
   compactRefreshBtn: {
     minWidth: 34,
@@ -1524,7 +1857,7 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: "100%",
     right: 0,
-    marginTop: 6,
+    marginTop: 4,
     minWidth: 232,
     borderWidth: 1,
     borderRadius: 8,
@@ -1534,9 +1867,9 @@ const styles = StyleSheet.create({
     zIndex: 90,
   },
   truncatedPopoverCompact: {
-    right: undefined,
-    left: 0,
-    minWidth: 210,
+    right: 0,
+    minWidth: 236,
+    maxWidth: 320,
   },
   truncatedPopoverHeader: {
     flexDirection: "row",
@@ -1544,16 +1877,28 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 8,
   },
-  truncatedChipsRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
+  truncatedList: {
     gap: 6,
   },
-  truncatedItemChip: {
+  truncatedItemRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
     borderWidth: 1,
-    borderRadius: 999,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  truncatedJumpBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    borderWidth: 1,
+    borderRadius: 6,
     paddingHorizontal: 8,
-    paddingVertical: 2,
+    paddingVertical: 3,
+    flexShrink: 0,
   },
   hostPills: {
     flexDirection: "row",

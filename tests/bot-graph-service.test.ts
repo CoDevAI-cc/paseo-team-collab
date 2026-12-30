@@ -3377,4 +3377,61 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       true,
     );
   });
+
+  it("includes disabled zero-run schedules and eventSubscriptions in mode=triggers while keeping them out of mode=live", async () => {
+    const bot = makeTeamBot("bot-trig-disabled", "Trigger Config Bot", "alice");
+    bot.schedules = [
+      {
+        id: "sch_disabled",
+        name: "Paused Nightly Sync",
+        kind: "cron",
+        cronExpr: "0 3 * * *",
+        intervalMinutes: 60,
+        prompt: "nightly sync",
+        enabled: false,
+      },
+    ];
+    bot.eventSubscriptions = [
+      {
+        id: "sub_disabled",
+        eventKind: "turn.pr_created",
+        promptTemplate: "triage pr",
+        enabled: false,
+      },
+    ];
+    botStore.upsertBot(bot);
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+
+    const trigTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "triggers",
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    const disabledSch = trigTopo.triggers.find((t) => t.triggerId === "sch_disabled");
+    const disabledSub = trigTopo.triggers.find((t) => t.triggerId === "sub_disabled");
+    expect(disabledSch).toBeDefined();
+    expect(disabledSch?.enabled).toBe(false);
+    expect(disabledSch?.status).toBe("paused");
+    expect(disabledSch?.runs).toBe(0);
+    expect(disabledSub).toBeDefined();
+    expect(disabledSub?.enabled).toBe(false);
+    expect(disabledSub?.status).toBe("paused");
+    expect(disabledSub?.runs).toBe(0);
+
+    const liveTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(liveTopo.triggers.some((t) => t.triggerId === "sch_disabled")).toBe(false);
+    expect(liveTopo.triggers.some((t) => t.triggerId === "sub_disabled")).toBe(false);
+  });
 });
