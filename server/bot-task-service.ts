@@ -258,6 +258,10 @@ interface TaskHydrationContext {
   delegationById: Map<string, BotDelegationRecord>;
   missingDispatchIds: Set<string>;
   missingDelegationIds: Set<string>;
+  latestDispatchByAgent: Map<string, BotDispatchRecord>;
+  latestDelegationByAgent: Map<string, BotDelegationRecord>;
+  missingDispatchAgentIds: Set<string>;
+  missingDelegationAgentIds: Set<string>;
   hydratedById: Map<string, HydratedTaskCacheEntry>;
 }
 
@@ -1790,6 +1794,10 @@ export class BotTaskService {
       delegationById: new Map<string, BotDelegationRecord>(),
       missingDispatchIds: new Set<string>(),
       missingDelegationIds: new Set<string>(),
+      latestDispatchByAgent: new Map<string, BotDispatchRecord>(),
+      latestDelegationByAgent: new Map<string, BotDelegationRecord>(),
+      missingDispatchAgentIds: new Set<string>(),
+      missingDelegationAgentIds: new Set<string>(),
       hydratedById: new Map<string, HydratedTaskCacheEntry>(),
     };
   }
@@ -2262,28 +2270,44 @@ export class BotTaskService {
     }> = [];
     const dispatchIdsToFetch = new Set<string>();
     const delegationIdsToFetch = new Set<string>();
+    const rowsByRoot = this.memoryStore.listTasksByRootTaskIds(
+      missingRootIds,
+      BOT_TASK_PROGRESS_MAX_TREE_ROWS,
+    );
+    const allTreeTaskIds: string[] = [];
     for (const rootId of missingRootIds) {
-      const rows = this.memoryStore.listTasksByRootTaskId(rootId, BOT_TASK_PROGRESS_MAX_TREE_ROWS);
+      const rows = rowsByRoot.get(rootId) ?? [];
+      for (const r of rows) {
+        allTreeTaskIds.push(r.taskId);
+      }
+    }
+    const allLinksMap = this.memoryStore.listTaskLinksForTasks(allTreeTaskIds);
+    for (const rootId of missingRootIds) {
+      const rows = rowsByRoot.get(rootId) ?? [];
       const truncated = rows.length >= BOT_TASK_PROGRESS_MAX_TREE_ROWS;
-      const linksMap = this.memoryStore.listTaskLinksForTasks(rows.map((r) => r.taskId));
-      preloadedTrees.push({ rootId, rows, truncated, linksMap });
-      for (const links of linksMap.values()) {
-        for (const link of links) {
-          if (
-            link.kind === "dispatch" &&
-            !dispatchById.has(link.targetId) &&
-            !missingDispatchIds.has(link.targetId)
-          ) {
-            dispatchIdsToFetch.add(link.targetId);
-          } else if (
-            link.kind === "delegation" &&
-            !delegationById.has(link.targetId) &&
-            !missingDelegationIds.has(link.targetId)
-          ) {
-            delegationIdsToFetch.add(link.targetId);
+      const linksMap = new Map<string, BotTaskLink[]>();
+      for (const r of rows) {
+        const links = allLinksMap.get(r.taskId);
+        if (links) {
+          linksMap.set(r.taskId, links);
+          for (const link of links) {
+            if (
+              link.kind === "dispatch" &&
+              !dispatchById.has(link.targetId) &&
+              !missingDispatchIds.has(link.targetId)
+            ) {
+              dispatchIdsToFetch.add(link.targetId);
+            } else if (
+              link.kind === "delegation" &&
+              !delegationById.has(link.targetId) &&
+              !missingDelegationIds.has(link.targetId)
+            ) {
+              delegationIdsToFetch.add(link.targetId);
+            }
           }
         }
       }
+      preloadedTrees.push({ rootId, rows, truncated, linksMap });
     }
 
     if (dispatchIdsToFetch.size > 0) {
@@ -2313,30 +2337,64 @@ export class BotTaskService {
       }
     }
 
-    for (const { rootId, rows, truncated, linksMap } of preloadedTrees) {
-      const agentTargets: string[] = [];
+    const latestDispatchByAgent =
+      params.hydrationCtx?.latestDispatchByAgent ?? new Map<string, BotDispatchRecord>();
+    const latestDelegationByAgent =
+      params.hydrationCtx?.latestDelegationByAgent ?? new Map<string, BotDelegationRecord>();
+    const missingDispatchAgentIds =
+      params.hydrationCtx?.missingDispatchAgentIds ?? new Set<string>();
+    const missingDelegationAgentIds =
+      params.hydrationCtx?.missingDelegationAgentIds ?? new Set<string>();
+
+    const allAgentTargets = new Set<string>();
+    for (const { linksMap } of preloadedTrees) {
       for (const links of linksMap.values()) {
         for (const link of links) {
           if (link.kind === "agent") {
-            agentTargets.push(link.targetId);
+            allAgentTargets.add(link.targetId.trim());
           } else if (link.kind === "dispatch") {
             const d = dispatchById.get(link.targetId);
-            if (d) {
-              agentTargets.push(d.targetAgentId);
+            if (d?.targetAgentId) {
+              allAgentTargets.add(d.targetAgentId.trim());
             }
           } else if (link.kind === "delegation") {
             const del = delegationById.get(link.targetId);
-            if (del) {
-              agentTargets.push(del.botAgentId);
+            if (del?.botAgentId) {
+              allAgentTargets.add(del.botAgentId.trim());
             }
           }
         }
       }
-      const latestDispatchByAgent =
-        this.memoryStore.listLatestDispatchesByTargetAgentIds(agentTargets);
-      const latestDelegationByAgent =
-        this.memoryStore.getLatestDelegationsByBotAgentIds(agentTargets);
+    }
+    const dispatchAgentsToFetch: string[] = [];
+    const delegationAgentsToFetch: string[] = [];
+    for (const rawId of allAgentTargets) {
+      if (!rawId) continue;
+      if (!latestDispatchByAgent.has(rawId) && !missingDispatchAgentIds.has(rawId)) {
+        dispatchAgentsToFetch.push(rawId);
+      }
+      if (!latestDelegationByAgent.has(rawId) && !missingDelegationAgentIds.has(rawId)) {
+        delegationAgentsToFetch.push(rawId);
+      }
+    }
+    if (dispatchAgentsToFetch.length > 0) {
+      const fetched = this.memoryStore.listLatestDispatchesByTargetAgentIds(dispatchAgentsToFetch);
+      for (const id of dispatchAgentsToFetch) {
+        const d = fetched.get(id);
+        if (d) latestDispatchByAgent.set(id, d);
+        else missingDispatchAgentIds.add(id);
+      }
+    }
+    if (delegationAgentsToFetch.length > 0) {
+      const fetched = this.memoryStore.getLatestDelegationsByBotAgentIds(delegationAgentsToFetch);
+      for (const id of delegationAgentsToFetch) {
+        const del = fetched.get(id);
+        if (del) latestDelegationByAgent.set(id, del);
+        else missingDelegationAgentIds.add(id);
+      }
+    }
 
+    for (const { rootId, rows, truncated, linksMap } of preloadedTrees) {
       const parentIdSet = new Set<string>();
       const doneCompletedAtByTaskId = new Map<string, string>();
       const failedByTaskId = new Map<string, boolean>();
@@ -2851,28 +2909,58 @@ export class BotTaskService {
         }
       }
     }
-    const agentTargets: string[] = [];
+    const agentTargets = new Set<string>();
     for (const links of linksMap.values()) {
       for (const link of links) {
         if (link.kind === "agent") {
-          agentTargets.push(link.targetId);
+          agentTargets.add(link.targetId.trim());
         } else if (link.kind === "dispatch") {
           const d = dispatchById.get(link.targetId);
-          if (d) {
-            agentTargets.push(d.targetAgentId);
+          if (d?.targetAgentId) {
+            agentTargets.add(d.targetAgentId.trim());
           }
         } else if (link.kind === "delegation") {
           const del = delegationById.get(link.targetId);
-          if (del) {
-            agentTargets.push(del.botAgentId);
+          if (del?.botAgentId) {
+            agentTargets.add(del.botAgentId.trim());
           }
         }
       }
     }
-    const latestDispatchByAgent =
-      this.memoryStore.listLatestDispatchesByTargetAgentIds(agentTargets);
-    const latestDelegationByAgent =
-      this.memoryStore.getLatestDelegationsByBotAgentIds(agentTargets);
+    const latestDispatchByAgent = hydrationCtx.latestDispatchByAgent;
+    const latestDelegationByAgent = hydrationCtx.latestDelegationByAgent;
+    const dispatchAgentsToFetch: string[] = [];
+    const delegationAgentsToFetch: string[] = [];
+    for (const rawId of agentTargets) {
+      if (!rawId) continue;
+      if (!latestDispatchByAgent.has(rawId) && !hydrationCtx.missingDispatchAgentIds.has(rawId)) {
+        dispatchAgentsToFetch.push(rawId);
+      }
+      if (
+        !latestDelegationByAgent.has(rawId) &&
+        !hydrationCtx.missingDelegationAgentIds.has(rawId)
+      ) {
+        delegationAgentsToFetch.push(rawId);
+      }
+    }
+    if (dispatchAgentsToFetch.length > 0) {
+      const fetched = this.memoryStore.listLatestDispatchesByTargetAgentIds(dispatchAgentsToFetch);
+      for (const id of dispatchAgentsToFetch) {
+        const d = fetched.get(id);
+        if (d) latestDispatchByAgent.set(id, d);
+        else hydrationCtx.missingDispatchAgentIds.add(id);
+      }
+    }
+    if (delegationAgentsToFetch.length > 0) {
+      const fetched = this.memoryStore.getLatestDelegationsByBotAgentIds(delegationAgentsToFetch);
+      for (const id of delegationAgentsToFetch) {
+        const del = fetched.get(id);
+        if (del) latestDelegationByAgent.set(id, del);
+        else hydrationCtx.missingDelegationAgentIds.add(id);
+      }
+    }
+    const childTasksByParentId = this.memoryStore.listChildTasksForParents(taskIds);
+    const reopenCountsByTaskId = this.memoryStore.countReopensForTasks(taskIds, 200);
 
     const botById = hydrationCtx.botById;
     const botNameById = hydrationCtx.botNameById;
@@ -3329,9 +3417,9 @@ export class BotTaskService {
         safeSourceThreadId = null;
       }
 
-      const visibleChildRows = this.memoryStore
-        .listChildTasks(row.taskId)
-        .filter((child) => (!params.canViewTask ? true : params.canViewTask(child)));
+      const visibleChildRows = (childTasksByParentId.get(row.taskId) ?? []).filter((child) =>
+        !params.canViewTask ? true : params.canViewTask(child),
+      );
       const ownerManagedAgentIds = getOwnerManagedAgentIds(row.ownerBotId);
       const { executorKind, executorKinds } = deriveBotTaskExecutorKind(
         {
@@ -3464,18 +3552,7 @@ export class BotTaskService {
       const delegationDepth = Math.max(0, Math.min(8, Math.max(maxRunDepth, crossBotAncestorHops)));
       const delegationDepthLimitReached = delegationDepth >= MAX_BOT_DELEGATION_DEPTH;
 
-      let reopenCount = 0;
-      const taskEvents = this.memoryStore.listTaskEvents(row.taskId, 200);
-      for (const ev of taskEvents) {
-        if (
-          ev.eventKind === "status_changed" &&
-          (ev.fromStatus === "done" || ev.fromStatus === "cancelled") &&
-          ev.toStatus !== null &&
-          isBotTaskActiveStatus(ev.toStatus)
-        ) {
-          reopenCount += 1;
-        }
-      }
+      const reopenCount = reopenCountsByTaskId.get(row.taskId) ?? 0;
 
       const outboundGroupKind = params.unattachedLegacyTaskIds?.has(row.taskId)
         ? "unattached_legacy"

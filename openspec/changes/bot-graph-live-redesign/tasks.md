@@ -21,10 +21,10 @@
 - [x] 拆出`定时与触发`（`mode: "triggers"`）与`历史与归档`（`mode: "archived"` / `"history_30d"`）独立 Tab。
 - [x] 基于触发器结构化字段去除前端硬编码英文拼接，并收口`任务链路`入口。
 
-## 一期 PR 4：性能收敛与一期归档（待实施）
+## 一期 PR 4：性能收敛与一期收口（本阶段）
 
-- [ ] 汇总 `hostSnapshotMs` / `sqlMs` / `hydrateMs` / `layoutMs` 实测数据，收敛真实瓶颈。
-- [ ] 完成一期验收并归档 `bot-graph-live-redesign` 一期变更。
+- [x] 汇总 `hostSnapshotMs` / `sqlMs` / `hydrateMs` / `layoutMs` 与 `daemon.log` 实测数据，收敛真实瓶颈（消除 `hydrateTaskRecords`/`hydrateProgressForTree`/`BotGraphService` N+1 查询，补齐 `getTopology` 权限隔离 inflight 去重；未改动 UI 与 SQLite schema）。
+- [x] 完成一期验收并记录 `EXPLAIN QUERY PLAN` 索引建议；因二期/三期任务与规格仍在同一 change 目录，暂缓执行 `openspec archive`，待二/三期拆出或收口后统一归档。
 
 ## 二期：`指示图`视图（独立规划）
 
