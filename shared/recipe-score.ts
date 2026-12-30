@@ -45,7 +45,7 @@ const EMPTY_MISS_TOKENS = new Set(["", "none", "无"]);
 const FORBIDDEN_PATH_TOKENS = ["/", "\\", ".."] as const;
 
 /** Extra secret/token patterns beyond `redactSecrets` (aligned with `hub-skill-preflight.ts`). */
-const EXTRA_SECRET_PATTERNS: readonly RegExp[] = [
+export const RECIPE_EXTRA_SECRET_PATTERNS: readonly RegExp[] = [
   /cdah_(?:env|enroll|pat)_[A-Za-z0-9_-]{6,}/i,
   /sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}/,
   /\b(?:AIza[0-9A-Za-z_-]{20,80}|(?:AKIA|ASIA|AIDA)[0-9A-Z]{16,32}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,255}|github_pat_[A-Za-z0-9_]{20,255}|glpat[-_][A-Za-z0-9_-]{12,255}|gitea_[A-Za-z0-9_-]{12,255}|xox[baprs]-[A-Za-z0-9-]{12,255}|npm_[A-Za-z0-9]{20,255})\b/,
@@ -56,8 +56,8 @@ const EXTRA_SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----/,
 ];
 
-/** Sensitive absolute paths and internal memory/credential file references forbidden in score tags. */
-const SENSITIVE_PATH_OR_MEMORY_PATTERNS: readonly RegExp[] = [
+/** Sensitive local/system/credential paths forbidden in score tags and evolution proposals. */
+export const RECIPE_SENSITIVE_SYSTEM_PATH_PATTERNS: readonly RegExp[] = [
   /\/Users\/[A-Za-z0-9._-]+/,
   /\/home\/[A-Za-z0-9._-]+/,
   /\/(?:root|etc|var\/lib|private\/etc)\/[^\s"'`,;)]+/,
@@ -65,10 +65,20 @@ const SENSITIVE_PATH_OR_MEMORY_PATTERNS: readonly RegExp[] = [
   /~\/\.(?:ssh|paseo|aws|gnupg|config)\b/,
   /\b(?:bots|usage)\.sqlite(?:-wal|-shm)?\b/i,
   /\bsecrets\.json\b/i,
+];
+
+/** Internal memory/profile file references forbidden in score tags. */
+const SENSITIVE_MEMORY_REF_PATTERNS: readonly RegExp[] = [
   /\bMEMORY\.md\b/i,
   /\bUSER\.md\b/i,
   /(?:^|[^A-Za-z0-9_-])profiles[/\\]/i,
   /\bmemory\/(?:daily|archive|private|shared)\b/i,
+];
+
+/** Sensitive absolute paths and internal memory/credential file references forbidden in score tags. */
+const SENSITIVE_PATH_OR_MEMORY_PATTERNS: readonly RegExp[] = [
+  ...RECIPE_SENSITIVE_SYSTEM_PATH_PATTERNS,
+  ...SENSITIVE_MEMORY_REF_PATTERNS,
 ];
 
 export type RecipeScoreRejectReason =
@@ -209,13 +219,33 @@ export function parseScoreRecipeRef(raw: string): ParsedRecipeRefFields | null {
   };
 }
 
-function matchesUnsafeCandidate(candidate: string): boolean {
+export function matchesRecipeSecretPattern(
+  candidate: string,
+  options?: { rejectRedactedMarker?: boolean },
+): boolean {
   const redacted = redactSecrets(candidate);
-  if (redacted !== candidate || /\[REDACTED(?:_[A-Z]+)?\]/.test(candidate)) {
+  if (redacted !== candidate) {
     return true;
   }
-  for (const pattern of EXTRA_SECRET_PATTERNS) {
+  if (options?.rejectRedactedMarker && /\[REDACTED(?:_[A-Z]+)?\]/.test(candidate)) {
+    return true;
+  }
+  for (const pattern of RECIPE_EXTRA_SECRET_PATTERNS) {
     if (pattern.test(candidate)) return true;
+  }
+  return false;
+}
+
+export function matchesRecipeSensitivePathPattern(candidate: string): boolean {
+  for (const pattern of RECIPE_SENSITIVE_SYSTEM_PATH_PATTERNS) {
+    if (pattern.test(candidate)) return true;
+  }
+  return false;
+}
+
+function matchesUnsafeCandidate(candidate: string): boolean {
+  if (matchesRecipeSecretPattern(candidate, { rejectRedactedMarker: true })) {
+    return true;
   }
   for (const pattern of SENSITIVE_PATH_OR_MEMORY_PATTERNS) {
     if (pattern.test(candidate)) return true;
@@ -223,7 +253,7 @@ function matchesUnsafeCandidate(candidate: string): boolean {
   return false;
 }
 
-function decodePercentSegmentsTolerant(raw: string): string {
+export function decodePercentSegmentsTolerant(raw: string): string {
   return raw.replace(/(?:%[0-9A-Fa-f]{2})+/g, (segment) => {
     try {
       return decodeURIComponent(segment);

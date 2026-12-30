@@ -138,6 +138,10 @@ import {
   isManagedBotDirectory,
   normalizeHubBaseUrl,
 } from "../shared/bots.js";
+import {
+  evaluateEvolutionPreflight,
+  sortEvolutionProposalsByPreflightQueue,
+} from "../shared/evolution-preflight.js";
 import { resolveResultText, settleResultText } from "../shared/result-settlement.js";
 import {
   classifyTurnStop,
@@ -3613,27 +3617,13 @@ export class BotRuntime {
       liveStates,
     );
     const archivedThreads = this.memoryStore.listArchivedThreads(alignedBot.id);
-    const evolutionProposals = this.memoryStore
-      .listEvolutionProposals(alignedBot.id, {
+    const evolutionProposals = this.enrichEvolutionProposals(
+      alignedBot,
+      this.memoryStore.listEvolutionProposals(alignedBot.id, {
         limit: 30,
-      })
-      .map((proposal) => {
-        if (proposal.status !== "pending") {
-          return proposal;
-        }
-        const disk = this.readAuthorizedEvolutionDiskState(
-          alignedBot,
-          proposal,
-          input.actorMemberId,
-        );
-        if (!disk.authorized) {
-          return proposal;
-        }
-        return {
-          ...proposal,
-          conflictState: computeEvolutionConflictState(proposal, disk),
-        };
-      });
+      }),
+      input.actorMemberId,
+    );
     const { summaries: skills } = resolveBotSkills(alignedBot, this.botStore, this.hostSkillRoots, {
       isHostAdmin: this.isExplicitHostAdmin(input.actorMemberId),
     });
@@ -3801,6 +3791,61 @@ export class BotRuntime {
     return disk.authorized ? disk.content : "";
   }
 
+  private enrichEvolutionProposals(
+    bot: BotDefinition,
+    proposals: readonly BotEvolutionProposal[],
+    actorMemberId: string | null | undefined,
+  ): BotEvolutionProposal[] {
+    const enriched = proposals.map((proposal) => {
+      if (proposal.status === "pending") {
+        const disk = this.readAuthorizedEvolutionDiskState(bot, proposal, actorMemberId);
+        if (!disk.authorized) {
+          return proposal;
+        }
+        const evaluation = evaluateEvolutionPreflight({
+          currentMarkdown: disk.existed ? disk.content : "",
+          proposedMarkdown: proposal.proposedMarkdown,
+          title: proposal.title,
+          rationale: proposal.rationale,
+          targetPath: proposal.targetPath ?? null,
+          baseExisted: disk.existed,
+          sourceThreadId: proposal.sourceThreadId ?? null,
+          sourceTaskId: proposal.sourceTaskId ?? null,
+          sourceAgentId: proposal.sourceAgentId ?? null,
+        });
+        return {
+          ...proposal,
+          conflictState: computeEvolutionConflictState(proposal, disk),
+          preflight: evaluation.preflight,
+          diffStats: evaluation.diffStats,
+        };
+      }
+      if (
+        proposal.preApplyExisted === false ||
+        (proposal.preApplyExisted === true && typeof proposal.preApplyMarkdown === "string")
+      ) {
+        const evaluation = evaluateEvolutionPreflight({
+          currentMarkdown: proposal.preApplyExisted ? (proposal.preApplyMarkdown ?? "") : "",
+          proposedMarkdown: proposal.proposedMarkdown,
+          title: proposal.title,
+          rationale: proposal.rationale,
+          targetPath: proposal.targetPath ?? null,
+          baseExisted: proposal.preApplyExisted,
+          sourceThreadId: proposal.sourceThreadId ?? null,
+          sourceTaskId: proposal.sourceTaskId ?? null,
+          sourceAgentId: proposal.sourceAgentId ?? null,
+        });
+        return {
+          ...proposal,
+          preflight: evaluation.preflight,
+          diffStats: evaluation.diffStats,
+        };
+      }
+      return proposal;
+    });
+    return sortEvolutionProposalsByPreflightQueue(enriched);
+  }
+
   listPendingEvolutionProposals(
     input?: Partial<TeamCollabBotsEvolutionListPendingInput>,
   ): TeamCollabBotsEvolutionListPendingOutput {
@@ -3842,6 +3887,19 @@ export class BotRuntime {
       const conflictState = disk.authorized
         ? computeEvolutionConflictState(proposal, disk)
         : proposal.conflictState;
+      const evaluation = disk.authorized
+        ? evaluateEvolutionPreflight({
+            currentMarkdown: disk.existed ? disk.content : "",
+            proposedMarkdown: proposal.proposedMarkdown,
+            title: proposal.title,
+            rationale: proposal.rationale,
+            targetPath: proposal.targetPath ?? null,
+            baseExisted: disk.existed,
+            sourceThreadId: proposal.sourceThreadId ?? null,
+            sourceTaskId: proposal.sourceTaskId ?? null,
+            sourceAgentId: proposal.sourceAgentId ?? null,
+          })
+        : null;
       items.push({
         proposalId: proposal.proposalId,
         botId: proposal.botId,
@@ -3865,6 +3923,7 @@ export class BotRuntime {
         sourceThreadId: proposal.sourceThreadId ?? null,
         sourceTaskId: proposal.sourceTaskId ?? null,
         sourceAgentId: proposal.sourceAgentId ?? null,
+        ...(evaluation ? { preflight: evaluation.preflight, diffStats: evaluation.diffStats } : {}),
       });
     }
     return {
@@ -4100,7 +4159,11 @@ export class BotRuntime {
     return {
       ok: true,
       accepted,
-      proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+      proposals: this.enrichEvolutionProposals(
+        bot,
+        this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+        input.actorMemberId,
+      ),
     };
   }
 
@@ -4452,7 +4515,11 @@ export class BotRuntime {
       return {
         ok: false,
         proposal: existing,
-        proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+        proposals: this.enrichEvolutionProposals(
+          bot,
+          this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+          input.actorMemberId,
+        ),
         conflict: {
           proposalId: existing.proposalId,
           botId: bot.id,
@@ -4514,7 +4581,11 @@ export class BotRuntime {
     return {
       ok: true,
       proposal: rolledBack,
-      proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+      proposals: this.enrichEvolutionProposals(
+        bot,
+        this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+        input.actorMemberId,
+      ),
     };
   }
 
@@ -4714,7 +4785,11 @@ export class BotRuntime {
               sha256: cas.conflict.currentSha256,
             }),
           },
-          proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+          proposals: this.enrichEvolutionProposals(
+            bot,
+            this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+            input.actorMemberId,
+          ),
           conflict: cas.conflict,
         };
       }
@@ -4755,7 +4830,11 @@ export class BotRuntime {
       return {
         ok: true,
         proposal: resolved,
-        proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+        proposals: this.enrichEvolutionProposals(
+          bot,
+          this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+          input.actorMemberId,
+        ),
       };
     }
 
@@ -4784,7 +4863,11 @@ export class BotRuntime {
       return {
         ok: true,
         proposal: resolved,
-        proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+        proposals: this.enrichEvolutionProposals(
+          bot,
+          this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+          input.actorMemberId,
+        ),
       };
     }
 
@@ -4821,7 +4904,11 @@ export class BotRuntime {
     return {
       ok: true,
       proposal: resolved,
-      proposals: this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+      proposals: this.enrichEvolutionProposals(
+        bot,
+        this.memoryStore.listEvolutionProposals(bot.id, { limit: 30 }),
+        input.actorMemberId,
+      ),
     };
   }
 

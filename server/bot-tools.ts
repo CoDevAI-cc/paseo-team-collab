@@ -23,6 +23,8 @@ import {
   TeamSlugSchema,
   type BotKnowledgeScope,
   computeScheduleNextRunAt,
+  evaluateEvolutionPreflight,
+  formatEvolutionPreflightBlockMessage,
   getDefaultAgentsMarkdown,
   isInternalBotAgentRecord,
   isInternalBotWorkspaceRecord,
@@ -41,6 +43,7 @@ import {
   RoutingEscalationModeSchema,
   RoutingRiskLevelSchema,
   RoutingTierSchema,
+  sortEvolutionProposalsByPreflightQueue,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
@@ -4257,39 +4260,6 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           };
         }
 
-        const existingPending = memoryStore
-          .listEvolutionProposals(liveBot.id, { status: "pending", limit: 30 })
-          .find(
-            (p) =>
-              p.target === input.target &&
-              (p.skillId ?? null) === normalizedSkillId &&
-              (p.targetPath ?? null) === resolvedTargetPath &&
-              normalizeEvolutionMarkdown(p.proposedMarkdown) === proposedNormalized,
-          );
-        if (existingPending) {
-          return {
-            text: JSON.stringify(
-              {
-                ok: true,
-                deduplicated: true,
-                proposalId: existingPending.proposalId,
-                status: existingPending.status,
-                note: "An identical pending evolution proposal already exists.",
-              },
-              null,
-              2,
-            ),
-            structuredContent: { ok: true, deduplicated: true, proposal: existingPending },
-          };
-        }
-
-        const pendingCount = memoryStore.countPendingEvolutionProposals(liveBot.id);
-        if (pendingCount >= 20) {
-          return {
-            text: "Pending evolution proposal limit reached (max 20 pending proposals per bot). Wait for user review first.",
-            isError: true,
-          };
-        }
         const agentMeta = (context?.agent as { metadata?: Record<string, unknown> } | undefined)
           ?.metadata;
         const agentLabels = (context?.agent as { labels?: Record<string, unknown> } | undefined)
@@ -4321,6 +4291,73 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             : "") ||
           null;
 
+        const preflightResult = evaluateEvolutionPreflight({
+          currentMarkdown: diskState.existed ? diskState.content : "",
+          proposedMarkdown: input.proposedMarkdown,
+          title: input.title,
+          rationale: input.rationale,
+          targetPath: resolvedTargetPath ?? (rawTargetPath || null),
+          baseExisted: diskState.existed,
+          sourceThreadId: resolvedSourceThreadId,
+          sourceTaskId: resolvedSourceTaskId,
+          sourceAgentId: resolvedSourceAgentId,
+        });
+        if (preflightResult.preflight.blocked) {
+          return {
+            text: formatEvolutionPreflightBlockMessage(preflightResult),
+            isError: true,
+            structuredContent: {
+              ok: false,
+              preflight: preflightResult.preflight,
+              diffStats: preflightResult.diffStats,
+            },
+          };
+        }
+
+        const existingPending = memoryStore
+          .listEvolutionProposals(liveBot.id, { status: "pending", limit: 30 })
+          .find(
+            (p) =>
+              p.target === input.target &&
+              (p.skillId ?? null) === normalizedSkillId &&
+              (p.targetPath ?? null) === resolvedTargetPath &&
+              normalizeEvolutionMarkdown(p.proposedMarkdown) === proposedNormalized,
+          );
+        if (existingPending) {
+          return {
+            text: JSON.stringify(
+              {
+                ok: true,
+                deduplicated: true,
+                proposalId: existingPending.proposalId,
+                status: existingPending.status,
+                preflight: preflightResult.preflight,
+                diffStats: preflightResult.diffStats,
+                note: "An identical pending evolution proposal already exists.",
+              },
+              null,
+              2,
+            ),
+            structuredContent: {
+              ok: true,
+              deduplicated: true,
+              proposal: {
+                ...existingPending,
+                preflight: preflightResult.preflight,
+                diffStats: preflightResult.diffStats,
+              },
+            },
+          };
+        }
+
+        const pendingCount = memoryStore.countPendingEvolutionProposals(liveBot.id);
+        if (pendingCount >= 20) {
+          return {
+            text: "Pending evolution proposal limit reached (max 20 pending proposals per bot). Wait for user review first.",
+            isError: true,
+          };
+        }
+
         const proposal = memoryStore.createEvolutionProposal({
           proposalId: `evo_${crypto.randomBytes(6).toString("hex")}`,
           botId: liveBot.id,
@@ -4337,6 +4374,11 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           sourceTaskId: resolvedSourceTaskId,
           sourceAgentId: resolvedSourceAgentId,
         });
+        const enrichedProposal = {
+          ...proposal,
+          preflight: preflightResult.preflight,
+          diffStats: preflightResult.diffStats,
+        };
         recordBotAudit(usageLedger, liveBot, {
           category: "policy_change",
           action: "bot.evolution.propose",
@@ -4352,6 +4394,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             sourceThreadId: proposal.sourceThreadId ?? null,
             sourceTaskId: proposal.sourceTaskId ?? null,
             sourceAgentId: proposal.sourceAgentId ?? null,
+            preflightRiskLevel: preflightResult.preflight.riskLevel,
+            evidenceScore: preflightResult.preflight.evidenceScore,
+            diffStats: preflightResult.diffStats,
           }),
         });
         return {
@@ -4360,12 +4405,14 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               ok: true,
               proposalId: proposal.proposalId,
               status: proposal.status,
+              preflight: preflightResult.preflight,
+              diffStats: preflightResult.diffStats,
               note: "Proposal queued for teammate approval in Bot Workbench.",
             },
             null,
             2,
           ),
-          structuredContent: { ok: true, proposal },
+          structuredContent: { ok: true, proposal: enrichedProposal },
         };
       },
     });
@@ -4391,36 +4438,68 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           target: input.target,
           limit: input.limit,
         });
-        const items = rows.map((p) => {
-          let conflictState = p.conflictState;
-          if (p.status === "pending") {
-            try {
-              const disk = readEvolutionTargetDiskState(botStore, liveBot, p);
-              conflictState = computeEvolutionConflictState(p, disk);
-            } catch {
-              conflictState = "unverified";
+        const items = sortEvolutionProposalsByPreflightQueue(
+          rows.map((p) => {
+            let conflictState = p.conflictState;
+            let evaluation: ReturnType<typeof evaluateEvolutionPreflight> | null = null;
+            if (p.status === "pending") {
+              try {
+                const disk = readEvolutionTargetDiskState(botStore, liveBot, p);
+                conflictState = computeEvolutionConflictState(p, disk);
+                evaluation = evaluateEvolutionPreflight({
+                  currentMarkdown: disk.existed ? disk.content : "",
+                  proposedMarkdown: p.proposedMarkdown,
+                  title: p.title,
+                  rationale: p.rationale,
+                  targetPath: p.targetPath ?? null,
+                  baseExisted: disk.existed,
+                  sourceThreadId: p.sourceThreadId ?? null,
+                  sourceTaskId: p.sourceTaskId ?? null,
+                  sourceAgentId: p.sourceAgentId ?? null,
+                });
+              } catch {
+                conflictState = "unverified";
+              }
+            } else if (
+              p.preApplyExisted === false ||
+              (p.preApplyExisted === true && typeof p.preApplyMarkdown === "string")
+            ) {
+              evaluation = evaluateEvolutionPreflight({
+                currentMarkdown: p.preApplyExisted ? (p.preApplyMarkdown ?? "") : "",
+                proposedMarkdown: p.proposedMarkdown,
+                title: p.title,
+                rationale: p.rationale,
+                targetPath: p.targetPath ?? null,
+                baseExisted: p.preApplyExisted,
+                sourceThreadId: p.sourceThreadId ?? null,
+                sourceTaskId: p.sourceTaskId ?? null,
+                sourceAgentId: p.sourceAgentId ?? null,
+              });
             }
-          }
-          return {
-            proposalId: p.proposalId,
-            botId: p.botId,
-            target: p.target,
-            skillId: p.skillId,
-            targetPath: p.targetPath ?? null,
-            relPath: resolveEvolutionProposalRelPath(p),
-            title: p.title,
-            status: p.status,
-            ...(conflictState ? { conflictState } : {}),
-            decisionNote: p.decisionNote,
-            decidedByMemberId: p.decidedByMemberId,
-            createdAt: p.createdAt,
-            decidedAt: p.decidedAt,
-            rolledBackAt: p.rolledBackAt ?? null,
-            sourceThreadId: p.sourceThreadId ?? null,
-            sourceTaskId: p.sourceTaskId ?? null,
-            sourceAgentId: p.sourceAgentId ?? null,
-          };
-        });
+            return {
+              proposalId: p.proposalId,
+              botId: p.botId,
+              target: p.target,
+              skillId: p.skillId,
+              targetPath: p.targetPath ?? null,
+              relPath: resolveEvolutionProposalRelPath(p),
+              title: p.title,
+              status: p.status,
+              ...(conflictState ? { conflictState } : {}),
+              ...(evaluation
+                ? { preflight: evaluation.preflight, diffStats: evaluation.diffStats }
+                : {}),
+              decisionNote: p.decisionNote,
+              decidedByMemberId: p.decidedByMemberId,
+              createdAt: p.createdAt,
+              decidedAt: p.decidedAt,
+              rolledBackAt: p.rolledBackAt ?? null,
+              sourceThreadId: p.sourceThreadId ?? null,
+              sourceTaskId: p.sourceTaskId ?? null,
+              sourceAgentId: p.sourceAgentId ?? null,
+            };
+          }),
+        );
         return {
           text: JSON.stringify({ botId: liveBot.id, count: items.length, items }, null, 2),
           structuredContent: { botId: liveBot.id, items },

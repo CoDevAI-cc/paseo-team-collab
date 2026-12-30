@@ -1,6 +1,11 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import type { ProviderModeCapabilities } from "./bot-model-picker.js";
+import {
+  BotEvolutionDiffStatsSchema,
+  BotEvolutionPreflightSchema,
+  hasEvolutionEvidence,
+} from "./evolution-preflight.js";
 import { fnv1aHash, IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
 import { BotRoutingPolicySchema } from "./model-routing.js";
 import { TEAM_COLLAB_INTERNAL_META_KEY } from "./naming.js";
@@ -1015,6 +1020,8 @@ export const BotEvolutionProposalSchema = z.object({
   rolledBackAt: z.string().nullable().optional(),
   rolledBackByMemberId: z.string().trim().max(64).nullable().optional(),
   conflictState: BotEvolutionConflictStateSchema.optional(),
+  preflight: BotEvolutionPreflightSchema.optional(),
+  diffStats: BotEvolutionDiffStatsSchema.optional(),
 });
 export type BotEvolutionProposal = z.infer<typeof BotEvolutionProposalSchema>;
 
@@ -1134,6 +1141,8 @@ export const BotEvolutionPendingItemSchema = z.object({
   sourceThreadId: z.string().nullable().optional(),
   sourceTaskId: z.string().nullable().optional(),
   sourceAgentId: z.string().nullable().optional(),
+  preflight: BotEvolutionPreflightSchema.optional(),
+  diffStats: BotEvolutionDiffStatsSchema.optional(),
 });
 export type BotEvolutionPendingItem = z.infer<typeof BotEvolutionPendingItemSchema>;
 
@@ -1191,11 +1200,21 @@ export const BotEvolutionHistoryItemSchema = z.object({
 export type BotEvolutionHistoryItem = z.infer<typeof BotEvolutionHistoryItemSchema>;
 
 export function sortPendingEvolutionItems<
-  T extends Pick<BotEvolutionPendingItem, "riskTier" | "createdAt" | "proposalId">,
+  T extends Pick<
+    BotEvolutionPendingItem,
+    "riskTier" | "createdAt" | "proposalId" | "preflight" | "sourceThreadId" | "sourceTaskId"
+  >,
 >(items: readonly T[]): T[] {
   return [...items].sort((a, b) => {
+    // Preflight-blocked proposals always sink below passing ones in the pending queue.
+    const aOk = a.preflight?.ok === false ? 0 : 1;
+    const bOk = b.preflight?.ok === false ? 0 : 1;
+    if (aOk !== bOk) return bOk - aOk;
     const tierDiff = evolutionRiskTierRank(a.riskTier) - evolutionRiskTierRank(b.riskTier);
     if (tierDiff !== 0) return tierDiff;
+    const aEv = hasEvolutionEvidence(a) ? 1 : 0;
+    const bEv = hasEvolutionEvidence(b) ? 1 : 0;
+    if (aEv !== bEv) return bEv - aEv;
     const timeDiff = b.createdAt.localeCompare(a.createdAt);
     if (timeDiff !== 0) return timeDiff;
     return a.proposalId.localeCompare(b.proposalId);

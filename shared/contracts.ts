@@ -3348,6 +3348,7 @@ export type TeamCollabModelRoutingPreviewOutput = z.infer<
 
 export * from "./model-routing.js";
 export * from "./bots.js";
+export * from "./evolution-preflight.js";
 export * from "./bot-tasks.js";
 export * from "./decision-proxy.js";
 export * from "./bot-graph-model.js";
