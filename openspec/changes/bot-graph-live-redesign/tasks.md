@@ -10,16 +10,16 @@
 - [x] 扩展 `tests/bot-graph-service.test.ts` 与 `tests/bot-graph-model.test.ts` 覆盖私有隔离负例、`live`/`full`/`triggers`/`archived`/`history_30d`、`includeHidden`、双口径计数、截断探针、工作区标签、触发器结构化、`roomKey` 派生、头像缓存失效与耗时日志。
 - [x] 通过 `openspec validate bot-graph-live-redesign` 及全量门禁链。
 
-## 一期 PR 2：`实时态势`首屏与折叠聚合边（待实施）
+## 一期 PR 2：`实时态势`首屏与折叠聚合边
 
-- [ ] 新增`实时态势`首屏布局，默认请求 `mode: "live"`。
-- [ ] 支持折叠聚合边、待回复 Bot/线程双口径展示与 `truncated` 提示条。
-- [ ] 完成 `npm run preview:verify` 窄侧栏与工作台深浅色视觉回归。
+- [x] 新增`实时态势`首屏布局，默认请求 `mode: "live"`。
+- [x] 支持折叠聚合边、待回复 Bot/线程双口径展示与 `truncated` 提示条。
+- [x] 完成 `npm run preview:verify` 窄侧栏与工作台深浅色视觉回归。
 
-## 一期 PR 3：独立 Tab 拆分与`任务链路`收口（待实施）
+## 一期 PR 3：独立 Tab 拆分与`任务链路`收口
 
-- [ ] 拆出`定时与触发`（`mode: "triggers"`）与`历史与归档`（`mode: "archived"` / `"history_30d"`）独立 Tab。
-- [ ] 基于触发器结构化字段去除前端硬编码英文拼接，并收口`任务链路`入口。
+- [x] 拆出`定时与触发`（`mode: "triggers"`）与`历史与归档`（`mode: "archived"` / `"history_30d"`）独立 Tab。
+- [x] 基于触发器结构化字段去除前端硬编码英文拼接，并收口`任务链路`入口。
 
 ## 一期 PR 4：性能收敛与一期归档（待实施）
 
