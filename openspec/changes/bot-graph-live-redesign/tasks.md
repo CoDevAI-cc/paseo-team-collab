@@ -1,6 +1,6 @@
 # 任务清单
 
-## 一期 PR 1：契约、实时裁剪、截断、缓存与预留字段（本阶段）
+## 一期 PR 1：契约、实时裁剪、截断、缓存与预留字段（已完成）
 
 - [x] 新增 `openspec/changes/bot-graph-live-redesign/` 4 件套（`proposal.md`、`design.md`、`tasks.md`、`specs/bot-graph-live/spec.md`），锁定 `@jerry` 3 条拍板。
 - [x] 在 `shared/bot-graph-model.ts` 与 `shared/bot-contracts.ts` 增量扩展 `mode`、`includeHidden`、`needsReplyBotCount`/`needsReplyThreadCount`、`truncated`、工作区 `projectName`/`displayLabel`、触发器结构化字段、二/三期预留字段及 `BotGraphOfficePresenceSummarySchema`（保持 `permissions: ["workspace.read"]` 不变）。
@@ -26,7 +26,7 @@
 - [x] 汇总 `hostSnapshotMs` / `sqlMs` / `hydrateMs` / `layoutMs` 与 `daemon.log` 实测数据，收敛真实瓶颈（消除 `hydrateTaskRecords`/`hydrateProgressForTree`/`BotGraphService` N+1 查询，补齐 `getTopology` 权限隔离 inflight 去重；未改动 UI 与 SQLite schema）。
 - [x] 完成一期验收并记录 `EXPLAIN QUERY PLAN` 索引建议；因二期/三期任务与规格仍在同一 change 目录，暂缓执行 `openspec archive`，待二/三期拆出或收口后统一归档。
 
-## 纠偏 PR-A：终稿硬门禁、`live` 真裁剪与角标元数据（本阶段）
+## 纠偏 PR-A：终稿硬门禁、`live` 真裁剪与角标元数据（已完成）
 
 - [x] 更新 `openspec/changes/bot-graph-live-redesign/` 终稿规范（P0–P4 分级、5 业务阶段、四向角标语法、可机验红线与 PR-B/PR-C 边界；不归档）。
 - [x] 在 `shared/bot-graph-model.ts` 新增向后兼容可选字段：`upcomingSchedules`、`outgoingSummary`、`hiddenSummary` 及裸 ID / 裸工作区正则常量。

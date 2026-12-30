@@ -305,13 +305,15 @@ export function inferOrgArchetype(input: {
       : sortedUnique([...primaryBotKeys, ...delegationHubKeys]);
 
   const hasCycle = filteredEdges.length > 0 ? detectDirectedCycle(directedAdj) : false;
-  const singleHub = hubBotNodeKeys.length === 1 ? hubBotNodeKeys[0]! : null;
+  const hubSet = new Set(hubBotNodeKeys);
 
   let hasLateralEdge = false;
-  for (const edge of filteredEdges) {
-    if (!singleHub || (edge.from !== singleHub && edge.to !== singleHub)) {
-      hasLateralEdge = true;
-      break;
+  if (hubSet.size > 0) {
+    for (const edge of filteredEdges) {
+      if (!hubSet.has(edge.from) && !hubSet.has(edge.to)) {
+        hasLateralEdge = true;
+        break;
+      }
     }
   }
 
@@ -456,6 +458,7 @@ export function traceConnectedChain(input: BotGraphChainTraceInput): BotGraphCha
   const reverseAdj = new Map<string, AdjEdgeEntry[]>();
   const edgeList: NormalizedChainEdge[] = [];
   const knownEdgeNodeSet = new Set<string>();
+  const seenEdges = new Set<string>();
 
   for (const edge of input.edges) {
     if (allowedKindSet && (!edge.kind || !allowedKindSet.has(edge.kind))) continue;
@@ -465,6 +468,10 @@ export function traceConnectedChain(input: BotGraphChainTraceInput): BotGraphCha
     if (hasExplicitNodes && (!validNodeSet.has(from) || !validNodeSet.has(to))) continue;
 
     const id = resolveEdgeId(edge);
+    const dedupeKey = `${id}\0${from}\0${to}`;
+    if (seenEdges.has(dedupeKey)) continue;
+    seenEdges.add(dedupeKey);
+
     const normalized: NormalizedChainEdge = {
       id,
       rawEdgeKey: edge.edgeKey?.trim() || null,
@@ -541,12 +548,14 @@ export function traceConnectedChain(input: BotGraphChainTraceInput): BotGraphCha
     skipEdgeId = matched.id;
     upSeed = matched.from;
     downSeed = matched.to;
-    allEdgeSet.add(matched.id);
     allNodeSet.add(matched.from);
     if (allNodeSet.size < maxNodes || allNodeSet.has(matched.to)) {
       allNodeSet.add(matched.to);
     } else {
       truncated = true;
+    }
+    if (allNodeSet.has(matched.from) && allNodeSet.has(matched.to)) {
+      allEdgeSet.add(matched.id);
     }
   }
 
@@ -578,14 +587,14 @@ export function traceConnectedChain(input: BotGraphChainTraceInput): BotGraphCha
       const alreadyInDir = visitedDir.has(entry.neighbor);
       const alreadyInAll = allNodeSet.has(entry.neighbor);
 
-      if (alreadyInDir) {
-        targetEdgeSet.add(entry.edgeId);
-        allEdgeSet.add(entry.edgeId);
+      if (current.depth >= maxDepth) {
+        if (!alreadyInDir) truncated = true;
         continue;
       }
 
-      if (current.depth >= maxDepth) {
-        truncated = true;
+      if (alreadyInDir) {
+        targetEdgeSet.add(entry.edgeId);
+        allEdgeSet.add(entry.edgeId);
         continue;
       }
 

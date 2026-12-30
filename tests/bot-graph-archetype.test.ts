@@ -237,7 +237,9 @@ describe("shared/bot-graph-archetype", () => {
       });
       expect(twoPrimary.archetype).toBe("hybrid");
       expect(twoPrimary.hubBotNodeKeys).toEqual(["bot:alpha", "bot:beta"]);
+      expect(twoPrimary.hasLateralEdge).toBe(false);
       expect(twoPrimary.reasons).toContain("multiple_hubs");
+      expect(twoPrimary.reasons).not.toContain("lateral_edge");
 
       const twoDelegationHubs = inferOrgArchetype({
         bots: [makeBot("alpha"), makeBot("beta"), makeBot("gamma")],
@@ -473,7 +475,8 @@ describe("shared/bot-graph-archetype", () => {
         expect(keptNodes.has(edge.toNodeKey)).toBe(true);
       }
 
-      // Starting from an edge with maxNodes=1 truncates the second endpoint and blocks traversal.
+      // Starting from an edge with maxNodes=1 truncates the second endpoint, blocks traversal,
+      // and omits the edge itself so every returned edge has both endpoints in allNodeKeys.
       const edgeOneNodeTrunc = traceConnectedChain({
         nodes: chainNodes,
         edges: chainEdges,
@@ -487,7 +490,39 @@ describe("shared/bot-graph-archetype", () => {
       expect(edgeOneNodeTrunc.allNodeKeys).toEqual(["M"]);
       expect(edgeOneNodeTrunc.upstreamNodeKeys).toEqual([]);
       expect(edgeOneNodeTrunc.downstreamNodeKeys).toEqual([]);
-      expect(edgeOneNodeTrunc.allEdgeKeys).toEqual(["e:M->D1"]);
+      expect(edgeOneNodeTrunc.allEdgeKeys).toEqual([]);
+      const oneNodeKept = new Set(edgeOneNodeTrunc.allNodeKeys);
+      for (const edgeKey of edgeOneNodeTrunc.allEdgeKeys) {
+        const edge = chainEdges.find((e) => e.edgeKey === edgeKey)!;
+        expect(oneNodeKept.has(edge.fromNodeKey)).toBe(true);
+        expect(oneNodeKept.has(edge.toNodeKey)).toBe(true);
+      }
+
+      // 2-node directed cycle (A <-> B) at maxDepth=1 must not pull depth-2 return edges.
+      const twoCycleDepth1 = traceConnectedChain({
+        edges: [
+          { edgeKey: "e1", fromNodeKey: "A", toNodeKey: "B" },
+          { edgeKey: "e2", fromNodeKey: "B", toNodeKey: "A" },
+        ],
+        startNodeKey: "A",
+        maxDepth: 1,
+      });
+      expect(twoCycleDepth1.found).toBe(true);
+      expect(twoCycleDepth1.allNodeKeys).toEqual(["A", "B"]);
+      expect(twoCycleDepth1.downstreamEdgeKeys).toEqual(["e1"]);
+      expect(twoCycleDepth1.upstreamEdgeKeys).toEqual(["e2"]);
+      expect(twoCycleDepth1.truncated).toBe(false);
+
+      // Identical duplicate edges (same id, from, to) are deduplicated.
+      const deduped = traceConnectedChain({
+        edges: [
+          { edgeKey: "e:dup", fromNodeKey: "A", toNodeKey: "B" },
+          { edgeKey: "e:dup", fromNodeKey: "A", toNodeKey: "B" },
+        ],
+        startNodeKey: "A",
+      });
+      expect(deduped.downstreamEdgeKeys).toEqual(["e:dup"]);
+      expect(deduped.allEdgeKeys).toEqual(["e:dup"]);
     });
   });
 
