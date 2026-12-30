@@ -285,6 +285,7 @@ export function BotWorkbenchScreen({
     requestedRoute?.kind === "settings" ? requestedRoute.section : "general",
   );
   const [settingsFocusSection, setSettingsFocusSection] = useState<"quickActions" | null>(null);
+  const [settingsContainerWidth, setSettingsContainerWidth] = useState<number | null>(null);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(
     () => requestedFocusTaskId || null,
   );
@@ -3495,204 +3496,220 @@ export function BotWorkbenchScreen({
     );
   };
 
-  const renderSettingsView = () => (
-    <View testID="bot-workbench-settings-view" style={styles.settingsViewRoot}>
+  const renderSettingsView = () => {
+    const useCompactSettingsNav =
+      layout.compact ||
+      (settingsContainerWidth !== null &&
+        settingsContainerWidth > 0 &&
+        settingsContainerWidth < 640);
+    return (
       <View
-        testID="bot-workbench-settings-header"
-        style={[
-          styles.settingsHeaderBar,
-          { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-        ]}
+        testID="bot-workbench-settings-view"
+        onLayout={(event) => {
+          const nextWidth = event.nativeEvent.layout.width;
+          if (Number.isFinite(nextWidth) && nextWidth > 0) {
+            setSettingsContainerWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+          }
+        }}
+        style={styles.settingsViewRoot}
       >
-        <Pressable
-          testID="bot-workbench-settings-back-btn"
-          accessibilityRole="button"
-          accessibilityLabel={t("bots.settingsBackToChat")}
-          hitSlop={4}
-          onPress={() => {
-            setSettingsOpen(false);
-            setSettingsFocusSection(null);
-          }}
+        <View
+          testID="bot-workbench-settings-header"
           style={[
-            styles.settingsBackBtn,
-            webNoOutlineStyle,
-            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            styles.settingsHeaderBar,
+            { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
           ]}
         >
-          <Icon name="ArrowLeft" size={14} color={theme.colors.foreground} />
-          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>
-            {t("bots.settingsBackToChat")}
-          </Text>
-        </Pressable>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>·</Text>
-        <BotAvatar
-          avatar={bot.avatar}
-          avatarDataUri={summary.avatarDataUri}
-          size={22}
-          status={summary.status}
-          scope={bot.scope}
-          hostId={targetHostId}
-          showBadges={false}
-          theme={theme}
-        />
-        <Text
-          numberOfLines={1}
-          style={[styles.settingsHeaderTitle, { color: theme.colors.foreground }]}
-        >
-          {bot.name}
-        </Text>
-        <Pressable
-          testID="bot-workbench-open-learning-btn"
-          accessibilityRole="button"
-          accessibilityLabel={t("bots.openInEvolutionCenterAction")}
-          hitSlop={4}
-          onPress={handleOpenEvolutionCenter}
-          style={[
-            styles.settingsBackBtn,
-            webNoOutlineStyle,
-            {
-              backgroundColor: theme.colors.surface0,
-              borderColor: pendingEvolutionTotal > 0 ? theme.colors.accent : theme.colors.border,
-            },
-          ]}
-        >
-          <Icon name="Sparkles" size={12} color={theme.colors.accent} />
-          {!layout.compact ? (
-            <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "500" }}>
-              {t("bots.openInEvolutionCenterAction")}
+          <Pressable
+            testID="bot-workbench-settings-back-btn"
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.settingsBackToChat")}
+            hitSlop={4}
+            onPress={() => {
+              setSettingsOpen(false);
+              setSettingsFocusSection(null);
+            }}
+            style={[
+              styles.settingsBackBtn,
+              webNoOutlineStyle,
+              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+            ]}
+          >
+            <Icon name="ArrowLeft" size={14} color={theme.colors.foreground} />
+            <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>
+              {t("bots.settingsBackToChat")}
             </Text>
-          ) : null}
-          {pendingEvolutionTotal > 0 ? (
-            <View
-              testID="bot-workbench-open-learning-badge"
-              style={[styles.settingsNavBadge, { backgroundColor: theme.colors.statusDanger }]}
-            >
-              <Text style={{ fontSize: 10, fontWeight: "600", color: dangerFg }}>
-                {pendingEvolutionTotal}
+          </Pressable>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>·</Text>
+          <BotAvatar
+            avatar={bot.avatar}
+            avatarDataUri={summary.avatarDataUri}
+            size={22}
+            status={summary.status}
+            scope={bot.scope}
+            hostId={targetHostId}
+            showBadges={false}
+            theme={theme}
+          />
+          <Text
+            numberOfLines={1}
+            style={[styles.settingsHeaderTitle, { color: theme.colors.foreground }]}
+          >
+            {bot.name}
+          </Text>
+          <Pressable
+            testID="bot-workbench-open-learning-btn"
+            accessibilityRole="button"
+            accessibilityLabel={t("bots.openInEvolutionCenterAction")}
+            hitSlop={4}
+            onPress={handleOpenEvolutionCenter}
+            style={[
+              styles.settingsBackBtn,
+              webNoOutlineStyle,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: pendingEvolutionTotal > 0 ? theme.colors.accent : theme.colors.border,
+              },
+            ]}
+          >
+            <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+            {!layout.compact ? (
+              <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "500" }}>
+                {t("bots.openInEvolutionCenterAction")}
               </Text>
-            </View>
-          ) : null}
-        </Pressable>
-      </View>
-
-      {layout.compact ? (
-        <>
-          <View
-            testID="bot-workbench-settings-mobile-nav"
-            accessibilityLabel={t("bots.settingsNavA11y")}
-            style={[
-              styles.settingsMobileNav,
-              { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
-            ]}
-          >
-            {BOT_SETTINGS_SECTIONS.map((sectionId) => {
-              const active = settingsSection === sectionId;
-              const meta = getSettingsSectionMeta(sectionId);
-              const label = meta.badge > 0 ? `${meta.label} (${meta.badge})` : meta.label;
-              return (
-                <Pressable
-                  key={sectionId}
-                  testID={`bot-workbench-settings-nav-${sectionId}`}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: active }}
-                  onPress={() => selectSettingsSection(sectionId)}
-                  style={[
-                    styles.settingsMobileNavChip,
-                    webNoOutlineStyle,
-                    {
-                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
-                      borderColor: active ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Icon
-                    name={meta.icon}
-                    size={12}
-                    color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      fontSize: 11,
-                      fontWeight: active ? "600" : "400",
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          <View testID="bot-workbench-settings-content" style={styles.settingsContentArea}>
-            {renderSettingsContent()}
-          </View>
-        </>
-      ) : (
-        <View style={styles.settingsDesktopBody}>
-          <View
-            testID="bot-workbench-settings-nav"
-            accessibilityLabel={t("bots.settingsNavA11y")}
-            style={[
-              styles.settingsNavRail,
-              { backgroundColor: theme.colors.surface1, borderRightColor: theme.colors.border },
-            ]}
-          >
-            {BOT_SETTINGS_SECTIONS.map((sectionId) => {
-              const active = settingsSection === sectionId;
-              const meta = getSettingsSectionMeta(sectionId);
-              return (
-                <Pressable
-                  key={sectionId}
-                  testID={`bot-workbench-settings-nav-${sectionId}`}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: active }}
-                  onPress={() => selectSettingsSection(sectionId)}
-                  style={[
-                    styles.settingsNavItem,
-                    webNoOutlineStyle,
-                    {
-                      backgroundColor: active ? theme.colors.surface2 : "transparent",
-                      borderColor: active ? theme.colors.border : "transparent",
-                    },
-                  ]}
-                >
-                  <Icon
-                    name={meta.icon}
-                    size={14}
-                    color={active ? theme.colors.accent : theme.colors.foregroundMuted}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      flex: 1,
-                      fontSize: 12,
-                      fontWeight: active ? "600" : "400",
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {meta.label}
-                  </Text>
-                  {meta.badge > 0 ? (
-                    <View
-                      style={[styles.settingsNavBadge, { backgroundColor: theme.colors.accent }]}
-                    >
-                      <Text style={{ fontSize: 10, fontWeight: "600", color: accentFg }}>
-                        {meta.badge}
-                      </Text>
-                    </View>
-                  ) : null}
-                </Pressable>
-              );
-            })}
-          </View>
-          <View testID="bot-workbench-settings-content" style={styles.settingsContentArea}>
-            {renderSettingsContent()}
-          </View>
+            ) : null}
+            {pendingEvolutionTotal > 0 ? (
+              <View
+                testID="bot-workbench-open-learning-badge"
+                style={[styles.settingsNavBadge, { backgroundColor: theme.colors.statusDanger }]}
+              >
+                <Text style={{ fontSize: 10, fontWeight: "600", color: dangerFg }}>
+                  {pendingEvolutionTotal}
+                </Text>
+              </View>
+            ) : null}
+          </Pressable>
         </View>
-      )}
-    </View>
-  );
+
+        {useCompactSettingsNav ? (
+          <>
+            <View
+              testID="bot-workbench-settings-mobile-nav"
+              accessibilityLabel={t("bots.settingsNavA11y")}
+              style={[
+                styles.settingsMobileNav,
+                { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
+              ]}
+            >
+              {BOT_SETTINGS_SECTIONS.map((sectionId) => {
+                const active = settingsSection === sectionId;
+                const meta = getSettingsSectionMeta(sectionId);
+                const label = meta.badge > 0 ? `${meta.label} (${meta.badge})` : meta.label;
+                return (
+                  <Pressable
+                    key={sectionId}
+                    testID={`bot-workbench-settings-nav-${sectionId}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    onPress={() => selectSettingsSection(sectionId)}
+                    style={[
+                      styles.settingsMobileNavChip,
+                      webNoOutlineStyle,
+                      {
+                        backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Icon
+                      name={meta.icon}
+                      size={12}
+                      color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        fontSize: 11,
+                        fontWeight: active ? "600" : "400",
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <View testID="bot-workbench-settings-content" style={styles.settingsContentArea}>
+              {renderSettingsContent()}
+            </View>
+          </>
+        ) : (
+          <View style={styles.settingsDesktopBody}>
+            <View
+              testID="bot-workbench-settings-nav"
+              accessibilityLabel={t("bots.settingsNavA11y")}
+              style={[
+                styles.settingsNavRail,
+                { backgroundColor: theme.colors.surface1, borderRightColor: theme.colors.border },
+              ]}
+            >
+              {BOT_SETTINGS_SECTIONS.map((sectionId) => {
+                const active = settingsSection === sectionId;
+                const meta = getSettingsSectionMeta(sectionId);
+                return (
+                  <Pressable
+                    key={sectionId}
+                    testID={`bot-workbench-settings-nav-${sectionId}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    onPress={() => selectSettingsSection(sectionId)}
+                    style={[
+                      styles.settingsNavItem,
+                      webNoOutlineStyle,
+                      {
+                        backgroundColor: active ? theme.colors.surface2 : "transparent",
+                        borderColor: active ? theme.colors.border : "transparent",
+                      },
+                    ]}
+                  >
+                    <Icon
+                      name={meta.icon}
+                      size={14}
+                      color={active ? theme.colors.accent : theme.colors.foregroundMuted}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        flex: 1,
+                        fontSize: 12,
+                        fontWeight: active ? "600" : "400",
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {meta.label}
+                    </Text>
+                    {meta.badge > 0 ? (
+                      <View
+                        style={[styles.settingsNavBadge, { backgroundColor: theme.colors.accent }]}
+                      >
+                        <Text style={{ fontSize: 10, fontWeight: "600", color: accentFg }}>
+                          {meta.badge}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+            <View testID="bot-workbench-settings-content" style={styles.settingsContentArea}>
+              {renderSettingsContent()}
+            </View>
+          </View>
+        )}
+      </View>
+    );
+  };
 
   const renderDesktopInspectorInner = () => (
     <>

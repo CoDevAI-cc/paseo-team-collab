@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useSettings } from "@getpaseo/plugin/client";
@@ -165,11 +165,10 @@ export function BotGeneralSettingsPanel({
   const modelReqSeqRef = useRef(0);
   const attemptedOnDemandProvidersRef = useRef<Set<string>>(new Set());
   const autoSelectModelForProviderRef = useRef<string | null>(null);
-  const scrollRef = useRef<{ scrollTo?: (opts: { y: number; animated?: boolean }) => void } | null>(
-    null,
-  );
+  const scrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
   const quickActionsYRef = useRef<number | null>(null);
   const pendingFocusQuickActionsRef = useRef(false);
+  const hasConsumedFocusRef = useRef(false);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -236,17 +235,23 @@ export function BotGeneralSettingsPanel({
     setRoutingAutoRolloverMode(boolToRoutingTriState(initRouting?.autoRolloverPrimaryThreads));
     setPreservedPresetOverrides(sanitizePresetOverridesMap(initRouting?.presetOverrides));
     setQuickActions((bot.quickActions ?? []).map((item) => ({ ...item })));
+    quickActionsYRef.current = null;
+    pendingFocusQuickActionsRef.current = false;
+    hasConsumedFocusRef.current = false;
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
     setQuickActionsHighlighted(false);
   }, [sessionKey, summary]);
 
-  const scrollToQuickActionsIfReady = () => {
-    if (!pendingFocusQuickActionsRef.current) return;
-    if (quickActionsYRef.current === null) return;
-    pendingFocusQuickActionsRef.current = false;
-    scrollRef.current?.scrollTo?.({
-      y: Math.max(0, quickActionsYRef.current - 8),
-      animated: true,
-    });
+  const consumeFocusSectionOnce = () => {
+    if (hasConsumedFocusRef.current) return;
+    hasConsumedFocusRef.current = true;
+    onFocusSectionConsumed?.();
+  };
+
+  const triggerQuickActionsHighlight = () => {
     setQuickActionsHighlighted(true);
     if (highlightTimerRef.current !== null) {
       clearTimeout(highlightTimerRef.current);
@@ -257,20 +262,33 @@ export function BotGeneralSettingsPanel({
       }
       highlightTimerRef.current = null;
     }, 1800);
-    onFocusSectionConsumed?.();
+    consumeFocusSectionOnce();
+  };
+
+  const scrollToQuickActionsIfReady = () => {
+    if (!pendingFocusQuickActionsRef.current) return;
+    if (quickActionsYRef.current === null) return;
+    pendingFocusQuickActionsRef.current = false;
+    scrollRef.current?.scrollTo?.({
+      y: Math.max(0, quickActionsYRef.current - 8),
+      animated: true,
+    });
+    triggerQuickActionsHighlight();
   };
 
   useEffect(() => {
     if (initialFocusSection !== "quickActions") {
       pendingFocusQuickActionsRef.current = false;
+      hasConsumedFocusRef.current = false;
       return;
     }
+    hasConsumedFocusRef.current = false;
     pendingFocusQuickActionsRef.current = true;
     if (quickActionsYRef.current !== null) {
       scrollToQuickActionsIfReady();
     } else {
-      // Clear section request once mounted if layout callback hasn't fired (e.g. non-measured test render).
-      setQuickActionsHighlighted(true);
+      // Schedule auto-fade and consume focus even when layout measurement hasn't fired.
+      triggerQuickActionsHighlight();
     }
   }, [initialFocusSection, sessionKey]);
 
@@ -707,7 +725,7 @@ export function BotGeneralSettingsPanel({
   };
 
   const handleSubmit = async () => {
-    if (!canEdit) return;
+    if (!canEdit || submitting) return;
     if (!actorMemberId) {
       toast.error(t("bots.needActorNotice"));
       return;
@@ -883,7 +901,7 @@ export function BotGeneralSettingsPanel({
   return (
     <View testID="bot-general-settings-panel" style={styles.root}>
       <ScrollView
-        ref={scrollRef as never}
+        ref={scrollRef}
         testID="bot-general-settings-scroll"
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
@@ -1032,7 +1050,7 @@ export function BotGeneralSettingsPanel({
         <BotQuickActionsSettingsSection
           theme={theme}
           items={quickActions}
-          disabled={!canEdit}
+          disabled={!canEdit || submitting}
           highlighted={quickActionsHighlighted}
           onChangeItems={setQuickActions}
           onLayout={(y) => {

@@ -2557,6 +2557,11 @@ export class BotRuntime {
       ownerMemberId: actorMemberId,
     });
 
+    const nextQuickActions =
+      input.quickActions !== undefined
+        ? BotQuickActionsInputSchema.parse(input.quickActions)
+        : undefined;
+
     const template = getBotStarterTemplate(input.templateId);
     const now = new Date().toISOString();
     const avatar: BotAvatar = input.avatar ?? buildStarterAvatar(input.templateId);
@@ -2587,11 +2592,6 @@ export class BotRuntime {
       : { ...DEFAULT_BOT_GUARDRAILS, writePolicy: "safe-auto" as const };
     // Never allow RPC creation to self-grant cross-bot scope="all" access.
     delete createGuardrails.allowTaskListAll;
-
-    const nextQuickActions =
-      input.quickActions !== undefined
-        ? BotQuickActionsInputSchema.parse(input.quickActions)
-        : undefined;
 
     const bot: BotDefinition = {
       id: botId,
@@ -2735,6 +2735,13 @@ export class BotRuntime {
       ownerMemberId: existing.ownerMemberId,
     });
 
+    let nextQuickActions = existing.quickActions ?? [];
+    if (input.quickActions === null) {
+      nextQuickActions = [];
+    } else if (input.quickActions !== undefined) {
+      nextQuickActions = BotQuickActionsInputSchema.parse(input.quickActions);
+    }
+
     this.saveBotSecretsMap(input.inlineSecretValues, `bot:${existing.id}:`);
 
     if (input.avatar && input.avatar.kind !== "image" && existing.avatar.kind === "image") {
@@ -2806,13 +2813,6 @@ export class BotRuntime {
       nextRoutingPolicy = undefined;
     } else if (input.routingPolicy !== undefined) {
       nextRoutingPolicy = input.routingPolicy;
-    }
-
-    let nextQuickActions = existing.quickActions ?? [];
-    if (input.quickActions === null) {
-      nextQuickActions = [];
-    } else if (input.quickActions !== undefined) {
-      nextQuickActions = BotQuickActionsInputSchema.parse(input.quickActions);
     }
 
     const rawKnowledgePolicy =

@@ -160,28 +160,65 @@ export function BotQuickActionsSettingsSection({
     );
   };
 
-  const handleDeleteItem = (index: number) => {
-    if (disabled) return;
-    const target = items[index];
-    if (target && editingId === target.id) {
-      setEditingId(null);
+  const resolveItemIndex = (
+    list: readonly BotQuickAction[],
+    targetId: string,
+    fallbackIndex: number,
+  ): number => {
+    const matches = list.reduce<number[]>((acc, item, idx) => {
+      if (item.id === targetId) {
+        acc.push(idx);
+      }
+      return acc;
+    }, []);
+    if (matches.length === 1) {
+      return matches[0]!;
     }
-    onChangeItems((prev) => prev.filter((_, idx) => idx !== index));
+    if (fallbackIndex >= 0 && fallbackIndex < list.length && list[fallbackIndex]?.id === targetId) {
+      return fallbackIndex;
+    }
+    return matches[0] ?? -1;
   };
 
-  const handleMoveItem = (index: number, delta: -1 | 1) => {
+  const handleDeleteItem = (targetId: string, fallbackIndex: number) => {
+    if (disabled) return;
+    if (editingId === targetId) {
+      setEditingId(null);
+    }
+    onChangeItems((prev) => {
+      const targetIdx = resolveItemIndex(prev, targetId, fallbackIndex);
+      if (targetIdx < 0) return prev;
+      return prev.filter((_, idx) => idx !== targetIdx);
+    });
+  };
+
+  const handleMoveItem = (targetId: string, fallbackIndex: number, delta: -1 | 1) => {
     if (disabled) return;
     onChangeItems((prev) => {
-      const targetIdx = index + delta;
+      const currentIdx = resolveItemIndex(prev, targetId, fallbackIndex);
+      if (currentIdx < 0) return prev;
+      const targetIdx = currentIdx + delta;
       if (targetIdx < 0 || targetIdx >= prev.length) return prev;
       const next = [...prev];
-      const current = next[index]!;
+      const current = next[currentIdx]!;
       const neighbor = next[targetIdx]!;
-      next[index] = neighbor;
+      next[currentIdx] = neighbor;
       next[targetIdx] = current;
       return next;
     });
   };
+
+  const idTotalCounts = new Map<string, number>();
+  items.forEach((entry) => {
+    idTotalCounts.set(entry.id, (idTotalCounts.get(entry.id) ?? 0) + 1);
+  });
+  const idSeenCounts = new Map<string, number>();
+  const itemKeys = items.map((entry) => {
+    const total = idTotalCounts.get(entry.id) ?? 0;
+    const seen = (idSeenCounts.get(entry.id) ?? 0) + 1;
+    idSeenCounts.set(entry.id, seen);
+    return total > 1 ? `${entry.id}#${seen}` : entry.id;
+  });
 
   return (
     <View
@@ -202,7 +239,7 @@ export function BotQuickActionsSettingsSection({
           : undefined,
       ]}
     >
-      <View style={botFormStyles.pickerHeaderRow}>
+      <View style={[botFormStyles.pickerHeaderRow, styles.sectionHeaderRow]}>
         <View style={styles.titleRow}>
           <Text style={[botFormStyles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
             {t("bots.quickActionsSection")}
@@ -303,7 +340,7 @@ export function BotQuickActionsSettingsSection({
 
             return (
               <View
-                key={`${item.id}:${index}`}
+                key={itemKeys[index]}
                 testID={`bot-quick-action-item-${index}`}
                 style={[
                   styles.itemCard,
@@ -339,7 +376,7 @@ export function BotQuickActionsSettingsSection({
                         accessibilityRole="button"
                         accessibilityLabel={t("bots.quickActionsMoveUpA11y")}
                         disabled={!canMoveUp}
-                        onPress={() => handleMoveItem(index, -1)}
+                        onPress={() => handleMoveItem(item.id, index, -1)}
                         style={[
                           styles.iconBtn,
                           webNoOutlineStyle,
@@ -358,7 +395,7 @@ export function BotQuickActionsSettingsSection({
                         accessibilityRole="button"
                         accessibilityLabel={t("bots.quickActionsMoveDownA11y")}
                         disabled={!canMoveDown}
-                        onPress={() => handleMoveItem(index, 1)}
+                        onPress={() => handleMoveItem(item.id, index, 1)}
                         style={[
                           styles.iconBtn,
                           webNoOutlineStyle,
@@ -403,7 +440,7 @@ export function BotQuickActionsSettingsSection({
                         testID={`bot-quick-action-delete-${index}`}
                         accessibilityRole="button"
                         accessibilityLabel={t("bots.quickActionsDeleteAction")}
-                        onPress={() => handleDeleteItem(index)}
+                        onPress={() => handleDeleteItem(item.id, index)}
                         style={[
                           styles.iconBtn,
                           webNoOutlineStyle,
@@ -545,10 +582,16 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     padding: 12,
   },
+  sectionHeaderRow: {
+    flexWrap: "wrap",
+    minWidth: 0,
+  },
   titleRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
+    minWidth: 0,
+    flexShrink: 1,
   },
   countText: {
     fontSize: 11,
@@ -556,8 +599,11 @@ const styles = StyleSheet.create({
   },
   headerActions: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     gap: 8,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   smallBtnText: {
     fontSize: 11,
@@ -582,16 +628,21 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
     gap: 8,
+    minWidth: 0,
   },
   itemHeader: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
+    minWidth: 0,
   },
   itemMeta: {
-    flex: 1,
-    minWidth: 120,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 140,
+    minWidth: 0,
     gap: 2,
   },
   itemLabel: {
@@ -604,8 +655,11 @@ const styles = StyleSheet.create({
   },
   rowActions: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
+    justifyContent: "flex-end",
     gap: 4,
+    maxWidth: "100%",
   },
   iconBtn: {
     width: 28,

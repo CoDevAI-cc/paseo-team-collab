@@ -90,7 +90,7 @@ describe("Bot quickActions schema, store & runtime", () => {
         { id: "alice", name: "Alice", email: "alice@acme.example", teams: ["core"], enabled: true },
       ],
     });
-    return { tmpDir, botStore, memoryStore, runtime };
+    return { tmpDir, botStore, memoryStore, secretStore, runtime };
   }
 
   it("keeps legacy bots without quickActions and never drops a bot on corrupt items", () => {
@@ -312,5 +312,68 @@ describe("Bot quickActions schema, store & runtime", () => {
       updatedAt: new Date().toISOString(),
     }));
     expect(patched?.quickActions).toEqual([]);
+  });
+
+  it("rejects invalid quickActions before writing secrets or deleting an existing avatar", async () => {
+    const { botStore, secretStore, runtime } = setupRuntime();
+
+    // createBot: invalid quickActions + inlineSecretValues must not write secrets or bot.
+    await expect(
+      runtime.createBot(
+        {
+          name: "Bad Create",
+          templateId: "custom",
+          scope: "team",
+          actorMemberId: "alice",
+          teamSlug: "core",
+          inlineSecretValues: { "bot:bad-create:API_TOKEN": "should-not-persist" },
+          quickActions: [{ id: "bad", label: "", prompt: "oops" }],
+        },
+        null,
+      ),
+    ).rejects.toThrow();
+    expect(botStore.listBots()).toHaveLength(0);
+    expect(secretStore.listBotSecretKeys()).toEqual([]);
+
+    // updateBot: invalid quickActions + inlineSecretValues + avatar change must keep secrets and image avatar.
+    const created = await runtime.createBot(
+      {
+        name: "Avatar Bot",
+        templateId: "custom",
+        scope: "team",
+        actorMemberId: "alice",
+        teamSlug: "core",
+        avatarDataUri:
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        quickActions: [{ id: "valid-1", label: "Valid", prompt: "Valid prompt" }],
+      },
+      null,
+    );
+    const botId = created.summary.bot.id;
+    const beforeAvatar = botStore.readAvatarDataUri(botId);
+    expect(beforeAvatar).toBeTruthy();
+
+    await expect(
+      runtime.updateBot(
+        {
+          botId,
+          actorMemberId: "alice",
+          avatar: { kind: "preset", presetId: "conductor", color: "indigo" },
+          inlineSecretValues: { [`bot:${botId}:NEW_SECRET`]: "must-not-write" },
+          quickActions: [
+            { id: "dup", label: "A", prompt: "A" },
+            { id: "dup", label: "B", prompt: "B" },
+          ],
+        },
+        null,
+      ),
+    ).rejects.toThrow();
+
+    expect(secretStore.listBotSecretKeys()).toEqual([]);
+    expect(botStore.readAvatarDataUri(botId)).toBe(beforeAvatar);
+    expect(botStore.getBot(botId)?.avatar.kind).toBe("image");
+    expect(botStore.getBot(botId)?.quickActions).toEqual([
+      { id: "valid-1", label: "Valid", prompt: "Valid prompt" },
+    ]);
   });
 });

@@ -1426,7 +1426,7 @@ export function initShowcaseHostRegistry(): void {
               botId,
             ),
             ...(input.routingPolicy ? { routingPolicy: input.routingPolicy } : {}),
-            ...(input.quickActions !== undefined ? { quickActions: input.quickActions } : {}),
+            quickActions: input.quickActions ?? [],
             createdAt: now,
             updatedAt: now,
           },

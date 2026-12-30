@@ -344,6 +344,114 @@ describe("BotGeneralSettingsPanel quickActions management", () => {
     renderer.unmount();
   });
 
+  it("auto-fades highlight and consumes focus even when onLayout never fires, and resets on bot switch", async () => {
+    vi.useFakeTimers();
+    try {
+      const onFocusSectionConsumed = vi.fn();
+      const botA = makeSummary([
+        { id: "a-1", label: "Alpha", prompt: "Alpha prompt", kind: "prompt" },
+      ]);
+      const botB: BotRuntimeSummary = {
+        ...makeSummary([{ id: "b-1", label: "Beta", prompt: "Beta prompt", kind: "prompt" }]),
+        bot: {
+          ...SAMPLE_BOT_SUMMARY.bot,
+          id: "bot-b",
+          name: "Bot B",
+          quickActions: [{ id: "b-1", label: "Beta", prompt: "Beta prompt", kind: "prompt" }],
+        },
+      };
+
+      const isHighlighted = (root: ReactTestInstance): boolean => {
+        const section = findByTestId(root, "bot-general-quick-actions-section");
+        const flat = Object.assign(
+          {},
+          ...(Array.isArray(section.props.style)
+            ? section.props.style.flat().filter(Boolean)
+            : [section.props.style]),
+        );
+        return flat.borderColor === TEST_BOT_THEME.colors.accent;
+      };
+
+      let renderer!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotGeneralSettingsPanel
+            theme={TEST_BOT_THEME}
+            actorMemberId="jerry"
+            summary={botA}
+            canEdit
+            initialFocusSection="quickActions"
+            onFocusSectionConsumed={onFocusSectionConsumed}
+          />,
+        );
+      });
+
+      // Even without onLayout, focus is consumed once and highlight is active.
+      expect(onFocusSectionConsumed).toHaveBeenCalledTimes(1);
+      expect(isHighlighted(renderer.root)).toBe(true);
+
+      // Advance 1800ms -> highlight fades out cleanly.
+      await act(async () => {
+        vi.advanceTimersByTime(1800);
+      });
+      expect(isHighlighted(renderer.root)).toBe(false);
+
+      // Re-trigger focus on botA, measure y, then switch to botB before timer completes.
+      await act(async () => {
+        renderer.update(
+          <BotGeneralSettingsPanel
+            theme={TEST_BOT_THEME}
+            actorMemberId="jerry"
+            summary={botA}
+            canEdit
+            initialFocusSection={null}
+            onFocusSectionConsumed={onFocusSectionConsumed}
+          />,
+        );
+      });
+      await act(async () => {
+        renderer.update(
+          <BotGeneralSettingsPanel
+            theme={TEST_BOT_THEME}
+            actorMemberId="jerry"
+            summary={botA}
+            canEdit
+            initialFocusSection="quickActions"
+            onFocusSectionConsumed={onFocusSectionConsumed}
+          />,
+        );
+      });
+      await act(async () => {
+        findByTestId(renderer.root, "bot-general-quick-actions-section").props.onLayout({
+          nativeEvent: { layout: { y: 360 } },
+        });
+      });
+      expect(isHighlighted(renderer.root)).toBe(true);
+
+      // Switch to botB with no initialFocusSection -> highlight resets immediately.
+      await act(async () => {
+        renderer.update(
+          <BotGeneralSettingsPanel
+            theme={TEST_BOT_THEME}
+            actorMemberId="jerry"
+            summary={botB}
+            canEdit
+            initialFocusSection={null}
+            onFocusSectionConsumed={onFocusSectionConsumed}
+          />,
+        );
+      });
+      expect(isHighlighted(renderer.root)).toBe(false);
+      expect(findByTestId(renderer.root, "bot-quick-action-item-0").props.testID).toBe(
+        "bot-quick-action-item-0",
+      );
+
+      renderer.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps client/bot-quick-actions-settings-section.tsx free of for/for-of/for-in loops (Hermes safety)", () => {
     const filePath = path.resolve(process.cwd(), "client/bot-quick-actions-settings-section.tsx");
     const src = readFileSync(filePath, "utf8");
