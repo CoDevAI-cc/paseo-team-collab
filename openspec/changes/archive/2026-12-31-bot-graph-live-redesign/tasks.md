@@ -41,9 +41,9 @@
 - [x] 渲染四向角标（左上定时、右上状态、右下派活/产出、左下 30d 历史默认隐藏）及底栏 `hiddenSummary` 透明提示。
 - [x] 使用 `density=prod` 与真实快照并排视觉复核通过（`visual-verdict` 95/100 PASS，DOM 硬红线全过，390×844 无根溢出）。
 
-## 纠偏 PR-C：SQLite `trigger_name` 快照迁表（可选未做后续项）
+## 纠偏 PR-C：SQLite `trigger_name` 快照迁表（独立可选后续未做项，不影响本次归档）
 
-- [ ] （可选未做后续项）为 `bot_trigger_runs` 新增 `trigger_name` 快照列与迁表逻辑，解决`定时与触发` / `历史与归档`中的历史 `sch *` 哈希名。
+- [ ] （独立可选后续未做项，不影响本次归档）为 `bot_trigger_runs` 新增 `trigger_name` 快照列与迁表逻辑，解决`定时与触发` / `历史与归档`中的历史 `sch *` 哈希名。 — 说明：未在本轮实施，保留为独立可选后续未做项，不阻断 `bot-graph-live-redesign` 归档（PR #196/#197/#198/#199/#200 均不含此迁表）。
 
 ## 二期 PR 2-1：组织形态推断、整链追踪与角色正则清理（已完成，PR #196）
 
@@ -57,7 +57,7 @@
 - [x] 在 `client/` 接入 `inferOrgArchetype` 与 `traceConnectedChain`，实现协作流向、整链高亮与 `viewMode: "indicator"` 子视图切换。
 - [x] 完成 `preview/` 夹具补充与深浅色/窄宽视图视觉复核。
 
-## 三期：2.5D `数字办公室 / Virtual Office` 与配置入口（已完成 PR 3-1 / PR 3-2 / PR 3-3）
+## 三期：2.5D `数字办公室 / Virtual Office` 与配置入口（已完成 PR 3-1 #198 / PR 3-2 #199 / PR 3-3 #200）
 
 - [x] 实现 Web-only 通用化 2.5D 数字办公室（参数化布局、4 类组织形态 `独立助手 / Solo`、`扁平直管 / Flat`、`星型总管 / Hub`、`混合团队 / Hybrid`、`>6` 溢出折叠）。
 - [x] 在 `TeamBotsSettingsSchema`（`shared/bots.ts`，避开 `shared/settings.ts`）落地 `office.sharePresenceSummary`（默认 `true`，管理员可关闭，开关文案`共享忙碌状态 / Share busy status`）。
