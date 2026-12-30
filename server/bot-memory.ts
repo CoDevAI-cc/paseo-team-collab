@@ -4643,7 +4643,8 @@ export class BotMemoryStore {
     }
     const missResult = sanitizeMissTags(input.missTags ?? []);
     const missTagsJson = serializeMissTagsForStorage(missResult.tags);
-    const updatedAt = input.updatedAt?.trim() || new Date().toISOString();
+    const rawUpdatedAt = input.updatedAt?.trim();
+    const fallbackNowIso = new Date().toISOString();
 
     return this.withImmediateTx<RecordDispatchScoreResult>(() => {
       const existing = this.getBotDispatch(cleanDispatchId);
@@ -4672,6 +4673,14 @@ export class BotMemoryStore {
           message: `Score recipeVersion '${incomingVersion ?? input.recipeVersion}' does not match adhoc dispatch '${existing.recipeId}'.`,
         };
       }
+      const effectiveRecipeId = existing.recipeId ?? incomingRecipeId;
+      if (effectiveRecipeId === null && hasRawVersion) {
+        return {
+          ok: false,
+          errorCode: "invalid_recipe_ref",
+          message: "recipeVersion cannot be set when dispatch has no recipeId.",
+        };
+      }
       if (
         existing.recipeVersion !== null &&
         incomingVersion !== null &&
@@ -4683,8 +4692,17 @@ export class BotMemoryStore {
           message: `Score recipeVersion '${incomingVersion}' does not match dispatch recipeVersion '${existing.recipeVersion}'.`,
         };
       }
-      const nextRecipeId = existing.recipeId ?? incomingRecipeId;
+      const nextRecipeId = effectiveRecipeId;
       const nextRecipeVersion = existing.recipeVersion ?? incomingVersion;
+      let updatedAt = rawUpdatedAt || fallbackNowIso;
+      // Ensure optimistic lock version (updated_at) advances even if scored within the same millisecond.
+      if (!rawUpdatedAt && updatedAt === existing.updatedAt) {
+        const parsedMs = Date.parse(updatedAt);
+        if (Number.isFinite(parsedMs)) {
+          updatedAt = new Date(parsedMs + 1).toISOString();
+        }
+      }
+      // Reset hub_reported_at so a terminal dispatch reported before scoring is queued again for monotonic Hub update.
       this.db
         .prepare(
           `UPDATE bot_dispatches
@@ -4693,6 +4711,7 @@ export class BotMemoryStore {
                review_score = ?,
                review_outcome = ?,
                miss_tags_json = ?,
+               hub_reported_at = NULL,
                updated_at = ?
            WHERE dispatch_id = ?`,
         )
@@ -4759,6 +4778,8 @@ export class BotMemoryStore {
     recipeId?: string;
     recipeVersion?: string | null;
     pendingHubReportOnly?: boolean;
+    terminalOnly?: boolean;
+    excludeSourceBotIds?: readonly string[];
     limit?: number;
   }): BotDispatchRecord[] {
     if (this.closed) return [];
@@ -4781,6 +4802,19 @@ export class BotMemoryStore {
     if (options?.pendingHubReportOnly) {
       clauses.push("hub_reported_at IS NULL");
     }
+    if (options?.terminalOnly) {
+      clauses.push("status != 'running'");
+    }
+    if (options?.excludeSourceBotIds && options.excludeSourceBotIds.length > 0) {
+      const cleanExcludes = Array.from(
+        new Set(options.excludeSourceBotIds.map((id) => id.trim()).filter(Boolean)),
+      ).slice(0, 200);
+      if (cleanExcludes.length > 0) {
+        const placeholders = cleanExcludes.map(() => "?").join(", ");
+        clauses.push(`source_bot_id NOT IN (${placeholders})`);
+        args.push(...cleanExcludes);
+      }
+    }
     const bounded = Number.isFinite(options?.limit)
       ? Math.max(1, Math.min(500, Math.floor(options!.limit!)))
       : 100;
@@ -4796,8 +4830,63 @@ export class BotMemoryStore {
     return rows.map((row) => this.mapBotDispatchRow(row));
   }
 
-  listPendingHubReportDispatches(limit = 100): BotDispatchRecord[] {
-    return this.listDispatchesByRecipe({ pendingHubReportOnly: true, limit });
+  listPendingHubReportDispatches(
+    limit = 100,
+    options?: { terminalOnly?: boolean; excludeSourceBotIds?: readonly string[] },
+  ): BotDispatchRecord[] {
+    return this.listDispatchesByRecipe({
+      pendingHubReportOnly: true,
+      terminalOnly: options?.terminalOnly,
+      excludeSourceBotIds: options?.excludeSourceBotIds,
+      limit,
+    });
+  }
+
+  /**
+   * Marks recipe dispatches as acknowledged by Hub ingest (`inserted` / `updated` / `duplicate`).
+   * Uses optimistic lock on `updated_at` when provided so in-flight late scores are never swallowed.
+   * Keeps v18 schema untouched.
+   */
+  markDispatchesHubReported(
+    entries: ReadonlyArray<string | { dispatchId: string; expectedUpdatedAt?: string | null }>,
+    reportedAt?: string,
+  ): number {
+    if (this.closed || entries.length === 0) return 0;
+    const deduped = new Map<string, string | null>();
+    for (const entry of entries) {
+      const dispatchId = (typeof entry === "string" ? entry : entry.dispatchId).trim();
+      if (!dispatchId) continue;
+      const expected = typeof entry === "string" ? null : entry.expectedUpdatedAt?.trim() || null;
+      if (!deduped.has(dispatchId) || expected !== null) {
+        deduped.set(dispatchId, expected);
+      }
+    }
+    if (deduped.size === 0) return 0;
+    const timestamp = reportedAt?.trim() || new Date().toISOString();
+    return this.withImmediateTx(() => {
+      let updated = 0;
+      const lockedStmt = this.db.prepare(
+        `UPDATE bot_dispatches
+         SET hub_reported_at = ?
+         WHERE dispatch_id = ? AND updated_at = ? AND hub_reported_at IS NULL`,
+      );
+      const unlockedStmt = this.db.prepare(
+        `UPDATE bot_dispatches
+         SET hub_reported_at = ?
+         WHERE dispatch_id = ? AND hub_reported_at IS NULL`,
+      );
+      for (const [dispatchId, expectedUpdatedAt] of deduped) {
+        const res =
+          expectedUpdatedAt !== null
+            ? lockedStmt.run(timestamp, dispatchId, expectedUpdatedAt)
+            : unlockedStmt.run(timestamp, dispatchId);
+        updated += Number(res.changes ?? 0);
+      }
+      if (updated > 0) {
+        this.bumpTaskWriteGen();
+      }
+      return updated;
+    });
   }
 
   createEvolutionProposal(
