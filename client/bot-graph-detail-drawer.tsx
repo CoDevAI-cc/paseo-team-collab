@@ -2900,44 +2900,60 @@ export function BotGraphDetailDrawer({
           </View>
         ) : null}
 
-        {task.mountedAgents.map((ag) => (
-          <View key={ag.agentId} style={styles.sectionBlock}>
-            <View
-              style={[
-                styles.itemCard,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-              ]}
-            >
-              <Text style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}>
-                {ag.title} ({t(getAgentRuntimeStatusLabelKey(ag.runtimeStatus))})
-              </Text>
-              {navigation?.openAgent ? (
-                <View style={styles.actionRow}>
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() =>
-                      openAgentWithHistory(navigation, {
-                        agentId: ag.agentId,
-                        serverId: hostId,
-                        ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
-                      })
-                    }
-                    style={[
-                      styles.smallBtn,
-                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-                    ]}
+        {task.mountedAgents.map((ag) => {
+          const matchedWs = ag.workspaceId
+            ? topology?.workspaceGroups.find((w) => w.workspaceId === ag.workspaceId)
+            : undefined;
+          return (
+            <View key={ag.agentId} style={styles.sectionBlock}>
+              <View
+                style={[
+                  styles.itemCard,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <Text style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground }}>
+                  {ag.title} ({t(getAgentRuntimeStatusLabelKey(ag.runtimeStatus))})
+                </Text>
+                {matchedWs ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
                   >
-                    <Icon name="Terminal" size={11} color={theme.colors.foreground} />
-                    <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                      {t("botGraph.openAgentAction")}
-                    </Text>
-                  </Pressable>
-                </View>
-              ) : null}
+                    {formatWorkspaceLabel(matchedWs)}
+                  </Text>
+                ) : null}
+                {navigation?.openAgent ? (
+                  <View style={styles.actionRow}>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() =>
+                        openAgentWithHistory(navigation, {
+                          agentId: ag.agentId,
+                          serverId: hostId,
+                          ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
+                        })
+                      }
+                      style={[
+                        styles.smallBtn,
+                        {
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                        },
+                      ]}
+                    >
+                      <Icon name="Terminal" size={11} color={theme.colors.foreground} />
+                      <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                        {t("botGraph.openAgentAction")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+              </View>
+              {renderPermissionList(ag.agentId, ag.workspaceId, taskOwner, ag.pendingPermissions)}
             </View>
-            {renderPermissionList(ag.agentId, ag.workspaceId, taskOwner, ag.pendingPermissions)}
-          </View>
-        ))}
+          );
+        })}
       </View>
     );
   };

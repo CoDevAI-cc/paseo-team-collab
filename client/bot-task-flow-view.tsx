@@ -6,6 +6,7 @@ import {
   BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
   computeTaskFlowCanvasLayout,
   formatTaskDurationCompact,
+  getActiveTopologyTruncationKeys,
   isBotTaskActiveStatus,
   isBotTaskTerminalStatus,
   type BotGraphRootTaskChoice,
@@ -16,6 +17,9 @@ import {
   type BotGraphTaskFlowPayload,
   type BotGraphTaskFlowRootGroup,
   type BotGraphTopologyAgentSummary,
+  type BotGraphTopologyTruncated,
+  type BotGraphTopologyWorkspaceGroup,
+  type BotGraphTruncationKey,
   type BotTaskExecutionProgress,
   type BotTaskExecutorKind,
   type BotTaskStatus,
@@ -23,9 +27,27 @@ import {
 import { withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { getBotTaskStatusLabelKey, getBotTaskStatusTone } from "./bot-task-timeline-card.js";
+import { formatWorkspaceLabel } from "./bot-topology-view.js";
 import { translateCount, useTeamCollabTranslation } from "./messages.js";
 import { SegmentedTabs } from "./ui-primitives.js";
 import { GraphEdgeSvgOverlay, type GraphSvgPathSpec } from "./web.js";
+
+const FLOW_TRUNCATION_LABEL_KEYS: Readonly<
+  Record<
+    BotGraphTruncationKey,
+    | "botGraph.truncatedTasks"
+    | "botGraph.truncatedDispatches"
+    | "botGraph.truncatedDelegations"
+    | "botGraph.truncatedTriggerRuns"
+    | "botGraph.truncatedTaskEvents"
+  >
+> = {
+  tasks: "botGraph.truncatedTasks",
+  dispatches: "botGraph.truncatedDispatches",
+  delegations: "botGraph.truncatedDelegations",
+  triggerRuns: "botGraph.truncatedTriggerRuns",
+  taskEvents: "botGraph.truncatedTaskEvents",
+};
 
 export interface BotTaskFlowViewProps {
   rootTaskChoices: readonly BotGraphRootTaskChoice[];
@@ -33,6 +55,8 @@ export interface BotTaskFlowViewProps {
   selectedRootTaskId?: string | null;
   maxRootsHintVisible?: boolean;
   flow: BotGraphTaskFlowPayload | null;
+  workspaceGroups?: readonly BotGraphTopologyWorkspaceGroup[];
+  topologyTruncated?: BotGraphTopologyTruncated;
   loading: boolean;
   layoutMode: BotGraphTaskFlowLayoutMode;
   selectedTaskId: string | null;
@@ -243,6 +267,8 @@ export function BotTaskFlowView({
   selectedRootTaskId = null,
   maxRootsHintVisible,
   flow,
+  workspaceGroups,
+  topologyTruncated,
   loading,
   layoutMode,
   selectedTaskId,
@@ -262,6 +288,19 @@ export function BotTaskFlowView({
   const [collapsedRootKeys, setCollapsedRootKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [collapsedBotSections, setCollapsedBotSections] = useState<ReadonlySet<string>>(
     () => new Set(),
+  );
+  const workspaceById = useMemo(() => {
+    const map = new Map<string, BotGraphTopologyWorkspaceGroup>();
+    for (const wg of workspaceGroups ?? []) {
+      if (wg.workspaceId) {
+        map.set(wg.workspaceId, wg);
+      }
+    }
+    return map;
+  }, [workspaceGroups]);
+  const activeTopologyTruncationKeys = useMemo(
+    () => getActiveTopologyTruncationKeys(topologyTruncated),
+    [topologyTruncated],
   );
 
   const toggleBotSectionCollapsed = (scopedKey: string) => {
@@ -844,39 +883,63 @@ export function BotTaskFlowView({
               </View>
             ) : null}
             {!hasBlockerIndicator
-              ? task.mountedAgents.slice(0, 2).map((ag) => (
-                  <Pressable
-                    key={ag.agentId}
-                    accessibilityRole="button"
-                    onPress={() => onSelectAgent(ag)}
-                    style={[
-                      styles.footerChip,
-                      {
-                        borderColor:
+              ? task.mountedAgents.slice(0, 2).map((ag) => {
+                  const matchedWs = ag.workspaceId ? workspaceById.get(ag.workspaceId) : undefined;
+                  const wsLabel = matchedWs ? formatWorkspaceLabel(matchedWs) : null;
+                  return (
+                    <Pressable
+                      key={ag.agentId}
+                      accessibilityRole="button"
+                      onPress={() => onSelectAgent(ag)}
+                      style={[
+                        styles.footerChip,
+                        styles.footerAgentChip,
+                        {
+                          borderColor:
+                            ag.pendingPermissions.length > 0
+                              ? theme.colors.statusDanger
+                              : theme.colors.border,
+                          backgroundColor: theme.colors.surface0,
+                        },
+                      ]}
+                    >
+                      <Icon
+                        name="Terminal"
+                        size={10}
+                        color={
                           ag.pendingPermissions.length > 0
                             ? theme.colors.statusDanger
-                            : theme.colors.border,
-                        backgroundColor: theme.colors.surface0,
-                      },
-                    ]}
-                  >
-                    <Icon
-                      name="Terminal"
-                      size={10}
-                      color={
-                        ag.pendingPermissions.length > 0
-                          ? theme.colors.statusDanger
-                          : theme.colors.foregroundMuted
-                      }
-                    />
-                    <Text
-                      numberOfLines={1}
-                      style={{ fontSize: 10, color: theme.colors.foreground, maxWidth: 88 }}
-                    >
-                      {ag.title}
-                    </Text>
-                  </Pressable>
-                ))
+                            : theme.colors.foregroundMuted
+                        }
+                      />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 10,
+                          color: theme.colors.foreground,
+                          flexShrink: 1,
+                          minWidth: 0,
+                        }}
+                      >
+                        {ag.title}
+                      </Text>
+                      {wsLabel ? (
+                        <Text
+                          testID={`bot-flow-workspace-label-${task.taskId}`}
+                          numberOfLines={1}
+                          style={{
+                            fontSize: 10,
+                            color: theme.colors.foregroundMuted,
+                            flexShrink: 1,
+                            minWidth: 0,
+                          }}
+                        >
+                          {wsLabel}
+                        </Text>
+                      ) : null}
+                    </Pressable>
+                  );
+                })
               : null}
           </View>
           <Pressable
@@ -1090,6 +1153,26 @@ export function BotTaskFlowView({
           <Icon name="Info" size={12} color={theme.colors.statusWarning} />
           <Text style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}>
             {t("botGraph.flowTruncatedNodesHint", { count: flow!.truncatedTaskCount! })}
+          </Text>
+        </View>
+      ) : null}
+
+      {activeTopologyTruncationKeys.length > 0 ? (
+        <View
+          testID="bot-flow-topology-truncated-hint"
+          style={[
+            styles.noticeBanner,
+            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.statusWarning },
+          ]}
+        >
+          <Icon name="AlertCircle" size={12} color={theme.colors.statusWarning} />
+          <Text
+            numberOfLines={2}
+            style={{ fontSize: 11, color: theme.colors.statusWarning, flex: 1 }}
+          >
+            {`${t("botGraph.truncatedPillLabel", { count: activeTopologyTruncationKeys.length })} · ${activeTopologyTruncationKeys
+              .map((key) => t(FLOW_TRUNCATION_LABEL_KEYS[key]))
+              .join(" · ")}`}
           </Text>
         </View>
       ) : null}
@@ -1687,6 +1770,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
+    overflow: "hidden",
   },
   blockerInline: {
     flexDirection: "row",
@@ -1703,6 +1787,12 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     paddingHorizontal: 6,
     paddingVertical: 2,
+  },
+  footerAgentChip: {
+    flexShrink: 1,
+    minWidth: 0,
+    maxWidth: "100%",
+    overflow: "hidden",
   },
   locateChip: {
     flexShrink: 0,
