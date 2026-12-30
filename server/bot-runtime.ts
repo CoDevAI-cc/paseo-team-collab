@@ -10447,6 +10447,152 @@ export class BotRuntime {
     return novelLines;
   }
 
+  private mergeDailyEntryIntoTopic(
+    existingTopic: string,
+    ym: string,
+    date: string,
+    content: string,
+  ): { topic: string; changed: boolean } {
+    const normalizedTopic = existingTopic.replace(/\r\n/g, "\n");
+    const incomingBody = content.replace(/\r\n/g, "\n").trim();
+    if (!incomingBody) {
+      return { topic: normalizedTopic, changed: false };
+    }
+
+    const escapedDate = date.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const headingRe = new RegExp(`^##\\s+${escapedDate}\\s*$`, "gm");
+    const matches = Array.from(normalizedTopic.matchAll(headingRe));
+
+    if (matches.length === 0) {
+      const segment = `## ${date}\n${incomingBody}`;
+      const nextTopic =
+        normalizedTopic.trim().length > 0
+          ? `${normalizedTopic.trimEnd()}\n\n${segment}\n`
+          : `# Folded Daily Logs (${ym})\n\n${segment}\n`;
+      return { topic: nextTopic, changed: true };
+    }
+
+    const containsLineBlock = (haystack: readonly string[], needle: readonly string[]): boolean => {
+      if (needle.length === 0 || needle.length > haystack.length) {
+        return false;
+      }
+      for (let i = 0; i <= haystack.length - needle.length; i += 1) {
+        let matched = true;
+        for (let j = 0; j < needle.length; j += 1) {
+          if (haystack[i + j] !== needle[j]) {
+            matched = false;
+            break;
+          }
+        }
+        if (matched) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const existingLinesSet = new Set<string>();
+    const existingLineLists: string[][] = [];
+    let lastBodyStart = 0;
+    let lastSectionEnd = normalizedTopic.length;
+    for (const match of matches) {
+      const headingEnd = (match.index ?? 0) + match[0].length;
+      const bodyStart = normalizedTopic[headingEnd] === "\n" ? headingEnd + 1 : headingEnd;
+      const rest = normalizedTopic.slice(bodyStart);
+      const nextHeadingOffset = rest.search(/^##\s+/m);
+      const sectionEnd =
+        nextHeadingOffset >= 0 ? bodyStart + nextHeadingOffset : normalizedTopic.length;
+      const sectionBody = normalizedTopic.slice(bodyStart, sectionEnd).trim();
+      const lines = sectionBody
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      existingLineLists.push(lines);
+      for (const line of lines) {
+        existingLinesSet.add(line);
+      }
+      lastBodyStart = bodyStart;
+      lastSectionEnd = sectionEnd;
+    }
+
+    const incomingTrimmedLines = incomingBody
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (existingLineLists.some((lines) => containsLineBlock(lines, incomingTrimmedLines))) {
+      return { topic: normalizedTopic, changed: false };
+    }
+
+    const hasAnyMissingLine = incomingTrimmedLines.some((line) => !existingLinesSet.has(line));
+    if (!hasAnyMissingLine) {
+      return { topic: normalizedTopic, changed: false };
+    }
+
+    const dateTitleRe = new RegExp(`^#\\s+${escapedDate}\\s*$`);
+    const paragraphs = incomingBody
+      .split(/\n[ \t]*\n+/)
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0);
+    const additions: string[] = [];
+    for (const paragraph of paragraphs) {
+      const rawLines = paragraph.split("\n");
+      const trimmedLines = rawLines.map((line) => line.trim()).filter((line) => line.length > 0);
+      if (existingLineLists.some((lines) => containsLineBlock(lines, trimmedLines))) {
+        continue;
+      }
+      if (!trimmedLines.some((line) => !existingLinesSet.has(line))) {
+        continue;
+      }
+      const isBulletOrDateOnly = trimmedLines.every(
+        (line) => /^[-*]\s+/.test(line) || dateTitleRe.test(line),
+      );
+      if (isBulletOrDateOnly) {
+        const novel = rawLines.filter((line) => {
+          const trimmed = line.trim();
+          return trimmed.length > 0 && !existingLinesSet.has(trimmed);
+        });
+        if (novel.length > 0) {
+          additions.push(novel.join("\n"));
+          for (const line of novel) {
+            existingLinesSet.add(line.trim());
+          }
+        }
+      } else {
+        const keptLines = rawLines.filter((line, idx) => {
+          const trimmed = line.trim();
+          return !(idx === 0 && dateTitleRe.test(trimmed) && existingLinesSet.has(trimmed));
+        });
+        const keptBlock = keptLines.join("\n").trim();
+        if (keptBlock) {
+          additions.push(keptBlock);
+          for (const line of keptLines) {
+            const trimmed = line.trim();
+            if (trimmed.length > 0) {
+              existingLinesSet.add(trimmed);
+            }
+          }
+        }
+      }
+    }
+
+    if (additions.length === 0) {
+      return { topic: normalizedTopic, changed: false };
+    }
+
+    const existingSectionTrimmed = normalizedTopic.slice(lastBodyStart, lastSectionEnd).trimEnd();
+    const mergedSectionBody =
+      existingSectionTrimmed.length > 0
+        ? `${existingSectionTrimmed}\n${additions.join("\n\n")}`
+        : additions.join("\n\n");
+    const before = normalizedTopic.slice(0, lastBodyStart);
+    const after = normalizedTopic.slice(lastSectionEnd);
+    const nextTopic =
+      after.length > 0
+        ? `${before}${mergedSectionBody}\n\n${after.replace(/^\n+/, "")}`
+        : `${before}${mergedSectionBody}\n`;
+    return { topic: nextTopic, changed: true };
+  }
+
   private archiveFoldedDailyEntries(
     botId: string,
     dailies: ReadonlyArray<{ relPath: string; date: string; content: string }>,
@@ -10466,22 +10612,17 @@ export class BotRuntime {
 
     for (const [ym, monthDailies] of byMonth) {
       const topicRel = normalizeArchiveMemoryRelPath(`memory/topics/folded-${ym}.md`);
-      const existingTopic =
+      let nextTopic =
         this.botStore.readArchiveMemory(botId, topicRel, { rejectSymlink: true })?.content ?? "";
-      const newSegments: string[] = [];
+      let topicChanged = false;
       for (const d of monthDailies) {
-        const escapedDate = d.date.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const headingRe = new RegExp(`^##\\s+${escapedDate}\\s*$`, "m");
-        if (headingRe.test(existingTopic)) {
-          continue;
+        const merged = this.mergeDailyEntryIntoTopic(nextTopic, ym, d.date, d.content);
+        nextTopic = merged.topic;
+        if (merged.changed) {
+          topicChanged = true;
         }
-        newSegments.push(`## ${d.date}\n${d.content.trim()}`);
       }
-      if (newSegments.length > 0) {
-        const nextTopic =
-          existingTopic.trim().length > 0
-            ? `${existingTopic.trimEnd()}\n\n${newSegments.join("\n\n")}\n`
-            : `# Folded Daily Logs (${ym})\n\n${newSegments.join("\n\n")}\n`;
+      if (topicChanged) {
         const savedTopic = this.botStore.writeArchiveMemory(botId, topicRel, nextTopic);
         this.memoryStore.indexMemoryDoc(botId, savedTopic.relPath, nextTopic, savedTopic.updatedAt);
       }

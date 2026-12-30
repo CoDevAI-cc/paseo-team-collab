@@ -1147,12 +1147,24 @@ export class BotStore {
     botId: string,
     options: { olderThanDays: number; nowMs?: number },
   ): Array<{ relPath: string; date: string; content: string; updatedAt: string }> {
-    const olderThanDays = Math.max(0, Math.floor(options.olderThanDays));
+    if (
+      typeof options.olderThanDays !== "number" ||
+      !Number.isFinite(options.olderThanDays) ||
+      options.olderThanDays < 0
+    ) {
+      throw new RangeError(
+        `olderThanDays must be a finite non-negative number (received ${String(options.olderThanDays)})`,
+      );
+    }
+    const olderThanDays = Math.floor(options.olderThanDays);
     const now = new Date(options.nowMs ?? Date.now());
     const todayUtcDayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
     const botDir = this.resolveBotDir(botId);
     const memoryDir = this.resolveBotMemoryDir(botId);
-    const dailyDir = assertSubpathInside(memoryDir, path.join(memoryDir, "daily"));
+    const dailyDir = assertRealpathInside(
+      botDir,
+      assertSubpathInside(memoryDir, path.join(memoryDir, "daily")),
+    );
     let dirStat: fs.Stats;
     try {
       dirStat = fs.lstatSync(dailyDir);
@@ -1194,7 +1206,10 @@ export class BotStore {
       if (ageDays <= olderThanDays) {
         continue;
       }
-      const fullPath = assertSubpathInside(dailyDir, path.join(dailyDir, dirent.name));
+      const fullPath = assertRealpathInside(
+        dailyDir,
+        assertSubpathInside(dailyDir, path.join(dailyDir, dirent.name)),
+      );
       const stat = fs.lstatSync(fullPath);
       if (stat.isSymbolicLink() || !stat.isFile()) {
         continue;
@@ -1611,7 +1626,10 @@ export class BotStore {
     const normalized = normalizeArchiveMemoryRelPath(relPath);
     const botDir = this.resolveBotDir(botId);
     const memoryDir = this.resolveBotMemoryDir(botId);
-    const target = assertSubpathInside(memoryDir, path.join(botDir, normalized));
+    const target = assertRealpathInside(
+      botDir,
+      assertSubpathInside(memoryDir, path.join(botDir, normalized)),
+    );
     try {
       const stat = fs.lstatSync(target);
       if (stat.isSymbolicLink() || !stat.isFile()) {
@@ -1644,10 +1662,19 @@ export class BotStore {
     if (isReservedCoreMemoryArchivePath(normalized)) {
       throw new Error(ARCHIVE_CORE_MEMORY_WRITE_ERROR);
     }
+    const existingBotDir = this.resolveBotDir(botId);
+    const existingMemoryDir = this.resolveBotMemoryDir(botId);
+    assertRealpathInside(
+      existingBotDir,
+      assertSubpathInside(existingMemoryDir, path.join(existingBotDir, normalized)),
+    );
     const botDir = this.ensureBotDir(botId);
     const memoryDir = this.resolveBotMemoryDir(botId);
-    const target = assertSubpathInside(memoryDir, path.join(botDir, normalized));
-    ensurePrivateDir(path.dirname(target));
+    const target = assertRealpathInside(
+      botDir,
+      assertSubpathInside(memoryDir, path.join(botDir, normalized)),
+    );
+    ensurePrivateDirTreeNoSymlink(botDir, path.dirname(target));
     writeFileAtomicSecure(target, markdown, 0o600);
     const stat = fs.statSync(target);
     return {
@@ -1661,7 +1688,10 @@ export class BotStore {
     const normalized = normalizeArchiveMemoryRelPath(relPath);
     const botDir = this.resolveBotDir(botId);
     const memoryDir = this.resolveBotMemoryDir(botId);
-    const target = assertSubpathInside(memoryDir, path.join(botDir, normalized));
+    const target = assertRealpathInside(
+      botDir,
+      assertSubpathInside(memoryDir, path.join(botDir, normalized)),
+    );
     try {
       const stat = fs.lstatSync(target);
       if (stat.isSymbolicLink() || !stat.isFile()) {

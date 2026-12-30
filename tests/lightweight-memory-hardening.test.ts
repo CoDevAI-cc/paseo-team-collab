@@ -261,6 +261,160 @@ describe("lightweight memory hardening", () => {
       );
       expect(fs.existsSync(targetFile)).toBe(true);
     });
+
+    it("merges same-day follow-up bullet and multi-line non-bullet content instead of dropping it on second fold", () => {
+      const bot = seedBot("same-day-merge-bot", {
+        memoryPolicy: {
+          mode: "local",
+          externalMcpIds: [],
+          autoExtractMemory: true,
+          coreMemoryMaxBytes: 1024,
+        },
+      });
+      const nowMs = Date.parse("2026-12-30T00:00:00.000Z");
+      // Fill MEMORY.md to maxBytes so auto-fold skips MEMORY.md append and relies solely on topic archive.
+      const fullCore = "C".repeat(1024);
+      botStore.writeCoreMemory(bot.id, fullCore, 1024);
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      // Seed existing archive containing ## 2026-12-22 followed by ## 2026-12-23
+      botStore.writeArchiveMemory(
+        bot.id,
+        "memory/topics/folded-2026-12.md",
+        [
+          "# Folded Daily Logs (2026-12)",
+          "",
+          "## 2026-12-22",
+          "# 2026-12-22",
+          "- Morning item",
+          "### Morning",
+          "Health check green.",
+          "",
+          "## 2026-12-23",
+          "- Next day untouched",
+          "",
+        ].join("\n"),
+      );
+
+      // Same-day follow-up with existing bullet + new bullet + multi-line non-bullet prose sharing a repeated line
+      const followUp = [
+        "# 2026-12-22",
+        "- Morning item",
+        "- Afternoon bullet item",
+        "",
+        "### Afternoon",
+        "Deployed v2.1 cleanly.",
+        "Health check green.",
+      ].join("\n");
+      botStore.writeArchiveMemory(bot.id, "memory/daily/2026-12-22.md", followUp);
+
+      const first = runtime.foldExpiredDailyMemoriesForAllBots({ olderThanDays: 7, nowMs });
+      expect(first.botsFolded).toBe(1);
+      expect(first.coreSkippedOverflow).toBe(1);
+      expect(first.errors).toEqual([]);
+      expect(botStore.readArchiveMemory(bot.id, "memory/daily/2026-12-22.md")).toBeNull();
+
+      const merged = botStore.readArchiveMemory(bot.id, "memory/topics/folded-2026-12.md")!.content;
+      expect(merged.match(/^## 2026-12-22$/gm)).toHaveLength(1);
+      expect(merged.match(/^## 2026-12-23$/gm)).toHaveLength(1);
+      expect(merged.match(/^- Morning item$/gm)).toHaveLength(1);
+      expect(merged).toContain("- Afternoon bullet item");
+      expect(merged).toContain("### Afternoon\nDeployed v2.1 cleanly.\nHealth check green.");
+      // Ensure merged content stayed inside ## 2026-12-22, before ## 2026-12-23
+      expect(merged.indexOf("### Afternoon")).toBeLessThan(merged.indexOf("## 2026-12-23"));
+      expect(botStore.readCoreMemory(bot.id).content).toBe(fullCore);
+
+      // Re-running with the exact same follow-up content must be idempotent (no duplication)
+      botStore.writeArchiveMemory(bot.id, "memory/daily/2026-12-22.md", followUp);
+      const second = runtime.foldExpiredDailyMemoriesForAllBots({ olderThanDays: 7, nowMs });
+      expect(second.botsFolded).toBe(1);
+      expect(botStore.readArchiveMemory(bot.id, "memory/daily/2026-12-22.md")).toBeNull();
+      const afterReplay = botStore.readArchiveMemory(
+        bot.id,
+        "memory/topics/folded-2026-12.md",
+      )!.content;
+      expect(afterReplay).toBe(merged);
+    });
+
+    it("rejects intermediate memory/ and memory/topics/ symlinks while allowing missing directories", () => {
+      // Missing memory/ directory still returns [] / null cleanly without throwing
+      const freshId = "missing-mem-dir-bot";
+      botStore.upsertBot(makeBotDefinition({ id: freshId, name: "Fresh", ownerMemberId: "alice" }));
+      expect(botStore.readExpiredDailyMemories(freshId, { olderThanDays: 7 })).toEqual([]);
+      expect(botStore.readArchiveMemory(freshId, "memory/topics/folded-2026-12.md")).toBeNull();
+      expect(
+        botStore.readArchiveMemory(freshId, "memory/topics/folded-2026-12.md", {
+          rejectSymlink: true,
+        }),
+      ).toBeNull();
+
+      // Case A: memory/ itself is a symlink pointing outside botDir
+      const memLinkBotId = "symlink-memory-root";
+      botStore.upsertBot(
+        makeBotDefinition({ id: memLinkBotId, name: "MemLink", ownerMemberId: "alice" }),
+      );
+      const memLinkBotDir = path.join(botStore.botsRootDir, memLinkBotId);
+      fs.mkdirSync(memLinkBotDir, { recursive: true });
+      const outsideMemRoot = path.join(tmpDir, "outside-mem-root");
+      fs.mkdirSync(path.join(outsideMemRoot, "daily"), { recursive: true });
+      fs.mkdirSync(path.join(outsideMemRoot, "topics"), { recursive: true });
+      fs.writeFileSync(path.join(outsideMemRoot, "daily", "2026-12-01.md"), "- outside", "utf8");
+      fs.writeFileSync(path.join(outsideMemRoot, "topics", "existing.md"), "secret", "utf8");
+      fs.symlinkSync(outsideMemRoot, path.join(memLinkBotDir, "memory"));
+
+      expect(() =>
+        botStore.readExpiredDailyMemories(memLinkBotId, {
+          olderThanDays: 7,
+          nowMs: Date.parse("2026-12-30T00:00:00.000Z"),
+        }),
+      ).toThrow(/symlink/i);
+      expect(() => botStore.readArchiveMemory(memLinkBotId, "memory/topics/existing.md")).toThrow(
+        /symlink/i,
+      );
+      expect(() =>
+        botStore.writeArchiveMemory(memLinkBotId, "memory/topics/folded-2026-12.md", "# Bad"),
+      ).toThrow(/symlink/i);
+      expect(() => botStore.deleteArchiveMemory(memLinkBotId, "memory/topics/existing.md")).toThrow(
+        /symlink/i,
+      );
+      expect(fs.existsSync(path.join(outsideMemRoot, "topics", "folded-2026-12.md"))).toBe(false);
+      expect(fs.existsSync(path.join(outsideMemRoot, "topics", "existing.md"))).toBe(true);
+
+      // Case B: memory/ is real, memory/topics/ is a symlink and target folded-2026-12.md does not exist
+      const topicLinkBot = seedBot("symlink-topics-dir");
+      const outsideTopicsDir = path.join(tmpDir, "outside-topics-dir");
+      fs.mkdirSync(outsideTopicsDir, { recursive: true });
+      fs.writeFileSync(path.join(outsideTopicsDir, "outside.md"), "secret", "utf8");
+      const topicLinkMemDir = path.join(botStore.botsRootDir, topicLinkBot.id, "memory");
+      fs.mkdirSync(topicLinkMemDir, { recursive: true });
+      fs.symlinkSync(outsideTopicsDir, path.join(topicLinkMemDir, "topics"));
+
+      expect(() =>
+        botStore.readArchiveMemory(topicLinkBot.id, "memory/topics/folded-2026-12.md", {
+          rejectSymlink: true,
+        }),
+      ).toThrow(/symlink/i);
+      expect(() => botStore.readArchiveMemory(topicLinkBot.id, "memory/topics/outside.md")).toThrow(
+        /symlink/i,
+      );
+      expect(() =>
+        botStore.writeArchiveMemory(topicLinkBot.id, "memory/topics/folded-2026-12.md", "# Escape"),
+      ).toThrow(/symlink/i);
+      expect(() =>
+        botStore.deleteArchiveMemory(topicLinkBot.id, "memory/topics/outside.md"),
+      ).toThrow(/symlink/i);
+      expect(fs.existsSync(path.join(outsideTopicsDir, "folded-2026-12.md"))).toBe(false);
+      expect(fs.existsSync(path.join(outsideTopicsDir, "outside.md"))).toBe(true);
+    });
+
+    it("rejects non-finite or negative olderThanDays in readExpiredDailyMemories", () => {
+      const bot = seedBot("invalid-days-bot");
+      for (const bad of [NaN, Infinity, -Infinity, -1]) {
+        expect(() => botStore.readExpiredDailyMemories(bot.id, { olderThanDays: bad })).toThrow(
+          RangeError,
+        );
+      }
+    });
   });
 
   describe("2. SOUL.md write byte-limit validation", () => {
