@@ -297,6 +297,7 @@ import {
   validateBotKnowledgePolicyForWrite,
 } from "./bot-knowledge-access.js";
 import {
+  isReservedCoreMemoryArchivePath,
   normalizeArchiveMemoryRelPath,
   normalizeKnowledgeRelPath,
   normalizeProfileId,
@@ -4838,6 +4839,11 @@ export class BotRuntime {
     }
     if (input.archiveRelPath && input.archiveContent !== undefined) {
       const normalizedRel = normalizeArchiveMemoryRelPath(input.archiveRelPath);
+      if (isReservedCoreMemoryArchivePath(normalizedRel)) {
+        throw new Error(
+          "Use MEMORY.md (coreMemoryMarkdown) to write root MEMORY.md (cannot write archive copy at memory/MEMORY.md).",
+        );
+      }
       const classified = classifyMemoryRelPath(normalizedRel);
       const actor = input.actorMemberId.trim().toLowerCase();
       if (classified.scope === "private" && classified.ownerMemberId !== actor) {

@@ -3674,4 +3674,118 @@ describe("BotStore and BotMemoryStore", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("guards archive writes against dual memory/MEMORY.md while preserving reads, deletes, and valid archive/core writes", async () => {
+    const botId = "guard-mem-bot";
+    store.ensureBotDir(botId, "# Soul", "# Core Memory\n");
+    const tools = memoryStore.createBotMemoryTools(botId, DEFAULT_BOT_MEMORY_POLICY);
+    const readTool = tools.find((t) => t.name === "bot_memory_read")!;
+    const writeTool = tools.find((t) => t.name === "bot_memory_write")!;
+    const mockContext = {
+      agent: {
+        id: "ag_guard",
+        workspaceId: null,
+        parentAgentId: null,
+        provider: "claude",
+        cwd: store.resolveBotDir(botId),
+        title: "Guard",
+        background: false,
+        metadata: {},
+      },
+      paseo: {} as PluginHookContext["paseo"],
+      signal: new AbortController().signal,
+    };
+
+    const blockedPaths = [
+      "MEMORY.md",
+      "memory.md",
+      "MEMORY",
+      "memory/MEMORY.md",
+      "memory/memory.md",
+      "memory/Memory.md",
+      "memory/./MEMORY.md",
+      "memory//MEMORY.md",
+    ];
+    for (const relPath of blockedPaths) {
+      expect(() => store.writeArchiveMemory(botId, relPath, "dual copy")).toThrow(
+        'Use target="core" to write root MEMORY.md (cannot write archive copy at memory/MEMORY.md).',
+      );
+      const res = await writeTool.execute(
+        { target: "archive", relPath, mode: "append", content: "dual copy" },
+        mockContext,
+      );
+      expect(res.isError).toBe(true);
+      expect(res.text).toBe(
+        'Use target="core" to write root MEMORY.md (cannot write archive copy at memory/MEMORY.md).',
+      );
+    }
+
+    // Valid archive paths and omitted relPath default daily append remain functional
+    const dailyRes = await writeTool.execute(
+      {
+        target: "archive",
+        relPath: "memory/daily/2026-12-30.md",
+        mode: "replace",
+        content: "Daily note entry.",
+      },
+      mockContext,
+    );
+    expect(dailyRes.isError).toBeUndefined();
+    expect(store.readArchiveMemory(botId, "memory/daily/2026-12-30.md")?.content).toContain(
+      "Daily note entry.",
+    );
+
+    const topicRes = await writeTool.execute(
+      {
+        target: "archive",
+        relPath: "memory/topics/foo.md",
+        mode: "replace",
+        content: "Topic foo entry.",
+      },
+      mockContext,
+    );
+    expect(topicRes.isError).toBeUndefined();
+    expect(store.readArchiveMemory(botId, "memory/topics/foo.md")?.content).toContain(
+      "Topic foo entry.",
+    );
+
+    const todayRel = `memory/daily/${new Date().toISOString().slice(0, 10)}.md`;
+    const defaultRes = await writeTool.execute(
+      { target: "archive", mode: "append", content: "Omitted relPath daily entry." },
+      mockContext,
+    );
+    expect(defaultRes.isError).toBeUndefined();
+    expect((defaultRes.structuredContent as { relPath: string }).relPath).toBe(todayRel);
+    expect(store.readArchiveMemory(botId, todayRel)?.content).toContain(
+      "Omitted relPath daily entry.",
+    );
+
+    // Core memory write still writes root MEMORY.md
+    const coreRes = await writeTool.execute(
+      { target: "core", mode: "replace", content: "# Root Core Updated" },
+      mockContext,
+    );
+    expect(coreRes.isError).toBeUndefined();
+    expect(store.readCoreMemory(botId).content).toContain("# Root Core Updated");
+
+    // Pre-existing legacy memory/MEMORY.md remains readable and deletable for cleanup
+    const legacyPath = path.join(store.resolveBotMemoryDir(botId), "MEMORY.md");
+    fs.mkdirSync(path.dirname(legacyPath), { recursive: true });
+    fs.writeFileSync(legacyPath, "# Legacy Archive Copy\n", "utf8");
+
+    expect(store.readArchiveMemory(botId, "memory/MEMORY.md")?.content).toBe(
+      "# Legacy Archive Copy\n",
+    );
+    const readLegacy = await readTool.execute({ relPath: "memory/MEMORY.md" }, mockContext);
+    expect(readLegacy.isError).toBeUndefined();
+    expect(readLegacy.text).toBe("# Legacy Archive Copy\n");
+
+    expect(store.deleteArchiveMemory(botId, "memory/MEMORY.md")).toBe(true);
+    expect(store.readArchiveMemory(botId, "memory/MEMORY.md")).toBeNull();
+    expect(store.readCoreMemory(botId).content).toContain("# Root Core Updated");
+
+    // Tool description clarifies target="core" vs default archive daily append
+    expect(writeTool.description).toContain('target="core"');
+    expect(writeTool.description).toContain("memory/daily/YYYY-MM-DD.md");
+  });
 });
