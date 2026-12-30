@@ -378,16 +378,57 @@ function normalizeMemoryAccess(access?: BotMemoryAccessContext): {
   };
 }
 
-function buildSafeFtsMatchQuery(rawQuery: string): string | null {
-  const tokens = rawQuery
-    .trim()
-    .split(/\s+/)
-    .map((t) => t.replace(/["'*()^:]/g, "").trim())
-    .filter((t) => t.length > 0);
-  if (tokens.length === 0) {
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+function partitionMemorySearchTokens(rawQuery: string): {
+  ftsTokens: string[];
+  likeTokens: string[];
+  allTokens: string[];
+} {
+  const seen = new Set<string>();
+  const ftsTokens: string[] = [];
+  const likeTokens: string[] = [];
+  const allTokens: string[] = [];
+  for (const part of rawQuery.trim().split(/\s+/)) {
+    const token = part.trim();
+    if (!token || seen.has(token)) {
+      continue;
+    }
+    seen.add(token);
+    allTokens.push(token);
+    if ([...token].length >= 3) {
+      ftsTokens.push(token);
+    } else {
+      likeTokens.push(token);
+    }
+  }
+  return { ftsTokens, likeTokens, allTokens };
+}
+
+function buildSafeFtsMatchQuery(ftsTokens: readonly string[]): string | null {
+  if (ftsTokens.length === 0) {
     return null;
   }
-  return tokens.map((t) => `"${t}"*`).join(" ");
+  return ftsTokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(" ");
+}
+
+function buildLikeTokenClauses(tokens: readonly string[]): {
+  sql: string;
+  args: string[];
+} {
+  const clauses: string[] = [];
+  const args: string[] = [];
+  for (const token of tokens) {
+    const pattern = `%${escapeLikePattern(token.toLowerCase())}%`;
+    clauses.push(`(LOWER(d.content) LIKE ? ESCAPE '\\' OR LOWER(d.rel_path) LIKE ? ESCAPE '\\')`);
+    args.push(pattern, pattern);
+  }
+  return {
+    sql: clauses.length > 0 ? `AND ${clauses.join(" AND ")}` : "",
+    args,
+  };
 }
 
 function buildSnippet(content: string, rawQuery: string): string {
@@ -1460,10 +1501,38 @@ export class BotMemoryStore {
     }
 
     try {
-      this.db.exec(`
+      const ftsCreateSql = `
         CREATE VIRTUAL TABLE IF NOT EXISTS bot_memory_fts
-        USING fts5(bot_id UNINDEXED, rel_path, content);
-      `);
+        USING fts5(bot_id UNINDEXED, rel_path, content, tokenize='trigram');
+      `;
+      const existingFts = this.db
+        .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_memory_fts'`)
+        .get() as { sql?: string } | undefined;
+
+      if (!existingFts) {
+        this.db.exec(ftsCreateSql);
+      } else if (
+        typeof existingFts.sql !== "string" ||
+        !/tokenize\s*=\s*['"]?trigram['"]?/i.test(existingFts.sql)
+      ) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+          this.db.exec(`DROP TABLE IF EXISTS bot_memory_fts;`);
+          this.db.exec(ftsCreateSql);
+          this.db.exec(`
+            INSERT INTO bot_memory_fts (bot_id, rel_path, content)
+            SELECT bot_id, rel_path, content FROM bot_memory_docs;
+          `);
+          this.db.exec("COMMIT");
+        } catch (rebuildError) {
+          try {
+            this.db.exec("ROLLBACK");
+          } catch {
+            // Ignore rollback error
+          }
+          throw rebuildError;
+        }
+      }
       this.ftsEnabled = true;
     } catch {
       this.ftsEnabled = false;
@@ -6071,9 +6140,12 @@ export class BotMemoryStore {
       return rows.map((row) => mapHit(row, ""));
     }
 
-    if (this.ftsEnabled) {
-      const ftsQuery = buildSafeFtsMatchQuery(trimmedQuery);
+    const { ftsTokens, likeTokens, allTokens } = partitionMemorySearchTokens(trimmedQuery);
+
+    if (this.ftsEnabled && ftsTokens.length > 0) {
+      const ftsQuery = buildSafeFtsMatchQuery(ftsTokens);
       if (ftsQuery) {
+        const extraLike = buildLikeTokenClauses(likeTokens);
         try {
           const rows = this.db
             .prepare(
@@ -6082,10 +6154,11 @@ export class BotMemoryStore {
                JOIN bot_memory_docs d
                  ON d.bot_id = f.bot_id AND d.rel_path = f.rel_path
                WHERE f.bot_id = ? AND ${scopeClause} AND bot_memory_fts MATCH ?
+               ${extraLike.sql}
                ORDER BY bm25(bot_memory_fts)
                LIMIT ?`,
             )
-            .all(botId, ...scopeArgs, ftsQuery, boundedLimit) as SearchRow[];
+            .all(botId, ...scopeArgs, ftsQuery, ...extraLike.args, boundedLimit) as SearchRow[];
           return rows.map((row) => mapHit(row, trimmedQuery));
         } catch {
           // Fall back to LIKE query below if FTS match expression fails
@@ -6093,16 +6166,17 @@ export class BotMemoryStore {
       }
     }
 
-    const pattern = `%${trimmedQuery}%`;
+    const fallbackLike = buildLikeTokenClauses(allTokens);
     const rows = this.db
       .prepare(
         `SELECT d.rel_path, d.content, d.bytes, d.updated_at, d.scope, d.owner_member_id
          FROM bot_memory_docs d
-         WHERE d.bot_id = ? AND ${scopeClause} AND (d.content LIKE ? OR d.rel_path LIKE ?)
+         WHERE d.bot_id = ? AND ${scopeClause}
+         ${fallbackLike.sql}
          ORDER BY d.updated_at DESC
          LIMIT ?`,
       )
-      .all(botId, ...scopeArgs, pattern, pattern, boundedLimit) as SearchRow[];
+      .all(botId, ...scopeArgs, ...fallbackLike.args, boundedLimit) as SearchRow[];
 
     return rows.map((row) => mapHit(row, trimmedQuery));
   }

@@ -3914,4 +3914,258 @@ describe("BotStore and BotMemoryStore", () => {
       inspectDb.close();
     }
   });
+
+  it("creates bot_memory_fts with trigram tokenizer while keeping user_version at 17", () => {
+    const dbPath = path.join(store.botsRootDir, "bots.sqlite");
+    const inspectDb = new DatabaseSync(dbPath);
+    try {
+      const ftsMeta = inspectDb
+        .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_memory_fts'`)
+        .get() as { sql?: string } | undefined;
+      expect(ftsMeta?.sql).toMatch(/tokenize\s*=\s*['"]?trigram['"]?/i);
+
+      const versionRow = inspectDb.prepare(`PRAGMA user_version`).get() as { user_version: number };
+      expect(versionRow.user_version).toBe(17);
+    } finally {
+      inspectDb.close();
+    }
+  });
+
+  it("rebuilds legacy unicode61 bot_memory_fts into trigram on startup without losing rows and skips rebuild on steady reopen", () => {
+    const botId = "legacy-fts-bot";
+    store.ensureBotDir(botId, "# Soul", "Legacy core memory mentioning OCR and 智会值守.");
+    store.writeArchiveMemory(
+      botId,
+      "memory/topics/legacy.md",
+      "废弃智会值守并入 OPS，保留 core-vue 与 m26-ts 历史记录。",
+    );
+    memoryStore.syncBotMemoryIndex(botId);
+    memoryStore.close();
+
+    const dbPath = path.join(store.botsRootDir, "bots.sqlite");
+    const legacyDb = new DatabaseSync(dbPath);
+    try {
+      // Simulate pre-PR-4 unicode61 virtual table (no tokenize='trigram') at user_version 17.
+      legacyDb.exec(`DROP TABLE IF EXISTS bot_memory_fts;`);
+      legacyDb.exec(`
+        CREATE VIRTUAL TABLE bot_memory_fts
+        USING fts5(bot_id UNINDEXED, rel_path, content);
+      `);
+      legacyDb.exec(`
+        INSERT INTO bot_memory_fts (bot_id, rel_path, content)
+        SELECT bot_id, rel_path, content FROM bot_memory_docs;
+      `);
+      legacyDb.exec(`PRAGMA user_version = 17;`);
+    } finally {
+      legacyDb.close();
+    }
+
+    // Reopen triggers automatic rebuild from bot_memory_docs inside one transaction.
+    memoryStore = new BotMemoryStore(store);
+
+    const checkDb = new DatabaseSync(dbPath);
+    try {
+      const ftsMeta = checkDb
+        .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_memory_fts'`)
+        .get() as { sql?: string } | undefined;
+      expect(ftsMeta?.sql).toMatch(/tokenize\s*=\s*['"]?trigram['"]?/i);
+
+      const docsCount = (
+        checkDb
+          .prepare(`SELECT COUNT(*) AS cnt FROM bot_memory_docs WHERE bot_id = ?`)
+          .get(botId) as { cnt: number }
+      ).cnt;
+      const ftsCount = (
+        checkDb
+          .prepare(`SELECT COUNT(*) AS cnt FROM bot_memory_fts WHERE bot_id = ?`)
+          .get(botId) as { cnt: number }
+      ).cnt;
+      expect(docsCount).toBe(2);
+      expect(ftsCount).toBe(2);
+
+      // Middle CJK substring now hits immediately without needing a resync.
+      expect(memoryStore.searchMemory(botId, "智会值守", 10).map((h) => h.relPath)).toEqual(
+        expect.arrayContaining(["MEMORY.md", "memory/topics/legacy.md"]),
+      );
+
+      // Insert a sentinel row only in bot_memory_fts to prove steady reopen does NOT drop+rebuild.
+      checkDb
+        .prepare(`INSERT INTO bot_memory_fts (bot_id, rel_path, content) VALUES (?, ?, ?)`)
+        .run("__sentinel__", "sentinel.md", "keep_me_across_reopen");
+    } finally {
+      checkDb.close();
+    }
+
+    memoryStore.close();
+    memoryStore = new BotMemoryStore(store);
+
+    const verifyDb = new DatabaseSync(dbPath);
+    try {
+      const sentinel = verifyDb
+        .prepare(`SELECT rel_path FROM bot_memory_fts WHERE bot_id = ?`)
+        .get("__sentinel__") as { rel_path?: string } | undefined;
+      expect(sentinel?.rel_path).toBe("sentinel.md");
+    } finally {
+      verifyDb.close();
+    }
+  });
+
+  it("supports trigram recall, short-token LIKE, mixed queries, special chars, and FTS error fallback", () => {
+    const botId = "trigram-recall-bot";
+    store.ensureBotDir(botId, "# Soul", "通用记忆索引说明：OCR 网关受到并发与限制策略保护。");
+    store.writeArchiveMemory(
+      botId,
+      "memory/topics/ops.md",
+      "变更记录：废弃智会值守并入 OPS；前端仓 core-vue，工具 m26-ts。",
+    );
+    store.writeArchiveMemory(
+      botId,
+      "memory/topics/quota.md",
+      "受大模型提供商并行能力限制，夜间批量 OCR 任务需要控制并发数量。",
+    );
+    store.writeArchiveMemory(
+      botId,
+      "memory/topics/special.md",
+      '字面特殊字符：100% 匹配，标识 foo_bar，引用 "quoted"，路径 a\\b，缩写 it\'s。',
+    );
+    store.writeArchiveMemory(
+      botId,
+      "memory/topics/noise.md",
+      "普通文本：1000 匹配，标识 fooxbar，引用 quoted，路径 ab，缩写 its。",
+    );
+
+    // English case-insensitive & hyphenated identifiers.
+    expect(memoryStore.searchMemory(botId, "ocr", 10).map((h) => h.relPath)).toEqual(
+      expect.arrayContaining(["MEMORY.md", "memory/topics/quota.md"]),
+    );
+    expect(memoryStore.searchMemory(botId, "core-vue", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/ops.md",
+    ]);
+    expect(memoryStore.searchMemory(botId, "m26-ts", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/ops.md",
+    ]);
+
+    // Chinese prefix, suffix, and infix substrings.
+    expect(
+      memoryStore.searchMemory(botId, "受大模型提供商并行能力限制", 10).map((h) => h.relPath),
+    ).toEqual(["memory/topics/quota.md"]);
+    expect(memoryStore.searchMemory(botId, "并行能力限制", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/quota.md",
+    ]);
+    expect(memoryStore.searchMemory(botId, "智会值守", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/ops.md",
+    ]);
+
+    // 2-character CJK tokens (pure LIKE branch).
+    expect(memoryStore.searchMemory(botId, "值守", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/ops.md",
+    ]);
+    expect(memoryStore.searchMemory(botId, "并发", 10).map((h) => h.relPath)).toEqual(
+      expect.arrayContaining(["MEMORY.md", "memory/topics/quota.md"]),
+    );
+    expect(memoryStore.searchMemory(botId, "限制", 10).map((h) => h.relPath)).toEqual(
+      expect.arrayContaining(["MEMORY.md", "memory/topics/quota.md"]),
+    );
+    expect(memoryStore.searchMemory(botId, "记忆", 10).map((h) => h.relPath)).toEqual([
+      "MEMORY.md",
+    ]);
+
+    // Mixed query: >=3 codepoint FTS token + <3 codepoint LIKE tokens.
+    const mixedHits = memoryStore.searchMemory(botId, "OCR 并发 限制", 10);
+    expect(mixedHits.map((h) => h.relPath)).toEqual(
+      expect.arrayContaining(["MEMORY.md", "memory/topics/quota.md"]),
+    );
+    expect(mixedHits.every((h) => h.snippet.length > 0)).toBe(true);
+
+    // Special characters must not throw or act as wildcards.
+    expect(memoryStore.searchMemory(botId, "100%", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/special.md",
+    ]);
+    expect(memoryStore.searchMemory(botId, "foo_bar", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/special.md",
+    ]);
+    expect(memoryStore.searchMemory(botId, '"quoted"', 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/special.md",
+    ]);
+    expect(memoryStore.searchMemory(botId, "a\\b", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/special.md",
+    ]);
+    expect(memoryStore.searchMemory(botId, "it's", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/special.md",
+    ]);
+    expect(memoryStore.searchMemory(botId, "%", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/special.md",
+    ]);
+    expect(memoryStore.searchMemory(botId, "_", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/special.md",
+    ]);
+    expect(memoryStore.searchMemory(botId, "\\", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/special.md",
+    ]);
+    expect(memoryStore.searchMemory(botId, "% _", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/special.md",
+    ]);
+    expect(memoryStore.searchMemory(botId, '"', 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/special.md",
+    ]);
+    expect(memoryStore.searchMemory(botId, "'", 10).map((h) => h.relPath)).toEqual([
+      "memory/topics/special.md",
+    ]);
+
+    // Pure FTS failure falls back to per-token AND LIKE without throwing.
+    const syncSpy = vi.spyOn(memoryStore, "syncBotMemoryIndex").mockImplementation(() => {});
+    const dbPath = path.join(store.botsRootDir, "bots.sqlite");
+    const dropDb = new DatabaseSync(dbPath);
+    try {
+      dropDb.exec(`DROP TABLE bot_memory_fts;`);
+    } finally {
+      dropDb.close();
+    }
+    try {
+      const fallbackHits = memoryStore.searchMemory(botId, "OCR 并发 限制", 10);
+      expect(fallbackHits.map((h) => h.relPath)).toEqual(
+        expect.arrayContaining(["MEMORY.md", "memory/topics/quota.md"]),
+      );
+    } finally {
+      syncSpy.mockRestore();
+    }
+  });
+
+  it("enforces private memory isolation on both pure LIKE and mixed FTS+LIKE search branches", () => {
+    const botId = "private-isolation-trigram-bot";
+    store.ensureBotDir(botId, "# Soul", "共享规范：OCR 并发 限制说明。");
+    store.writeArchiveMemory(
+      botId,
+      "memory/private/alice/secret.md",
+      "私有笔记：alice 的 OCR 并发 限制与值守密码。",
+    );
+    store.writeArchiveMemory(
+      botId,
+      "memory/private/bob/secret.md",
+      "私有笔记：bob 的 OCR 并发 限制与值守密码。",
+    );
+
+    // Pure LIKE branch ("值守"): shared context sees nothing private.
+    expect(memoryStore.searchMemory(botId, "值守", 10)).toEqual([]);
+    const aliceLike = memoryStore.searchMemory(botId, "值守", 10, {
+      allowPrivate: true,
+      memberId: "alice",
+    });
+    expect(aliceLike.map((h) => h.relPath)).toEqual(["memory/private/alice/secret.md"]);
+    expect(aliceLike[0]?.snippet).toContain("值守");
+
+    // Mixed FTS + LIKE branch ("OCR 并发 限制"): never leaks bob's or private notes to shared/alice.
+    const sharedMixed = memoryStore.searchMemory(botId, "OCR 并发 限制", 10);
+    expect(sharedMixed.map((h) => h.relPath)).toEqual(["MEMORY.md"]);
+
+    const aliceMixed = memoryStore.searchMemory(botId, "OCR 并发 限制", 10, {
+      allowPrivate: true,
+      memberId: "alice",
+    });
+    expect(aliceMixed.map((h) => h.relPath).sort()).toEqual([
+      "MEMORY.md",
+      "memory/private/alice/secret.md",
+    ]);
+    expect(aliceMixed.every((h) => h.snippet.length > 0)).toBe(true);
+  });
 });
