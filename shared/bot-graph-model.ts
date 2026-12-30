@@ -144,11 +144,18 @@ export function summarizeMemberBotLifecycle(
       needsReplyThreadCount += Math.max(0, Math.floor(bot.needsReplyThreadCount));
     }
   }
+  const needsReplyBotCount = bots.filter(
+    (bot) =>
+      bot.status === "needs_input" ||
+      (typeof bot.needsReplyThreadCount === "number" &&
+        Number.isFinite(bot.needsReplyThreadCount) &&
+        Math.floor(bot.needsReplyThreadCount) > 0),
+  ).length;
   return {
     totalBots: bots.length,
     runningBots,
     needsReplyBots,
-    needsReplyBotCount: needsReplyBots,
+    needsReplyBotCount,
     needsReplyThreadCount,
     waitingPermissionBots,
     errorBots,
@@ -323,6 +330,7 @@ export const BotGraphOutgoingSummarySchema = z.object({
   workspaceCount: z.number().int().nonnegative().optional(),
   agentCount: z.number().int().nonnegative().optional(),
   blockedCount: z.number().int().nonnegative().optional(),
+  activeTaskCount: z.number().int().nonnegative().optional(),
 });
 export type BotGraphOutgoingSummary = z.infer<typeof BotGraphOutgoingSummarySchema>;
 
@@ -1244,15 +1252,16 @@ export function computeTopologyNeedsReplySummary(
   let botNeedsInputCount = 0;
   let threadSum = 0;
   for (const b of topology.bots) {
-    if (b.status === "needs_input") {
+    if (b.status === "needs_input" || (b.needsReplyThreadCount ?? 0) > 0) {
       botNeedsInputCount += 1;
     }
     threadSum += Math.max(0, b.needsReplyThreadCount ?? 0);
   }
-  const botCount =
+  const payloadBotCount =
     typeof topology.needsReplyBotCount === "number" && Number.isFinite(topology.needsReplyBotCount)
       ? Math.max(0, Math.floor(topology.needsReplyBotCount))
       : botNeedsInputCount;
+  const botCount = Math.max(payloadBotCount, botNeedsInputCount);
   const threadCount =
     typeof topology.needsReplyThreadCount === "number" &&
     Number.isFinite(topology.needsReplyThreadCount)

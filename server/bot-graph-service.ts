@@ -2528,6 +2528,7 @@ export class BotGraphService {
         workspaceCount,
         agentCount,
         blockedCount,
+        activeTaskCount: botNode.activeTaskCount,
       };
     }
 
@@ -2893,7 +2894,9 @@ export class BotGraphService {
       return b.updatedAt.localeCompare(a.updatedAt);
     });
 
-    const needsReplyBotCount = botNodes.filter((b) => b.status === "needs_input").length;
+    const needsReplyBotCount = botNodes.filter(
+      (b) => b.needsReplyThreadCount > 0 || b.status === "needs_input",
+    ).length;
     const needsReplyThreadCount = botNodes.reduce((sum, b) => sum + b.needsReplyThreadCount, 0);
     const layoutMs = Math.max(0, Math.round(performance.now() - layoutStartMs));
     this.emitTiming({

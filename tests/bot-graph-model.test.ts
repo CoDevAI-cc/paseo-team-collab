@@ -1368,7 +1368,7 @@ describe("shared/bot-graph-model", () => {
       { status: "idle", needsReplyThreadCount: 0 },
     ]);
     expect(lifecycle.needsReplyBots).toBe(1);
-    expect(lifecycle.needsReplyBotCount).toBe(1);
+    expect(lifecycle.needsReplyBotCount).toBe(2);
     expect(lifecycle.needsReplyThreadCount).toBe(4);
 
     expect(BotGraphTopologyModeSchema.parse("live")).toBe("live");
@@ -1682,8 +1682,8 @@ describe("shared/bot-graph-model", () => {
     expect(layout.edgePaths[0]!.edge.severity).toBe("warning");
     expect(layout.edgePaths[0]!.sourceEdges).toHaveLength(2);
 
-    // Fallback when explicit counts are omitted
-    expect(computeTopologyNeedsReplySummary(payload)).toEqual({ botCount: 1, threadCount: 3 });
+    // Fallback when explicit counts are omitted (counts bots with pending threads even when status is preempted by running)
+    expect(computeTopologyNeedsReplySummary(payload)).toEqual({ botCount: 2, threadCount: 3 });
     // Explicit PR 1 counters take precedence
     expect(
       computeTopologyNeedsReplySummary({
@@ -1718,7 +1718,7 @@ describe("shared/bot-graph-model", () => {
     expect(formatCronHumanReadable("0 8 1 * *", "en")).toBe("0 8 1 * *");
     expect(formatCronHumanReadable(null, "zh")).toBeNull();
 
-    // C3: fallback counts visible topology.bots with status === "needs_input" even if member summary differs
+    // C3: fallback counts visible topology.bots with needs_input or needsReplyThreadCount > 0 even if member summary differs
     const botFallbackSummary = computeTopologyNeedsReplySummary({
       members: [
         {
@@ -1742,7 +1742,7 @@ describe("shared/bot-graph-model", () => {
         { status: "running", needsReplyThreadCount: 1 } as BotGraphTopologyPayload["bots"][0],
       ],
     });
-    expect(botFallbackSummary).toEqual({ botCount: 1, threadCount: 3 });
+    expect(botFallbackSummary).toEqual({ botCount: 2, threadCount: 3 });
 
     // C1: two different primaryKind edges sharing (bot:a, bot:b, active) spread deterministically
     const multiKindPayload: BotGraphTopologyPayload = {

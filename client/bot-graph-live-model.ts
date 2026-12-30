@@ -137,18 +137,54 @@ export function getBotDisplayShortLabel(
   return sanitizeLiveText(bot.shortName) || sanitizeLiveText(bot.name) || fallback;
 }
 
+export type OutgoingSummaryKind = "ws_agents" | "blocked" | "agents" | "active_tasks" | "label";
+
+export interface OutgoingSummaryFormatters {
+  wsAgents(ws: number, agents: number): string;
+  agents(agents: number): string;
+  blocked(count: number): string;
+  activeTasks?(count: number): string;
+}
+
+const LEGACY_ZH_ACTIVE_TASKS_RE = /^(\d+)\s*进行中任务$/;
+
+export function shouldShowBotSubtitle(
+  bot: Pick<BotGraphTopologyBotNode, "name" | "shortName">,
+  fallback: string = "Bot",
+): boolean {
+  const shortLabel = getBotDisplayShortLabel(bot as BotGraphTopologyBotNode, fallback);
+  const fullName = sanitizeLiveText(bot.name);
+  if (!fullName) return false;
+  return fullName.trim().toLowerCase() !== shortLabel.trim().toLowerCase();
+}
+
+export function resolveOutgoingSummaryKind(
+  summary: BotGraphTopologyBotNode["outgoingSummary"],
+): OutgoingSummaryKind | null {
+  if (!summary) return null;
+  const ws = typeof summary.workspaceCount === "number" ? summary.workspaceCount : 0;
+  const agents = typeof summary.agentCount === "number" ? summary.agentCount : 0;
+  const blocked = typeof summary.blockedCount === "number" ? summary.blockedCount : 0;
+  const activeTasks = typeof summary.activeTaskCount === "number" ? summary.activeTaskCount : 0;
+  if (ws > 0 && agents > 0) return "ws_agents";
+  if (blocked > 0) return "blocked";
+  if (agents > 0) return "agents";
+  if (activeTasks > 0) return "active_tasks";
+  const cleanLabel = sanitizeLiveText(summary.label);
+  if (!cleanLabel) return null;
+  if (LEGACY_ZH_ACTIVE_TASKS_RE.test(cleanLabel)) return "active_tasks";
+  return "label";
+}
+
 export function formatOutgoingSummaryLabel(
   summary: BotGraphTopologyBotNode["outgoingSummary"],
-  formatters: {
-    wsAgents(ws: number, agents: number): string;
-    agents(agents: number): string;
-    blocked(count: number): string;
-  },
+  formatters: OutgoingSummaryFormatters,
 ): string | null {
   if (!summary) return null;
   const ws = typeof summary.workspaceCount === "number" ? summary.workspaceCount : 0;
   const agents = typeof summary.agentCount === "number" ? summary.agentCount : 0;
   const blocked = typeof summary.blockedCount === "number" ? summary.blockedCount : 0;
+  const activeTasks = typeof summary.activeTaskCount === "number" ? summary.activeTaskCount : 0;
   if (ws > 0 && agents > 0) {
     return formatters.wsAgents(ws, agents);
   }
@@ -158,8 +194,63 @@ export function formatOutgoingSummaryLabel(
   if (agents > 0) {
     return formatters.agents(agents);
   }
+  if (activeTasks > 0 && formatters.activeTasks) {
+    return formatters.activeTasks(activeTasks);
+  }
   const cleanLabel = sanitizeLiveText(summary.label);
-  return cleanLabel || null;
+  if (!cleanLabel) return null;
+  const legacyActiveMatch = LEGACY_ZH_ACTIVE_TASKS_RE.exec(cleanLabel);
+  if (legacyActiveMatch && formatters.activeTasks) {
+    return formatters.activeTasks(Number(legacyActiveMatch[1]));
+  }
+  return cleanLabel;
+}
+
+export function computeP1ScrollHintInfo(params: {
+  total: number;
+  containerHeight: number;
+  contentHeight: number;
+  avgCardHeight?: number;
+  fallbackVisibleCount?: number;
+}): { shown: number; total: number } | null {
+  const { total, containerHeight, contentHeight } = params;
+  if (total <= 1) return null;
+  const avgCardHeight = params.avgCardHeight ?? 76;
+  const fallbackVisibleCount = params.fallbackVisibleCount ?? 4;
+  if (containerHeight > 0 && contentHeight > 0) {
+    if (contentHeight <= containerHeight + 8) return null;
+    const shown = Math.max(
+      1,
+      Math.min(total - 1, Math.floor((containerHeight - 40) / avgCardHeight)),
+    );
+    return { shown, total };
+  }
+  if (total > fallbackVisibleCount) {
+    return { shown: fallbackVisibleCount, total };
+  }
+  return null;
+}
+
+export function computeCubicBezierPoint(
+  p0x: number,
+  p0y: number,
+  p1x: number,
+  p1y: number,
+  p2x: number,
+  p2y: number,
+  p3x: number,
+  p3y: number,
+  t: number,
+): { x: number; y: number } {
+  const u = 1 - t;
+  const tt = t * t;
+  const uu = u * u;
+  const uuu = uu * u;
+  const ttt = tt * t;
+  return {
+    x: uuu * p0x + 3 * uu * t * p1x + 3 * u * tt * p2x + ttt * p3x,
+    y: uuu * p0y + 3 * uu * t * p1y + 3 * u * tt * p2y + ttt * p3y,
+  };
 }
 
 export function buildRootTaskProgressInfo(
@@ -638,9 +729,9 @@ export function computeLiveGraphLayout(params: {
   const topY = 44;
   const bottomPad = 32;
 
-  const ownerW = Math.min(126, Math.max(102, Math.round(totalWidth * 0.14)));
-  const wsW = Math.min(238, Math.max(188, Math.round(totalWidth * 0.28)));
-  const botW = Math.min(176, Math.max(144, Math.round(totalWidth * 0.19)));
+  const ownerW = Math.min(124, Math.max(100, Math.round(totalWidth * 0.13)));
+  const wsW = Math.min(220, Math.max(182, Math.round(totalWidth * 0.25)));
+  const botW = Math.min(164, Math.max(138, Math.round(totalWidth * 0.18)));
 
   const columns: LiveGraphColumnHeader[] = [];
   let ownerX = padX;
@@ -869,6 +960,31 @@ export function computeLiveGraphLayout(params: {
     }
   });
 
+  // Pre-compute sibling counts for adjacent edges sharing the same source so capsules stagger cleanly
+  const adjacentSiblingGroups = new Map<string, Array<{ pairKey: string; targetY: number }>>();
+  bucketMap.forEach((bucket, pairKey) => {
+    const fromRect = rectByKey.get(bucket.fromNodeKey)!;
+    const toRect = rectByKey.get(bucket.toNodeKey)!;
+    const colSpan = Math.abs(toRect.col - fromRect.col);
+    if (colSpan !== 1) return;
+    const groupKey = `${bucket.fromNodeKey}->col:${toRect.col}`;
+    const list = adjacentSiblingGroups.get(groupKey) ?? [];
+    list.push({ pairKey, targetY: toRect.y + toRect.height / 2 });
+    adjacentSiblingGroups.set(groupKey, list);
+  });
+  const staggeredTByPairKey = new Map<string, number>();
+  adjacentSiblingGroups.forEach((entries) => {
+    if (entries.length < 2) return;
+    entries.sort((a, b) => a.targetY - b.targetY || a.pairKey.localeCompare(b.pairKey));
+    const n = entries.length;
+    entries.forEach((entry, idx) => {
+      // Spread along [0.60 .. 0.40] for top-to-bottom fan-out so adjacent capsules stay separated
+      const ratio = n === 1 ? 0.5 : idx / (n - 1);
+      const t = 0.6 - ratio * 0.2;
+      staggeredTByPairKey.set(entry.pairKey, t);
+    });
+  });
+
   // Compute SVG edge paths, arcing cleanly around intermediate column cards
   const edgePaths: LiveGraphEdgePath[] = [];
   let maxTopShift = 0;
@@ -876,6 +992,7 @@ export function computeLiveGraphLayout(params: {
   let maxRightX = totalWidth;
   const maxColIndex: 2 | 3 = hasCoordinator ? 3 : 2;
   const minArcTopY = 36;
+  const minEdgeCapClearance = 22;
 
   bucketMap.forEach((bucket, pairKey) => {
     const fromRect = rectByKey.get(bucket.fromNodeKey)!;
@@ -978,6 +1095,11 @@ export function computeLiveGraphLayout(params: {
     const c1x = startX + dir * Math.max(24, dx * 0.45);
     const c2x = endX - dir * Math.max(24, dx * 0.45);
     const d = `M ${startX} ${startY} C ${c1x} ${startY}, ${c2x} ${endY}, ${endX} ${endY}`;
+    const bezierT = staggeredTByPairKey.get(pairKey) ?? 0.5;
+    const pt = computeCubicBezierPoint(startX, startY, c1x, startY, c2x, endY, endX, endY, bezierT);
+    const minX = Math.min(startX, endX) + minEdgeCapClearance;
+    const maxX = Math.max(startX, endX) - minEdgeCapClearance;
+    const safeMidX = minX <= maxX ? Math.min(maxX, Math.max(minX, pt.x)) : (startX + endX) / 2;
     edgePaths.push({
       edgeKey: pairKey,
       fromNodeKey: bucket.fromNodeKey,
@@ -989,8 +1111,8 @@ export function computeLiveGraphLayout(params: {
       sourceEdges: bucket.sourceEdges,
       d,
       arrowPoints: buildArrowPoints(endX, endY, c2x, endY),
-      midX: (startX + endX) / 2,
-      midY: (startY + endY) / 2,
+      midX: safeMidX,
+      midY: pt.y,
     });
   });
 

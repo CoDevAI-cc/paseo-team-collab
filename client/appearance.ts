@@ -97,6 +97,43 @@ export function computeContrastRatio(colorA: string, colorB: string): number | n
   return contrastRatioFromRgb(rgbA, rgbB);
 }
 
+function rgbToHex(rgb: RgbTuple): string {
+  const toHex = (c: number) =>
+    Math.min(255, Math.max(0, Math.round(c)))
+      .toString(16)
+      .padStart(2, "0");
+  return `#${toHex(rgb[0])}${toHex(rgb[1])}${toHex(rgb[2])}`;
+}
+
+export function ensureContrastColor(
+  color: string,
+  background: string,
+  minRatio: number = WCAG_AA_NORMAL_TEXT,
+): string {
+  const fgRgb = parseColorRgb(color);
+  const bgRgb = parseColorRgb(background);
+  if (!fgRgb || !bgRgb) return color;
+  if (contrastRatioFromRgb(fgRgb, bgRgb) >= minRatio) {
+    return color;
+  }
+  const targetRgb: RgbTuple =
+    contrastRatioFromRgb(LIGHT_FG_RGB, bgRgb) >= contrastRatioFromRgb(DARK_FG_RGB, bgRgb)
+      ? LIGHT_FG_RGB
+      : DARK_FG_RGB;
+  for (let step = 1; step <= 20; step += 1) {
+    const t = step / 20;
+    const blended: RgbTuple = [
+      Math.min(255, Math.max(0, Math.round(fgRgb[0] + (targetRgb[0] - fgRgb[0]) * t))),
+      Math.min(255, Math.max(0, Math.round(fgRgb[1] + (targetRgb[1] - fgRgb[1]) * t))),
+      Math.min(255, Math.max(0, Math.round(fgRgb[2] + (targetRgb[2] - fgRgb[2]) * t))),
+    ];
+    if (contrastRatioFromRgb(blended, bgRgb) >= minRatio) {
+      return rgbToHex(blended);
+    }
+  }
+  return rgbToHex(targetRgb);
+}
+
 export function pickReadableForeground(bgHex: string, preferredForeground?: string): string {
   const bgRgb = parseColorRgb(bgHex);
   const prefRgb = preferredForeground ? parseColorRgb(preferredForeground) : null;
