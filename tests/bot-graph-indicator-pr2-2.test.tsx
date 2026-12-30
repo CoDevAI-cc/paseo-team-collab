@@ -562,7 +562,7 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       ).toBe(true);
       expect(findByTestIdUnique(tree.root, "bot-live-view")).toBeDefined();
 
-      // Switch to office -> calm placeholder (no danger border/color)
+      // Switch to office -> mounts BotDigitalOfficeView
       await act(async () => {
         (
           findByTestIdUnique(tree.root, "bot-graph-future-mode-office").props as {
@@ -571,19 +571,16 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
         ).onPress();
         await flush();
       });
-      const placeholder = findByTestIdUnique(tree.root, "bot-office-placeholder");
-      const placeholderStyle = StyleSheet.flatten(placeholder.props.style as never) as {
-        borderColor?: string;
-      };
-      expect(placeholderStyle.borderColor).not.toBe(TEST_THEME.colors.statusDanger);
-      expect(
-        collectTextContent(findByTestIdUnique(tree.root, "bot-office-phase3-badge")).join(" "),
-      ).toContain("botGraph.officePlaceholderBadge");
+      const officeView = findByTestIdUnique(tree.root, "bot-digital-office-view");
+      expect(officeView).toBeDefined();
+      expect(tree.root.findAll((n) => n.props?.testID === "bot-office-placeholder")).toHaveLength(
+        0,
+      );
 
-      // Back button restores indicator immediately
+      // Switching back to indicator restores live flow view immediately
       await act(async () => {
         (
-          findByTestIdUnique(tree.root, "bot-office-back-btn").props as {
+          findByTestIdUnique(tree.root, "bot-graph-future-mode-indicator").props as {
             onPress: () => void;
           }
         ).onPress();
@@ -596,7 +593,7 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
           }
         ).accessibilityState?.selected,
       ).toBe(true);
-      expect(tree.root.findAll((n) => n.props?.testID === "bot-office-placeholder")).toHaveLength(
+      expect(tree.root.findAll((n) => n.props?.testID === "bot-digital-office-view")).toHaveLength(
         0,
       );
       expect(findByTestIdUnique(tree.root, "bot-live-view")).toBeDefined();
@@ -621,7 +618,7 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
         ).accessibilityState?.selected,
       ).toBe(true);
 
-      // Route update to office hides detail drawer too
+      // Route update to office mounts BotDigitalOfficeView cleanly
       await act(async () => {
         tree.update(
           <BotGraphScreen
@@ -633,10 +630,7 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
         );
         await flush();
       });
-      expect(findByTestIdUnique(tree.root, "bot-office-placeholder")).toBeDefined();
-      expect(tree.root.findAll((n) => n.props?.testID === "bot-graph-detail-drawer")).toHaveLength(
-        0,
-      );
+      expect(findByTestIdUnique(tree.root, "bot-digital-office-view")).toBeDefined();
 
       await act(async () => tree.unmount());
     } finally {

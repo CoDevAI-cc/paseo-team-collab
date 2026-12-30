@@ -1,0 +1,410 @@
+import fs from "node:fs";
+import path from "node:path";
+import React from "react";
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import TestRenderer, { act } from "react-test-renderer";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as previewHost from "../preview/host.js";
+
+const toastMocks = vi.hoisted(() => ({
+  show: vi.fn(),
+  success: vi.fn(),
+  error: vi.fn(),
+  info: vi.fn(),
+}));
+const hostModuleBox = vi.hoisted(() => ({ current: null as typeof previewHost | null }));
+hostModuleBox.current = previewHost;
+
+vi.mock("@getpaseo/plugin/client", async () => {
+  const utils = await import("./helpers/rnw-test-utils.js");
+  return utils.createBotUiClientMock({ hostModuleBox });
+});
+
+vi.mock("@getpaseo/plugin/client/ui", async () => {
+  const ReactMod = await import("react");
+  const RnMod = await import("react-native");
+  const utils = await import("./helpers/rnw-test-utils.js");
+  return {
+    ...utils.createBotUiComponentsMock(ReactMod, RnMod, toastMocks),
+    copyText: vi.fn(),
+  };
+});
+
+vi.mock("../client/messages.js", () => ({
+  useTeamCollabTranslation: () => ({
+    locale: "zh-CN",
+    t: (key: string, params?: Record<string, unknown>) =>
+      params ? `${key}:${JSON.stringify(params)}` : key,
+  }),
+  translateCount: (
+    t: (key: string, params?: Record<string, unknown>) => string,
+    count: number,
+    oneKey: string,
+    manyKey: string,
+  ) => t(count === 1 ? oneKey : manyKey, { count }),
+}));
+
+import { BotDigitalOfficeView } from "../client/bot-digital-office-view.js";
+import { BotGraphScreen } from "../client/bot-graph-screen.js";
+import { registerTeamCollabHost } from "../client/host-registry.js";
+import enLocale from "../client/locales/en.json" with { type: "json" };
+import zhLocale from "../client/locales/zh-CN.json" with { type: "json" };
+import { resetSidebarPreferencesForTests } from "../client/web.js";
+import { buildShowcaseOfficeScenario, type ShowcaseOfficeScenario } from "../preview/showcase.js";
+import { collectTextContent, findByTestIdUnique, setPlatformOs } from "./helpers/rnw-test-utils.js";
+
+const TEST_THEME = previewHost.theme;
+const LIGHT_THEME = {
+  ...previewHost.theme,
+  colors: {
+    ...previewHost.theme.colors,
+    surface0: "#f8fafc",
+    surface1: "#ffffff",
+    surface2: "#e2e8f0",
+    foreground: "#0f172a",
+    foregroundMuted: "#475569",
+    border: "#cbd5e1",
+  },
+};
+
+async function flush() {
+  for (let i = 0; i < 4; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+describe("PR 3-2 BotDigitalOfficeView & integration", () => {
+  beforeEach(() => {
+    setPlatformOs("web");
+    resetSidebarPreferencesForTests();
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("renders 2.5D isometric SVG on Web desktop for all 6 sanitized scenarios", () => {
+    const scenarios: ShowcaseOfficeScenario[] = [
+      "single",
+      "flat",
+      "hub_spoke",
+      "hybrid",
+      "overflow",
+      "presence",
+    ];
+    scenarios.forEach((scenario) => {
+      const topology = buildShowcaseOfficeScenario("mac-studio-01", scenario);
+      let tree!: TestRenderer.ReactTestRenderer;
+      act(() => {
+        tree = TestRenderer.create(
+          <BotDigitalOfficeView
+            topology={topology}
+            selectedKey={null}
+            containerWidth={1280}
+            theme={scenario === "hub_spoke" ? LIGHT_THEME : TEST_THEME}
+            onSelect={vi.fn()}
+          />,
+        );
+      });
+      const svgNodes = tree.root.findAll(
+        (n) => n.type === "svg" && n.props?.["data-testid"] === "office-iso-svg",
+      );
+      expect(svgNodes, `scenario=${scenario}`).toHaveLength(1);
+      expect(tree.root.findAll((n) => n.props?.testID === "office-fallback-list")).toHaveLength(0);
+      expect(svgNodes[0]!.props.viewBox).toMatch(/^-?\d+(\.\d+)? -?\d+(\.\d+)? \d+/);
+      act(() => tree.unmount());
+    });
+  });
+
+  it("renders overflow desks (+N subagents, +M duty lounge) and pantry in overflow scenario", () => {
+    const topology = buildShowcaseOfficeScenario("mac-studio-01", "overflow");
+    const onSelect = vi.fn();
+    let tree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      tree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={topology}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={onSelect}
+        />,
+      );
+    });
+
+    const subOverflow = tree.root.findAll(
+      (n) =>
+        typeof n.props?.["data-testid"] === "string" &&
+        n.props["data-testid"].startsWith("office-slot-subagent_overflow-"),
+    );
+    const botOverflow = tree.root.findAll(
+      (n) =>
+        typeof n.props?.["data-testid"] === "string" &&
+        n.props["data-testid"].startsWith("office-slot-duty_lounge_overflow-"),
+    );
+    expect(subOverflow.length).toBeGreaterThanOrEqual(1);
+    expect(botOverflow.length).toBeGreaterThanOrEqual(1);
+    expect(
+      tree.root.findAll((n) => n.props?.["data-testid"] === "office-room-room:pantry"),
+    ).toHaveLength(1);
+
+    // Clicking a visible bot desk selects it for the detail drawer
+    const desk = tree.root.findAll(
+      (n) => n.props?.["data-testid"] === "office-bot-desk-office-ov-1",
+    )[0]!;
+    act(() => {
+      (desk.props as { onClick: () => void }).onClick();
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect.mock.calls[0]![0]).toMatchObject({
+      kind: "bot",
+      bot: { botId: "office-ov-1" },
+    });
+
+    act(() => tree.unmount());
+  });
+
+  it("falls back to list cards on non-web platforms and narrow viewports (<= 390px)", () => {
+    const topology = buildShowcaseOfficeScenario("mac-studio-01", "presence");
+
+    // 1. Web at exact 390px narrow breakpoint
+    let narrowTree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      narrowTree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={topology}
+          selectedKey={null}
+          containerWidth={390}
+          theme={TEST_THEME}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    expect(findByTestIdUnique(narrowTree.root, "office-fallback-list")).toBeDefined();
+    expect(narrowTree.root.findAll((n) => n.type === "svg")).toHaveLength(0);
+    act(() => narrowTree.unmount());
+
+    // 2. Native platform (ios) even on wide screen
+    setPlatformOs("ios");
+    let nativeTree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      nativeTree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={topology}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    expect(findByTestIdUnique(nativeTree.root, "office-fallback-list")).toBeDefined();
+    expect(nativeTree.root.findAll((n) => n.type === "svg")).toHaveLength(0);
+    act(() => nativeTree.unmount());
+  });
+
+  it("keeps roomPresence strictly non-interactive and leaks zero extra fields in SVG and fallback modes", () => {
+    const base = buildShowcaseOfficeScenario("mac-studio-01", "presence");
+    const secretSentinel = "SUPER_SECRET_TASK_TITLE_999";
+    const poisonedTopology = {
+      ...base,
+      roomPresence: [
+        {
+          roomKey: "member:lin",
+          memberDisplayName: "Lin Zhao",
+          activeCount: 4,
+          blockedCount: 1,
+          hasPendingReply: true,
+          taskTitle: secretSentinel,
+          secretToken: "tok_leaked_xyz",
+        } as never,
+      ],
+    };
+    const onSelect = vi.fn();
+
+    // Desktop SVG mode
+    let webTree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      webTree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={poisonedTopology}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={onSelect}
+        />,
+      );
+    });
+    const frostedSvg = webTree.root.findAll(
+      (n) => n.props?.["data-testid"] === "office-private-room-member:lin",
+    )[0]!;
+    expect(frostedSvg.props["aria-disabled"]).toBe("true");
+    expect(frostedSvg.props.onClick).toBeUndefined();
+    expect(frostedSvg.props.onPress).toBeUndefined();
+    expect(frostedSvg.props.style?.pointerEvents).toBe("none");
+    const webAllText = collectTextContent(webTree.root).join(" ");
+    expect(webAllText).not.toContain(secretSentinel);
+    expect(webAllText).not.toContain("tok_leaked_xyz");
+    expect(webAllText).toContain("Lin Zhao");
+    act(() => webTree.unmount());
+
+    // Narrow / fallback card mode
+    let cardTree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      cardTree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={poisonedTopology}
+          selectedKey={null}
+          containerWidth={390}
+          theme={TEST_THEME}
+          onSelect={onSelect}
+        />,
+      );
+    });
+    const frostedCard = findByTestIdUnique(cardTree.root, "office-private-card-member:lin");
+    expect(frostedCard.props["aria-disabled"]).toBe(true);
+    expect(frostedCard.props.accessibilityState?.disabled).toBe(true);
+    expect(frostedCard.props.onPress).toBeUndefined();
+    expect(frostedCard.props.onClick).toBeUndefined();
+    const cardAllText = collectTextContent(cardTree.root).join(" ");
+    expect(cardAllText).not.toContain(secretSentinel);
+    expect(cardAllText).not.toContain("tok_leaked_xyz");
+    expect(cardAllText).toContain("Lin Zhao");
+    expect(onSelect).not.toHaveBeenCalled();
+    act(() => cardTree.unmount());
+  });
+
+  it("hides empty/single-host groupBy dimensions and safely falls back when selected dim disappears", () => {
+    const singleHost = buildShowcaseOfficeScenario("mac-studio-01", "flat");
+    const multiHost = buildShowcaseOfficeScenario("mac-studio-01", "hub_spoke");
+
+    // Multi-host shows host dimension
+    let tree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      tree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={multiHost}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          initialGroupBy="host"
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    expect(findByTestIdUnique(tree.root, "office-groupby-host")).toBeDefined();
+    expect(
+      (
+        findByTestIdUnique(tree.root, "office-groupby-host").props as {
+          accessibilityState?: { selected?: boolean };
+        }
+      ).accessibilityState?.selected,
+    ).toBe(true);
+
+    // Switching topology to single-host hides host option and falls back safely
+    act(() => {
+      tree.update(
+        <BotDigitalOfficeView
+          topology={singleHost}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          initialGroupBy="host"
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    expect(tree.root.findAll((n) => n.props?.testID === "office-groupby-host")).toHaveLength(0);
+    expect(findByTestIdUnique(tree.root, "office-groupby-team")).toBeDefined();
+    act(() => tree.unmount());
+  });
+
+  it("sends viewerHostId in getBotTopology RPC calls from BotGraphScreen and opens drawer on desk click", async () => {
+    const presencePayload = buildShowcaseOfficeScenario("host-alpha", "presence");
+    const getBotTopology = vi.fn(async (_input?: unknown) => presencePayload);
+    const reg = registerTeamCollabHost({
+      hostId: "host-alpha",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology,
+    });
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "host-alpha", label: "Acme Alpha" } as never}
+            layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+            params={{ hostId: "host-alpha", actorMemberId: "alice", viewMode: "office" }}
+          />,
+        );
+        await flush();
+      });
+
+      expect(getBotTopology).toHaveBeenCalled();
+      expect(getBotTopology.mock.calls[0]![0]).toMatchObject({
+        viewerHostId: "host-alpha",
+        mode: "live",
+      });
+
+      const desk = tree.root.findAll(
+        (n) => n.props?.["data-testid"] === "office-bot-desk-office-pres-lead",
+      )[0]!;
+      await act(async () => {
+        (desk.props as { onClick: () => void }).onClick();
+        await flush();
+      });
+      expect(findByTestIdUnique(tree.root, "bot-graph-detail-drawer")).toBeDefined();
+
+      await act(async () => tree.unmount());
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("passes zero-hardcoding and forbidden-dependency static scan on client/bot-digital-office-view.tsx", () => {
+    const filePath = path.resolve(process.cwd(), "client/bot-digital-office-view.tsx");
+    const source = fs.readFileSync(filePath, "utf8");
+
+    expect(source).not.toMatch(/react-native-svg/i);
+    expect(source).not.toMatch(/from\s+["']three["']/i);
+    expect(source).not.toMatch(/<canvas/i);
+    expect(source).not.toMatch(/15\s*[x×*]\s*14/);
+    expect(source).not.toMatch(/\bOX\s*=\s*548\b/);
+    expect(source).not.toMatch(/\b(ez-dev1|ez-dev2|jerry|lark-c8a5d3)\b/i);
+    expect(source).toContain("computeOfficeLayout");
+    expect(source).toContain('Platform.OS !== "web"');
+  });
+
+  it("maintains symmetric en/zh-CN office i18n keys with clean terminology", () => {
+    const enBg = enLocale.botGraph as Record<string, string>;
+    const zhBg = zhLocale.botGraph as Record<string, string>;
+    const enOfficeKeys = Object.keys(enBg)
+      .filter((k) => k.startsWith("office"))
+      .sort();
+    const zhOfficeKeys = Object.keys(zhBg)
+      .filter((k) => k.startsWith("office"))
+      .sort();
+    expect(enOfficeKeys).toEqual(zhOfficeKeys);
+
+    const cjkRe = /[\u4e00-\u9fff]/;
+    const forbiddenZhRe = /\b(Bot|Owner|Agent|P0|P1)\b/;
+    const bareIdRe = /\b(wks|bot|srv)_[a-zA-Z0-9]{4,}\b/;
+
+    enOfficeKeys.forEach((key) => {
+      expect(cjkRe.test(enBg[key]!), `en botGraph.${key} must not contain CJK`).toBe(false);
+      expect(bareIdRe.test(enBg[key]!), `en botGraph.${key} must not contain bare ID`).toBe(false);
+      expect(forbiddenZhRe.test(zhBg[key]!), `zh botGraph.${key} has forbidden term`).toBe(false);
+      expect(bareIdRe.test(zhBg[key]!), `zh botGraph.${key} must not contain bare ID`).toBe(false);
+    });
+
+    expect(zhBg.officeRoomPrivate).toBe("闭门办公");
+    expect(enBg.officeRoomPrivate).toBe("Private Room");
+    expect(zhBg.officeGroupByTeam).toBe("按团队");
+    expect(zhBg.officeGroupByMember).toBe("按成员");
+    expect(zhBg.officeGroupByHost).toBe("按主机");
+  });
+});

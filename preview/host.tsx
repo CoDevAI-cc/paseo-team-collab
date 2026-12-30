@@ -63,6 +63,7 @@ import {
   buildShowcasePendingEvolutions,
   buildShowcaseBotTaskFlow,
   buildShowcaseBotTopology,
+  type ShowcaseOfficeScenario,
   buildShowcaseCrossHostProbe,
   buildShowcaseModelRoutingPoolInspect,
   buildShowcaseModelRoutingPreview,
@@ -344,6 +345,23 @@ function resolvePreviewBotGraphArchetype(): "single" | "flat" | "hub_spoke" | "h
   if (!search) return undefined;
   const raw = new URLSearchParams(search).get("archetype")?.trim();
   if (raw === "single" || raw === "flat" || raw === "hub_spoke" || raw === "hybrid") {
+    return raw;
+  }
+  return undefined;
+}
+
+function resolvePreviewOfficeScenario(): ShowcaseOfficeScenario | undefined {
+  const search = getBrowserWindow()?.location?.search;
+  if (!search) return undefined;
+  const raw = new URLSearchParams(search).get("officeScenario")?.trim();
+  if (
+    raw === "single" ||
+    raw === "flat" ||
+    raw === "hub_spoke" ||
+    raw === "hybrid" ||
+    raw === "overflow" ||
+    raw === "presence"
+  ) {
     return raw;
   }
   return undefined;
@@ -2568,6 +2586,7 @@ export function initShowcaseHostRegistry(): void {
       getBotTopology: async (input) => {
         const density = resolvePreviewBotGraphDensity();
         const archetype = resolvePreviewBotGraphArchetype();
+        const officeScenario = resolvePreviewOfficeScenario();
         const payload = buildShowcaseBotTopology(hostId, {
           mode: input?.mode,
           includeHidden: input?.includeHidden,
@@ -2576,8 +2595,9 @@ export function initShowcaseHostRegistry(): void {
           focusRootTaskIds: input?.focusRootTaskIds,
           density,
           archetype,
+          officeScenario,
         });
-        return density === "prod" || archetype === "hub_spoke"
+        return !officeScenario && (density === "prod" || archetype === "hub_spoke")
           ? localizePreviewTopologyLabels(payload)
           : payload;
       },

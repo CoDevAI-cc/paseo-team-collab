@@ -60,6 +60,7 @@ const ALLOWED_VIEWS = new Set([
   "bot-editor",
   "bot-learning",
   "bot-graph",
+  "office",
   "bot-tasks",
   "delegation-card",
   "progress-report",
@@ -100,8 +101,12 @@ const tasksDirectionParam: BotTaskListDirection | undefined =
 const graphTabParam: BotGraphViewMode =
   search.get("tab")?.trim() === "task_flow" ? "task_flow" : "topology";
 const graphViewModeRaw = search.get("viewMode")?.trim() || null;
-const graphViewModeParam =
-  graphViewModeRaw === "indicator" || graphViewModeRaw === "office" ? graphViewModeRaw : null;
+let graphViewModeParam: "indicator" | "office" | null = null;
+if (graphViewModeRaw === "indicator" || graphViewModeRaw === "office") {
+  graphViewModeParam = graphViewModeRaw;
+} else if (view === "office") {
+  graphViewModeParam = "office";
+}
 const graphRootTaskParam = search.get("rootTaskId")?.trim() || null;
 const graphRootTaskIdsRaw = search.get("rootTaskIds")?.trim() || "";
 const graphRootTaskIdsParam = graphRootTaskIdsRaw
@@ -237,6 +242,7 @@ function SingleView({
   graphParams?: {
     hostId: string;
     tab?: string;
+    viewMode?: string;
     rootTaskId?: string;
     rootTaskIds?: string;
     taskId?: string;
@@ -405,10 +411,10 @@ function SingleView({
     );
   }
 
-  if (activeView === "bot-graph") {
+  if (activeView === "bot-graph" || activeView === "office") {
     const resolvedGraph = graphParams ?? {
       hostId: "mac-studio-01",
-      tab: graphTabParam,
+      tab: activeView === "office" ? "topology" : graphTabParam,
       ...(graphViewModeParam ? { viewMode: graphViewModeParam } : {}),
       ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),
       ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
@@ -684,13 +690,15 @@ function PreviewApp() {
   const [graphTarget, setGraphTarget] = useState<{
     hostId: string;
     tab?: string;
+    viewMode?: string;
     rootTaskId?: string;
     rootTaskIds?: string;
     taskId?: string;
     focusBotId?: string;
   }>({
     hostId: "mac-studio-01",
-    tab: graphTabParam,
+    tab: view === "office" ? "topology" : graphTabParam,
+    ...(graphViewModeParam ? { viewMode: graphViewModeParam } : {}),
     ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),
     ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
     ...(graphTaskIdParam ? { taskId: graphTaskIdParam } : {}),

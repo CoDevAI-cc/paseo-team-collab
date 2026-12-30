@@ -7207,6 +7207,14 @@ export function buildShowcaseHubPromoteResult(
   };
 }
 
+export type ShowcaseOfficeScenario =
+  | "single"
+  | "flat"
+  | "hub_spoke"
+  | "hybrid"
+  | "overflow"
+  | "presence";
+
 export function buildShowcaseBotTopology(
   hostId: string = "mac-studio-01",
   options: {
@@ -7217,8 +7225,12 @@ export function buildShowcaseBotTopology(
     focusRootTaskIds?: readonly string[];
     density?: "default" | "prod";
     archetype?: BotGraphOrgArchetype;
+    officeScenario?: ShowcaseOfficeScenario;
   } = {},
 ): BotGraphTopologyPayload {
+  if (options.officeScenario) {
+    return buildShowcaseOfficeScenario(hostId, options.officeScenario, options);
+  }
   if (options.archetype && options.archetype !== "hub_spoke") {
     return buildShowcaseBotTopologyArchetype(hostId, options.archetype, options);
   }
@@ -10201,6 +10213,722 @@ function buildShowcaseBotTopologyArchetype(
     handoffTargets: [],
     hiddenSummary: { omittedTriggers: 3, omittedEmptyWorkspaces: 2, omittedIdleBots: 0 },
   };
+}
+
+/**
+ * Six sanitized Acme Corp digital office scenarios selectable via
+ * `?view=office&officeScenario=single|flat|hub_spoke|hybrid|overflow|presence`.
+ */
+export function buildShowcaseOfficeScenario(
+  hostId: string = "mac-studio-01",
+  scenario: ShowcaseOfficeScenario,
+  options: {
+    mode?: "live" | "full" | "triggers" | "archived" | "history_30d";
+    includeHidden?: boolean;
+  } = {},
+): BotGraphTopologyPayload {
+  const effectiveHostId = hostId === "linux-runner-eu" ? "linux-runner-eu" : "mac-studio-01";
+  const effectiveMode = options.mode ?? "live";
+  const generatedAt = new Date().toISOString();
+  const baseMs = Date.parse(generatedAt);
+  const futureIso = (minutesAhead: number) =>
+    new Date(baseMs + minutesAhead * 60_000).toISOString();
+  const pastIso = (minutesAgo: number) => new Date(baseMs - minutesAgo * 60_000).toISOString();
+
+  const makeOfficeBot = (params: {
+    id: string;
+    name: string;
+    shortName: string;
+    scope: "personal" | "team";
+    ownerMemberId: string;
+    teamSlug: string | null;
+    hostName?: string;
+    officeRoom?: string;
+    roleLabel?: string;
+    color: BotGraphTopologyBotNode["avatar"]["color"];
+    status: "idle" | "running" | "needs_input" | "paused" | "waiting_permission" | "error";
+    isPrimaryPersonalBot?: boolean;
+    activeTaskCount?: number;
+    needsReplyThreadCount?: number;
+    waitingPermissionCount?: number;
+    upcomingSchedules?: BotGraphTopologyBotNode["upcomingSchedules"];
+    outgoingSummary?: BotGraphTopologyBotNode["outgoingSummary"];
+  }): BotGraphTopologyBotNode => ({
+    nodeKey: `bot:${params.id}`,
+    botId: params.id,
+    name: params.name,
+    shortName: params.shortName,
+    scope: params.scope,
+    hidden: false,
+    teamSlug: params.teamSlug,
+    avatar: { kind: "emoji", emoji: "🤖", color: params.color },
+    avatarDataUri: null,
+    status: params.status,
+    activeTaskCount: params.activeTaskCount ?? (params.status === "idle" ? 0 : 1),
+    driftAlertTaskCount: 0,
+    pendingConfirmTaskCount: 0,
+    waitingPermissionCount: params.waitingPermissionCount ?? 0,
+    activeThreadCount: Math.max(1, params.needsReplyThreadCount ?? 0),
+    needsReplyThreadCount: params.needsReplyThreadCount ?? 0,
+    threadSummaries: [],
+    extraThreads: [],
+    primaryThreadId: `thr-${params.id}-main`,
+    primaryAgentId: `ag-${params.id}-main`,
+    pendingPermissions: [],
+    pendingPermissionEntries: [],
+    relatedTaskIds: [],
+    ownerMemberId: params.ownerMemberId,
+    isPrimaryPersonalBot: params.isPrimaryPersonalBot === true,
+    allowedDelegateBotIds: [],
+    hostName: params.hostName ?? "mac-studio-01",
+    roomKey: params.teamSlug ? `team:${params.teamSlug}` : `member:${params.ownerMemberId}`,
+    ...(params.officeRoom ? { officeRoom: params.officeRoom } : {}),
+    ...(params.roleLabel ? { roleLabel: params.roleLabel } : {}),
+    upcomingSchedules: params.upcomingSchedules ?? [],
+    outgoingSummary: params.outgoingSummary,
+  });
+
+  const makeOfficeWs = (params: {
+    id: string;
+    project: string;
+    branch: string;
+    ownerBotId: string;
+    ownerName: string;
+    agents: Array<{
+      id: string;
+      title: string;
+      status: "running" | "idle" | "failed" | "waiting_permission";
+    }>;
+  }): BotGraphTopologyPayload["workspaceGroups"][number] => ({
+    nodeKey: `ws:${params.id}`,
+    workspaceId: params.id,
+    name: params.project,
+    projectName: params.project,
+    displayLabel: `${params.project} / ${params.branch}`,
+    branch: params.branch,
+    ownerId: `bot:${params.ownerBotId}`,
+    ownerName: params.ownerName,
+    activeAgents: params.agents.map((ag) => ({
+      nodeKey: `agent:${ag.id}`,
+      agentId: ag.id,
+      title: ag.title,
+      workspaceId: params.id,
+      ownerBotId: params.ownerBotId,
+      runtimeStatus: ag.status,
+      isArchived: false,
+      pendingPermissions: [],
+      relatedTaskIds: [],
+      lastActivityAt: pastIso(6),
+    })),
+    archivedAgents: [],
+    archivedCount: 0,
+    outgoingSummary: {
+      agentCount: params.agents.length,
+      blockedCount: params.agents.filter(
+        (ag) => ag.status === "failed" || ag.status === "waiting_permission",
+      ).length,
+    },
+  });
+
+  const wrap = (params: {
+    bots: BotGraphTopologyBotNode[];
+    members: BotGraphTopologyPayload["members"];
+    workspaceGroups: BotGraphTopologyPayload["workspaceGroups"];
+    edges: BotGraphTopologyEdge[];
+    roomPresence?: BotGraphTopologyPayload["roomPresence"];
+  }): BotGraphTopologyPayload => {
+    const needsReplyBots = params.bots.filter(
+      (b) => b.status === "needs_input" || (b.needsReplyThreadCount ?? 0) > 0,
+    ).length;
+    const needsReplyThreads = params.bots.reduce(
+      (sum, b) => sum + (b.needsReplyThreadCount ?? 0),
+      0,
+    );
+    return {
+      hostId: effectiveHostId,
+      hostName: "mac-studio-01",
+      generatedAt,
+      mode: effectiveMode,
+      includeHidden: options.includeHidden ?? false,
+      viewMode: "office",
+      needsReplyBotCount: needsReplyBots,
+      needsReplyThreadCount: needsReplyThreads,
+      members: params.members,
+      triggers: [],
+      bots: params.bots,
+      workspaceGroups: params.workspaceGroups,
+      edges: params.edges,
+      rootTaskChoices: [],
+      threads: [],
+      tasks: [],
+      handoffTargets: [],
+      hiddenSummary: { omittedTriggers: 0, omittedEmptyWorkspaces: 0, omittedIdleBots: 0 },
+      ...(params.roomPresence ? { roomPresence: params.roomPresence } : {}),
+    };
+  };
+
+  if (scenario === "single") {
+    const solo = makeOfficeBot({
+      id: "office-solo",
+      name: "Alice Assistant",
+      shortName: "Solo",
+      scope: "personal",
+      ownerMemberId: "alice",
+      teamSlug: null,
+      roleLabel: "Personal Lead",
+      color: "emerald",
+      status: "running",
+      isPrimaryPersonalBot: true,
+      upcomingSchedules: [
+        {
+          id: "sch_solo_digest",
+          label: "Morning brief",
+          nextRunAt: futureIso(55),
+          scheduleSummary: "0 9 * * 1-5",
+        },
+      ],
+      outgoingSummary: { workspaceCount: 1, agentCount: 2, blockedCount: 0 },
+    });
+    return wrap({
+      bots: [solo],
+      members: [
+        {
+          nodeKey: "member:alice",
+          memberId: "alice",
+          name: "Alice Chen",
+          activeBotCount: 1,
+          lifecycleSummary: summarizeMemberBotLifecycle([solo]),
+        },
+      ],
+      workspaceGroups: [
+        makeOfficeWs({
+          id: "ws-office-solo",
+          project: "acme/storefront",
+          branch: "feat/cart-summary",
+          ownerBotId: "office-solo",
+          ownerName: "Alice Assistant",
+          agents: [
+            { id: "ag-solo-1", title: "Cart UI polish", status: "running" },
+            { id: "ag-solo-2", title: "Unit test sweep", status: "idle" },
+          ],
+        }),
+      ],
+      edges: [],
+    });
+  }
+
+  if (scenario === "flat") {
+    const fe = makeOfficeBot({
+      id: "office-fe",
+      name: "Frontend Desk",
+      shortName: "FE",
+      scope: "team",
+      ownerMemberId: "alice",
+      teamSlug: "acme-fe",
+      roleLabel: "UI Engineer",
+      color: "sky",
+      status: "running",
+      outgoingSummary: { workspaceCount: 1, agentCount: 2, blockedCount: 0 },
+    });
+    const be = makeOfficeBot({
+      id: "office-be",
+      name: "Backend Desk",
+      shortName: "BE",
+      scope: "team",
+      ownerMemberId: "bob",
+      teamSlug: "acme-be",
+      roleLabel: "API Engineer",
+      color: "indigo",
+      status: "needs_input",
+      needsReplyThreadCount: 2,
+      outgoingSummary: { workspaceCount: 1, agentCount: 1, blockedCount: 1 },
+    });
+    const qa = makeOfficeBot({
+      id: "office-qa",
+      name: "Quality Desk",
+      shortName: "QA",
+      scope: "team",
+      ownerMemberId: "carol",
+      teamSlug: "acme-qa",
+      roleLabel: "Release QA",
+      color: "teal",
+      status: "idle",
+    });
+    return wrap({
+      bots: [fe, be, qa],
+      members: [
+        {
+          nodeKey: "member:alice",
+          memberId: "alice",
+          name: "Alice Chen",
+          activeBotCount: 1,
+          lifecycleSummary: summarizeMemberBotLifecycle([fe]),
+        },
+        {
+          nodeKey: "member:bob",
+          memberId: "bob",
+          name: "Bob Patel",
+          activeBotCount: 1,
+          lifecycleSummary: summarizeMemberBotLifecycle([be]),
+        },
+        {
+          nodeKey: "member:carol",
+          memberId: "carol",
+          name: "Carol Wu",
+          activeBotCount: 1,
+          lifecycleSummary: summarizeMemberBotLifecycle([qa]),
+        },
+      ],
+      workspaceGroups: [
+        makeOfficeWs({
+          id: "ws-flat-fe",
+          project: "acme/storefront",
+          branch: "feat/nav-tabs",
+          ownerBotId: "office-fe",
+          ownerName: "Frontend Desk",
+          agents: [
+            { id: "ag-flat-1", title: "Header spacing pass", status: "running" },
+            { id: "ag-flat-2", title: "Dark contrast check", status: "idle" },
+          ],
+        }),
+        makeOfficeWs({
+          id: "ws-flat-be",
+          project: "acme/billing-api",
+          branch: "fix/retry-backoff",
+          ownerBotId: "office-be",
+          ownerName: "Backend Desk",
+          agents: [{ id: "ag-flat-3", title: "Retry policy patch", status: "failed" }],
+        }),
+      ],
+      edges: [],
+    });
+  }
+
+  if (scenario === "hub_spoke") {
+    const coord = makeOfficeBot({
+      id: "office-coord",
+      name: "Release Coordinator",
+      shortName: "COO",
+      scope: "team",
+      ownerMemberId: "alice",
+      teamSlug: "acme-core",
+      hostName: "mac-studio-01",
+      roleLabel: "Coordinator",
+      color: "amber",
+      status: "needs_input",
+      isPrimaryPersonalBot: true,
+      needsReplyThreadCount: 2,
+      upcomingSchedules: [
+        {
+          id: "sch_hub_standup",
+          label: "Daily standup rollup",
+          nextRunAt: futureIso(40),
+          scheduleSummary: "0 10 * * 1-5",
+        },
+        {
+          id: "sch_hub_retro",
+          label: "Nightly retro",
+          nextRunAt: futureIso(300),
+          scheduleSummary: "0 22 * * 1-5",
+        },
+      ],
+      outgoingSummary: { activeTaskCount: 5, workspaceCount: 0, agentCount: 0, blockedCount: 0 },
+    });
+    const eng = makeOfficeBot({
+      id: "office-eng",
+      name: "Engineering Lead",
+      shortName: "CTO",
+      scope: "team",
+      ownerMemberId: "alice",
+      teamSlug: "acme-eng",
+      hostName: "mac-studio-01",
+      roleLabel: "Architecture",
+      color: "blue",
+      status: "running",
+      outgoingSummary: { workspaceCount: 1, agentCount: 2, blockedCount: 0 },
+    });
+    const ops = makeOfficeBot({
+      id: "office-ops",
+      name: "Platform Ops",
+      shortName: "OPS",
+      scope: "team",
+      ownerMemberId: "bob",
+      teamSlug: "acme-ops",
+      hostName: "linux-runner-eu",
+      roleLabel: "Infrastructure",
+      color: "orange",
+      status: "waiting_permission",
+      waitingPermissionCount: 1,
+      outgoingSummary: { workspaceCount: 1, agentCount: 1, blockedCount: 1 },
+    });
+    const growth = makeOfficeBot({
+      id: "office-growth",
+      name: "Growth Content",
+      shortName: "CMO",
+      scope: "team",
+      ownerMemberId: "carol",
+      teamSlug: "acme-growth",
+      hostName: "linux-runner-eu",
+      roleLabel: "Editorial",
+      color: "pink",
+      status: "idle",
+    });
+    return wrap({
+      bots: [coord, eng, ops, growth],
+      members: [
+        {
+          nodeKey: "member:alice",
+          memberId: "alice",
+          name: "Alice Chen",
+          activeBotCount: 2,
+          lifecycleSummary: summarizeMemberBotLifecycle([coord, eng]),
+        },
+        {
+          nodeKey: "member:bob",
+          memberId: "bob",
+          name: "Bob Patel",
+          activeBotCount: 1,
+          lifecycleSummary: summarizeMemberBotLifecycle([ops]),
+        },
+        {
+          nodeKey: "member:carol",
+          memberId: "carol",
+          name: "Carol Wu",
+          activeBotCount: 1,
+          lifecycleSummary: summarizeMemberBotLifecycle([growth]),
+        },
+      ],
+      workspaceGroups: [
+        makeOfficeWs({
+          id: "ws-hub-eng",
+          project: "acme/storefront",
+          branch: "feat/office-svg",
+          ownerBotId: "office-eng",
+          ownerName: "Engineering Lead",
+          agents: [
+            { id: "ag-hub-1", title: "Isometric layout pass", status: "running" },
+            { id: "ag-hub-2", title: "Theme token audit", status: "idle" },
+          ],
+        }),
+        makeOfficeWs({
+          id: "ws-hub-ops",
+          project: "acme/billing-api",
+          branch: "ops/cert-rotate",
+          ownerBotId: "office-ops",
+          ownerName: "Platform Ops",
+          agents: [{ id: "ag-hub-3", title: "Staging cert renewal", status: "waiting_permission" }],
+        }),
+      ],
+      edges: [
+        {
+          edgeKey: "delegation:active:bot:office-coord->bot:office-eng",
+          kind: "delegation",
+          layer: "active",
+          fromNodeKey: "bot:office-coord",
+          toNodeKey: "bot:office-eng",
+          count: 2,
+          severity: "normal",
+          rootTaskIds: [],
+          items: [],
+        },
+        {
+          edgeKey: "delegation:active:bot:office-coord->bot:office-ops",
+          kind: "delegation",
+          layer: "active",
+          fromNodeKey: "bot:office-coord",
+          toNodeKey: "bot:office-ops",
+          count: 1,
+          severity: "warning",
+          rootTaskIds: [],
+          items: [],
+        },
+      ],
+    });
+  }
+
+  if (scenario === "hybrid") {
+    const personal = makeOfficeBot({
+      id: "office-hyb-alice",
+      name: "Alice Desk",
+      shortName: "Alice Desk",
+      scope: "personal",
+      ownerMemberId: "alice",
+      teamSlug: null,
+      hostName: "mac-studio-01",
+      roleLabel: "Owner Desk",
+      color: "emerald",
+      status: "running",
+      isPrimaryPersonalBot: true,
+    });
+    const coreLead = makeOfficeBot({
+      id: "office-hyb-lead",
+      name: "Core Lead",
+      shortName: "Lead",
+      scope: "team",
+      ownerMemberId: "bob",
+      teamSlug: "acme-core",
+      hostName: "mac-studio-01",
+      roleLabel: "Team Lead",
+      color: "indigo",
+      status: "needs_input",
+      needsReplyThreadCount: 1,
+    });
+    const coreApi = makeOfficeBot({
+      id: "office-hyb-api",
+      name: "Core API",
+      shortName: "API",
+      scope: "team",
+      ownerMemberId: "bob",
+      teamSlug: "acme-core",
+      hostName: "linux-runner-eu",
+      roleLabel: "Backend",
+      color: "violet",
+      status: "running",
+    });
+    const pausedHelper = makeOfficeBot({
+      id: "office-hyb-archive",
+      name: "Nightly Curator",
+      shortName: "Curator",
+      scope: "team",
+      ownerMemberId: "carol",
+      teamSlug: "acme-ops",
+      hostName: "linux-runner-eu",
+      roleLabel: "Hygiene",
+      color: "teal",
+      status: "paused",
+    });
+    return wrap({
+      bots: [personal, coreLead, coreApi, pausedHelper],
+      members: [
+        {
+          nodeKey: "member:alice",
+          memberId: "alice",
+          name: "Alice Chen",
+          activeBotCount: 1,
+          lifecycleSummary: summarizeMemberBotLifecycle([personal]),
+        },
+        {
+          nodeKey: "member:bob",
+          memberId: "bob",
+          name: "Bob Patel",
+          activeBotCount: 2,
+          lifecycleSummary: summarizeMemberBotLifecycle([coreLead, coreApi]),
+        },
+      ],
+      workspaceGroups: [
+        makeOfficeWs({
+          id: "ws-hyb-api",
+          project: "acme/billing-api",
+          branch: "feat/webhooks-v3",
+          ownerBotId: "office-hyb-api",
+          ownerName: "Core API",
+          agents: [
+            { id: "ag-hyb-1", title: "Webhook signing test", status: "running" },
+            { id: "ag-hyb-2", title: "Schema compatibility", status: "idle" },
+          ],
+        }),
+      ],
+      edges: [
+        {
+          edgeKey: "delegation:active:bot:office-hyb-alice->bot:office-hyb-lead",
+          kind: "delegation",
+          layer: "active",
+          fromNodeKey: "bot:office-hyb-alice",
+          toNodeKey: "bot:office-hyb-lead",
+          count: 1,
+          severity: "normal",
+          rootTaskIds: [],
+          items: [],
+        },
+      ],
+    });
+  }
+
+  if (scenario === "overflow") {
+    const paletteCycle: BotGraphTopologyBotNode["avatar"]["color"][] = [
+      "sky",
+      "emerald",
+      "indigo",
+      "orange",
+      "violet",
+      "teal",
+      "blue",
+      "pink",
+    ];
+    const activeCrowd = Array.from({ length: 8 }, (_, idx) => {
+      let status: "running" | "needs_input" | "waiting_permission" = "running";
+      if (idx === 2) status = "needs_input";
+      else if (idx === 5) status = "waiting_permission";
+      return makeOfficeBot({
+        id: `office-ov-${idx + 1}`,
+        name: `Delivery Unit ${idx + 1}`,
+        shortName: `Unit ${idx + 1}`,
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "acme-delivery",
+        hostName: idx < 5 ? "mac-studio-01" : "linux-runner-eu",
+        roleLabel: idx === 0 ? "Squad Lead" : "Delivery",
+        color: paletteCycle[idx % paletteCycle.length]!,
+        status,
+        needsReplyThreadCount: idx === 2 ? 1 : 0,
+        waitingPermissionCount: idx === 5 ? 1 : 0,
+      });
+    });
+    const idlePair = [
+      makeOfficeBot({
+        id: "office-ov-idle-1",
+        name: "Doc Helper",
+        shortName: "Docs",
+        scope: "team",
+        ownerMemberId: "carol",
+        teamSlug: "acme-docs",
+        hostName: "mac-studio-01",
+        color: "amber",
+        status: "idle",
+      }),
+      makeOfficeBot({
+        id: "office-ov-idle-2",
+        name: "Metrics Helper",
+        shortName: "Metrics",
+        scope: "team",
+        ownerMemberId: "carol",
+        teamSlug: "acme-docs",
+        hostName: "linux-runner-eu",
+        color: "teal",
+        status: "paused",
+      }),
+    ];
+    const manySubagents = Array.from({ length: 8 }, (_, idx) => ({
+      id: `ag-ov-${idx + 1}`,
+      title: `Worker Task ${idx + 1}`,
+      status: idx === 3 ? ("failed" as const) : ("running" as const),
+    }));
+    return wrap({
+      bots: [...activeCrowd, ...idlePair],
+      members: [
+        {
+          nodeKey: "member:alice",
+          memberId: "alice",
+          name: "Alice Chen",
+          activeBotCount: 8,
+          lifecycleSummary: summarizeMemberBotLifecycle(activeCrowd),
+        },
+      ],
+      workspaceGroups: [
+        makeOfficeWs({
+          id: "ws-ov-main",
+          project: "acme/storefront",
+          branch: "feat/batch-release",
+          ownerBotId: "office-ov-1",
+          ownerName: "Delivery Unit 1",
+          agents: manySubagents,
+        }),
+      ],
+      edges: [],
+    });
+  }
+
+  // scenario === "presence": own visible team + 2 same-host frosted Private Rooms (strict 5 keys)
+  const ownLead = makeOfficeBot({
+    id: "office-pres-lead",
+    name: "Alice Coordinator",
+    shortName: "COO",
+    scope: "team",
+    ownerMemberId: "alice",
+    teamSlug: "acme-alpha",
+    hostName: "mac-studio-01",
+    roleLabel: "Coordinator",
+    color: "emerald",
+    status: "running",
+    isPrimaryPersonalBot: true,
+    upcomingSchedules: [
+      {
+        id: "sch_pres_check",
+        label: "Evening digest",
+        nextRunAt: futureIso(120),
+        scheduleSummary: "0 19 * * 1-5",
+      },
+    ],
+    outgoingSummary: { workspaceCount: 1, agentCount: 2, blockedCount: 0 },
+  });
+  const ownEng = makeOfficeBot({
+    id: "office-pres-eng",
+    name: "Alice Engineering",
+    shortName: "CTO",
+    scope: "team",
+    ownerMemberId: "alice",
+    teamSlug: "acme-alpha",
+    hostName: "mac-studio-01",
+    roleLabel: "Engineering",
+    color: "sky",
+    status: "needs_input",
+    needsReplyThreadCount: 1,
+  });
+  const ownIdle = makeOfficeBot({
+    id: "office-pres-idle",
+    name: "Alice Curator",
+    shortName: "Curator",
+    scope: "personal",
+    ownerMemberId: "alice",
+    teamSlug: null,
+    hostName: "mac-studio-01",
+    color: "violet",
+    status: "idle",
+  });
+  return wrap({
+    bots: [ownLead, ownEng, ownIdle],
+    members: [
+      {
+        nodeKey: "member:alice",
+        memberId: "alice",
+        name: "Alice Chen",
+        activeBotCount: 3,
+        lifecycleSummary: summarizeMemberBotLifecycle([ownLead, ownEng, ownIdle]),
+      },
+    ],
+    workspaceGroups: [
+      makeOfficeWs({
+        id: "ws-pres-alpha",
+        project: "acme/auth-gateway",
+        branch: "feat/session-audit",
+        ownerBotId: "office-pres-lead",
+        ownerName: "Alice Coordinator",
+        agents: [
+          { id: "ag-pres-1", title: "Audit trail check", status: "running" },
+          { id: "ag-pres-2", title: "Token expiry test", status: "idle" },
+        ],
+      }),
+    ],
+    edges: [
+      {
+        edgeKey: "delegation:active:bot:office-pres-lead->bot:office-pres-eng",
+        kind: "delegation",
+        layer: "active",
+        fromNodeKey: "bot:office-pres-lead",
+        toNodeKey: "bot:office-pres-eng",
+        count: 1,
+        severity: "normal",
+        rootTaskIds: [],
+        items: [],
+      },
+    ],
+    roomPresence: [
+      {
+        roomKey: "member:lin",
+        memberDisplayName: "Lin Zhao",
+        activeCount: 3,
+        blockedCount: 1,
+        hasPendingReply: true,
+      },
+      {
+        roomKey: "member:david",
+        memberDisplayName: "David Park",
+        activeCount: 2,
+        blockedCount: 0,
+        hasPendingReply: false,
+      },
+    ],
+  });
 }
 
 export function buildShowcaseBotTaskFlow(
