@@ -10253,40 +10253,123 @@ export function buildShowcaseOfficeScenario(
     waitingPermissionCount?: number;
     upcomingSchedules?: BotGraphTopologyBotNode["upcomingSchedules"];
     outgoingSummary?: BotGraphTopologyBotNode["outgoingSummary"];
-  }): BotGraphTopologyBotNode => ({
-    nodeKey: `bot:${params.id}`,
-    botId: params.id,
-    name: params.name,
-    shortName: params.shortName,
-    scope: params.scope,
-    hidden: false,
-    teamSlug: params.teamSlug,
-    avatar: { kind: "emoji", emoji: "🤖", color: params.color },
-    avatarDataUri: null,
-    status: params.status,
-    activeTaskCount: params.activeTaskCount ?? (params.status === "idle" ? 0 : 1),
-    driftAlertTaskCount: 0,
-    pendingConfirmTaskCount: 0,
-    waitingPermissionCount: params.waitingPermissionCount ?? 0,
-    activeThreadCount: Math.max(1, params.needsReplyThreadCount ?? 0),
-    needsReplyThreadCount: params.needsReplyThreadCount ?? 0,
-    threadSummaries: [],
-    extraThreads: [],
-    primaryThreadId: `thr-${params.id}-main`,
-    primaryAgentId: `ag-${params.id}-main`,
-    pendingPermissions: [],
-    pendingPermissionEntries: [],
-    relatedTaskIds: [],
-    ownerMemberId: params.ownerMemberId,
-    isPrimaryPersonalBot: params.isPrimaryPersonalBot === true,
-    allowedDelegateBotIds: [],
-    hostName: params.hostName ?? "mac-studio-01",
-    roomKey: params.teamSlug ? `team:${params.teamSlug}` : `member:${params.ownerMemberId}`,
-    ...(params.officeRoom ? { officeRoom: params.officeRoom } : {}),
-    ...(params.roleLabel ? { roleLabel: params.roleLabel } : {}),
-    upcomingSchedules: params.upcomingSchedules ?? [],
-    outgoingSummary: params.outgoingSummary,
-  });
+  }): BotGraphTopologyBotNode => {
+    const waitingPermissionCount = params.waitingPermissionCount ?? 0;
+    const needsReplyCount = params.needsReplyThreadCount ?? 0;
+    const threadSummaries: BotGraphTopologyBotNode["threadSummaries"] = [];
+    if (waitingPermissionCount > 0) {
+      threadSummaries.push({
+        threadId: `thr-${params.id}-perm`,
+        botId: params.id,
+        agentId: `ag-${params.id}-perm`,
+        title: `${params.shortName} approval request`,
+        kind: "human",
+        lifecycleState: "active",
+        runtimeStatus: "waiting_permission",
+        isPrimary: true,
+        needsReply: false,
+        waitingSince: pastIso(11),
+        waitingDurationMs: 11 * 60_000,
+        lastActivityAt: pastIso(4),
+      });
+    }
+    Array.from({ length: needsReplyCount }).forEach((_, idx) => {
+      threadSummaries.push({
+        threadId:
+          idx === 0 && threadSummaries.length === 0
+            ? `thr-${params.id}-main`
+            : `thr-${params.id}-reply-${idx + 1}`,
+        botId: params.id,
+        agentId:
+          idx === 0 && threadSummaries.length === 0
+            ? `ag-${params.id}-main`
+            : `ag-${params.id}-reply-${idx + 1}`,
+        title:
+          needsReplyCount === 1
+            ? `${params.shortName} awaiting reply`
+            : `${params.shortName} awaiting reply #${idx + 1}`,
+        kind: "human",
+        lifecycleState: "active",
+        runtimeStatus: "needs_input",
+        isPrimary: threadSummaries.length === 0,
+        needsReply: true,
+        waitingSince: pastIso(14 + idx * 5),
+        waitingDurationMs: (14 + idx * 5) * 60_000,
+        lastActivityAt: pastIso(5 + idx * 2),
+      });
+    });
+    if (threadSummaries.length === 0 && params.status !== "idle" && params.status !== "paused") {
+      threadSummaries.push({
+        threadId: `thr-${params.id}-main`,
+        botId: params.id,
+        agentId: `ag-${params.id}-main`,
+        title: `${params.shortName} main thread`,
+        kind: "human",
+        lifecycleState: "active",
+        runtimeStatus: params.status,
+        isPrimary: true,
+        needsReply: false,
+        waitingSince: null,
+        waitingDurationMs: null,
+        lastActivityAt: pastIso(6),
+      });
+    }
+    const pendingPermissions: BotGraphTopologyBotNode["pendingPermissions"] =
+      waitingPermissionCount > 0
+        ? [
+            {
+              requestId: `perm-${params.id}-1`,
+              kind: "tool",
+              name: "Shell",
+              title: `${params.shortName} pending command approval`,
+              description: "Execute deployment check",
+              command: "npm run check:fast",
+              filePath: null,
+              canApproveInPlace: true,
+              actions: [],
+            },
+          ]
+        : [];
+    const pendingPermissionEntries: BotGraphTopologyBotNode["pendingPermissionEntries"] =
+      pendingPermissions.map((permission) => ({
+        agentId: `ag-${params.id}-perm`,
+        permission,
+      }));
+    return {
+      nodeKey: `bot:${params.id}`,
+      botId: params.id,
+      name: params.name,
+      shortName: params.shortName,
+      scope: params.scope,
+      hidden: false,
+      teamSlug: params.teamSlug,
+      avatar: { kind: "emoji", emoji: "🤖", color: params.color },
+      avatarDataUri: null,
+      status: params.status,
+      activeTaskCount: params.activeTaskCount ?? (params.status === "idle" ? 0 : 1),
+      driftAlertTaskCount: 0,
+      pendingConfirmTaskCount: 0,
+      waitingPermissionCount,
+      activeThreadCount: threadSummaries.length,
+      needsReplyThreadCount: needsReplyCount,
+      threadSummaries,
+      extraThreads: [],
+      primaryThreadId: threadSummaries[0]?.threadId ?? `thr-${params.id}-main`,
+      primaryAgentId: threadSummaries[0]?.agentId ?? `ag-${params.id}-main`,
+      pendingPermissions,
+      pendingPermissionEntries,
+      relatedTaskIds: [],
+      ownerMemberId: params.ownerMemberId,
+      isPrimaryPersonalBot: params.isPrimaryPersonalBot === true,
+      allowedDelegateBotIds: [],
+      hostName: params.hostName ?? "mac-studio-01",
+      roomKey: params.teamSlug ? `team:${params.teamSlug}` : `member:${params.ownerMemberId}`,
+      ...(params.officeRoom ? { officeRoom: params.officeRoom } : {}),
+      ...(params.roleLabel ? { roleLabel: params.roleLabel } : {}),
+      upcomingSchedules: params.upcomingSchedules ?? [],
+      outgoingSummary: params.outgoingSummary,
+    };
+  };
 
   const makeOfficeWs = (params: {
     id: string;
@@ -10424,7 +10507,8 @@ export function buildShowcaseOfficeScenario(
       shortName: "FE",
       scope: "team",
       ownerMemberId: "alice",
-      teamSlug: "acme-fe",
+      teamSlug: "acme-product",
+      officeRoom: "Frontend",
       roleLabel: "UI Engineer",
       color: "sky",
       status: "running",
@@ -10435,8 +10519,9 @@ export function buildShowcaseOfficeScenario(
       name: "Backend Desk",
       shortName: "BE",
       scope: "team",
-      ownerMemberId: "bob",
-      teamSlug: "acme-be",
+      ownerMemberId: "alice",
+      teamSlug: "acme-product",
+      officeRoom: "Backend",
       roleLabel: "API Engineer",
       color: "indigo",
       status: "needs_input",
@@ -10448,8 +10533,8 @@ export function buildShowcaseOfficeScenario(
       name: "Quality Desk",
       shortName: "QA",
       scope: "team",
-      ownerMemberId: "carol",
-      teamSlug: "acme-qa",
+      ownerMemberId: "alice",
+      teamSlug: "acme-product",
       roleLabel: "Release QA",
       color: "teal",
       status: "idle",
@@ -10461,22 +10546,8 @@ export function buildShowcaseOfficeScenario(
           nodeKey: "member:alice",
           memberId: "alice",
           name: "Alice Chen",
-          activeBotCount: 1,
-          lifecycleSummary: summarizeMemberBotLifecycle([fe]),
-        },
-        {
-          nodeKey: "member:bob",
-          memberId: "bob",
-          name: "Bob Patel",
-          activeBotCount: 1,
-          lifecycleSummary: summarizeMemberBotLifecycle([be]),
-        },
-        {
-          nodeKey: "member:carol",
-          memberId: "carol",
-          name: "Carol Wu",
-          activeBotCount: 1,
-          lifecycleSummary: summarizeMemberBotLifecycle([qa]),
+          activeBotCount: 3,
+          lifecycleSummary: summarizeMemberBotLifecycle([fe, be, qa]),
         },
       ],
       workspaceGroups: [
@@ -10512,6 +10583,7 @@ export function buildShowcaseOfficeScenario(
       scope: "team",
       ownerMemberId: "alice",
       teamSlug: "acme-core",
+      officeRoom: "acme-core",
       hostName: "mac-studio-01",
       roleLabel: "Coordinator",
       color: "amber",
@@ -10540,7 +10612,8 @@ export function buildShowcaseOfficeScenario(
       shortName: "CTO",
       scope: "team",
       ownerMemberId: "alice",
-      teamSlug: "acme-eng",
+      teamSlug: "acme-core",
+      officeRoom: "acme-eng",
       hostName: "mac-studio-01",
       roleLabel: "Architecture",
       color: "blue",
@@ -10552,8 +10625,9 @@ export function buildShowcaseOfficeScenario(
       name: "Platform Ops",
       shortName: "OPS",
       scope: "team",
-      ownerMemberId: "bob",
-      teamSlug: "acme-ops",
+      ownerMemberId: "alice",
+      teamSlug: "acme-core",
+      officeRoom: "acme-ops",
       hostName: "linux-runner-eu",
       roleLabel: "Infrastructure",
       color: "orange",
@@ -10566,8 +10640,8 @@ export function buildShowcaseOfficeScenario(
       name: "Growth Content",
       shortName: "CMO",
       scope: "team",
-      ownerMemberId: "carol",
-      teamSlug: "acme-growth",
+      ownerMemberId: "alice",
+      teamSlug: "acme-core",
       hostName: "linux-runner-eu",
       roleLabel: "Editorial",
       color: "pink",
@@ -10580,22 +10654,8 @@ export function buildShowcaseOfficeScenario(
           nodeKey: "member:alice",
           memberId: "alice",
           name: "Alice Chen",
-          activeBotCount: 2,
-          lifecycleSummary: summarizeMemberBotLifecycle([coord, eng]),
-        },
-        {
-          nodeKey: "member:bob",
-          memberId: "bob",
-          name: "Bob Patel",
-          activeBotCount: 1,
-          lifecycleSummary: summarizeMemberBotLifecycle([ops]),
-        },
-        {
-          nodeKey: "member:carol",
-          memberId: "carol",
-          name: "Carol Wu",
-          activeBotCount: 1,
-          lifecycleSummary: summarizeMemberBotLifecycle([growth]),
+          activeBotCount: 4,
+          lifecycleSummary: summarizeMemberBotLifecycle([coord, eng, ops, growth]),
         },
       ],
       workspaceGroups: [

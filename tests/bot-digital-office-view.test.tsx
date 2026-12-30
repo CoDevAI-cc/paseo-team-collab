@@ -45,7 +45,9 @@ vi.mock("../client/messages.js", () => ({
 }));
 
 import { BotDigitalOfficeView } from "../client/bot-digital-office-view.js";
+import { filterLiveWorkspaces, isSilentIdleBot } from "../client/bot-graph-live-model.js";
 import { BotGraphScreen, buildTabCacheKey } from "../client/bot-graph-screen.js";
+import { inferOrgArchetype } from "../shared/contracts.js";
 import { registerTeamCollabHost } from "../client/host-registry.js";
 import enLocale from "../client/locales/en.json" with { type: "json" };
 import zhLocale from "../client/locales/zh-CN.json" with { type: "json" };
@@ -411,8 +413,139 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     expect(enBg.officeSummaryRoomsOne).toBe("1 room");
     expect(enBg.officeSummarySubagentsCountOne).toBe("1 subagent");
     expect(enBg).not.toHaveProperty("officeGroupByLabel");
-    expect(enBg).not.toHaveProperty("officeRoomDutyLounge");
+    expect(enBg.officeRoomDutyLounge).toBe("Duty Lounge");
+    expect(zhBg.officeRoomDutyLounge).toBe("值班休息室");
+    expect(enBg.officeRoomDutyLoungeFoldedOne).toBe("1 assistant folded");
+    expect(enBg.officeRoomDutyLoungeFolded).toBe("{{count}} assistants folded");
+    expect(enBg.officeRoomPantry).toBe("Shared Pantry · Idle");
+    expect(zhBg.officeRoomPantry).toBe("公共茶水间 · 空闲待命");
+    expect(enBg.officeRoomPrivateSubtitle).toBe("Busy status only; details hidden");
+    expect(zhBg.officeFallbackHint).toContain("精简列表视图");
+    expect(zhBg.officeFallbackHint).not.toContain("非网页列表视图");
     expect(enBg).not.toHaveProperty("officeSummaryIdle");
+  });
+
+  it("matches Flow Graph inferOrgArchetype across scenarios, aligns threadSummaries, deduplicates lounge pill, marks paused pantry bots, and sets pointerEvents none on non-interactive badges", () => {
+    const expectedArchetypes: Array<[ShowcaseOfficeScenario, string]> = [
+      ["single", "botGraph.archetypeSingle"],
+      ["flat", "botGraph.archetypeFlat"],
+      ["hub_spoke", "botGraph.archetypeHubSpoke"],
+      ["hybrid", "botGraph.archetypeHybrid"],
+      ["presence", "botGraph.archetypeHubSpoke"],
+    ];
+
+    expectedArchetypes.forEach(([scenario, expectedKey]) => {
+      const topo = buildShowcaseOfficeScenario("mac-studio-01", scenario);
+      const liveWs = filterLiveWorkspaces(topo.workspaceGroups).visible;
+      const liveBots = topo.bots.filter((b) => !b.hidden && !isSilentIdleBot(b, liveWs));
+      const inferred = inferOrgArchetype({ bots: liveBots, edges: topo.edges }).archetype;
+
+      let tree!: TestRenderer.ReactTestRenderer;
+      act(() => {
+        tree = TestRenderer.create(
+          <BotDigitalOfficeView
+            topology={topo}
+            selectedKey={null}
+            containerWidth={1280}
+            theme={TEST_THEME}
+            onSelect={vi.fn()}
+          />,
+        );
+      });
+      const pillText = collectTextContent(
+        findByTestIdUnique(tree.root, "office-archetype-pill"),
+      ).join(" ");
+      expect(pillText, `scenario=${scenario} inferred=${inferred}`).toBe(expectedKey);
+      act(() => tree.unmount());
+    });
+
+    // presence CTO thread consistency (no needs_input + 0 active threads contradiction)
+    const presence = buildShowcaseOfficeScenario("mac-studio-01", "presence");
+    const cto = presence.bots.find((b) => b.botId === "office-pres-eng")!;
+    expect(cto.needsReplyThreadCount).toBe(1);
+    expect(cto.threadSummaries.length).toBeGreaterThanOrEqual(1);
+    expect(cto.activeThreadCount).toBe(cto.threadSummaries.length);
+    expect(cto.threadSummaries.some((th) => th.needsReply)).toBe(true);
+
+    // hub_spoke OPS pending permission consistency & amber approval badge + non-clickable outgoing pointerEvents: none
+    const hub = buildShowcaseOfficeScenario("mac-studio-01", "hub_spoke");
+    const ops = hub.bots.find((b) => b.botId === "office-ops")!;
+    expect(ops.waitingPermissionCount).toBe(1);
+    expect(ops.pendingPermissions).toHaveLength(1);
+    expect(ops.threadSummaries.some((th) => th.runtimeStatus === "waiting_permission")).toBe(true);
+
+    let hubTree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      hubTree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={hub}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    const opsStatus = hubTree.root.findAll(
+      (n) => n.props?.["data-testid"] === "office-badge-status-office-ops",
+    )[0]!;
+    expect(collectTextContent(opsStatus).join(" ")).toContain("botGraph.officeBadgeApprovalShort");
+    const nonClickSchedule = hubTree.root.findAll(
+      (n) => n.props?.["data-testid"] === "office-badge-schedule-office-coord",
+    )[0]!;
+    expect(nonClickSchedule.props.style?.pointerEvents).toBe("none");
+    const nonClickOutgoing = hubTree.root.findAll(
+      (n) => n.props?.["data-testid"] === "office-badge-outgoing-office-eng",
+    )[0]!;
+    expect(nonClickOutgoing.props.style?.pointerEvents).toBe("none");
+    act(() => hubTree.unmount());
+
+    // overflow removes duplicate interior duty_lounge capsule
+    const overflow = buildShowcaseOfficeScenario("mac-studio-01", "overflow");
+    let ovTree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      ovTree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={overflow}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    expect(
+      ovTree.root.findAll(
+        (n) =>
+          typeof n.props?.["data-testid"] === "string" &&
+          n.props["data-testid"].startsWith("office-overflow-pill-duty_lounge_overflow-"),
+      ),
+    ).toHaveLength(0);
+    expect(
+      ovTree.root.findAll((n) => n.props?.["data-testid"] === "office-room-sign-room:duty-lounge"),
+    ).toHaveLength(1);
+    act(() => ovTree.unmount());
+
+    // hybrid paused bot in pantry displays paused pill
+    const hybrid = buildShowcaseOfficeScenario("mac-studio-01", "hybrid");
+    let hybTree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      hybTree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={hybrid}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    expect(
+      hybTree.root.findAll(
+        (n) => n.props?.["data-testid"] === "office-badge-paused-office-hyb-archive",
+      ),
+    ).toHaveLength(1);
+    act(() => hybTree.unmount());
   });
 
   it("never leaks remote hostId as viewerHostId across host switches, refresh, and tabs; isolates cache by viewerHostId", async () => {
