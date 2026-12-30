@@ -44,7 +44,11 @@ import {
   resolveTopologyEdgeCapsulePositions,
 } from "../client/bot-topology-view.js";
 import { withColorAlpha } from "../client/appearance.js";
-import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
+import {
+  notifyBotTasksChanged,
+  registerTeamCollabHost,
+  resetTeamCollabHostRegistry,
+} from "../client/host-registry.js";
 import * as messagesModule from "../client/messages.js";
 import {
   getSidebarPreferences,
@@ -1314,7 +1318,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     await act(async () => drawerTree.unmount());
   });
 
-  it("defaults BotGraphScreen to task_flow, auto-selects <=3 active roots, persists per host, and restores on host switch (5.1)", async () => {
+  it("defaults BotGraphScreen to live topology with mode=live/includeHidden=false, and Task Flow auto-selects <=3 active roots with per-host persistence (5.1)", async () => {
     setPlatformOs("web");
     const makeRootChoice = (id: string, title: string, activeTasks: number, updatedAt: string) => ({
       rootTaskId: id,
@@ -1387,13 +1391,17 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       };
     };
 
+    const topoCallsA: Array<Record<string, unknown> | undefined> = [];
     const regA = registerTeamCollabHost({
       hostId: "host-a",
       assignWorkspace: vi.fn(),
       fetchSnapshot: vi.fn(),
       openUsageScreen: vi.fn(),
       openSettingsScreen: vi.fn(),
-      getBotTopology: async () => topoA,
+      getBotTopology: async (input) => {
+        topoCallsA.push(input as Record<string, unknown> | undefined);
+        return topoA;
+      },
       getBotTaskFlow: async (input) => {
         flowCallsA.push(input.rootTaskIds);
         return mkFlow("host-a", input.rootTaskIds ?? (input.rootTaskId ? [input.rootTaskId] : []));
@@ -1434,7 +1442,19 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       await flush();
     });
 
-    // Opens on task_flow by default and selects first 3 active roots (excluding closed root)
+    // Opens on live topology by default with mode: "live" and includeHidden: false
+    expect(findByTestIdUnique(tree.root, "bot-topology-canvas")).toBeDefined();
+    expect(topoCallsA[0]).toMatchObject({ mode: "live", includeHidden: false });
+
+    // Switch to task_flow tab and verify auto-selected first 3 active roots (excluding closed root)
+    const flowTabBtn = tree.root.find(
+      (n) =>
+        (n.props as { accessibilityLabel?: string }).accessibilityLabel === "botGraph.tabTaskFlow",
+    );
+    await act(async () => {
+      (flowTabBtn.props as { onPress: () => void }).onPress();
+      await flush();
+    });
     expect(findByTestIdUnique(tree.root, "bot-flow-canvas")).toBeDefined();
     expect(flowCallsA.at(-1)).toEqual(["r_a1", "r_a2", "r_a3"]);
     expect(findByTestIdUnique(tree.root, "bot-flow-root-block-header-r_a1")).toBeDefined();
@@ -4401,6 +4421,308 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     } finally {
       regMac.dispose();
       regEu.dispose();
+    }
+  });
+
+  it("supports PR2 live controls: includeHidden toggle, dual needsReply summary, truncated popover, displayLabel, structured triggers, aggregated edge drawer, readable node dimming, and 400ms debounce + stale response drop", async () => {
+    setPlatformOs("web");
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01", {
+      mode: "live",
+      includeHidden: false,
+    });
+    const pr2Topo = {
+      ...baseTopo,
+      needsReplyBotCount: 2,
+      needsReplyThreadCount: 5,
+      truncated: {
+        tasks: true,
+        dispatches: false,
+        delegations: false,
+        triggerRuns: true,
+        taskEvents: false,
+      },
+      triggers: [
+        {
+          nodeKey: "trig:event:release-conductor:pr-created",
+          kind: "event" as const,
+          label: "turn.pr_created (Conductor)",
+          triggerId: "pr-created",
+          botId: "release-conductor",
+          botName: "Conductor",
+          sourceKind: "event" as const,
+          name: "turn.pr_created",
+          schedule: null,
+          enabled: true,
+          status: "active" as const,
+          lastRunAt: "2026-12-30T10:00:00.000Z",
+          lastRunStatus: "completed",
+          runs: 9,
+          activeTaskCount: 1,
+          recentRunCount: 9,
+        },
+      ],
+      workspaceGroups: [
+        {
+          ...baseTopo.workspaceGroups[0]!,
+          projectName: "storefront",
+          displayLabel: "storefront / main · pay001",
+          branch: "main",
+        },
+        {
+          ...baseTopo.workspaceGroups[1]!,
+          projectName: "storefront",
+          displayLabel: "storefront / main · ops002",
+          branch: "main",
+        },
+      ],
+      threads: baseTopo.threads?.map((thr) => ({ ...thr, isExpanded: false })),
+      tasks: baseTopo.tasks?.map((tk) => ({ ...tk, isExpanded: false })),
+      edges: [
+        {
+          edgeKey: "del_fold_1",
+          kind: "delegation" as const,
+          layer: "active" as const,
+          fromNodeKey: "thread:thr-conductor-apple-pay",
+          toNodeKey: "thread:thr-qa-pay-del",
+          count: 2,
+          severity: "normal" as const,
+          rootTaskIds: ["tsk_checkout_cutover"],
+          items: [
+            {
+              kind: "delegation" as const,
+              id: "del_f1",
+              title: "Folded Delegation A",
+              status: "completed",
+              rootTaskId: "tsk_checkout_cutover",
+              createdAt: "2026-12-30T09:00:00.000Z",
+            },
+          ],
+        },
+        {
+          edgeKey: "del_fold_2",
+          kind: "delegation" as const,
+          layer: "active" as const,
+          fromNodeKey: "thread:thr-conductor-main",
+          toNodeKey: "thread:thr-qa-main",
+          count: 3,
+          severity: "danger" as const,
+          rootTaskIds: ["tsk_jwks_rollover_audit"],
+          items: [
+            {
+              kind: "delegation" as const,
+              id: "del_f2",
+              title: "Folded Delegation B",
+              status: "waiting_permission",
+              rootTaskId: "tsk_jwks_rollover_audit",
+              createdAt: "2026-12-30T09:30:00.000Z",
+            },
+          ],
+        },
+      ],
+    };
+
+    const calls: Array<{
+      mode?: string;
+      includeHidden?: boolean;
+      resolve: (p: typeof pr2Topo) => void;
+    }> = [];
+    const reg = registerTeamCollabHost({
+      hostId: "pr2-host",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: (input) =>
+        new Promise((resolve) => {
+          calls.push({
+            mode: input?.mode,
+            includeHidden: input?.includeHidden,
+            resolve,
+          });
+        }),
+    });
+
+    const origUseTranslation = messagesModule.useTeamCollabTranslation;
+    const tCalls: Array<{ key: string; params?: Record<string, unknown> }> = [];
+    vi.spyOn(messagesModule, "useTeamCollabTranslation").mockImplementation(() => {
+      const res = origUseTranslation();
+      const wrappedT = ((key: string, params?: Record<string, unknown>) => {
+        tCalls.push({ key, params });
+        return (res.t as (k: string, p?: Record<string, unknown>) => string)(key, params);
+      }) as typeof res.t;
+      return { ...res, t: wrappedT };
+    });
+
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "pr2-host", label: "PR2 Host" } as never}
+            layout={{ compact: false, platform: "web", width: 1280, height: 820 } as never}
+            params={{ hostId: "pr2-host", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+
+      // Resolve initial load
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({ mode: "live", includeHidden: false });
+      await act(async () => {
+        calls[0]!.resolve(pr2Topo);
+        await flush();
+      });
+
+      // Needs-reply pill reflects explicit bot + thread counters
+      expect(findByTestIdUnique(tree.root, "bot-graph-needs-reply-summary")).toBeDefined();
+      expect(
+        tCalls.some(
+          (c) =>
+            (c.key === "botGraph.needsReplySummary" ||
+              c.key === "botGraph.needsReplySummaryOneBot") &&
+            c.params?.bots === 2 &&
+            c.params?.threads === 5,
+        ),
+      ).toBe(true);
+
+      // Truncated pill opens popover listing tasks & triggerRuns
+      const truncPill = findByTestIdUnique(tree.root, "bot-graph-truncated-pill");
+      await act(async () => {
+        (truncPill.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      const popover = findByTestIdUnique(tree.root, "bot-graph-truncated-popover");
+      const popText = collectTextContent(popover).join(" ");
+      expect(popText).toContain("botGraph.truncatedTasks");
+      expect(popText).toContain("botGraph.truncatedTriggerRuns");
+
+      // Workspace displayLabel disambiguates duplicate main branches
+      const topoCanvas = findByTestIdUnique(tree.root, "bot-topology-canvas");
+      const canvasText = collectTextContent(topoCanvas).join(" ");
+      expect(canvasText).toContain("storefront / main · pay001");
+      expect(canvasText).toContain("storefront / main · ops002");
+
+      // Raw event code turn.pr_created is replaced by friendly i18n label
+      expect(canvasText).not.toContain("turn.pr_created");
+      expect(canvasText).toContain("botGraph.triggerEventPrCreated");
+
+      // Folded delegation edges aggregate into 1 capsule with summed count 5 and merged drawer pill
+      const aggEdge = findByTestIdUnique(
+        tree.root,
+        "graph-edge-agg:delegation:active:bot:release-conductor->bot:qa-triage",
+      );
+      expect(collectTextContent(aggEdge).join(" ").trim()).toBe("5");
+      await act(async () => {
+        (aggEdge.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      const drawer = findByTestIdUnique(tree.root, "bot-graph-detail-drawer");
+      expect(findByTestIdUnique(drawer, "bot-graph-drawer-edge-merged-pill")).toBeDefined();
+      const drawerText = collectTextContent(drawer).join(" ");
+      expect(drawerText).toContain("Folded Delegation A");
+      expect(drawerText).toContain("Folded Delegation B");
+
+      // Selecting release-conductor keeps direct neighbor qa-triage at 1 and dims unrelated messenger to 0.5
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "graph-node-bot:release-conductor").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+      const qaCardWrapper = tree.root.find((n) =>
+        n.children.some(
+          (c) => typeof c !== "string" && c.props?.testID === "graph-node-bot:qa-triage",
+        ),
+      );
+      const msgCardWrapper = tree.root.find((n) =>
+        n.children.some(
+          (c) => typeof c !== "string" && c.props?.testID === "graph-node-bot:alice-messenger",
+        ),
+      );
+      expect(
+        (StyleSheet.flatten(qaCardWrapper.props.style as never) as { opacity?: number }).opacity,
+      ).toBe(1);
+      expect(
+        (StyleSheet.flatten(msgCardWrapper.props.style as never) as { opacity?: number }).opacity,
+      ).toBe(0.5);
+
+      // Toggle includeHidden -> passes includeHidden: true and stale earlier response is ignored
+      const hiddenToggle = findByTestIdUnique(tree.root, "bot-graph-hidden-toggle");
+      await act(async () => {
+        (hiddenToggle.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({ mode: "live", includeHidden: true });
+
+      // Trigger manual refresh so calls[2] supersedes calls[1]
+      const refreshBtn = tree.root.find(
+        (n) => n.type === Pressable && n.props?.accessibilityLabel === "botGraph.refreshAction",
+      );
+      await act(async () => {
+        (refreshBtn.props as { onPress: () => void }).onPress();
+        await flush();
+      });
+      expect(calls).toHaveLength(3);
+      await act(async () => {
+        calls[2]!.resolve({
+          ...pr2Topo,
+          needsReplyBotCount: 4,
+          needsReplyThreadCount: 7,
+        });
+        await flush();
+      });
+      expect(tCalls.some((c) => c.params?.bots === 4 && c.params?.threads === 7)).toBe(true);
+      // Now resolve stale calls[1] with 1/1 -> UI must ignore stale response and keep 4/7
+      tCalls.length = 0;
+      await act(async () => {
+        calls[1]!.resolve({
+          ...pr2Topo,
+          needsReplyBotCount: 1,
+          needsReplyThreadCount: 1,
+        });
+        await flush();
+      });
+      expect(tCalls.some((c) => c.params?.bots === 1 && c.params?.threads === 1)).toBe(false);
+      expect(findByTestIdUnique(tree.root, "bot-graph-needs-reply-summary")).toBeDefined();
+
+      // Debounce: 3 rapid task change notifications coalesce into 1 fetch after 400ms
+      vi.useFakeTimers();
+      try {
+        const beforeDebounce = calls.length;
+        await act(async () => {
+          notifyBotTasksChanged();
+          notifyBotTasksChanged();
+          notifyBotTasksChanged();
+        });
+        expect(calls.length).toBe(beforeDebounce);
+        await act(async () => {
+          vi.advanceTimersByTime(399);
+        });
+        expect(calls.length).toBe(beforeDebounce);
+        await act(async () => {
+          vi.advanceTimersByTime(1);
+        });
+        expect(calls.length).toBe(beforeDebounce + 1);
+
+        // Unmount cancels pending debounced timer
+        await act(async () => {
+          notifyBotTasksChanged();
+          tree.unmount();
+        });
+        await act(async () => {
+          vi.advanceTimersByTime(500);
+        });
+        expect(calls.length).toBe(beforeDebounce + 1);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      reg.dispose();
     }
   });
 });

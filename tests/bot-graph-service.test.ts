@@ -3307,4 +3307,74 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       memoryStore.hasMoreRecentTriggerRunsForBots([bot.id, bot.id], "2026-12-20T00:00:00.000Z", 2),
     ).toBe(false);
   });
+
+  it("omits empty workspace groups in live mode when a non-bot-owned workspace only has an archived liveMap agent", async () => {
+    const bot = makeTeamBot("bot-live-arch-live", "Live Arch Bot", "alice");
+    botStore.upsertBot(bot);
+    memoryStore.upsertThread({
+      threadId: "thr_live_arch_main",
+      botId: bot.id,
+      agentId: "ag_bot_live_arch_main",
+      title: "Main",
+      kind: "human",
+      isPrimary: true,
+      createdByMemberId: "alice",
+      createdAt: "2026-12-20T09:00:00.000Z",
+      lastActivityAt: "2026-12-20T09:00:00.000Z",
+    });
+
+    const fakePaseo = {
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              id: "ag_bot_live_arch_main",
+              title: "Bot Main",
+              status: "idle",
+              workspaceId: null,
+            },
+            {
+              id: "ag_live_archived_child",
+              title: "Old Archived Child",
+              status: "idle",
+              archivedAt: "2026-12-20T08:00:00.000Z",
+              workspaceId: "ws_human_archived_only",
+              parentAgentId: "ag_bot_live_arch_main",
+            },
+          ],
+        }),
+      },
+    };
+
+    const graphSvc = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [
+        { id: "ws_human_archived_only", name: "human-ws", branch: "main" },
+      ],
+    });
+
+    const liveTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      paseo: fakePaseo,
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(liveTopo.workspaceGroups.some((w) => w.workspaceId === "ws_human_archived_only")).toBe(
+      false,
+    );
+
+    const fullTopo = await graphSvc.getTopology({
+      actorMemberId: "alice",
+      mode: "full",
+      paseo: fakePaseo,
+      nowMs: Date.parse("2026-12-20T10:00:00.000Z"),
+    });
+    expect(fullTopo.workspaceGroups.some((w) => w.workspaceId === "ws_human_archived_only")).toBe(
+      true,
+    );
+  });
 });

@@ -8,17 +8,21 @@ import {
   BotGraphTopologyPayloadSchema,
   BotGraphTopologyTaskNodeSchema,
   BotGraphTopologyTruncatedSchema,
+  aggregateFoldedTopologyEdges,
   buildSplitTopologyEdges,
   computeTaskFlowCanvasLayout,
   computeTaskFlowDagLayers,
   computeTopologyCanvasLayout,
   computeTopologyHighlightSubgraph,
+  computeTopologyNeedsReplySummary,
   deriveBotRoomKey,
   filterTopologyEdgesByHistoryToggle,
   filterTopologyEdgesByKind,
   foldArchivedAgentsByWorkspace,
   formatTaskDurationCompact,
   formatWorkspaceDisplayLabel,
+  getActiveTopologyTruncationKeys,
+  hasAnyTopologyTruncation,
   mergeDynamicBotToBotEdges,
   sortBotGraphThreadSummaries,
   sortBotGraphTopologyThreads,
@@ -1156,8 +1160,12 @@ describe("shared/bot-graph-model", () => {
     expect(layout.taskRects).toHaveLength(1);
     expect(layout.handoffTargetRects).toHaveLength(1);
     expect(layout.autoFolded).toBe(false);
-    // Folded thread edge falls back to owning bot:b1 rect
-    const fallbackEdge = layout.edgePaths.find((p) => p.edge.toNodeKey === "thread:thr_folded")!;
+    // Folded thread edge falls back to owning bot:b1 rect and preserves original edge in sourceEdges
+    const fallbackEdge = layout.edgePaths.find(
+      (p) =>
+        p.edge.toNodeKey === "bot:b1" &&
+        p.sourceEdges?.some((se) => se.toNodeKey === "thread:thr_folded"),
+    )!;
     expect(fallbackEdge.endX).toBe(layout.botRects[0]!.x);
     expect(layout.edgePaths.find((p) => p.edge.kind === "handoff")?.isDashed).toBe(true);
 
@@ -1382,5 +1390,312 @@ describe("shared/bot-graph-model", () => {
       "memberDisplayName",
       "roomKey",
     ]);
+  });
+
+  it("aggregates folded topology edges by (sourceVisibleId, targetVisibleId, primaryKind, layer) and preserves sourceEdges", () => {
+    const edges = [
+      {
+        edgeKey: "e1",
+        kind: "delegation" as const,
+        layer: "active" as const,
+        fromNodeKey: "thread:a1",
+        toNodeKey: "thread:b1",
+        count: 2,
+        severity: "normal" as const,
+        rootTaskIds: ["r1"],
+        items: [
+          {
+            kind: "delegation" as const,
+            id: "d1",
+            title: "Older",
+            status: "completed",
+            rootTaskId: "r1",
+            createdAt: "2026-12-20T08:00:00.000Z",
+          },
+        ],
+      },
+      {
+        edgeKey: "e2",
+        kind: "delegation" as const,
+        layer: "active" as const,
+        fromNodeKey: "thread:a2",
+        toNodeKey: "thread:b2",
+        count: 3,
+        severity: "danger" as const,
+        rootTaskIds: ["r1", "r2"],
+        items: [
+          {
+            kind: "delegation" as const,
+            id: "d1",
+            title: "Older dup",
+            status: "completed",
+            rootTaskId: "r1",
+            createdAt: "2026-12-20T08:00:00.000Z",
+          },
+          {
+            kind: "delegation" as const,
+            id: "d2",
+            title: "Newer",
+            status: "waiting_permission",
+            rootTaskId: "r2",
+            createdAt: "2026-12-20T09:00:00.000Z",
+          },
+        ],
+      },
+      // Self-loop after folding must be dropped
+      {
+        edgeKey: "e_self",
+        kind: "thread_task" as const,
+        layer: "active" as const,
+        fromNodeKey: "thread:a1",
+        toNodeKey: "thread:a2",
+        count: 1,
+        severity: "normal" as const,
+        rootTaskIds: [],
+        items: [],
+      },
+      // Unresolvable endpoint must be dropped
+      {
+        edgeKey: "e_missing",
+        kind: "agent_dispatch" as const,
+        layer: "active" as const,
+        fromNodeKey: "thread:a1",
+        toNodeKey: "agent:gone",
+        count: 1,
+        severity: "normal" as const,
+        rootTaskIds: [],
+        items: [],
+      },
+      // Single edge keeps original edgeKey
+      {
+        edgeKey: "e_single_hist",
+        kind: "delegation" as const,
+        layer: "history_30d" as const,
+        fromNodeKey: "thread:a1",
+        toNodeKey: "thread:b1",
+        count: 4,
+        severity: "normal" as const,
+        rootTaskIds: [],
+        items: [],
+      },
+    ];
+    const map: Record<string, string> = {
+      "thread:a1": "bot:a",
+      "thread:a2": "bot:a",
+      "thread:b1": "bot:b",
+      "thread:b2": "bot:b",
+    };
+    const aggregated = aggregateFoldedTopologyEdges(edges, (k) => map[k]);
+    expect(aggregated).toHaveLength(2);
+    const activeAgg = aggregated[0]!;
+    expect(activeAgg.edgeKey).toBe("agg:delegation:active:bot:a->bot:b");
+    expect(activeAgg.count).toBe(5);
+    expect(activeAgg.severity).toBe("danger");
+    expect(activeAgg.rootTaskIds.sort()).toEqual(["r1", "r2"]);
+    expect(activeAgg.items.map((i) => i.id)).toEqual(["d2", "d1"]);
+    expect(activeAgg.sourceEdges).toHaveLength(2);
+
+    const histSingle = aggregated[1]!;
+    expect(histSingle.edgeKey).toBe("e_single_hist");
+    expect(histSingle.count).toBe(4);
+    expect(histSingle.sourceEdges).toHaveLength(1);
+  });
+
+  it("collapses parallel folded edges into a single canvas path and computes needs-reply & truncation helpers", () => {
+    const payload: BotGraphTopologyPayload = {
+      hostId: "h1",
+      generatedAt: "2026-12-20T10:00:00.000Z",
+      members: [],
+      triggers: [],
+      bots: [
+        {
+          nodeKey: "bot:a",
+          botId: "a",
+          name: "Bot A",
+          shortName: "A",
+          scope: "team",
+          hidden: false,
+          teamSlug: null,
+          avatar: { kind: "preset", presetId: "conductor", color: "indigo" },
+          avatarDataUri: null,
+          status: "needs_input",
+          activeTaskCount: 0,
+          driftAlertTaskCount: 0,
+          waitingPermissionCount: 0,
+          activeThreadCount: 2,
+          needsReplyThreadCount: 2,
+          threadSummaries: [],
+          extraThreads: [],
+          primaryThreadId: null,
+          primaryAgentId: null,
+          pendingPermissions: [],
+          pendingPermissionEntries: [],
+          relatedTaskIds: [],
+        },
+        {
+          nodeKey: "bot:b",
+          botId: "b",
+          name: "Bot B",
+          shortName: "B",
+          scope: "team",
+          hidden: false,
+          teamSlug: null,
+          avatar: { kind: "preset", presetId: "ops", color: "emerald" },
+          avatarDataUri: null,
+          status: "running",
+          activeTaskCount: 0,
+          driftAlertTaskCount: 0,
+          waitingPermissionCount: 0,
+          activeThreadCount: 2,
+          needsReplyThreadCount: 1,
+          threadSummaries: [],
+          extraThreads: [],
+          primaryThreadId: null,
+          primaryAgentId: null,
+          pendingPermissions: [],
+          pendingPermissionEntries: [],
+          relatedTaskIds: [],
+        },
+      ],
+      threads: [
+        {
+          nodeKey: "thread:a1",
+          threadId: "a1",
+          botId: "a",
+          agentId: "ag_a1",
+          title: "A1",
+          kind: "human",
+          triggerSource: "member",
+          lifecycleState: "active",
+          runtimeStatus: "idle",
+          isPrimary: true,
+          needsReply: false,
+          waitingSince: null,
+          waitingDurationMs: null,
+          lastActivityAt: "2026-12-20T10:00:00.000Z",
+          taskCount: 0,
+          outboundCount: 1,
+          foldedTaskCount: 0,
+          isExpanded: false,
+          relatedRootTaskIds: [],
+        },
+        {
+          nodeKey: "thread:a2",
+          threadId: "a2",
+          botId: "a",
+          agentId: "ag_a2",
+          title: "A2",
+          kind: "human",
+          triggerSource: "member",
+          lifecycleState: "active",
+          runtimeStatus: "idle",
+          isPrimary: false,
+          needsReply: false,
+          waitingSince: null,
+          waitingDurationMs: null,
+          lastActivityAt: "2026-12-20T10:00:00.000Z",
+          taskCount: 0,
+          outboundCount: 1,
+          foldedTaskCount: 0,
+          isExpanded: false,
+          relatedRootTaskIds: [],
+        },
+        {
+          nodeKey: "thread:b1",
+          threadId: "b1",
+          botId: "b",
+          agentId: "ag_b1",
+          title: "B1",
+          kind: "delegation",
+          triggerSource: "delegation",
+          lifecycleState: "active",
+          runtimeStatus: "idle",
+          isPrimary: false,
+          needsReply: false,
+          waitingSince: null,
+          waitingDurationMs: null,
+          lastActivityAt: "2026-12-20T10:00:00.000Z",
+          taskCount: 0,
+          outboundCount: 0,
+          foldedTaskCount: 0,
+          isExpanded: false,
+          relatedRootTaskIds: [],
+        },
+        {
+          nodeKey: "thread:b2",
+          threadId: "b2",
+          botId: "b",
+          agentId: "ag_b2",
+          title: "B2",
+          kind: "delegation",
+          triggerSource: "delegation",
+          lifecycleState: "active",
+          runtimeStatus: "idle",
+          isPrimary: false,
+          needsReply: false,
+          waitingSince: null,
+          waitingDurationMs: null,
+          lastActivityAt: "2026-12-20T10:00:00.000Z",
+          taskCount: 0,
+          outboundCount: 0,
+          foldedTaskCount: 0,
+          isExpanded: false,
+          relatedRootTaskIds: [],
+        },
+      ],
+      workspaceGroups: [],
+      edges: [
+        {
+          edgeKey: "del_1",
+          kind: "delegation",
+          layer: "active",
+          fromNodeKey: "thread:a1",
+          toNodeKey: "thread:b1",
+          count: 1,
+          severity: "normal",
+          rootTaskIds: ["r1"],
+          items: [],
+        },
+        {
+          edgeKey: "del_2",
+          kind: "delegation",
+          layer: "active",
+          fromNodeKey: "thread:a2",
+          toNodeKey: "thread:b2",
+          count: 1,
+          severity: "warning",
+          rootTaskIds: ["r2"],
+          items: [],
+        },
+      ],
+      rootTaskChoices: [],
+    };
+    const layout = computeTopologyCanvasLayout(payload, { width: 1040, showHistory30d: false });
+    expect(layout.edgePaths).toHaveLength(1);
+    expect(layout.edgePaths[0]!.edge.count).toBe(2);
+    expect(layout.edgePaths[0]!.edge.severity).toBe("warning");
+    expect(layout.edgePaths[0]!.sourceEdges).toHaveLength(2);
+
+    // Fallback when explicit counts are omitted
+    expect(computeTopologyNeedsReplySummary(payload)).toEqual({ botCount: 1, threadCount: 3 });
+    // Explicit PR 1 counters take precedence
+    expect(
+      computeTopologyNeedsReplySummary({
+        ...payload,
+        needsReplyBotCount: 2,
+        needsReplyThreadCount: 5,
+      }),
+    ).toEqual({ botCount: 2, threadCount: 5 });
+
+    expect(hasAnyTopologyTruncation(undefined)).toBe(false);
+    expect(
+      getActiveTopologyTruncationKeys({
+        tasks: false,
+        dispatches: true,
+        delegations: false,
+        triggerRuns: true,
+        taskEvents: false,
+      }),
+    ).toEqual(["dispatches", "triggerRuns"]);
   });
 });

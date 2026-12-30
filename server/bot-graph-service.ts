@@ -1941,6 +1941,7 @@ export class BotGraphService {
     }
 
     const agentMap = new Map<string, BotGraphTopologyAgentSummary>();
+    const dropArchivedAgents = mode === "live" || mode === "triggers";
 
     // First collect from liveMap subagents/dispatched/workspace agents belonging to visible bots
     if (liveMap) {
@@ -1966,7 +1967,9 @@ export class BotGraphService {
         const isArchived =
           Boolean(live.archivedAt) || runtimeStatus === "archived" || runtimeStatus === "closed";
         const wsId = live.workspaceId ?? dispatch?.workspaceId ?? null;
-        if (wsId) referencedWorkspaceIds.add(wsId);
+        if (wsId && (!dropArchivedAgents || !isArchived)) {
+          referencedWorkspaceIds.add(wsId);
+        }
 
         agentMap.set(live.id, {
           nodeKey: `agent:${live.id}`,
@@ -1982,8 +1985,6 @@ export class BotGraphService {
         });
       }
     }
-
-    const dropArchivedAgents = mode === "live" || mode === "triggers";
 
     // Add historical/closed agents from visible dispatches or task links not present in liveMap
     for (const [agentId, dispatch] of dispatchByTargetAgent.entries()) {

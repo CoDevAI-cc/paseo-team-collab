@@ -8,6 +8,7 @@ import {
   BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_EDGES,
   BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_TASKS,
   BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_THREADS,
+  aggregateFoldedTopologyEdges,
   computeTopologyCanvasLayout,
   computeTopologyHighlightSubgraph,
   filterTopologyEdgesByHistoryToggle,
@@ -83,6 +84,70 @@ export function getTopologyEdgeKindLabelKey(kind: BotGraphEdgeKind): TopologyEdg
     return "botGraph.edgeKindHandoff";
   }
   return "botGraph.edgeKindDelegation";
+}
+
+const KNOWN_TRIGGER_EVENT_LABEL_KEYS: Readonly<
+  Record<
+    string,
+    | "botGraph.triggerEventPrCreated"
+    | "botGraph.triggerEventTurnCompleted"
+    | "botGraph.triggerEventTaskFailed"
+    | "botGraph.triggerEventTaskBlocked"
+  >
+> = {
+  "turn.pr_created": "botGraph.triggerEventPrCreated",
+  "turn.completed": "botGraph.triggerEventTurnCompleted",
+  "task.failed": "botGraph.triggerEventTaskFailed",
+  "task.blocked": "botGraph.triggerEventTaskBlocked",
+};
+
+export function getTriggerSourceKindLabelKey(
+  tr: Pick<BotGraphTopologyTriggerNode, "kind" | "sourceKind">,
+):
+  | "botGraph.triggerScheduleKind"
+  | "botGraph.triggerEventKind"
+  | "botGraph.triggerTaskReconcileKind" {
+  if (tr.sourceKind === "task_reconcile") return "botGraph.triggerTaskReconcileKind";
+  if ((tr.sourceKind ?? tr.kind) === "schedule") return "botGraph.triggerScheduleKind";
+  return "botGraph.triggerEventKind";
+}
+
+export function getTriggerStatusLabelKey(
+  status: NonNullable<BotGraphTopologyTriggerNode["status"]>,
+):
+  | "botGraph.triggerStatusActive"
+  | "botGraph.triggerStatusIdle"
+  | "botGraph.triggerStatusWarning"
+  | "botGraph.triggerStatusPaused" {
+  if (status === "active") return "botGraph.triggerStatusActive";
+  if (status === "warning") return "botGraph.triggerStatusWarning";
+  if (status === "paused") return "botGraph.triggerStatusPaused";
+  return "botGraph.triggerStatusIdle";
+}
+
+export function formatTriggerDisplayTitle(
+  tr: BotGraphTopologyTriggerNode,
+  t: TeamCollabTranslateFn,
+): string {
+  const rawName = tr.name?.trim();
+  const candidate = rawName || tr.label.replace(/\s*\([^)]*\)\s*$/, "").trim() || tr.label;
+  const normalized = candidate.toLowerCase();
+  const knownKey = KNOWN_TRIGGER_EVENT_LABEL_KEYS[normalized];
+  if (knownKey) {
+    return t(knownKey);
+  }
+  if (/^[a-z][a-z0-9]*([._][a-z0-9]+)+$/i.test(candidate)) {
+    return candidate
+      .split(/[._]+/)
+      .filter(Boolean)
+      .map((part) => (part.length <= 2 ? part.toUpperCase() : part))
+      .join(" ");
+  }
+  return candidate;
+}
+
+export function formatWorkspaceLabel(wg: BotGraphTopologyWorkspaceGroup): string {
+  return wg.displayLabel?.trim() || wg.name;
 }
 
 const EDGE_FILTER_OPTIONS: ReadonlyArray<{
@@ -294,25 +359,19 @@ function resolveEdgeStrokeColor(
 }
 
 function resolveEdgeStrokeWidth(edge: BotGraphTopologyEdge): number {
-  if (isHistoryEdge(edge)) {
-    return 1.5;
-  }
-  if (edge.kind === "delegation" || edge.kind === "bot_bot_active") {
-    return edge.severity === "danger" ? 2.6 : 2.1;
-  }
-  if (edge.kind === "handoff") {
-    return 2.0;
-  }
-  if (edge.kind === "cross_bot_task") {
-    return 1.9;
-  }
-  if (edge.kind === "agent_dispatch") {
-    return 1.8;
-  }
-  if (edge.kind === "task_event" || edge.kind === "thread_task") {
-    return 1.6;
-  }
-  return 1.4;
+  const baseWidth = (() => {
+    if (isHistoryEdge(edge)) return 1.5;
+    if (edge.kind === "delegation" || edge.kind === "bot_bot_active") {
+      return edge.severity === "danger" ? 2.6 : 2.1;
+    }
+    if (edge.kind === "handoff") return 2.0;
+    if (edge.kind === "cross_bot_task") return 1.9;
+    if (edge.kind === "agent_dispatch") return 1.8;
+    if (edge.kind === "task_event" || edge.kind === "thread_task") return 1.6;
+    return 1.4;
+  })();
+  if (edge.count <= 1) return baseWidth;
+  return Math.min(4, Number((baseWidth + Math.log2(edge.count) * 0.4).toFixed(2)));
 }
 
 function resolveAgentStatusColor(
@@ -983,7 +1042,7 @@ export function BotTopologyView({
       const matchedMember = memberByKey.get(focusNodeKey);
       if (matchedMember?.name) return matchedMember.name;
       const matchedTrigger = triggerByKey.get(focusNodeKey);
-      if (matchedTrigger?.label) return matchedTrigger.label;
+      if (matchedTrigger) return formatTriggerDisplayTitle(matchedTrigger, t);
       const matchedWg = topology.workspaceGroups.find(
         (wg) =>
           wg.nodeKey === focusNodeKey ||
@@ -991,7 +1050,7 @@ export function BotTopologyView({
           wg.archivedAgents.some((ag) => ag.nodeKey === focusNodeKey),
       );
       if (matchedWg) {
-        if (matchedWg.nodeKey === focusNodeKey && matchedWg.name) return matchedWg.name;
+        if (matchedWg.nodeKey === focusNodeKey) return formatWorkspaceLabel(matchedWg);
         const activeAg = matchedWg.activeAgents.find((ag) => ag.nodeKey === focusNodeKey);
         if (activeAg?.title) return activeAg.title;
         const archivedAg = matchedWg.archivedAgents.find((ag) => ag.nodeKey === focusNodeKey);
@@ -1015,9 +1074,41 @@ export function BotTopologyView({
     triggerByKey,
   ]);
 
+  const activeNodeAdjacentKeys = useMemo(() => {
+    if (!activeNodeKey) return null;
+    const adj = new Set<string>([activeNodeKey]);
+    for (const edge of filteredEdges) {
+      if (
+        isTopologyEdgeAdjacentToNode(
+          edge,
+          activeNodeKey,
+          ownerBotKeyByNodeKey,
+          ownerWorkspaceKeyByAgentKey,
+        )
+      ) {
+        adj.add(edge.fromNodeKey);
+        adj.add(edge.toNodeKey);
+        const fromBot = ownerBotKeyByNodeKey.get(edge.fromNodeKey);
+        if (fromBot) adj.add(fromBot);
+        const toBot = ownerBotKeyByNodeKey.get(edge.toNodeKey);
+        if (toBot) adj.add(toBot);
+        const fromWs = ownerWorkspaceKeyByAgentKey.get(edge.fromNodeKey);
+        if (fromWs) adj.add(fromWs);
+        const toWs = ownerWorkspaceKeyByAgentKey.get(edge.toNodeKey);
+        if (toWs) adj.add(toWs);
+      }
+    }
+    return adj;
+  }, [activeNodeKey, filteredEdges, ownerBotKeyByNodeKey, ownerWorkspaceKeyByAgentKey]);
+
   const nodeOpacity = (nodeKey: string): number => {
-    if (!focus.active) return 1;
-    return focus.highlightedNodeKeys.has(nodeKey) ? 1 : 0.25;
+    if (focus.active) {
+      return focus.highlightedNodeKeys.has(nodeKey) ? 1 : 0.25;
+    }
+    if (activeNodeAdjacentKeys) {
+      return activeNodeAdjacentKeys.has(nodeKey) ? 1 : 0.5;
+    }
+    return 1;
   };
 
   const renderBotCardThreads = (b: BotGraphTopologyBotNode) => {
@@ -1813,7 +1904,10 @@ export function BotTopologyView({
   };
 
   if (!isWideCanvas || !canvasLayout) {
-    const interactiveEdges = filteredEdges.filter(isInteractiveEdgeCapsule);
+    const interactiveEdges = aggregateFoldedTopologyEdges(
+      filteredEdges.filter(isInteractiveEdgeCapsule),
+      (nodeKey) => nodeKey,
+    );
     const expandedNarrowTasks = (effectiveTopology.tasks ?? []).filter((tk) => tk.isExpanded);
     const handoffTargets = effectiveTopology.handoffTargets ?? [];
 
@@ -1837,15 +1931,19 @@ export function BotTopologyView({
       );
     };
 
-    const resolveEdgeEndpointLabel = (nodeKey: string): string =>
-      botByKey.get(nodeKey)?.shortName ??
-      botByKey.get(nodeKey)?.name ??
-      threadByKey.get(nodeKey)?.title ??
-      taskByKey.get(nodeKey)?.title ??
-      handoffTargetByKey.get(nodeKey)?.label ??
-      memberByKey.get(nodeKey)?.name ??
-      triggerByKey.get(nodeKey)?.label ??
-      nodeKey;
+    const resolveEdgeEndpointLabel = (nodeKey: string): string => {
+      const trig = triggerByKey.get(nodeKey);
+      if (trig) return formatTriggerDisplayTitle(trig, t);
+      return (
+        botByKey.get(nodeKey)?.shortName ??
+        botByKey.get(nodeKey)?.name ??
+        threadByKey.get(nodeKey)?.title ??
+        taskByKey.get(nodeKey)?.title ??
+        handoffTargetByKey.get(nodeKey)?.label ??
+        memberByKey.get(nodeKey)?.name ??
+        nodeKey
+      );
+    };
 
     return (
       <ScrollView style={styles.narrowScroll} contentContainerStyle={styles.narrowContent}>
@@ -1915,15 +2013,21 @@ export function BotTopologyView({
                 <Icon name="Zap" size={13} color={theme.colors.statusWarning} />
                 <View style={{ flex: 1 }}>
                   <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}>
-                    {tr.label}
+                    {formatTriggerDisplayTitle(tr, t)}
                   </Text>
                   <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                    {translateCount(
-                      t,
-                      tr.recentRunCount,
-                      "botGraph.recentRunsCountOne",
-                      "botGraph.recentRunsCount",
-                    )}
+                    {[
+                      tr.botName,
+                      tr.schedule,
+                      translateCount(
+                        t,
+                        tr.runs ?? tr.recentRunCount,
+                        "botGraph.recentRunsCountOne",
+                        "botGraph.recentRunsCount",
+                      ),
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
                   </Text>
                 </View>
               </Pressable>
@@ -2157,7 +2261,13 @@ export function BotTopologyView({
                       key={edge.edgeKey}
                       testID={`graph-edge-${edge.edgeKey}`}
                       accessibilityRole="button"
-                      onPress={() => onSelect({ kind: "edge", edge })}
+                      onPress={() =>
+                        onSelect({
+                          kind: "edge",
+                          edge,
+                          ...(edge.sourceEdges.length > 1 ? { sourceEdges: edge.sourceEdges } : {}),
+                        })
+                      }
                       style={[
                         styles.connectorPill,
                         {
@@ -2261,7 +2371,7 @@ export function BotTopologyView({
                       flex: 1,
                     }}
                   >
-                    {wg.name}
+                    {formatWorkspaceLabel(wg)}
                   </Text>
                 </Pressable>
                 {wg.activeAgents.map((ag) => {
@@ -2485,19 +2595,25 @@ export function BotTopologyView({
                           flex: 1,
                         }}
                       >
-                        {tr.label}
+                        {formatTriggerDisplayTitle(tr, t)}
                       </Text>
                     </View>
                     <Text
                       numberOfLines={1}
                       style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
                     >
-                      {translateCount(
-                        t,
-                        tr.recentRunCount,
-                        "botGraph.recentRunsCountOne",
-                        "botGraph.recentRunsCount",
-                      )}
+                      {[
+                        tr.botName,
+                        tr.schedule,
+                        translateCount(
+                          t,
+                          tr.runs ?? tr.recentRunCount,
+                          "botGraph.recentRunsCountOne",
+                          "botGraph.recentRunsCount",
+                        ),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
                     </Text>
                   </Pressable>
                 );
@@ -2765,9 +2881,9 @@ export function BotTopologyView({
                           flex: 1,
                         }}
                       >
-                        {wg.name}
+                        {formatWorkspaceLabel(wg)}
                       </Text>
-                      {wg.branch ? (
+                      {wg.branch && !wg.displayLabel?.includes(wg.branch) ? (
                         <Text
                           numberOfLines={1}
                           style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
@@ -2909,7 +3025,15 @@ export function BotTopologyView({
                     key={`cap:${ep.edge.edgeKey}`}
                     testID={`graph-edge-${ep.edge.edgeKey}`}
                     accessibilityRole="button"
-                    onPress={() => onSelect({ kind: "edge", edge: ep.edge })}
+                    onPress={() =>
+                      onSelect({
+                        kind: "edge",
+                        edge: ep.edge,
+                        ...(ep.sourceEdges && ep.sourceEdges.length > 1
+                          ? { sourceEdges: ep.sourceEdges }
+                          : {}),
+                      })
+                    }
                     style={[
                       styles.edgeCapsule,
                       {
@@ -2921,7 +3045,16 @@ export function BotTopologyView({
                       },
                     ]}
                   >
-                    <Text style={{ fontSize: 10, fontWeight: "700", color }}>{ep.edge.count}</Text>
+                    <Text
+                      style={{
+                        fontSize: 10,
+                        fontWeight: "600",
+                        color,
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {ep.edge.count}
+                    </Text>
                   </Pressable>
                 );
               })}

@@ -2507,6 +2507,8 @@ export function initShowcaseHostRegistry(): void {
       },
       getBotTopology: async (input) =>
         buildShowcaseBotTopology(hostId, {
+          mode: input?.mode,
+          includeHidden: input?.includeHidden,
           includeHistory30d: input?.includeHistory30d,
           focusRootTaskId: input?.focusRootTaskId,
           focusRootTaskIds: input?.focusRootTaskIds,
