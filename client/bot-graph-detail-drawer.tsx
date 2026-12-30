@@ -37,6 +37,7 @@ import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotTaskDecisionsSection } from "./bot-task-decisions-section.js";
 import {
+  formatOutgoingSummaryLabel,
   formatScheduleClockBadge,
   filterCleanUpcomingSchedules,
   sanitizeLiveText,
@@ -156,6 +157,38 @@ function formatShortTime(iso: string | null | undefined): string {
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   return `${hh}:${mm}`;
+}
+
+function resolveAgentWorkspaceOwnerMeta(params: {
+  agent: BotGraphTopologyAgentSummary;
+  workspace?: BotGraphTopologyWorkspaceGroup | null;
+  topology: BotGraphTopologyPayload | null;
+}): WorkspaceOwnerMetadata | null {
+  const { agent, workspace, topology } = params;
+  if (agent.ownerBotId) {
+    const ownerBot = topology?.bots.find((b) => b.botId === agent.ownerBotId) ?? null;
+    if (ownerBot) {
+      return {
+        id: `bot:${ownerBot.botId}`,
+        kind: "bot",
+        name: ownerBot.name,
+        email: SYSTEM_BOT_DEFAULT_EMAIL,
+        assignedAt: topology?.generatedAt ?? "",
+      };
+    }
+  }
+  if (workspace?.ownerId && workspace.ownerId.startsWith("bot:")) {
+    const botId = workspace.ownerId.slice(4);
+    const bot = topology?.bots.find((b) => b.botId === botId) ?? null;
+    return {
+      id: workspace.ownerId,
+      kind: "bot",
+      name: bot?.name ?? workspace.ownerName ?? botId,
+      email: SYSTEM_BOT_DEFAULT_EMAIL,
+      assignedAt: topology?.generatedAt ?? "",
+    };
+  }
+  return null;
 }
 
 export function BotGraphDetailDrawer({
@@ -1012,6 +1045,8 @@ export function BotGraphDetailDrawer({
                 } else if (dayOffset > 1) {
                   whenText = t("botGraph.liveScheduleInDays", { days: dayOffset, time: hhmm });
                 }
+                const cleanScheduleLabel = sanitizeLiveText(sch.label);
+                const cleanScheduleSummary = sanitizeLiveText(sch.scheduleSummary);
                 return (
                   <View
                     key={sch.id}
@@ -1031,7 +1066,7 @@ export function BotGraphDetailDrawer({
                           flex: 1,
                         }}
                       >
-                        {sanitizeLiveText(sch.label) || sch.label}
+                        {cleanScheduleLabel || t("botGraph.triggerScheduleKind")}
                       </Text>
                       <Text
                         style={{
@@ -1044,9 +1079,11 @@ export function BotGraphDetailDrawer({
                         {whenText}
                       </Text>
                     </View>
-                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                      {sch.scheduleSummary}
-                    </Text>
+                    {cleanScheduleSummary ? (
+                      <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                        {cleanScheduleSummary}
+                      </Text>
+                    ) : null}
                   </View>
                 );
               })}
@@ -1184,24 +1221,32 @@ export function BotGraphDetailDrawer({
             ) : null}
           </View>
 
-          {b.outgoingSummary?.label ? (
-            <View
-              testID={`bot-graph-drawer-outgoing-${b.botId}`}
-              style={[
-                styles.itemCard,
-                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-              ]}
-            >
-              <Text
-                style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foregroundMuted }}
+          {(() => {
+            const cleanOutgoing = formatOutgoingSummaryLabel(b.outgoingSummary, {
+              wsAgents: (ws, agents) => t("botGraph.liveOutSummaryWsAgents", { ws, agents }),
+              agents: (agents) => t("botGraph.liveOutSummaryAgents", { agents }),
+              blocked: (count) => t("botGraph.liveOutSummaryBlocked", { count }),
+            });
+            if (!cleanOutgoing) return null;
+            return (
+              <View
+                testID={`bot-graph-drawer-outgoing-${b.botId}`}
+                style={[
+                  styles.itemCard,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
               >
-                {t("botGraph.liveOutgoingSection")}
-              </Text>
-              <Text style={{ fontSize: 12, color: theme.colors.foreground }}>
-                {sanitizeLiveText(b.outgoingSummary.label) || b.outgoingSummary.label}
-              </Text>
-            </View>
-          ) : null}
+                <Text
+                  style={{ fontSize: 10, fontWeight: "600", color: theme.colors.foregroundMuted }}
+                >
+                  {t("botGraph.liveOutgoingSection")}
+                </Text>
+                <Text style={{ fontSize: 12, color: theme.colors.foreground }}>
+                  {cleanOutgoing}
+                </Text>
+              </View>
+            );
+          })()}
 
           <View style={styles.actionRow}>
             <Pressable
@@ -1483,16 +1528,13 @@ export function BotGraphDetailDrawer({
 
     if (selection.kind === "agent") {
       const ag = selection.agent;
-      const ownerBot = topology?.bots.find((b) => b.botId === ag.ownerBotId) ?? null;
-      const ownerMeta: WorkspaceOwnerMetadata | null = ownerBot
-        ? {
-            id: `bot:${ownerBot.botId}`,
-            kind: "bot",
-            name: ownerBot.name,
-            email: SYSTEM_BOT_DEFAULT_EMAIL,
-            assignedAt: topology?.generatedAt ?? "",
-          }
-        : null;
+      const parentWs =
+        topology?.workspaceGroups.find((w) => w.workspaceId === ag.workspaceId) ?? null;
+      const ownerMeta = resolveAgentWorkspaceOwnerMeta({
+        agent: ag,
+        workspace: parentWs,
+        topology,
+      });
       return (
         <View style={styles.bodyStack}>
           <View style={styles.metaChips}>
@@ -1668,15 +1710,11 @@ export function BotGraphDetailDrawer({
                     ? renderPermissionList(
                         ag.agentId,
                         ag.workspaceId,
-                        wg.ownerId
-                          ? {
-                              id: wg.ownerId,
-                              kind: wg.ownerId.startsWith("bot:") ? "bot" : "member",
-                              name: wg.ownerName ?? wg.ownerId,
-                              email: SYSTEM_BOT_DEFAULT_EMAIL,
-                              assignedAt: topology?.generatedAt ?? "",
-                            }
-                          : null,
+                        resolveAgentWorkspaceOwnerMeta({
+                          agent: ag,
+                          workspace: wg,
+                          topology,
+                        }),
                         ag.pendingPermissions,
                       )
                     : null}

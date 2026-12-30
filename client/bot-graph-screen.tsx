@@ -217,7 +217,7 @@ export function BotGraphScreen({
       : null;
 
   const effectiveActorMemberId = defaultMemberId ?? paramActorMemberId;
-  const showHistory30d = sidebarPrefs.botGraphShowHistory30d;
+  const show30dOverlay = sidebarPrefs.botGraphShowHistory30d;
 
   const [selectedHostId, setSelectedHostId] = useState<string>(
     () => paramHostId ?? host?.id ?? hosts[0]?.hostId ?? "",
@@ -247,9 +247,6 @@ export function BotGraphScreen({
   const [maxRootsHintVisible, setMaxRootsHintVisible] = useState(false);
   const [layoutMode, setLayoutMode] = useState<BotGraphTaskFlowLayoutMode>("swimlane");
   const [focusRootTaskIds, setFocusRootTaskIds] = useState<string[]>(() => [...paramRootTaskIds]);
-  const [_focusNodeKey, setFocusNodeKey] = useState<string | null>(
-    paramFocusBotId ? `bot:${paramFocusBotId}` : null,
-  );
   const [pendingHighlightTaskId, setPendingHighlightTaskId] = useState<string | null>(paramTaskId);
   const [selection, setSelection] = useState<BotGraphSelection | null>(null);
 
@@ -262,7 +259,6 @@ export function BotGraphScreen({
   const [archivedTopology, setArchivedTopology] = useState<BotGraphTopologyPayload | null>(null);
   const [flow, setFlow] = useState<BotGraphTaskFlowPayload | null>(null);
   const [includeHidden, setIncludeHidden] = useState(false);
-  const [show30dOverlay, setShow30dOverlay] = useState(false);
   const [showIdleBots, setShowIdleBots] = useState(false);
   const [showFilterPopover, setShowFilterPopover] = useState(false);
   const [showTruncatedPopover, setShowTruncatedPopover] = useState(false);
@@ -420,7 +416,6 @@ export function BotGraphScreen({
       const nextFocus = matchesParamHost ? [...paramRootTaskIds] : [];
       setFocusRootTaskIds(nextFocus);
       focusRootTaskIdsRef.current = nextFocus;
-      setFocusNodeKey(matchesParamHost && paramFocusBotId ? `bot:${paramFocusBotId}` : null);
       setPendingHighlightTaskId(matchesParamHost ? paramTaskId : null);
     }
   }, [
@@ -498,17 +493,7 @@ export function BotGraphScreen({
     if (paramTaskId) {
       setPendingHighlightTaskId(paramTaskId);
     }
-    if (paramFocusBotId) {
-      setFocusNodeKey(`bot:${paramFocusBotId}`);
-    }
-  }, [
-    params.tab,
-    paramRootTaskIdsKey,
-    paramTaskId,
-    paramFocusBotId,
-    nextFocusTick,
-    persistRootTaskIdsForHost,
-  ]);
+  }, [params.tab, paramRootTaskIdsKey, paramTaskId, nextFocusTick, persistRootTaskIdsForHost]);
 
   const loadTopology = useCallback(
     async (options?: { force?: boolean }) => {
@@ -518,7 +503,7 @@ export function BotGraphScreen({
         setLoadingTopo(false);
         return;
       }
-      const mode: BotGraphTopologyMode = showHistory30d ? "history_30d" : "live";
+      const mode: BotGraphTopologyMode = "live";
       const curFocusRoots = focusRootTaskIdsRef.current;
       const cacheKey = buildTabCacheKey(
         resolvedHostId,
@@ -548,7 +533,7 @@ export function BotGraphScreen({
           actorMemberId: effectiveActorMemberId,
           mode,
           includeHidden,
-          includeHistory30d: showHistory30d,
+          includeHistory30d: false,
           ...(curFocusRoots.length > 0
             ? { focusRootTaskId: curFocusRoots[0], focusRootTaskIds: [...curFocusRoots] }
             : {}),
@@ -588,14 +573,7 @@ export function BotGraphScreen({
         }
       }
     },
-    [
-      activeHostEntry,
-      effectiveActorMemberId,
-      includeHidden,
-      showHistory30d,
-      resolvedHostId,
-      touchRootFocusTicks,
-    ],
+    [activeHostEntry, effectiveActorMemberId, includeHidden, resolvedHostId, touchRootFocusTicks],
   );
 
   const loadTabTopology = useCallback(
@@ -703,8 +681,10 @@ export function BotGraphScreen({
       void loadTabTopology("triggers");
     } else if (viewMode === "history") {
       void loadTabTopology(historySubTab === "archived" ? "archived" : "history_30d");
+    } else if (viewMode === "topology" && show30dOverlay) {
+      void loadTabTopology("history_30d");
     }
-  }, [viewMode, historySubTab, loadTabTopology]);
+  }, [viewMode, historySubTab, show30dOverlay, loadTabTopology]);
 
   useEffect(() => {
     if (viewMode === "task_flow") {
@@ -726,10 +706,13 @@ export function BotGraphScreen({
       return;
     }
     void loadTopology({ force: true });
+    if (viewMode === "topology" && show30dOverlay) {
+      void loadTabTopology("history_30d", { force: true });
+    }
     if (viewMode === "task_flow" && selectedRootTaskIdsRef.current.length > 0) {
       void loadTaskFlow(selectedRootTaskIdsRef.current);
     }
-  }, [viewMode, historySubTab, loadTabTopology, loadTopology, loadTaskFlow]);
+  }, [viewMode, historySubTab, show30dOverlay, loadTabTopology, loadTopology, loadTaskFlow]);
 
   useEffect(() => {
     if (viewMode !== "task_flow" || !pendingHighlightTaskId || !flow) {
@@ -856,7 +839,6 @@ export function BotGraphScreen({
       }
       setFocusRootTaskIds(nextFocusRoots);
       focusRootTaskIdsRef.current = nextFocusRoots;
-      setFocusNodeKey(loc.nodeKey ?? null);
       setPendingHighlightTaskId(null);
       setViewMode("topology");
       setSelection(null);
@@ -1303,6 +1285,17 @@ export function BotGraphScreen({
     </View>
   );
 
+  const handleToggle30dOverlay = useCallback(() => {
+    updateSidebarPreferences({ botGraphShowHistory30d: !show30dOverlay });
+  }, [show30dOverlay]);
+
+  const historyOverlayEdges = useMemo(() => {
+    if (!show30dOverlay || !historyEventsTopology) return undefined;
+    return historyEventsTopology.edges.filter(
+      (e) => e.layer === "history_30d" || e.kind === "bot_bot_history_30d",
+    );
+  }, [show30dOverlay, historyEventsTopology]);
+
   const renderFilterPopoverButton = (compact: boolean) => (
     <View style={styles.filterAnchorWrap}>
       <Pressable
@@ -1319,11 +1312,11 @@ export function BotGraphScreen({
           styles.toggleChip,
           {
             backgroundColor:
-              showFilterPopover || includeHidden || showHistory30d || show30dOverlay || showIdleBots
+              showFilterPopover || includeHidden || show30dOverlay || showIdleBots
                 ? theme.colors.surface2
                 : theme.colors.surface1,
             borderColor:
-              showFilterPopover || includeHidden || showHistory30d || show30dOverlay || showIdleBots
+              showFilterPopover || includeHidden || show30dOverlay || showIdleBots
                 ? theme.colors.accent
                 : theme.colors.border,
           },
@@ -1333,7 +1326,7 @@ export function BotGraphScreen({
           name="SlidersHorizontal"
           size={12}
           color={
-            showFilterPopover || includeHidden || showHistory30d || show30dOverlay || showIdleBots
+            showFilterPopover || includeHidden || show30dOverlay || showIdleBots
               ? theme.colors.accent
               : theme.colors.foregroundMuted
           }
@@ -1377,12 +1370,12 @@ export function BotGraphScreen({
           </View>
           <View style={styles.truncatedList}>
             {renderHiddenToggle(compact)}
-            {renderHistoryToggle(compact)}
             <Pressable
               testID="bot-graph-overlay-30d-toggle"
               accessibilityRole="button"
               accessibilityState={{ selected: show30dOverlay }}
-              onPress={() => setShow30dOverlay((prev) => !prev)}
+              hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
+              onPress={handleToggle30dOverlay}
               style={[
                 styles.toggleChip,
                 {
@@ -1545,7 +1538,14 @@ export function BotGraphScreen({
             {t("botGraph.p0Label")}
           </Text>
         </View>
-        <View style={styles.p0ChipsWrap}>{chips}</View>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.p0ScrollFlex}
+          contentContainerStyle={styles.p0ChipsScroll}
+        >
+          {chips}
+        </ScrollView>
       </View>
     );
   };
@@ -1677,39 +1677,6 @@ export function BotGraphScreen({
         }}
       >
         {t("botGraph.includeHiddenToggle")}
-      </Text>
-    </Pressable>
-  );
-
-  const renderHistoryToggle = (compact: boolean) => (
-    <Pressable
-      testID="bot-graph-history-toggle"
-      accessibilityRole="button"
-      accessibilityState={{ selected: showHistory30d }}
-      hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
-      onPress={() => updateSidebarPreferences({ botGraphShowHistory30d: !showHistory30d })}
-      style={[
-        styles.toggleChip,
-        {
-          backgroundColor: showHistory30d ? theme.colors.surface2 : theme.colors.surface1,
-          borderColor: showHistory30d ? theme.colors.accent : theme.colors.border,
-        },
-      ]}
-    >
-      <Icon
-        name="Clock"
-        size={12}
-        color={showHistory30d ? theme.colors.accent : theme.colors.foregroundMuted}
-      />
-      <Text
-        numberOfLines={1}
-        style={{
-          fontSize: 11,
-          fontWeight: showHistory30d ? "600" : "400",
-          color: showHistory30d ? theme.colors.foreground : theme.colors.foregroundMuted,
-        }}
-      >
-        {t("botGraph.historyToggleLabel")}
       </Text>
     </Pressable>
   );
@@ -1917,6 +1884,7 @@ export function BotGraphScreen({
           {viewMode === "topology" && topology ? (
             <BotGraphLiveView
               topology={topology}
+              historyOverlayEdges={historyOverlayEdges}
               show30dOverlay={show30dOverlay}
               showIdleBots={showIdleBots}
               selectedKey={selectedKey}
@@ -1924,7 +1892,7 @@ export function BotGraphScreen({
                 wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
               }
               theme={theme}
-              onToggle30dOverlay={() => setShow30dOverlay((prev) => !prev)}
+              onToggle30dOverlay={handleToggle30dOverlay}
               onToggleIdleBots={() => setShowIdleBots((prev) => !prev)}
               onSelect={(nextSel) => setSelection(nextSel)}
               onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
@@ -2211,9 +2179,14 @@ const styles = StyleSheet.create({
   p0StripRow: {
     flexDirection: "row",
     alignItems: "center",
-    flexWrap: "wrap",
+    flexWrap: "nowrap",
     gap: 8,
     width: "100%",
+    minWidth: 0,
+  },
+  p0ScrollFlex: {
+    flex: 1,
+    minWidth: 0,
   },
   p0StripCompact: {
     flexDirection: "column",

@@ -155,13 +155,13 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     expect(wsDrawerText).not.toContain("waiting_permission");
     expect(wsDrawerText).not.toContain("in_progress");
 
-    // 30d History toggle lives inside Filter popover; toggling persists preference
+    // 30d History overlay toggle (single unified toggle inside Filter popover) persists preference
     const filterBtn = findByTestIdUnique(tree.root, "bot-graph-filter-btn");
     await act(async () => {
       (filterBtn.props as { onPress: () => void }).onPress();
       await flush();
     });
-    const histToggle = findByTestIdUnique(tree.root, "bot-graph-history-toggle");
+    const histToggle = findByTestIdUnique(tree.root, "bot-graph-overlay-30d-toggle");
     await act(async () => {
       (histToggle.props as { onPress: () => void }).onPress();
       await flush();
@@ -474,7 +474,8 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     // 2. Switch to Live, select workspace containing agent with pending permission, approve -> drawer immediately clears stale permission
     const topoTab = tree.root.find(
       (n) =>
-        (n.props as { accessibilityLabel?: string }).accessibilityLabel === "botGraph.tabTopology",
+        typeof n.props?.accessibilityLabel === "string" &&
+        n.props.accessibilityLabel.startsWith("botGraph.tabTopology"),
     );
     await act(async () => {
       (topoTab.props as { onPress: () => void }).onPress();
@@ -1443,7 +1444,8 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     // Switch to task_flow tab and verify auto-selected first 3 active roots (excluding closed root)
     const flowTabBtn = tree.root.find(
       (n) =>
-        (n.props as { accessibilityLabel?: string }).accessibilityLabel === "botGraph.tabTaskFlow",
+        typeof n.props?.accessibilityLabel === "string" &&
+        n.props.accessibilityLabel.startsWith("botGraph.tabTaskFlow"),
     );
     await act(async () => {
       (flowTabBtn.props as { onPress: () => void }).onPress();
@@ -4286,7 +4288,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
         await flush();
       });
       expect(
-        findByTestIdUnique(nonCompactGraph.root, "bot-graph-history-toggle").props.hitSlop,
+        findByTestIdUnique(nonCompactGraph.root, "bot-graph-overlay-30d-toggle").props.hitSlop,
       ).toBeUndefined();
       await act(async () => nonCompactGraph.unmount());
 
@@ -4328,7 +4330,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
         await flush();
       });
       expect(
-        findByTestIdUnique(compactGraph.root, "bot-graph-history-toggle").props.hitSlop,
+        findByTestIdUnique(compactGraph.root, "bot-graph-overlay-30d-toggle").props.hitSlop,
       ).toEqual({ top: 9, bottom: 9, left: 4, right: 4 });
       await act(async () => compactGraph.unmount());
 
@@ -4980,8 +4982,8 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       });
       const flowTab = popTree.root.find(
         (n) =>
-          (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
-          "botGraph.tabTaskFlow",
+          typeof n.props?.accessibilityLabel === "string" &&
+          n.props.accessibilityLabel.startsWith("botGraph.tabTaskFlow"),
       );
       await act(async () => {
         (flowTab.props as { onPress: () => void }).onPress();
@@ -5205,7 +5207,9 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
 
       const clickTab = async (a11yLabel: string) => {
         const btn = tree.root.find(
-          (n) => (n.props as { accessibilityLabel?: string }).accessibilityLabel === a11yLabel,
+          (n) =>
+            typeof n.props?.accessibilityLabel === "string" &&
+            n.props.accessibilityLabel.startsWith(a11yLabel),
         );
         await act(async () => {
           (btn.props as { onPress: () => void }).onPress();
@@ -5529,8 +5533,8 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       const openPopoverAndJump = async (jumpTestId: string) => {
         const liveTab = tree.root.find(
           (n) =>
-            (n.props as { accessibilityLabel?: string }).accessibilityLabel ===
-            "botGraph.tabTopology",
+            typeof n.props?.accessibilityLabel === "string" &&
+            n.props.accessibilityLabel.startsWith("botGraph.tabTopology"),
         );
         await act(async () => {
           (liveTab.props as { onPress: () => void }).onPress();
@@ -5822,7 +5826,9 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       // Go to Triggers (caches trig-v1-alice)
       const clickTab = async (a11yLabel: string) => {
         const btn = tree.root.find(
-          (n) => (n.props as { accessibilityLabel?: string }).accessibilityLabel === a11yLabel,
+          (n) =>
+            typeof n.props?.accessibilityLabel === "string" &&
+            n.props.accessibilityLabel.startsWith(a11yLabel),
         );
         await act(async () => {
           (btn.props as { onPress: () => void }).onPress();

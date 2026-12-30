@@ -130,8 +130,36 @@ export function sanitizeLiveText(raw: string | null | undefined): string {
   return clean;
 }
 
-export function getBotDisplayShortLabel(bot: BotGraphTopologyBotNode): string {
-  return sanitizeLiveText(bot.shortName) || sanitizeLiveText(bot.name) || "Bot";
+export function getBotDisplayShortLabel(
+  bot: BotGraphTopologyBotNode,
+  fallback: string = "Bot",
+): string {
+  return sanitizeLiveText(bot.shortName) || sanitizeLiveText(bot.name) || fallback;
+}
+
+export function formatOutgoingSummaryLabel(
+  summary: BotGraphTopologyBotNode["outgoingSummary"],
+  formatters: {
+    wsAgents(ws: number, agents: number): string;
+    agents(agents: number): string;
+    blocked(count: number): string;
+  },
+): string | null {
+  if (!summary) return null;
+  const ws = typeof summary.workspaceCount === "number" ? summary.workspaceCount : 0;
+  const agents = typeof summary.agentCount === "number" ? summary.agentCount : 0;
+  const blocked = typeof summary.blockedCount === "number" ? summary.blockedCount : 0;
+  if (ws > 0 && agents > 0) {
+    return formatters.wsAgents(ws, agents);
+  }
+  if (blocked > 0) {
+    return formatters.blocked(blocked);
+  }
+  if (agents > 0) {
+    return formatters.agents(agents);
+  }
+  const cleanLabel = sanitizeLiveText(summary.label);
+  return cleanLabel || null;
 }
 
 export function buildRootTaskProgressInfo(
@@ -317,6 +345,16 @@ export function extractLiveP0Items(topology: BotGraphTopologyPayload): LiveP0Ite
   });
 }
 
+function isBareWorkspaceGroup(wsGroup: BotGraphTopologyWorkspaceGroup): boolean {
+  if (wsGroup.workspaceId === null) return false;
+  const hasMeta = Boolean(wsGroup.projectName?.trim() || wsGroup.branch?.trim());
+  const label = (wsGroup.displayLabel ?? wsGroup.name).trim();
+  if (!hasMeta && (isBareWorkspaceId(wsGroup.name) || isBareWorkspaceId(label))) {
+    return true;
+  }
+  return isBareWorkspaceId(label);
+}
+
 export function filterLiveWorkspaces(workspaceGroups: readonly BotGraphTopologyWorkspaceGroup[]): {
   visible: BotGraphTopologyWorkspaceGroup[];
   omittedCount: number;
@@ -325,11 +363,8 @@ export function filterLiveWorkspaces(workspaceGroups: readonly BotGraphTopologyW
   let omittedCount = 0;
   workspaceGroups.forEach((wg) => {
     const hasAgents = wg.activeAgents.length > 0;
-    const isBare =
-      isBareWorkspaceId(wg.workspaceId) ||
-      isBareWorkspaceId(wg.name) ||
-      isBareWorkspaceId(wg.displayLabel);
-    if (!hasAgents || isBare) {
+    const finalLabel = (wg.displayLabel ?? wg.name ?? wg.workspaceId ?? "").trim();
+    if (!hasAgents || !finalLabel || isBareWorkspaceGroup(wg)) {
       omittedCount += 1;
       return;
     }
@@ -431,11 +466,18 @@ export function formatScheduleClockBadge(
   return { hhmm, dayOffset };
 }
 
-export function computeHistoryCountsByBot(topology: BotGraphTopologyPayload): Map<string, number> {
+export function computeHistoryCountsByBot(
+  topology: BotGraphTopologyPayload,
+  extraEdges?: readonly BotGraphTopologyEdge[],
+): Map<string, number> {
   const counts = new Map<string, number>();
-  topology.edges.forEach((edge) => {
+  const allEdges = extraEdges ? [...topology.edges, ...extraEdges] : topology.edges;
+  const seenKeys = new Set<string>();
+  allEdges.forEach((edge) => {
     const isHist = edge.layer === "history_30d" || edge.kind === "bot_bot_history_30d";
     if (!isHist) return;
+    if (seenKeys.has(edge.edgeKey)) return;
+    seenKeys.add(edge.edgeKey);
     if (edge.fromNodeKey.startsWith("bot:")) {
       const id = edge.fromNodeKey.slice(4);
       counts.set(id, (counts.get(id) ?? 0) + Math.max(1, edge.count));
@@ -454,7 +496,12 @@ export function filterCleanUpcomingSchedules(
   if (!schedules || schedules.length === 0) return [];
   return schedules.filter(
     (s) =>
-      !isBareTopologyId(s.id) && !isBareTopologyId(s.label) && !isBareTopologyId(s.scheduleSummary),
+      !isBareTopologyId(s.id) &&
+      !isBareWorkspaceId(s.id) &&
+      !isBareTopologyId(s.label) &&
+      !isBareWorkspaceId(s.label) &&
+      !isBareTopologyId(s.scheduleSummary) &&
+      !isBareWorkspaceId(s.scheduleSummary),
   );
 }
 
@@ -551,13 +598,16 @@ function isCoordinatorBotCandidate(
  */
 export function computeLiveGraphLayout(params: {
   topology: BotGraphTopologyPayload;
+  extraEdges?: readonly BotGraphTopologyEdge[];
   visibleBots: readonly BotGraphTopologyBotNode[];
   visibleWorkspaces: readonly BotGraphTopologyWorkspaceGroup[];
   show30dOverlay: boolean;
   width: number;
 }): LiveGraphLayout {
-  const { topology, visibleBots, visibleWorkspaces, show30dOverlay } = params;
-  const totalWidth = Math.max(760, Math.round(params.width));
+  const { topology, extraEdges, visibleBots, visibleWorkspaces, show30dOverlay } = params;
+  const safeWidth = Number.isFinite(params.width) ? params.width : 960;
+  const totalWidth = Math.max(760, Math.round(safeWidth));
+  const combinedEdges = extraEdges ? [...topology.edges, ...extraEdges] : topology.edges;
 
   const visibleBotKeySet = new Set(visibleBots.map((b) => b.nodeKey));
   const coordBots: BotGraphTopologyBotNode[] = [];
@@ -781,7 +831,10 @@ export function computeLiveGraphLayout(params: {
     return 0;
   };
 
-  topology.edges.forEach((edge) => {
+  const seenEdgeKeys = new Set<string>();
+  combinedEdges.forEach((edge) => {
+    if (seenEdgeKeys.has(edge.edgeKey)) return;
+    seenEdgeKeys.add(edge.edgeKey);
     if (
       edge.kind === "trigger_bot" ||
       edge.kind === "trigger_thread" ||
@@ -818,7 +871,11 @@ export function computeLiveGraphLayout(params: {
 
   // Compute SVG edge paths, arcing cleanly around intermediate column cards
   const edgePaths: LiveGraphEdgePath[] = [];
-  let maxArcClearance = 0;
+  let maxTopShift = 0;
+  let maxBottomY = stageHeight;
+  let maxRightX = totalWidth;
+  const maxColIndex: 2 | 3 = hasCoordinator ? 3 : 2;
+  const minArcTopY = 20;
 
   bucketMap.forEach((bucket, pairKey) => {
     const fromRect = rectByKey.get(bucket.fromNodeKey)!;
@@ -828,12 +885,18 @@ export function computeLiveGraphLayout(params: {
     const isBypass = colSpan >= 2;
 
     if (fromRect.col === toRect.col) {
-      const startX = fromRect.x + fromRect.width;
+      const curveLeft = fromRect.col === maxColIndex;
+      const startX = curveLeft ? fromRect.x : fromRect.x + fromRect.width;
       const startY = fromRect.y + fromRect.height / 2;
-      const endX = toRect.x + toRect.width;
+      const endX = curveLeft ? toRect.x : toRect.x + toRect.width;
       const endY = toRect.y + toRect.height / 2;
-      const ctrlX = Math.max(startX, endX) + 46;
+      const ctrlX = curveLeft ? Math.min(startX, endX) - 46 : Math.max(startX, endX) + 46;
+      if (!curveLeft) {
+        maxRightX = Math.max(maxRightX, ctrlX + 24);
+      }
       const d = `M ${startX} ${startY} C ${ctrlX} ${startY}, ${ctrlX} ${endY}, ${endX} ${endY}`;
+      const midY = (startY + endY) / 2;
+      maxBottomY = Math.max(maxBottomY, startY + 24, endY + 24, midY + 28);
       edgePaths.push({
         edgeKey: pairKey,
         fromNodeKey: bucket.fromNodeKey,
@@ -846,7 +909,7 @@ export function computeLiveGraphLayout(params: {
         d,
         arrowPoints: buildArrowPoints(endX, endY, ctrlX, endY),
         midX: 0.125 * startX + 0.75 * ctrlX + 0.125 * endX,
-        midY: (startY + endY) / 2,
+        midY,
       });
       return;
     }
@@ -872,10 +935,9 @@ export function computeLiveGraphLayout(params: {
       if (goAbove) {
         startY = fromRect.y;
         const minMidY = middleRects.reduce((m, r) => Math.min(m, r.y), toRect.y);
-        ctrlY = Math.min(startY - 64, minMidY - 56, endY - 40);
-        if (ctrlY < topY + 12) {
-          maxArcClearance = Math.max(maxArcClearance, topY + 12 - ctrlY);
-          ctrlY = topY + 12;
+        ctrlY = Math.min(startY - 64, minMidY - 76, endY - 40);
+        if (ctrlY < minArcTopY) {
+          maxTopShift = Math.max(maxTopShift, minArcTopY - ctrlY);
         }
       } else {
         startY = fromRect.y + fromRect.height;
@@ -883,12 +945,13 @@ export function computeLiveGraphLayout(params: {
           (m, r) => Math.max(m, r.y + r.height),
           toRect.y + toRect.height,
         );
-        ctrlY = Math.max(startY + 64, maxMidY + 56, endY + 40);
+        ctrlY = Math.max(startY + 64, maxMidY + 76, endY + 40);
       }
       const ctrlX = startX + (endX - startX) * 0.36;
       const d = `M ${startX} ${startY} Q ${ctrlX} ${ctrlY}, ${endX} ${endY}`;
       const midX = 0.25 * startX + 0.5 * ctrlX + 0.25 * endX;
       const midY = 0.25 * startY + 0.5 * ctrlY + 0.25 * endY;
+      maxBottomY = Math.max(maxBottomY, startY + 24, ctrlY + 24, endY + 24, midY + 28);
       edgePaths.push({
         edgeKey: pairKey,
         fromNodeKey: bucket.fromNodeKey,
@@ -931,15 +994,52 @@ export function computeLiveGraphLayout(params: {
     });
   });
 
-  // Return layout without any mutating shift; stage height already covers top clearances
+  // Shift every rect and SVG path down uniformly when a top bypass arc needs extra headroom
+  const shiftRect = (r: LiveGraphNodeRect): LiveGraphNodeRect =>
+    maxTopShift > 0 ? { ...r, y: r.y + maxTopShift } : r;
+  const shiftPathD = (d: string): string => {
+    if (maxTopShift <= 0) return d;
+    return d.replace(/([MQC]\s+[^MQC]+)/g, (seg) => {
+      const cmd = seg[0]!;
+      const rest = seg.slice(1).trim();
+      const shiftedPairs = rest.split(/\s*,\s*/).map((pair) => {
+        const parts = pair.trim().split(/\s+/);
+        if (parts.length !== 2) return pair;
+        const y = Number(parts[1]);
+        return `${parts[0]} ${Number.isFinite(y) ? y + maxTopShift : parts[1]}`;
+      });
+      return `${cmd} ${shiftedPairs.join(", ")}`;
+    });
+  };
+  const shiftArrow = (pts: string): string => {
+    if (maxTopShift <= 0) return pts;
+    return pts
+      .split(/\s+/)
+      .map((pt) => {
+        const [px, py] = pt.split(",");
+        const y = Number(py);
+        return `${px},${Number.isFinite(y) ? (y + maxTopShift).toFixed(1) : py}`;
+      })
+      .join(" ");
+  };
+
   return {
-    width: totalWidth,
-    height: stageHeight + maxArcClearance,
+    width: Math.max(totalWidth, Math.round(maxRightX)),
+    height: Math.max(stageHeight, Math.ceil(maxBottomY)) + maxTopShift,
     columnCount,
     columns,
-    ownerRects,
-    botRects,
-    workspaceRects,
-    edgePaths,
+    ownerRects: ownerRects.map(shiftRect),
+    botRects: botRects.map(shiftRect),
+    workspaceRects: workspaceRects.map(shiftRect),
+    edgePaths: edgePaths.map((ep) =>
+      maxTopShift > 0
+        ? {
+            ...ep,
+            d: shiftPathD(ep.d),
+            arrowPoints: shiftArrow(ep.arrowPoints),
+            midY: ep.midY + maxTopShift,
+          }
+        : ep,
+    ),
   };
 }

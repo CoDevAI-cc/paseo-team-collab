@@ -3454,7 +3454,9 @@
     "liveOutgoingSection": "Outgoing summary",
     "liveScheduleTomorrow": "Tomorrow {{time}}",
     "liveScheduleInDays": "In {{days}}d {{time}}",
-    "liveScheduleMoreCount": "+{{count}}"
+    "liveScheduleMoreCount": "+{{count}}",
+    "liveFallbackWorkspace": "workspace",
+    "liveFallbackBot": "Bot"
   },
   "progressReport": {
     "mobileHeaderWithTime": "Progress {{time}}",

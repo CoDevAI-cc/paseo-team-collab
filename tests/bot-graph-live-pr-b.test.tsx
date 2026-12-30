@@ -38,8 +38,12 @@ import {
 import {
   computeLiveGraphLayout,
   deriveRootTaskBusinessStage,
+  filterCleanUpcomingSchedules,
+  filterLiveWorkspaces,
+  formatOutgoingSummaryLabel,
   sortRootTasksByUrgency,
 } from "../client/bot-graph-live-model.js";
+import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
 import { registerTeamCollabHost } from "../client/host-registry.js";
 import { resetSidebarPreferencesForTests } from "../client/web.js";
@@ -82,8 +86,18 @@ describe("PR-B Live Redesign", () => {
     vi.restoreAllMocks();
   });
 
-  it("keeps topbar <= 2 rows, renders P0 action strip in non-empty and empty states, and opens bot drawer via Handle button", async () => {
+  it("keeps topbar <= 2 rows with 3+ P0 items in horizontal scroll, renders empty state, and opens bot drawer via Handle button", async () => {
     const prodLive = makeProdLive();
+    const threePendingLive: BotGraphTopologyPayload = {
+      ...prodLive,
+      needsReplyBotCount: 3,
+      needsReplyThreadCount: 7,
+      bots: prodLive.bots.map((b) =>
+        b.botId === "acme-eng"
+          ? { ...b, status: "needs_input" as const, needsReplyThreadCount: 1 }
+          : b,
+      ),
+    };
     const zeroPendingLive: BotGraphTopologyPayload = {
       ...prodLive,
       needsReplyBotCount: 0,
@@ -97,7 +111,7 @@ describe("PR-B Live Redesign", () => {
       })),
     };
 
-    let currentPayload = prodLive;
+    let currentPayload = threePendingLive;
     const reg = registerTeamCollabHost({
       hostId: "prb-p0-host",
       assignWorkspace: vi.fn(),
@@ -132,12 +146,17 @@ describe("PR-B Live Redesign", () => {
         await flush();
       });
 
-      // Strictly 2 topbar rows: row-1 + controls-row (P0 strip)
+      // Strictly 2 topbar rows: row-1 + single-line non-wrapping controls-row (P0 strip)
       expect(findByTestIdUnique(tree.root, "bot-graph-topbar-row-1")).toBeDefined();
       expect(findByTestIdUnique(tree.root, "bot-graph-controls-row")).toBeDefined();
-      expect(findByTestIdUnique(tree.root, "bot-graph-p0-strip")).toBeDefined();
+      const p0Strip = findByTestIdUnique(tree.root, "bot-graph-p0-strip");
+      expect(p0Strip).toBeDefined();
+      expect(
+        (StyleSheet.flatten(p0Strip.props.style as never) as { flexWrap?: string }).flexWrap,
+      ).toBe("nowrap");
       expect(findByTestIdUnique(tree.root, "bot-graph-p0-item-acme-ops")).toBeDefined();
       expect(findByTestIdUnique(tree.root, "bot-graph-p0-item-acme-coord")).toBeDefined();
+      expect(findByTestIdUnique(tree.root, "bot-graph-p0-item-acme-eng")).toBeDefined();
       expect(
         collectTextContent(findByTestIdUnique(tree.root, "bot-graph-running-summary")).join(" "),
       ).toContain("botGraph.runningSummary");
@@ -238,14 +257,109 @@ describe("PR-B Live Redesign", () => {
     expect(layout3.columns.map((c) => c.role)).toEqual(["owner", "exec", "ws"]);
   });
 
-  it("renders four-corner badges, hides 30d badge by default, opens bot schedules drawer, sorts P1 honestly, and wires hiddenSummary footer jumps", async () => {
+  it("retains real wks_* workspaces with metadata while dropping bare wks_* and empty groups", () => {
+    const prodLive = makeProdLive();
+    const realWks = {
+      ...prodLive.workspaceGroups[0]!,
+      nodeKey: "ws:wks_real1234",
+      workspaceId: "wks_real1234",
+      name: "acme-hub",
+      projectName: "acme-hub",
+      branch: "feat/keep-me",
+      displayLabel: "acme-hub / feat/keep-me",
+    };
+    const bareWks = {
+      nodeKey: "ws:wks_71fdb1b75a6d8425",
+      workspaceId: "wks_71fdb1b75a6d8425",
+      name: "wks_71fdb1b75a6d8425",
+      projectName: null,
+      branch: null,
+      displayLabel: "wks_71fdb1b75a6d8425",
+      ownerId: null,
+      ownerName: null,
+      activeAgents: [...prodLive.workspaceGroups[0]!.activeAgents],
+      archivedAgents: [],
+      archivedCount: 0,
+    };
+    const emptyNamed = {
+      ...prodLive.workspaceGroups[0]!,
+      nodeKey: "ws:ws-empty",
+      workspaceId: "ws-empty",
+      activeAgents: [],
+    };
+    const res = filterLiveWorkspaces([realWks, bareWks, emptyNamed]);
+    expect(res.visible.map((w) => w.workspaceId)).toEqual(["wks_real1234"]);
+    expect(res.omittedCount).toBe(2);
+  });
+
+  it("handles NaN width, top/bottom bypass arc bounds, and rightmost same-column curve-left", () => {
+    const prodLive = makeProdLive();
+    const visibleBots = prodLive.bots.filter((b) =>
+      ["acme-coord", "acme-ops", "acme-eng"].includes(b.botId),
+    );
+    const nanLayout = computeLiveGraphLayout({
+      topology: prodLive,
+      visibleBots,
+      visibleWorkspaces: prodLive.workspaceGroups,
+      show30dOverlay: false,
+      width: Number.NaN,
+    });
+    expect(Number.isFinite(nanLayout.width)).toBe(true);
+    expect(nanLayout.width).toBeGreaterThanOrEqual(760);
+
+    // Same-column edge on rightmost workspace column curves left without exceeding stage width
+    const wsSameColEdge: BotGraphTopologyEdge = {
+      edgeKey: "workspace_link:active:ws0->ws1",
+      kind: "workspace_link",
+      layer: "active",
+      fromNodeKey: prodLive.workspaceGroups[0]!.nodeKey,
+      toNodeKey: prodLive.workspaceGroups[1]!.nodeKey,
+      count: 1,
+      severity: "normal",
+      rootTaskIds: [],
+      items: [],
+    };
+    // Bottom bypass arc from Owner to CTO (below Coordinator)
+    const bottomBypass: BotGraphTopologyEdge = {
+      edgeKey: "member_thread:active:owner->eng",
+      kind: "member_thread",
+      layer: "active",
+      fromNodeKey: "member:acme-owner",
+      toNodeKey: "bot:acme-eng",
+      count: 2,
+      severity: "normal",
+      rootTaskIds: [],
+      items: [],
+    };
+    const bounded = computeLiveGraphLayout({
+      topology: { ...prodLive, edges: [...prodLive.edges, wsSameColEdge, bottomBypass] },
+      visibleBots,
+      visibleWorkspaces: prodLive.workspaceGroups,
+      show30dOverlay: false,
+      width: 960,
+    });
+    const wsEdgePath = bounded.edgePaths.find((e) =>
+      e.edgeKey.includes("ws-acme-funnel->ws:ws-acme-recipes"),
+    );
+    expect(wsEdgePath).toBeDefined();
+    expect(wsEdgePath!.midX).toBeLessThan(bounded.workspaceRects[0]!.x);
+    expect(bounded.edgePaths.every((e) => e.midY > 0 && e.midY < bounded.height)).toBe(true);
+    // Verify top bypass arc control Y is never clipped above 0
+    const topArc = bounded.edgePaths.find(
+      (e) => e.fromNodeKey === "member:acme-owner" && e.toNodeKey === "bot:acme-ops",
+    );
+    const qMatch = topArc?.d.match(/Q\s+[\d.-]+\s+([\d.-]+)/);
+    expect(Number(qMatch?.[1])).toBeGreaterThanOrEqual(20);
+  });
+
+  it("renders four-corner badges, fetches history_30d lazily for single 30d overlay toggle without zeroing hiddenSummary, uses i18n outgoing labels, and prevents bare-ID fallbacks in drawer", async () => {
     const prodFull = buildShowcaseBotTopology("mac-studio-01", { density: "prod", mode: "full" });
     const prodLive = makeProdLive();
-    // Feed prodLive (with 30d edge count on acme-ops so toggling 30d overlay shows badge)
-    const liveWithHist: BotGraphTopologyPayload = {
-      ...prodLive,
+    const histPayload: BotGraphTopologyPayload = {
+      ...prodFull,
+      mode: "history_30d",
       edges: [
-        ...prodLive.edges,
+        ...prodFull.edges,
         {
           edgeKey: "hist:bot:acme-ops->bot:acme-eng",
           kind: "bot_bot_history_30d",
@@ -260,13 +374,20 @@ describe("PR-B Live Redesign", () => {
       ],
     };
 
+    const requestedModes: string[] = [];
     const reg = registerTeamCollabHost({
       hostId: "prb-prod-host",
       assignWorkspace: vi.fn(),
       fetchSnapshot: vi.fn(),
       openUsageScreen: vi.fn(),
       openSettingsScreen: vi.fn(),
-      getBotTopology: async (input) => (input?.mode === "live" ? liveWithHist : prodFull),
+      getBotTopology: async (input) => {
+        const mode = input?.mode ?? "full";
+        requestedModes.push(mode);
+        if (mode === "live") return prodLive;
+        if (mode === "history_30d") return histPayload;
+        return prodFull;
+      },
       getBotTaskFlow: async (input) =>
         buildShowcaseBotTaskFlow("mac-studio-01", input.rootTaskIds ?? [input.rootTaskId!]),
     });
@@ -317,7 +438,7 @@ describe("PR-B Live Redesign", () => {
         tree.root.findAll((n) => n.props?.testID === "graph-node-bot:acme-curator"),
       ).toHaveLength(0);
 
-      // Toggle 30d overlay -> bot-badge-hist appears
+      // Toggle 30d overlay -> lazily fetches history_30d, renders 30d:14 badge, and KEEPS hiddenSummary intact
       await act(async () => {
         (
           findByTestIdUnique(tree.root, "bot-live-overlay-30d-toggle").props as {
@@ -326,9 +447,47 @@ describe("PR-B Live Redesign", () => {
         ).onPress();
         await flush();
       });
+      expect(requestedModes).toContain("history_30d");
       expect(
         collectTextContent(findByTestIdUnique(tree.root, "bot-badge-hist-acme-ops")).join(" "),
       ).toContain("14");
+      expect(
+        collectTextContent(findByTestIdUnique(tree.root, "bot-live-footer-triggers")).join(" "),
+      ).toContain("20");
+      expect(
+        collectTextContent(findByTestIdUnique(tree.root, "bot-live-footer-empty-ws")).join(" "),
+      ).toContain("10");
+
+      // Schedule badge uses HH:mm (+N) format and structured outgoingSummary prefers i18n over raw label
+      expect(
+        collectTextContent(findByTestIdUnique(tree.root, "bot-badge-in-acme-ops")).join(" "),
+      ).toContain("liveScheduleMoreCount");
+      expect(
+        collectTextContent(findByTestIdUnique(tree.root, "bot-badge-out-acme-eng")).join(" "),
+      ).toContain("liveOutSummaryWsAgents");
+      expect(
+        collectTextContent(findByTestIdUnique(tree.root, "bot-badge-out-acme-eng")).join(" "),
+      ).not.toContain("3 工作区 · 7 代理");
+      expect(
+        formatOutgoingSummaryLabel(
+          { label: "guardrail:budget", workspaceCount: 0, agentCount: 0, blockedCount: 0 },
+          {
+            wsAgents: (w, a) => `${w}/${a}`,
+            agents: (a) => `${a}`,
+            blocked: (c) => `${c}`,
+          },
+        ),
+      ).toBeNull();
+      expect(
+        filterCleanUpcomingSchedules([
+          {
+            id: "wks_1234abcd",
+            label: "Bad",
+            nextRunAt: "2026-12-30T20:00:00.000Z",
+            scheduleSummary: "0 * * * *",
+          },
+        ]),
+      ).toEqual([]);
 
       // Click top-left schedule badge -> opens ONLY that bot's schedules drawer
       await act(async () => {
@@ -399,9 +558,11 @@ describe("PR-B Live Redesign", () => {
       // Jump back to Live, then click P1 root card -> jumps to Task Flow tab
       await act(async () => {
         (
-          tree.root.find((n) => n.props?.accessibilityLabel === "botGraph.tabTopology").props as {
-            onPress: () => void;
-          }
+          tree.root.find(
+            (n) =>
+              typeof n.props?.accessibilityLabel === "string" &&
+              n.props.accessibilityLabel.startsWith("botGraph.tabTopology"),
+          ).props as { onPress: () => void }
         ).onPress();
         await flush();
       });
@@ -418,9 +579,11 @@ describe("PR-B Live Redesign", () => {
       // Check 390x844 narrow layout stacks canvas header cleanly without overlapping flex:1 row
       await act(async () => {
         (
-          tree.root.find((n) => n.props?.accessibilityLabel === "botGraph.tabTopology").props as {
-            onPress: () => void;
-          }
+          tree.root.find(
+            (n) =>
+              typeof n.props?.accessibilityLabel === "string" &&
+              n.props.accessibilityLabel.startsWith("botGraph.tabTopology"),
+          ).props as { onPress: () => void }
         ).onPress();
         await flush();
       });
@@ -441,5 +604,127 @@ describe("PR-B Live Redesign", () => {
     } finally {
       reg.dispose();
     }
+  });
+
+  it("omits bare outgoingSummary in bot drawer, falls back safely on bare schedule label, and avoids SYSTEM_BOT_DEFAULT_EMAIL for human workspace owners", async () => {
+    const prodLive = makeProdLive();
+    const badBot = {
+      ...prodLive.bots[0]!,
+      outgoingSummary: { label: "guardrail:budget" },
+      upcomingSchedules: [
+        {
+          id: "sch_clean",
+          label: "sch 89415736",
+          nextRunAt: "2026-12-30T20:00:00.000Z",
+          scheduleSummary: "0 * * * *",
+        },
+      ],
+    };
+    const humanWs = {
+      ...prodLive.workspaceGroups[0]!,
+      ownerId: "alice",
+      ownerName: "Alice",
+      activeAgents: [
+        {
+          ...prodLive.workspaceGroups[0]!.activeAgents[0]!,
+          ownerBotId: null,
+          pendingPermissions: [
+            {
+              requestId: "perm_h_1",
+              kind: "tool" as const,
+              name: "Bash",
+              title: "Run check",
+              description: "desc",
+              command: "ls",
+              filePath: null,
+              canApproveInPlace: true,
+              actions: [
+                {
+                  id: "allow",
+                  label: "Allow",
+                  behavior: "allow" as const,
+                  variant: "primary" as const,
+                  isPersistent: false,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    let botDrawer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      botDrawer = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: badBot }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={prodLive}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      botDrawer.root.findAll(
+        (n) => n.props?.testID === `bot-graph-drawer-outgoing-${badBot.botId}`,
+      ),
+    ).toHaveLength(0);
+    await act(async () => botDrawer.unmount());
+
+    let schDrawer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      schDrawer = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot_schedules", bot: badBot }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={prodLive}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(collectTextContent(schDrawer.root).join(" ")).not.toContain("sch 89415736");
+    await act(async () => schDrawer.unmount());
+
+    let wsDrawer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      wsDrawer = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "workspace", workspace: humanWs }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={prodLive}
+          flow={null}
+          wideDesktop
+          theme={TEST_THEME}
+          layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    // Human workspace owner must not trigger fake bot email inside rendered permission panel
+    expect(collectTextContent(wsDrawer.root).join(" ")).not.toContain("system-bot@paseo.local");
+    await act(async () => wsDrawer.unmount());
   });
 });

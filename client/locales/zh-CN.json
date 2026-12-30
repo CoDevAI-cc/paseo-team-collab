@@ -3454,7 +3454,9 @@
     "liveOutgoingSection": "出去与派活摘要",
     "liveScheduleTomorrow": "明日 {{time}}",
     "liveScheduleInDays": "{{days}}天后 {{time}}",
-    "liveScheduleMoreCount": "+{{count}}"
+    "liveScheduleMoreCount": "+{{count}}",
+    "liveFallbackWorkspace": "工作区",
+    "liveFallbackBot": "Bot"
   },
   "progressReport": {
     "mobileHeaderWithTime": "进展 {{time}}",

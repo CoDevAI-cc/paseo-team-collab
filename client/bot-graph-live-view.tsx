@@ -19,6 +19,7 @@ import {
   computeLiveRunningAgentCount,
   computeLiveWorkspaceStatus,
   filterLiveWorkspaces,
+  formatOutgoingSummaryLabel,
   getBotDisplayShortLabel,
   isSilentIdleBot,
   sanitizeLiveText,
@@ -35,6 +36,7 @@ import { GraphEdgeSvgOverlay, type GraphSvgPathSpec } from "./web.js";
 
 export interface BotGraphLiveViewProps {
   topology: BotGraphTopologyPayload;
+  historyOverlayEdges?: readonly BotGraphTopologyEdge[];
   show30dOverlay: boolean;
   showIdleBots: boolean;
   selectedKey: string | null;
@@ -142,12 +144,15 @@ function resolveBotStatusBadgeColors(
   };
 }
 
-function formatWorkspaceParts(wg: BotGraphTopologyWorkspaceGroup): {
+function formatWorkspaceParts(
+  wg: BotGraphTopologyWorkspaceGroup,
+  fallbackWorkspaceLabel: string,
+): {
   repo: string;
   branch: string | null;
   fullLabel: string;
 } {
-  const fullLabel = sanitizeLiveText(formatWorkspaceLabel(wg)) || "workspace";
+  const fullLabel = sanitizeLiveText(formatWorkspaceLabel(wg)) || fallbackWorkspaceLabel;
   const repo = sanitizeLiveText(wg.projectName) || sanitizeLiveText(wg.name) || fullLabel;
   const branch = sanitizeLiveText(wg.branch) || null;
   if (branch && fullLabel.includes(" / ")) {
@@ -189,6 +194,7 @@ function synthesizeEdge(
 
 export function BotGraphLiveView({
   topology,
+  historyOverlayEdges,
   show30dOverlay,
   showIdleBots,
   selectedKey,
@@ -203,6 +209,17 @@ export function BotGraphLiveView({
   onJumpToArchivedWorkspaces,
 }: BotGraphLiveViewProps) {
   const { t } = useTeamCollabTranslation();
+  const fallbackBotLabel = t("botGraph.liveFallbackBot");
+  const fallbackWorkspaceLabel = t("botGraph.liveFallbackWorkspace");
+  const outgoingFormatters = useMemo(
+    () => ({
+      wsAgents: (ws: number, agents: number) =>
+        t("botGraph.liveOutSummaryWsAgents", { ws, agents }),
+      agents: (agents: number) => t("botGraph.liveOutSummaryAgents", { agents }),
+      blocked: (count: number) => t("botGraph.liveOutSummaryBlocked", { count }),
+    }),
+    [t],
+  );
   const [hoveredEdgeKey, setHoveredEdgeKey] = useState<string | null>(null);
 
   const isWideSplit = containerWidth >= 1020;
@@ -237,7 +254,10 @@ export function BotGraphLiveView({
     [topology.bots, visibleWorkspaces, showIdleBots],
   );
 
-  const historyCountsByBot = useMemo(() => computeHistoryCountsByBot(topology), [topology]);
+  const historyCountsByBot = useMemo(
+    () => computeHistoryCountsByBot(topology, show30dOverlay ? historyOverlayEdges : undefined),
+    [topology, historyOverlayEdges, show30dOverlay],
+  );
 
   const sortedRootTasks = useMemo(
     () => sortRootTasksByUrgency(topology.rootTaskChoices),
@@ -256,12 +276,20 @@ export function BotGraphLiveView({
     () =>
       computeLiveGraphLayout({
         topology,
+        extraEdges: show30dOverlay ? historyOverlayEdges : undefined,
         visibleBots,
         visibleWorkspaces,
         show30dOverlay,
         width: graphLayoutWidth,
       }),
-    [topology, visibleBots, visibleWorkspaces, show30dOverlay, graphLayoutWidth],
+    [
+      topology,
+      historyOverlayEdges,
+      visibleBots,
+      visibleWorkspaces,
+      show30dOverlay,
+      graphLayoutWidth,
+    ],
   );
 
   const memberByKey = useMemo(
@@ -432,7 +460,7 @@ export function BotGraphLiveView({
 
   const renderWorkspaceListCard = (wg: BotGraphTopologyWorkspaceGroup) => {
     const wsStatus = computeLiveWorkspaceStatus(wg);
-    const { fullLabel } = formatWorkspaceParts(wg);
+    const { fullLabel } = formatWorkspaceParts(wg, fallbackWorkspaceLabel);
     const ownerName = sanitizeLiveText(wg.ownerName);
 
     let statusText = t("botGraph.liveStatusSettled");
@@ -500,7 +528,9 @@ export function BotGraphLiveView({
     );
   };
 
-  const idleBotNames = silentIdleBots.map((b) => getBotDisplayShortLabel(b)).join(" / ");
+  const idleBotNames = silentIdleBots
+    .map((b) => getBotDisplayShortLabel(b, fallbackBotLabel))
+    .join(" / ");
   const graphPanelContent = (
     <View
       testID="bot-live-graph-panel"
@@ -892,13 +922,13 @@ export function BotGraphLiveView({
                       numberOfLines={1}
                       style={[styles.nodeTitle, { color: theme.colors.foreground }]}
                     >
-                      {getBotDisplayShortLabel(bot)}
+                      {getBotDisplayShortLabel(bot, fallbackBotLabel)}
                     </Text>
                     <Text
                       numberOfLines={1}
                       style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
                     >
-                      {sanitizeLiveText(bot.name) || getBotDisplayShortLabel(bot)}
+                      {sanitizeLiveText(bot.name) || getBotDisplayShortLabel(bot, fallbackBotLabel)}
                     </Text>
                   </Pressable>
 
@@ -920,7 +950,7 @@ export function BotGraphLiveView({
                       <Icon name="Clock" size={10} color={theme.colors.accent} />
                       <Text style={[styles.portBadgeText, { color: theme.colors.accent }]}>
                         {corners.extraScheduleCount > 0
-                          ? `${corners.firstScheduleTime} +${corners.extraScheduleCount}`
+                          ? `${corners.firstScheduleTime} (${t("botGraph.liveScheduleMoreCount", { count: corners.extraScheduleCount })})`
                           : corners.firstScheduleTime}
                       </Text>
                     </Pressable>
@@ -946,29 +976,36 @@ export function BotGraphLiveView({
                   </Pressable>
 
                   {/* Bottom-Right Corner Badge: OUT */}
-                  {corners.outgoingLabel ? (
-                    <Pressable
-                      testID={`bot-badge-out-${bot.botId}`}
-                      accessibilityRole="button"
-                      onPress={() => onSelect({ kind: "bot", bot })}
-                      style={[
-                        styles.portBadge,
-                        styles.portBottomRight,
-                        {
-                          backgroundColor: theme.colors.surface2,
-                          borderColor: theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Icon name="ArrowUpRight" size={10} color={theme.colors.foreground} />
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.portBadgeText, { color: theme.colors.foreground }]}
+                  {(() => {
+                    const outText = formatOutgoingSummaryLabel(
+                      bot.outgoingSummary,
+                      outgoingFormatters,
+                    );
+                    if (!outText) return null;
+                    return (
+                      <Pressable
+                        testID={`bot-badge-out-${bot.botId}`}
+                        accessibilityRole="button"
+                        onPress={() => onSelect({ kind: "bot", bot })}
+                        style={[
+                          styles.portBadge,
+                          styles.portBottomRight,
+                          {
+                            backgroundColor: theme.colors.surface2,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
                       >
-                        {corners.outgoingLabel}
-                      </Text>
-                    </Pressable>
-                  ) : null}
+                        <Icon name="ArrowUpRight" size={10} color={theme.colors.foreground} />
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.portBadgeText, { color: theme.colors.foreground }]}
+                        >
+                          {outText}
+                        </Text>
+                      </Pressable>
+                    );
+                  })()}
 
                   {/* Bottom-Left Corner Badge: 30d HISTORY (hidden by default!) */}
                   {show30dOverlay ? (
@@ -998,7 +1035,7 @@ export function BotGraphLiveView({
               if (!wg) return null;
               const isSelected = selectedKey === wg.nodeKey;
               const wsStatus = computeLiveWorkspaceStatus(wg);
-              const { repo, branch } = formatWorkspaceParts(wg);
+              const { repo, branch } = formatWorkspaceParts(wg, fallbackWorkspaceLabel);
               const ownerName = sanitizeLiveText(wg.ownerName);
               let statusKind: "blocked" | "running" | "idle" = "idle";
               let wsStatusText = t("botGraph.liveStatusIdle");
@@ -1018,7 +1055,8 @@ export function BotGraphLiveView({
                 ? `${t("botGraph.liveWsOwnerPrefix", { owner: ownerName })} · ${wsRunLabel}`
                 : wsRunLabel;
               const wsOutLabel =
-                sanitizeLiveText(wg.outgoingSummary?.label) || t("botGraph.liveWsOutPending");
+                formatOutgoingSummaryLabel(wg.outgoingSummary, outgoingFormatters) ??
+                t("botGraph.liveWsOutPending");
 
               return (
                 <View

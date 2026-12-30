@@ -444,12 +444,14 @@ export function SegmentedTabs<Value extends string>({
     >
       {options.map((opt) => {
         const active = opt.value === value;
+        const hasBadge = typeof opt.badge === "number" && opt.badge > 0;
+        const a11yLabel = hasBadge ? `${opt.label} (${opt.badge})` : opt.label;
         return (
           <Pressable
             key={opt.value}
             testID={itemTestIdPrefix ? `${itemTestIdPrefix}-${opt.value}` : undefined}
             accessibilityRole="button"
-            accessibilityLabel={opt.label}
+            accessibilityLabel={a11yLabel}
             accessibilityState={{ selected: active, disabled }}
             disabled={disabled}
             onPress={() => {
@@ -473,6 +475,7 @@ export function SegmentedTabs<Value extends string>({
               style={[
                 uiStyles.segmentLabel,
                 {
+                  flexShrink: 1,
                   color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
                   fontWeight: active ? "500" : "400",
                 },
