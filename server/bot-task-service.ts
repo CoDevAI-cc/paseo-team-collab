@@ -2786,6 +2786,7 @@ export class BotTaskService {
     rows: readonly BotTaskDbRow[];
     liveMap: Map<string, LiveAgentMeta> | null;
     nowMs: number;
+    paseo?: PaseoApi | null;
     canViewTask?: (row: BotTaskDbRow) => boolean;
     canViewThreadBot?: (botId: string) => boolean;
     direction?: BotTaskListDirection;
@@ -2796,6 +2797,7 @@ export class BotTaskService {
   }): BotTaskRecord[] {
     const { liveMap, nowMs } = params;
     if (params.rows.length === 0) return [];
+    const activePaseo = params.paseo ?? this.getPaseo?.() ?? null;
 
     const effectiveDirection: BotTaskListDirection = params.direction ?? "received";
     const hydrationCtx =
@@ -3709,7 +3711,7 @@ export class BotTaskService {
             latestSettled.status === "completed" &&
             !isDelegationTimeoutOutcome(latestSettled) &&
             (latestSettled.verdict ?? null) === null &&
-            this.resolveDelegationRequiresVerdict(latestSettled, null, botById)
+            this.resolveDelegationRequiresVerdict(latestSettled, activePaseo, botById)
           ) {
             driftState = "needs_review";
             driftReason = "completed_review_delegation_missing_verdict";
@@ -4626,6 +4628,7 @@ export class BotTaskService {
         rows: activeLinkedRows,
         liveMap,
         nowMs,
+        paseo: params.paseo,
         canViewTask: canViewMemberTask,
         canViewThreadBot,
         direction,
@@ -4878,6 +4881,7 @@ export class BotTaskService {
       rows: queried.rows,
       liveMap,
       nowMs,
+      paseo: params.paseo,
       canViewTask: canViewMemberTask,
       canViewThreadBot,
       direction,
@@ -4917,6 +4921,7 @@ export class BotTaskService {
       rows: [raw],
       liveMap,
       nowMs,
+      paseo: params.paseo,
       canViewTask: canViewMemberTask,
       canViewThreadBot,
       forceSubtreeProgress: true,
@@ -8777,7 +8782,10 @@ export class BotTaskService {
       return { completed: false, taskId, reason: "blocking_verdict" };
     }
     const requiresVerdict =
-      params.requireVerdict === true || (delegation.intent ?? "task") !== "task";
+      (delegation.intent ?? "task") !== "task" ||
+      (params.requireVerdict !== undefined
+        ? params.requireVerdict
+        : this.resolveDelegationRequiresVerdict(delegation, params.paseo));
     if (requiresVerdict && effectiveVerdict === null) {
       return { completed: false, taskId, reason: "missing_verdict" };
     }

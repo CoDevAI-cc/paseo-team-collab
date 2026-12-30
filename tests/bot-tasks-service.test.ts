@@ -10139,6 +10139,20 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
       taskId: taskCollaboratorNoVerdict.task.taskId,
       reason: "missing_verdict",
     });
+    // Omitted requireVerdict falls back to resolveDelegationRequiresVerdict (default approver bot)
+    expect(
+      await taskService.maybeAutoCompleteDelegationWrapperTask({
+        delegation: taskApproverDefaultMissing.del,
+        verdict: null,
+        source: "delegation_settlement",
+        nowMs,
+        paseo: mockPaseo as never,
+      }),
+    ).toEqual({
+      completed: false,
+      taskId: taskApproverDefaultMissing.task.taskId,
+      reason: "missing_verdict",
+    });
 
     // Orphan reconciler skips review/approver missing verdict, auto-closes collaborator task & approved review
     const recRes = await taskService.reconcileOrphanDelegationTasks({
@@ -10193,5 +10207,57 @@ describe("sourceAgentId implicit source thread binding on task creation", () => 
     expect(detailApproverDefault.detail?.task.driftReason).toBe(
       "completed_review_delegation_missing_verdict",
     );
+
+    // Live paseo snapshot (via getPaseo) drives per-agent attachedRole overrides in hydrateTaskRecords
+    const taskApproverOverriddenToCollab = seed("approver_override_collab", {
+      bot: approverBot,
+      intent: "task",
+      verdict: null,
+      callerAgentId: "ag_caller_override_collab",
+    });
+    callerMetaByAgent.set("ag_caller_override_collab", {
+      [TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY]: { [approverBot.id]: "collaborator" },
+    });
+    const taskServiceWithPaseo = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => roster,
+      getPaseo: () => mockPaseo as never,
+    });
+    try {
+      const detailApproverAttached = await taskServiceWithPaseo.getTaskForMember({
+        actorMemberId: "alice",
+        taskId: taskApproverAttachedMissing.task.taskId,
+        nowMs,
+      });
+      expect(detailApproverAttached.detail?.task.driftState).toBe("needs_review");
+      expect(detailApproverAttached.detail?.task.driftReason).toBe(
+        "completed_review_delegation_missing_verdict",
+      );
+
+      const detailOverrideCollab = await taskServiceWithPaseo.getTaskForMember({
+        actorMemberId: "alice",
+        taskId: taskApproverOverriddenToCollab.task.taskId,
+        nowMs,
+      });
+      expect(detailOverrideCollab.detail?.task.driftState).not.toBe("needs_review");
+      expect(detailOverrideCollab.detail?.task.driftReason).not.toBe(
+        "completed_review_delegation_missing_verdict",
+      );
+
+      const overrideCloseRes = await taskServiceWithPaseo.maybeAutoCompleteDelegationWrapperTask({
+        delegation: taskApproverOverriddenToCollab.del,
+        verdict: null,
+        source: "delegation_settlement",
+        nowMs,
+        paseo: mockPaseo as never,
+      });
+      expect(overrideCloseRes.completed).toBe(true);
+      expect(overrideCloseRes.taskId).toBe(taskApproverOverriddenToCollab.task.taskId);
+      expect(memoryStore.getTask(taskApproverOverriddenToCollab.task.taskId)?.status).toBe("done");
+    } finally {
+      taskServiceWithPaseo.dispose();
+    }
   });
 });
