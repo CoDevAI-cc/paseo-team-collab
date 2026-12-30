@@ -45,12 +45,20 @@
 
 - [ ] 为 `bot_trigger_runs` 新增 `trigger_name` 快照列与迁表逻辑，解决`定时与触发` / `历史与归档`中的历史 `sch *` 哈希名。
 
-## 二期：`指示图`视图（独立规划）
+## 二期 PR 2-1：组织形态推断、整链追踪与角色正则清理（本阶段）
 
-- [ ] 实现协作流向与指示关系增强视图（`viewMode: "indicator"`），作为默认图形子视图。
+- [x] 更新 `openspec/changes/bot-graph-live-redesign/` 4 件套，锁定二期 PR 2-1/2-2、三期细则、CMO 术语表（`Flow Graph / Virtual Office`、`Solo / Flat / Hub / Hybrid`、`Private Room`、`Share busy status`）及 `office.sharePresenceSummary` 挂载于 `TeamBotsSettingsSchema`（`shared/bots.ts`）。
+- [x] 新增 `shared/bot-graph-archetype.ts`（`inferOrgArchetype`、`isStructuredCoordinatorCandidate`、`traceConnectedChain`），零硬编码名称/角色正则，并在 `shared/bot-graph-model.ts` 轻量重导出。
+- [x] 清理 `client/bot-graph-live-model.ts` 中 `isCoordinatorBotCandidate` 的旧硬编码角色正则，改用 `isStructuredCoordinatorCandidate`。
+- [x] 新增 `tests/bot-graph-archetype.test.ts` 覆盖 4 类形态、有环/自环、多跳整链追踪、截断、悬空边、旧正则回归与源码零硬编码扫描，通过相关单测与校验门禁。
 
-## 三期：2.5D `数字办公室`与配置入口（独立规划）
+## 二期 PR 2-2：`指示图 / Flow Graph` 视图（独立 PR）
 
-- [ ] 实现 Web-only 通用化 2.5D 数字办公室（参数化布局、4 类组织形态、`>6` 溢出折叠）。
-- [ ] 落地同 Host/Env 默认开启的磨砂占位汇总（`office.sharePresenceSummary` 默认 `true`，保留管理员关闭开关；前端不可点进抽屉；跨 Host/Env 不透出）。
-- [ ] 同期落地数字办公室配置入口（`officeRoom`、`roleLabel`、`sharePresenceSummary` 开关等）。
+- [ ] 在 `client/` 接入 `inferOrgArchetype` 与 `traceConnectedChain`，实现协作流向、整链高亮与 `viewMode: "indicator"` 子视图切换。
+- [ ] 完成 `preview/` 夹具补充与深浅色/窄宽视图视觉复核。
+
+## 三期：2.5D `数字办公室 / Virtual Office` 与配置入口（独立规划）
+
+- [ ] 实现 Web-only 通用化 2.5D 数字办公室（参数化布局、4 类组织形态 `独立助手 / Solo`、`扁平直管 / Flat`、`星型总管 / Hub`、`混合团队 / Hybrid`、`>6` 溢出折叠）。
+- [ ] 在 `TeamBotsSettingsSchema`（`shared/bots.ts`，避开 `shared/settings.ts`）落地 `office.sharePresenceSummary`（默认 `true`，管理员可关闭，开关文案`共享忙碌状态 / Share busy status`）。
+- [ ] 落地同 Host/Env 默认开启的`闭门办公 / Private Room`磨砂占位汇总（前端不可点进抽屉；跨 Host/Env 不透出）与配置入口（`officeRoom`、`roleLabel`）。

@@ -75,8 +75,23 @@
   - 否则若 `ownerMemberId` 非空 -> `member:<id.toLowerCase()>`
   - 否则 -> `scope === "team" ? "team:default" : "member:unknown"`
 - `BotGraphTopologyPayload` 新增可选 `hostName` 与 `viewMode?: "indicator" | "office"`（预留枚举，不影响现有 `BotGraphViewModeSchema = "topology" | "task_flow"`）。
-- `BotGraphOfficePresenceSummarySchema` 仅在契约层定义 `{ roomKey, memberDisplayName, activeCount, blockedCount, hasPendingReply }`，用于三期同 Host/Env 默认开启（`office.sharePresenceSummary` 默认 `true`，支持管理员关闭）的磨砂占位汇总；跨 Host/Env 不透出，前端不可点进抽屉。PR 1 运行时不生成或下发他人私有 Bot 的占位汇总。
-- 三期将同期设计并落地数字办公室配置入口：`officeRoom`、`roleLabel`、`office.sharePresenceSummary`。
+- `BotGraphOfficePresenceSummarySchema` 仅在契约层定义 `{ roomKey, memberDisplayName, activeCount, blockedCount, hasPendingReply }`，用于三期同 Host/Env 默认开启（`office.sharePresenceSummary` 默认 `true`，支持管理员关闭）的`闭门办公 / Private Room`磨砂占位汇总；开关文案固定为`共享忙碌状态 / Share busy status`；跨 Host/Env 不透出，前端不可点进抽屉。PR 1 运行时不生成或下发他人私有 Bot 的占位汇总。
+- 三期将 `office.sharePresenceSummary`（默认 `true`）挂载在 `TeamBotsSettingsSchema`（`shared/bots.ts`），避开 `shared/settings.ts`，并同期设计落地数字办公室配置入口（`officeRoom`、`roleLabel`、`office.sharePresenceSummary`）。
+
+## 6.1 二期 PR 2-1：纯数据驱动组织形态推断与整链追踪（`shared/bot-graph-archetype.ts`）
+
+- **零循环依赖与零硬编码**：使用最小结构化输入接口（兼容 `BotGraphTopologyBotNode` 与 `BotGraphTopologyEdge`），由 `shared/bot-graph-model.ts` 仅做轻量重导出；严禁在代码与注释中出现真实成员名、主机名、Bot ID 或旧硬编码角色名正则。
+- **4 类组织形态推断（`inferOrgArchetype`）**：
+  - 底层枚举 `"single" | "flat" | "hub_spoke" | "hybrid"`，对应文案 `独立助手 / Solo`、`扁平直管 / Flat`、`星型总管 / Hub`、`混合团队 / Hybrid`。
+  - 忽略隐藏 Bot（`hidden === true`）、自环边（`fromNodeKey === toNodeKey`）、非活跃历史层边（`layer === "history_30d"`）及非 bot→bot 协作边（仅保留 `delegation`、`cross_bot_task`、`bot_bot_active`）。
+  - 判定顺序：可见非隐藏 Bot `<= 1` → `"single"`；混合 `personal`+`team`（或多 scope）、多 `ownerMemberId`、多 `teamSlug` → `"hybrid"`；无 bot→bot 协作边 → `"flat"`；唯一中心节点（优先取 `isPrimaryPersonalBot === true`，无主个人 Bot 时按真实 `delegation` 出度 `>= 1` 推断；若存在额外 `delegation` 中心则视为多中心）且无横向边/环 → `"hub_spoke"`；其余多中心、无中心横向协作、横向边或有向环 → `"hybrid"`。
+- **结构化中心候选判断（`isStructuredCoordinatorCandidate`）**：仅依据 `isPrimaryPersonalBot === true` 或向其他可见 Bot 存在活跃 `delegation` / `cross_bot_task` / `bot_bot_active` 出边。`client/bot-graph-live-model.ts` 移除旧名称正则并直接复用此函数。
+- **有界双向 BFS 整链追踪（`traceConnectedChain`）**：支持从 `nodeKey` 或 `edgeKey` / `edgeId` 启动，沿反向边（上游）与正向边（下游）同时做带 `visited` 防环的 FIFO 层序 BFS；忽略自环、重复边与悬空边，支持 `allowedEdgeKinds`；默认 `maxDepth = 16`、`maxNodes = 200` 并返回 `truncated: boolean`；全部输出节点/边数组按代码单元字典序确定性排序。
+
+## 6.2 二期 PR 2-2 与三期分工
+
+- **PR 2-2（`指示图 / Flow Graph`）**：在 `client/` 接入 `inferOrgArchetype` 与 `traceConnectedChain`，提供节点/边整链高亮、组织形态标识与 `viewMode: "indicator"` 子视图切换，并补齐预览快照复核。
+- **三期（`数字办公室 / Virtual Office`）**：Web-only 2.5D 视图（`viewMode: "office"`），基于 4 类组织形态做参数化布局与 `>6` 溢出折叠；在 `TeamBotsSettingsSchema`（`shared/bots.ts`）落地 `office.sharePresenceSummary`（默认 `true`，`.catch(true).default(true)`，不升 settings `version`，不改 `shared/settings.ts`），并渲染`闭门办公 / Private Room`占位与`共享忙碌状态 / Share busy status`开关。
 
 ## 7. 头像进程内缓存（`server/bot-store.ts`）
 

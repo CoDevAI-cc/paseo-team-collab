@@ -1,6 +1,7 @@
 import {
   isBareTopologyId,
   isBareWorkspaceId,
+  isStructuredCoordinatorCandidate,
   resolveThreadWaitingDurationMs,
   type BotGraphRootTaskChoice,
   type BotGraphTopologyBotNode,
@@ -663,22 +664,7 @@ function isCoordinatorBotCandidate(
   visibleBotKeySet: ReadonlySet<string>,
   edges: readonly BotGraphTopologyEdge[],
 ): boolean {
-  let hasOutgoingToBot = false;
-  edges.forEach((edge) => {
-    if (
-      (edge.kind === "delegation" ||
-        edge.kind === "cross_bot_task" ||
-        edge.kind === "bot_bot_active") &&
-      edge.fromNodeKey === bot.nodeKey &&
-      visibleBotKeySet.has(edge.toNodeKey) &&
-      edge.toNodeKey !== bot.nodeKey
-    ) {
-      hasOutgoingToBot = true;
-    }
-  });
-  if (hasOutgoingToBot) return true;
-  const tag = `${bot.shortName ?? ""} ${bot.botId}`.toLowerCase();
-  return /\b(coo|coord|coordinator|conductor|orchestrator)\b/.test(tag);
+  return isStructuredCoordinatorCandidate(bot, visibleBotKeySet, edges);
 }
 
 /**

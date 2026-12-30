@@ -8,7 +8,7 @@
 
 ## 2. 已拍板决策（@jerry）
 
-1. **隐私占位策略**：同一 Host / Env 内**默认开启**磨砂占位汇总（`office.sharePresenceSummary` 默认 `true`，保留管理员关闭开关）。该汇总仅返回 `{ roomKey, memberDisplayName, activeCount, blockedCount, hasPendingReply }`，严禁泄露他人私有 Bot 名/ID、任务标题、仓库名或对话内容；前端不可点击进入详情抽屉；跨 Host / Env 不透出。
+1. **隐私占位策略**：同一 Host / Env 内**默认开启**磨砂占位汇总（`office.sharePresenceSummary` 默认 `true`，挂载在 `TeamBotsSettingsSchema`（`shared/bots.ts`），避开 `shared/settings.ts`；保留管理员关闭开关）。该汇总仅返回 `{ roomKey, memberDisplayName, activeCount, blockedCount, hasPendingReply }`，严禁泄露他人私有 Bot 名/ID、任务标题、仓库名或对话内容；前端不可点击进入详情抽屉；跨 Host / Env 不透出。
 2. **三期路线图**：
    - **一期（PR 1–4）**：PR 1 完成契约扩展、实时裁剪、待回复双口径、截断元数据、工作区可读标签、触发器结构化字段、头像缓存、分段耗时日志与二/三期预留字段；PR 2 落地`实时态势`首屏与折叠聚合边；PR 3 拆出`定时与触发`、`历史与归档`独立 Tab 并收口`任务链路`；PR 4 基于分段耗时实测完成性能收敛并归档一期。
    - **二期**：`指示图`（协作流向与指示关系增强视图，作为默认图形子视图）。
@@ -17,17 +17,18 @@
 
 ## 3. 分期拆分
 
-| 阶段                    | 范围                                                                                                                                                                                                                                                            | 默认行为                                                                |
-| :---------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------- |
-| **一期 PR 1（已完成）** | OpenSpec 4 件套、`shared/bot-graph-model.ts` 与 `shared/bot-contracts.ts` 增量契约、`server/bot-graph-service.ts` 按 `mode` / `includeHidden` 裁剪、`limit+1`/探针准确截断、触发器结构化、头像进程内缓存、分段耗时日志、定向与全量单测                          | 省略 `mode` 默认 `"full"` 兼容旧调用；省略 `includeHidden` 默认 `false` |
-| **一期 PR 2（已完成）** | `实时态势`首屏视图、折叠聚合边、待回复 Bot/线程双口径展示、截断提示条                                                                                                                                                                                           | 默认请求 `mode: "live"`                                                 |
-| **一期 PR 3（已完成）** | 拆出`定时与触发`（`mode: "triggers"`）、`历史与归档`（`mode: "archived"` / `"history_30d"`）独立 Tab，收口`任务链路`                                                                                                                                            | 按 Tab 按需拉取                                                         |
-| **一期 PR 4（已完成）** | 基于 `hostSnapshotMs` / `sqlMs` / `hydrateMs` / `layoutMs` 实测完成性能收敛                                                                                                                                                                                     | 按实测瓶颈收敛                                                          |
-| **纠偏 PR-A（本阶段）** | 终稿 OpenSpec 硬门禁、`mode: "live"` 真裁剪（`triggers: []`、丢弃空工作区与裸 `wks_*`、清理悬空边）、四向角标后端元数据（`upcomingSchedules` / `outgoingSummary` / `hiddenSummary`）、`preview/showcase.ts` `density=prod` 脱敏夹具、只读回放校验脚本与红线单测 | 仅新增向后兼容可选字段；不改 `client/`、不改 SQLite schema              |
-| **纠偏 PR-B（待启动）** | UI 壳层重排：顶栏 `<= 2` 行、P0–P4 分区与 5 业务阶段、四向角标渲染、`hiddenSummary` 底栏透明提示、对照真实快照并排视觉复核                                                                                                                                      | 依赖 PR-A 契约字段                                                      |
-| **纠偏 PR-C（待启动）** | SQLite 迁表补齐 `trigger_name` 历史快照，彻底消除`定时与触发` / `历史与归档`中的旧 `sch *` 哈希名                                                                                                                                                               | 需独立迁表评审                                                          |
-| **二期**                | `指示图`（`viewMode: "indicator"`）作为默认图形子视图                                                                                                                                                                                                           | 独立变更推进                                                            |
-| **三期**                | Web-only 2.5D `数字办公室`（`viewMode: "office"`）+ `officeRoom` / `roleLabel` / `sharePresenceSummary` 配置入口                                                                                                                                                | 同 Host/Env 默认磨砂占位                                                |
+| 阶段                      | 范围                                                                                                                                                                                                                                                            | 默认行为                                                                           |
+| :------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------- |
+| **一期 PR 1（已完成）**   | OpenSpec 4 件套、`shared/bot-graph-model.ts` 与 `shared/bot-contracts.ts` 增量契约、`server/bot-graph-service.ts` 按 `mode` / `includeHidden` 裁剪、`limit+1`/探针准确截断、触发器结构化、头像进程内缓存、分段耗时日志、定向与全量单测                          | 省略 `mode` 默认 `"full"` 兼容旧调用；省略 `includeHidden` 默认 `false`            |
+| **一期 PR 2（已完成）**   | `实时态势`首屏视图、折叠聚合边、待回复 Bot/线程双口径展示、截断提示条                                                                                                                                                                                           | 默认请求 `mode: "live"`                                                            |
+| **一期 PR 3（已完成）**   | 拆出`定时与触发`（`mode: "triggers"`）、`历史与归档`（`mode: "archived"` / `"history_30d"`）独立 Tab，收口`任务链路`                                                                                                                                            | 按 Tab 按需拉取                                                                    |
+| **一期 PR 4（已完成）**   | 基于 `hostSnapshotMs` / `sqlMs` / `hydrateMs` / `layoutMs` 实测完成性能收敛                                                                                                                                                                                     | 按实测瓶颈收敛                                                                     |
+| **纠偏 PR-A（已完成）**   | 终稿 OpenSpec 硬门禁、`mode: "live"` 真裁剪（`triggers: []`、丢弃空工作区与裸 `wks_*`、清理悬空边）、四向角标后端元数据（`upcomingSchedules` / `outgoingSummary` / `hiddenSummary`）、`preview/showcase.ts` `density=prod` 脱敏夹具、只读回放校验脚本与红线单测 | 仅新增向后兼容可选字段；不改 `client/`、不改 SQLite schema                         |
+| **纠偏 PR-B（已完成）**   | UI 壳层重排：顶栏 `<= 2` 行、P0–P4 分区与 5 业务阶段、四向角标渲染、`hiddenSummary` 底栏透明提示、对照真实快照并排视觉复核                                                                                                                                      | 依赖 PR-A 契约字段                                                                 |
+| **纠偏 PR-C（待启动）**   | SQLite 迁表补齐 `trigger_name` 历史快照，彻底消除`定时与触发` / `历史与归档`中的旧 `sch *` 哈希名                                                                                                                                                               | 需独立迁表评审                                                                     |
+| **二期 PR 2-1（本阶段）** | OpenSpec 增量锁定术语与设置挂载点、新增纯数据驱动 `shared/bot-graph-archetype.ts`（4 类组织形态推断、结构化中心判断、有界双向 BFS 整链追踪）、`shared/bot-graph-model.ts` 轻量重导出、清理 `client/bot-graph-live-model.ts` 旧硬编码角色正则及单测              | 不改 UI 布局、不改 `preview/`、不改 `shared/settings.ts`、不做迁表                 |
+| **二期 PR 2-2（待启动）** | `指示图`（`Flow Graph`，`viewMode: "indicator"`）UI 落地：消费组织形态推断与整链高亮追踪、子视图切换与视觉复核                                                                                                                                                  | 依赖 PR 2-1 纯逻辑与契约                                                           |
+| **三期（待启动）**        | Web-only 2.5D `数字办公室`（`Virtual Office`，`viewMode: "office"`）+ 4 类组织形态参数化布局 + `>6` 溢出折叠 + 同 Host/Env 默认`闭门办公 / Private Room`磨砂占位与`共享忙碌状态 / Share busy status`开关                                                        | 配置挂载于 `TeamBotsSettingsSchema`（`shared/bots.ts`），避开 `shared/settings.ts` |
 
 ## 4. 终稿信息分级与红线（@jerry 拍板原型）
 
@@ -44,11 +45,26 @@
   - 裸 ID 正则 `/^sch [0-9a-f]{6,}|^task_reconcile|^guardrail:/` 命中 `=== 0`
   - PR-B UI 门禁：顶栏 `<= 2` 行，且必须对照真实快照并排复核
 
-## 5. 不做清单（PR-A）
+## 5. CMO 术语表（二/三期锁定）
 
-- 不修改任何 `client/` 布局壳层或 UI 组件（留 PR-B）。
+| 类别     | 中文文案       | 英文文案            | 底层枚举 / 配置项                                                                                |
+| :------- | :------------- | :------------------ | :----------------------------------------------------------------------------------------------- |
+| 视图模式 | `指示图`       | `Flow Graph`        | `viewMode: "indicator"`                                                                          |
+| 视图模式 | `数字办公室`   | `Virtual Office`    | `viewMode: "office"`                                                                             |
+| 组织形态 | `独立助手`     | `Solo`              | `"single"`                                                                                       |
+| 组织形态 | `扁平直管`     | `Flat`              | `"flat"`                                                                                         |
+| 组织形态 | `星型总管`     | `Hub`               | `"hub_spoke"`                                                                                    |
+| 组织形态 | `混合团队`     | `Hybrid`            | `"hybrid"`                                                                                       |
+| 隐私占位 | `闭门办公`     | `Private Room`      | `BotGraphOfficePresenceSummary`                                                                  |
+| 隐私开关 | `共享忙碌状态` | `Share busy status` | `office.sharePresenceSummary`（默认 `true`，挂载于 `TeamBotsSettingsSchema` / `shared/bots.ts`） |
+
+## 6. 不做清单（二期 PR 2-1）
+
+- 不修改任何 UI 组件布局（留 PR 2-2 与三期）。
+- 不修改 `preview/` 夹具或截图。
 - 不做 SQLite schema 迁移，不改动表结构或新增 `trigger_name` 列（留 PR-C）。
-- 不修改 `shared/settings.ts` 的 `version`，不提前落盘 `office.*` 设置字段。
+- 不修改 `shared/settings.ts`，不在 PR 2-1 提前向 `TeamBotsSettingsSchema` 写入 `office.sharePresenceSummary` 字段（三期落地）。
+- 尽量避免修改 `shared/bot-contracts.ts`（在途冲突面）。
 - 不改变或放宽 `canMemberViewBotRecord` / `canViewTopologyTask` 权限判断，不改变 `definePermittedRpc` 的 `permissions: ["workspace.read"]`。
 - 不向线上 `bots.sqlite` 执行任何写入，不提交真实数据库副本或私有数据。
-- PR-A 不归档本 OpenSpec 变更（保留二/三期及 PR-B/PR-C 跟踪）。
+- PR 2-1 不归档本 OpenSpec 变更（保留 PR-C、PR 2-2 与三期跟踪）。

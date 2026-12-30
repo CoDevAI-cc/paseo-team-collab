@@ -2370,3 +2370,22 @@ export function formatTaskDurationCompact(durationMs: number | null | undefined)
   const remHours = totalHours % 24;
   return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
 }
+
+export {
+  BOT_GRAPH_ARCHETYPE_COLLAB_EDGE_KINDS,
+  DEFAULT_CHAIN_TRACE_MAX_DEPTH,
+  DEFAULT_CHAIN_TRACE_MAX_NODES,
+  inferOrgArchetype,
+  isBotToBotCollabEdgeKind,
+  isStructuredCoordinatorCandidate,
+  traceConnectedChain,
+  type BotGraphArchetypeBotInput,
+  type BotGraphArchetypeCollabEdgeKind,
+  type BotGraphArchetypeEdgeInput,
+  type BotGraphArchetypeInferenceResult,
+  type BotGraphChainEdgeInput,
+  type BotGraphChainNodeInput,
+  type BotGraphChainTraceInput,
+  type BotGraphChainTraceResult,
+  type BotGraphOrgArchetype,
+} from "./bot-graph-archetype.js";
