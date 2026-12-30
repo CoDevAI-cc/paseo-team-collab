@@ -412,6 +412,10 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     expect(enBg.officeRoomSubagentsCountOne).toBe("1 subagent");
     expect(enBg.officeSummaryRoomsOne).toBe("1 room");
     expect(enBg.officeSummarySubagentsCountOne).toBe("1 subagent");
+    expect(enBg.officeBadgeApprovalShortOne).toBe("{{count}} approval");
+    expect(enBg.officeBadgeApprovalShort).toBe("{{count}} approvals");
+    expect(zhBg.officeBadgeApprovalShortOne).toBe("{{count}} 待审批");
+    expect(zhBg.officeBadgeApprovalShort).toBe("{{count}} 待审批");
     expect(enBg).not.toHaveProperty("officeGroupByLabel");
     expect(enBg.officeRoomDutyLounge).toBe("Duty Lounge");
     expect(zhBg.officeRoomDutyLounge).toBe("值班休息室");
@@ -489,7 +493,9 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     const opsStatus = hubTree.root.findAll(
       (n) => n.props?.["data-testid"] === "office-badge-status-office-ops",
     )[0]!;
-    expect(collectTextContent(opsStatus).join(" ")).toContain("botGraph.officeBadgeApprovalShort");
+    expect(collectTextContent(opsStatus).join(" ")).toContain(
+      "botGraph.officeBadgeApprovalShortOne",
+    );
     const nonClickSchedule = hubTree.root.findAll(
       (n) => n.props?.["data-testid"] === "office-badge-schedule-office-coord",
     )[0]!;

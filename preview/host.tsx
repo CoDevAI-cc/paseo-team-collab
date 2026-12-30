@@ -19,6 +19,7 @@ import zhCNMessages from "../client/locales/zh-CN.json";
 import {
   getTeamCollabHosts,
   notifyBotTasksChanged,
+  notifyTeamBotsChanged,
   registerTeamCollabHost,
   requestFocusBotTask,
   type HostProviderOption,
@@ -1553,6 +1554,10 @@ export function initShowcaseHostRegistry(): void {
         const nextBot = {
           ...base.bot,
           name: input.name ?? base.bot.name,
+          ...(input.officeRoom === null
+            ? {}
+            : { officeRoom: input.officeRoom ?? base.bot.officeRoom }),
+          ...(input.roleLabel === null ? {} : { roleLabel: input.roleLabel ?? base.bot.roleLabel }),
           scope: nextScope,
           teamSlug: nextTeamSlug,
           guardrails: nextGuardrails,
@@ -1563,6 +1568,12 @@ export function initShowcaseHostRegistry(): void {
           quickActions: nextQuickActions,
           updatedAt: new Date().toISOString(),
         };
+        if (input.officeRoom === null) {
+          delete nextBot.officeRoom;
+        }
+        if (input.roleLabel === null) {
+          delete nextBot.roleLabel;
+        }
         if (input.routingPolicy === null) {
           delete nextBot.routingPolicy;
         }
@@ -1573,6 +1584,7 @@ export function initShowcaseHostRegistry(): void {
         if ((nextGuardrails.taskAutoArchiveHours ?? null) !== prevAutoArchiveHours) {
           refreshPreviewThreadSummariesForBot(base.bot.id);
         }
+        notifyTeamBotsChanged();
         return {
           ok: true,
           summary: previewBots.find((b) => b.bot.id === saved.bot.id) ?? saved,
@@ -2587,7 +2599,7 @@ export function initShowcaseHostRegistry(): void {
         const density = resolvePreviewBotGraphDensity();
         const archetype = resolvePreviewBotGraphArchetype();
         const officeScenario = resolvePreviewOfficeScenario();
-        const payload = buildShowcaseBotTopology(hostId, {
+        const rawPayload = buildShowcaseBotTopology(hostId, {
           mode: input?.mode,
           includeHidden: input?.includeHidden,
           includeHistory30d: input?.includeHistory30d,
@@ -2597,9 +2609,36 @@ export function initShowcaseHostRegistry(): void {
           archetype,
           officeScenario,
         });
-        return !officeScenario && (density === "prod" || archetype === "hub_spoke")
-          ? localizePreviewTopologyLabels(payload)
-          : payload;
+        const localized =
+          !officeScenario && (density === "prod" || archetype === "hub_spoke")
+            ? localizePreviewTopologyLabels(rawPayload)
+            : rawPayload;
+        const previewBotsById = new Map(previewBots.map((entry) => [entry.bot.id, entry.bot]));
+        const rawTeamBotsSettings = devicePrefsValues["team-bots"] as
+          | { office?: { sharePresenceSummary?: boolean } }
+          | undefined;
+        const sharePresenceSummary = rawTeamBotsSettings?.office?.sharePresenceSummary !== false;
+        const mergedBots = localized.bots.map((node) => {
+          const updated = previewBotsById.get(node.botId);
+          if (!updated) return node;
+          const nextNode = { ...node };
+          if (updated.officeRoom) {
+            nextNode.officeRoom = updated.officeRoom;
+          } else {
+            delete nextNode.officeRoom;
+          }
+          if (updated.roleLabel) {
+            nextNode.roleLabel = updated.roleLabel;
+          } else {
+            delete nextNode.roleLabel;
+          }
+          return nextNode;
+        });
+        return {
+          ...localized,
+          bots: mergedBots,
+          roomPresence: sharePresenceSummary ? localized.roomPresence : [],
+        };
       },
       getBotTaskFlow: async (input) => {
         let rootIds: string[];
@@ -3298,6 +3337,9 @@ export function useSettings<Schema extends ZodType>(
       devicePrefsValues[id] = nextValues;
       parsedSettingsCache.delete(id);
       emit();
+      if (id === "team-bots") {
+        notifyTeamBotsChanged();
+      }
       return true;
     },
     reload: async () => {},

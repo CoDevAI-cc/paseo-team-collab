@@ -1440,9 +1440,12 @@ function OfficeIsometricSvg({
     let statusBadgeText: string | null = null;
     let statusBadgeColor = theme.colors.statusSuccess;
     if (hasPendingApproval && bot) {
-      statusBadgeText = t("botGraph.officeBadgeApprovalShort", {
-        count: Math.max(1, bot.waitingPermissionCount),
-      });
+      statusBadgeText = translateCount(
+        t,
+        Math.max(1, bot.waitingPermissionCount),
+        "botGraph.officeBadgeApprovalShortOne",
+        "botGraph.officeBadgeApprovalShort",
+      );
       statusBadgeColor = theme.colors.statusWarning;
     } else if (badges?.status.kind === "blocked") {
       statusBadgeText = `!${badges.status.count}`;

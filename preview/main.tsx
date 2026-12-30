@@ -412,7 +412,7 @@ function SingleView({
   }
 
   if (activeView === "bot-graph" || activeView === "office") {
-    const resolvedGraph = graphParams ?? {
+    const baseGraph = graphParams ?? {
       hostId: "mac-studio-01",
       tab: activeView === "office" ? "topology" : graphTabParam,
       ...(graphViewModeParam ? { viewMode: graphViewModeParam } : {}),
@@ -420,6 +420,8 @@ function SingleView({
       ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
       ...(graphTaskIdParam ? { taskId: graphTaskIdParam } : {}),
     };
+    const resolvedGraph =
+      activeView === "office" ? { ...baseGraph, tab: "topology", viewMode: "office" } : baseGraph;
     return (
       <View style={{ flex: 1, height: "100%", backgroundColor: activeTheme.colors.surface0 }}>
         <BotGraphScreen
@@ -637,6 +639,7 @@ const DEMO_TABS = [
   { id: "bot-editor", label: "Create Bot" },
   { id: "bot-learning", label: "Learning Proposals" },
   { id: "bot-graph", label: "Bot Graph" },
+  { id: "office", label: "Virtual Office" },
   { id: "bot-tasks", label: "Bot Tasks" },
   { id: "handoff", label: "Handoff Panel" },
   { id: "triage", label: "Live Triage" },
@@ -646,7 +649,9 @@ const DEMO_TABS = [
 ] as const;
 
 function PreviewApp() {
-  const [tab, setTab] = useState<string>(view ?? "board");
+  const [tab, setTab] = useState<string>(
+    view ?? (search.get("officeScenario")?.trim() ? "office" : "board"),
+  );
   useEffect(() => {
     if (!openNavHistoryParam) return;
     const g = globalThis as {
@@ -687,6 +692,8 @@ function PreviewApp() {
       SHOWCASE_BOTS.find((item) => item.bot.id === "release-conductor")?.bot.name ?? undefined,
     ...(tasksDirectionParam ? { tasksDirection: tasksDirectionParam } : {}),
   });
+  const officeScenarioParam = search.get("officeScenario")?.trim() || null;
+  const initialGraphViewMode = graphViewModeParam ?? (officeScenarioParam ? "office" : null);
   const [graphTarget, setGraphTarget] = useState<{
     hostId: string;
     tab?: string;
@@ -698,7 +705,7 @@ function PreviewApp() {
   }>({
     hostId: "mac-studio-01",
     tab: view === "office" ? "topology" : graphTabParam,
-    ...(graphViewModeParam ? { viewMode: graphViewModeParam } : {}),
+    ...(initialGraphViewMode ? { viewMode: initialGraphViewMode } : {}),
     ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),
     ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
     ...(graphTaskIdParam ? { taskId: graphTaskIdParam } : {}),
