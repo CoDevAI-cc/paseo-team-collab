@@ -4504,6 +4504,7 @@ export class BotDelegationCoordinator {
         await this.botTaskService.maybeAutoCompleteDelegationWrapperTask({
           delegation: updatedDel,
           verdict,
+          requireVerdict: shouldParseVerdict,
           source: "delegation_settlement",
           nowIso,
           paseo: params.paseo,

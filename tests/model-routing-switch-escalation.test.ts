@@ -2659,4 +2659,121 @@ describe("model routing switching, plan step-down, and auto-escalation (PR-3)", 
     });
     expect(h.memoryStore.getTask(tBudgetBlocked.taskId)?.status).toBe("blocked");
   });
+
+  it("does not clear failureStreak or recover blocked tasks on silent or unfinished outer stops", async () => {
+    const h = createHarness(tmpDir);
+    const notifyTaskUpdated = vi.fn();
+    const escWithTaskService = new RoutingEscalationService({
+      memoryStore: h.memoryStore,
+      botStore: h.botStore,
+      modelRouter: h.modelRouter,
+      usageLedger: h.usageLedger,
+      botNotifier: h.botNotifier,
+      getScheduler: () => h.botScheduler,
+      getHostModelRoutingSettings: () => h.hostSettings,
+      getHostId: () => "host-1",
+      botTaskService: { notifyTaskUpdated } as never,
+    });
+    openCleanups.push(() => {
+      escWithTaskService.dispose();
+      h.routingEscalation.dispose();
+      h.routingFailover.dispose();
+      h.memoryStore.close();
+      h.usageLedger.close();
+    });
+
+    const t0 = Date.parse("2026-12-23T02:00:00.000Z");
+    const mockPaseo = makeSnapshot([{ provider: "claude", models: [{ id: "sonnet" }] }]);
+
+    // 1. silent/unfinished do NOT clear failureStreakByTaskId (next real failure still reaches threshold=2)
+    const tStreak = h.memoryStore.createTask({
+      title: "Streak preserved task",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_silent_streak", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    const escalatedSpy = vi.spyOn(h.memoryStore, "countTaskRoutingEvents").mockReturnValue(0);
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_silent_streak",
+      workspaceId: "ws_1",
+      outcomeKind: "failed",
+      stopKind: "failed",
+      errorMessage: "real failure #1",
+      paseo: mockPaseo as never,
+      nowMs: t0,
+    });
+    expect(
+      (
+        escWithTaskService as unknown as { failureStreakByTaskId: Map<string, number> }
+      ).failureStreakByTaskId.get(tStreak.taskId),
+    ).toBe(1);
+
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_silent_streak",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "silent",
+      paseo: mockPaseo as never,
+      nowMs: t0 + 1000,
+    });
+    await escWithTaskService.handleOuterTaskTurnOutcome({
+      agentId: "ag_silent_streak",
+      workspaceId: "ws_1",
+      outcomeKind: "completed",
+      stopKind: "unfinished",
+      paseo: mockPaseo as never,
+      nowMs: t0 + 2000,
+    });
+    expect(
+      (
+        escWithTaskService as unknown as { failureStreakByTaskId: Map<string, number> }
+      ).failureStreakByTaskId.get(tStreak.taskId),
+    ).toBe(1);
+    escalatedSpy.mockRestore();
+
+    // 2. silent/unfinished do NOT recover auto-escalation blocked task
+    const tBlocked = h.memoryStore.createTask({
+      title: "Blocked on escalation",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        {
+          kind: "agent",
+          targetId: "ag_silent_blocked",
+          workspaceId: "ws_1",
+          targetBotId: h.bot.id,
+        },
+      ],
+    });
+    h.memoryStore.updateTask(tBlocked.taskId, {
+      status: "blocked",
+      blockedReason: "Auto escalation limit reached.",
+      eventKind: "status_changed",
+      eventActorKind: "system",
+      eventActorId: `bot:${h.bot.id}`,
+      eventSummary: "Auto escalation limit reached.",
+      eventDetailJson: JSON.stringify({
+        routingEvent: "escalation_blocked",
+        reason: "max_auto_steps",
+      }),
+    });
+    const recoverSpy = vi.spyOn(h.memoryStore, "recoverAutoEscalationBlockedTask");
+
+    for (const stopKind of ["silent", "unfinished"] as const) {
+      await escWithTaskService.handleOuterTaskTurnOutcome({
+        agentId: "ag_silent_blocked",
+        workspaceId: "ws_1",
+        outcomeKind: "completed",
+        stopKind,
+        paseo: mockPaseo as never,
+        nowMs: t0 + 3000,
+      });
+    }
+    expect(recoverSpy).not.toHaveBeenCalled();
+    expect(notifyTaskUpdated).not.toHaveBeenCalled();
+    expect(h.memoryStore.getTask(tBlocked.taskId)?.status).toBe("blocked");
+    recoverSpy.mockRestore();
+  });
 });

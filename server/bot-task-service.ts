@@ -49,8 +49,10 @@ import {
   isProjectAllowedByGuardrails,
   markSupersededFailedDelegationRuns,
   normalizeDelegationTitle,
+  parseAttachedBotRolesMetadata,
   parseWorkspaceDispatchedBotMetadata,
   pickLaterIsoTimestamp,
+  resolveBotDefaultAttachmentRole,
   resolveBotThreadKind,
   resolveEffectiveTaskAutoArchiveHours,
   resolveExecLinkTimestampMs,
@@ -210,6 +212,30 @@ function compareBotTaskDbRows(a: BotTaskDbRow, b: BotTaskDbRow): number {
   const updDiff = b.updatedAt.localeCompare(a.updatedAt);
   if (updDiff !== 0) return updDiff;
   return b.createdAt.localeCompare(a.createdAt);
+}
+
+function isDelegationActiveStatus(status: BotDelegationRecord["status"]): boolean {
+  return status === "running" || status === "waiting_permission" || status === "needs_input";
+}
+
+function pickLatestSettledDelegation(
+  runs: readonly BotDelegationRecord[],
+): BotDelegationRecord | null {
+  let latest: BotDelegationRecord | null = null;
+  let latestTs = -Infinity;
+  for (const run of runs) {
+    if (run.status !== "completed" && run.status !== "failed" && run.status !== "canceled") {
+      continue;
+    }
+    const rawTs = run.completedAt?.trim() || run.updatedAt?.trim() || run.createdAt?.trim() || "";
+    const parsed = rawTs ? Date.parse(rawTs) : NaN;
+    const ts = Number.isFinite(parsed) ? parsed : 0;
+    if (latest === null || ts >= latestTs) {
+      latest = run;
+      latestTs = ts;
+    }
+  }
+  return latest;
 }
 
 function collectCoveredDispatchAgentIds(
@@ -3661,6 +3687,32 @@ export class BotTaskService {
           } else {
             driftState = "pending_confirm";
             driftReason = "subtree_finished_unconfirmed";
+          }
+        }
+      }
+
+      if (
+        row.status === "in_progress" &&
+        row.autoCreated &&
+        row.autoCreateSource === "delegation" &&
+        activeCount === 0 &&
+        driftState !== "needs_review"
+      ) {
+        const ownerInboundRuns = inboundRawRuns.filter((d) => d.botId === row.ownerBotId);
+        const hasActiveInboundDelegation = ownerInboundRuns.some((d) =>
+          isDelegationActiveStatus(d.status),
+        );
+        if (!hasActiveInboundDelegation) {
+          const latestSettled = pickLatestSettledDelegation(ownerInboundRuns);
+          if (
+            latestSettled &&
+            latestSettled.status === "completed" &&
+            !isDelegationTimeoutOutcome(latestSettled) &&
+            (latestSettled.verdict ?? null) === null &&
+            this.resolveDelegationRequiresVerdict(latestSettled, null, botById)
+          ) {
+            driftState = "needs_review";
+            driftReason = "completed_review_delegation_missing_verdict";
           }
         }
       }
@@ -8664,9 +8716,40 @@ export class BotTaskService {
     return { completed: true, taskId: updated.taskId, reason: meta.reason };
   }
 
+  private resolveDelegationRequiresVerdict(
+    delegation: BotDelegationRecord,
+    paseo?: PaseoApi | null,
+    botById?: ReadonlyMap<string, BotDefinition>,
+  ): boolean {
+    if ((delegation.intent ?? "task") !== "task") {
+      return true;
+    }
+    const callerAgentId = delegation.callerAgentId?.trim();
+    const callerRef =
+      callerAgentId && paseo?.agents?.ref
+        ? (paseo.agents.ref(callerAgentId) as
+            | { current?: () => { metadata?: unknown } | null | undefined }
+            | null
+            | undefined)
+        : null;
+    const callerSnap = callerRef?.current?.();
+    const attachedRole = callerSnap
+      ? parseAttachedBotRolesMetadata(callerSnap.metadata)[delegation.botId]
+      : undefined;
+    if (attachedRole === "approver") {
+      return true;
+    }
+    if (attachedRole === "collaborator") {
+      return false;
+    }
+    const bot = botById ? botById.get(delegation.botId) : this.botStore.getBot(delegation.botId);
+    return bot ? resolveBotDefaultAttachmentRole(bot) === "approver" : false;
+  }
+
   async maybeAutoCompleteDelegationWrapperTask(params: {
     delegation: BotDelegationRecord;
     verdict?: BotReviewVerdict | null;
+    requireVerdict?: boolean;
     source: "delegation_settlement" | "orphan_reconciler";
     nowMs?: number;
     nowIso?: string;
@@ -8692,6 +8775,11 @@ export class BotTaskService {
       params.verdict !== undefined ? params.verdict : (delegation.verdict ?? null);
     if (effectiveVerdict === "revise" || effectiveVerdict === "escalate_to_user") {
       return { completed: false, taskId, reason: "blocking_verdict" };
+    }
+    const requiresVerdict =
+      params.requireVerdict === true || (delegation.intent ?? "task") !== "task";
+    if (requiresVerdict && effectiveVerdict === null) {
+      return { completed: false, taskId, reason: "missing_verdict" };
     }
 
     const hasExecAgentOrDispatchLink = (tid: string): boolean =>
@@ -9057,6 +9145,7 @@ export class BotTaskService {
       const res = await this.maybeAutoCompleteDelegationWrapperTask({
         delegation: candidate.delegation,
         verdict: candidate.delegation.verdict ?? null,
+        requireVerdict: this.resolveDelegationRequiresVerdict(candidate.delegation, params.paseo),
         source: "orphan_reconciler",
         nowMs,
         nowIso,

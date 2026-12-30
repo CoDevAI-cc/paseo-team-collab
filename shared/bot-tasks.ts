@@ -347,6 +347,7 @@ export const BotTaskDriftReasonSchema = z.enum([
   "execution_finished_unconfirmed",
   "execution_failed_or_closed",
   "subtree_finished_unconfirmed",
+  "completed_review_delegation_missing_verdict",
 ]);
 export type BotTaskDriftReason = z.infer<typeof BotTaskDriftReasonSchema>;
 
