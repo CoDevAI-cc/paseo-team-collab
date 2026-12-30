@@ -4845,7 +4845,7 @@ export class BotMemoryStore {
   applyScoreLineToTaskDispatches(
     taskId: string,
     scoreText: string,
-    options?: { updatedAt?: string },
+    options?: { updatedAt?: string; allowUnlabeledFallback?: boolean },
   ): ApplyScoreLineToTaskDispatchesResult {
     const cleanTaskId = taskId.trim();
     if (this.closed || !cleanTaskId) {
@@ -4888,27 +4888,23 @@ export class BotMemoryStore {
     }
 
     const isExactRecipeMatch = (row: BotDispatchRecord): boolean => {
-      if (parsed.recipeId === null) return false;
       if (row.recipeId !== parsed.recipeId) return false;
       if (parsed.isAdhoc) return row.recipeVersion === null;
       return row.recipeVersion === parsed.recipeVersion;
     };
 
+    const exactUnscored = unscored.filter(isExactRecipeMatch);
     let candidates: BotDispatchRecord[] = [];
-    if (parsed.recipeId !== null) {
-      const exactUnscored = unscored.filter(isExactRecipeMatch);
-      if (exactUnscored.length > 0) {
-        candidates = exactUnscored;
-      } else if (
-        !allDispatches.some(isExactRecipeMatch) &&
-        unscored.length === 1 &&
-        unscored[0]!.recipeId === null &&
-        unscored[0]!.recipeVersion === null
-      ) {
-        candidates = unscored;
-      }
-    } else {
-      candidates = unscored;
+    if (exactUnscored.length > 0) {
+      candidates = exactUnscored;
+    } else if (
+      options?.allowUnlabeledFallback !== false &&
+      allDispatches.length === 1 &&
+      allDispatches[0]!.recipeId === null &&
+      allDispatches[0]!.recipeVersion === null &&
+      allDispatches[0]!.reviewScore === null
+    ) {
+      candidates = allDispatches;
     }
 
     if (candidates.length === 0) {
@@ -4920,8 +4916,15 @@ export class BotMemoryStore {
       };
     }
     if (candidates.length > 1) {
+      const maxLoggedIds = 10;
+      const loggedIds = candidates
+        .slice(0, maxLoggedIds)
+        .map((c) => c.dispatchId)
+        .join(",");
+      const extraSuffix =
+        candidates.length > maxLoggedIds ? `,+${candidates.length - maxLoggedIds} more` : "";
       console.warn(
-        `[TeamCollab] Ambiguous SCORE auto-ingest skipped for task=${cleanTaskId} recipe=${parsed.recipeRef} candidates=${candidates.length} dispatchIds=${candidates.map((c) => c.dispatchId).join(",")}`,
+        `[TeamCollab] Ambiguous SCORE auto-ingest skipped for task=${cleanTaskId} recipe=${parsed.recipeRef} candidates=${candidates.length} dispatchIds=${loggedIds}${extraSuffix}`,
       );
       return {
         ok: false,

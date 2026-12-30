@@ -1389,7 +1389,7 @@ describe("hub-expert-recipe-client (P2-3)", () => {
         "recipe_label_conflict",
       );
 
-      // 4. Blank labels.recipe ignored
+      // 4. Blank labels.recipe ignored and stripped from forwarded agent labels
       resolveMock.mockClear();
       const blankRes = await dispatchTool.execute(
         {
@@ -1397,13 +1397,15 @@ describe("hub-expert-recipe-client (P2-3)", () => {
           workspaceId: "ws-allowed",
           prompt: "blank label",
           provider: "claude/sonnet",
-          labels: { recipe: "   " },
+          labels: { recipe: "   ", keep: "yes" },
           confirmed: true,
         },
         ctx,
       );
       expect(blankRes.isError).toBeUndefined();
       expect(resolveMock).not.toHaveBeenCalled();
+      expect(createdRequests[2]!.labels).toMatchObject({ keep: "yes" });
+      expect((createdRequests[2]!.labels as Record<string, unknown>)?.recipe).toBeUndefined();
 
       // 5. action="send" with labels.recipe only -> allowed, zero resolver calls
       resolveMock.mockClear();

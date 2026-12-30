@@ -1363,6 +1363,17 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           typeof labelRecipeRaw === "string" && labelRecipeRaw.trim()
             ? labelRecipeRaw.trim()
             : undefined;
+        if (
+          input.action === "create" &&
+          input.recipe === undefined &&
+          labelRecipeRaw !== undefined &&
+          trimmedLabelRecipe === undefined &&
+          input.labels
+        ) {
+          const rest = { ...input.labels };
+          delete rest[RECIPE_REF_LABEL_KEY];
+          effectiveLabels = Object.keys(rest).length > 0 ? rest : undefined;
+        }
         let effectiveRecipeInput: string | undefined;
         if (input.recipe !== undefined) {
           effectiveRecipeInput = input.recipe;
