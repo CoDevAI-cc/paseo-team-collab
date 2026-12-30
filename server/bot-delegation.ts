@@ -4486,6 +4486,42 @@ export class BotDelegationCoordinator {
       updatedAt: nowIso,
     };
     this.botTaskService?.notifyDelegationUpdated(updatedDel, nowIso);
+    const scoreSourceText = settledSummaryRes.fullRedacted || summary;
+    const isReviewOrApprovalDelegation =
+      updatedDel.intent !== "task" || effectiveRole === "approver";
+    if (
+      nextStatus === "completed" &&
+      scoreSourceText &&
+      typeof this.memoryStore.applyScoreLineToTaskDispatches === "function"
+    ) {
+      const primaryTaskId = updatedDel.taskId?.trim() || null;
+      const callerTaskId = updatedDel.callerTaskId?.trim() || null;
+      try {
+        let primaryMatchedOrHandled = false;
+        if (primaryTaskId) {
+          const primaryRes = this.memoryStore.applyScoreLineToTaskDispatches(
+            primaryTaskId,
+            scoreSourceText,
+          );
+          primaryMatchedOrHandled = primaryRes.ok || primaryRes.reason !== "no_match";
+        }
+        if (
+          !primaryMatchedOrHandled &&
+          isReviewOrApprovalDelegation &&
+          callerTaskId &&
+          callerTaskId !== primaryTaskId
+        ) {
+          this.memoryStore.applyScoreLineToTaskDispatches(callerTaskId, scoreSourceText, {
+            allowUnlabeledFallback: false,
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[TeamCollab] Failed SCORE auto-ingest on delegation ${del.delegationId}: ${msg}`,
+        );
+      }
+    }
     let prLinkReminder: string | null = null;
     if (nextStatus === "completed" && this.botTaskService) {
       try {

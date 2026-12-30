@@ -5,13 +5,18 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { BotDelegationCoordinator } from "../server/bot-delegation.js";
 import {
   BOT_MEMORY_SCHEMA_VERSION,
   BotMemoryStore,
   joinDispatchesWithTurnUsage,
 } from "../server/bot-memory.js";
+import { BotRuntime } from "../server/bot-runtime.js";
+import { BotScheduler } from "../server/bot-scheduler.js";
 import { BotStore } from "../server/bot-store.js";
+import { BotTaskService } from "../server/bot-task-service.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
+import { SecretStore } from "../server/secret-store.js";
 import {
   computeRecipeContentSha256,
   type HubExpertRecipeDto,
@@ -1197,5 +1202,571 @@ describe("P3-1 R1 review regression guards", () => {
 
     failover.dispose();
     memoryStore.close();
+  });
+});
+
+describe("SCORE auto-ingestion & unique unbound create turn binding", () => {
+  it("matches exact recipe/version (direct + bot_task_links), skips ambiguity/cross-recipe/scored rows, falls back only to sole NULL dispatch, and resets hub_reported_at", () => {
+    const dataDir = createTempDir("team-collab-score-task-");
+    const botStore = new BotStore({ dataDir });
+    const mem = new BotMemoryStore(botStore);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      expect(BOT_MEMORY_SCHEMA_VERSION).toBe(18);
+      const taskExact = mem.createTask({
+        title: "Exact match task",
+        ownerBotId: "bot-cto",
+        requesterKind: "member",
+        requesterId: "jerry",
+      });
+      const linkedDsp = mem.createBotDispatch({
+        dispatchId: "dsp_link_exact",
+        sourceBotId: "bot-cto",
+        targetAgentId: "ag-link-1",
+        action: "create",
+        taskId: null,
+        recipeId: "code-review",
+        recipeVersion: "v2",
+      });
+      mem.addTaskLink({
+        taskId: taskExact.taskId,
+        kind: "dispatch",
+        targetId: linkedDsp.dispatchId,
+        relation: "executes",
+        actorKind: "system",
+        actorId: "bot:bot-cto",
+      });
+      // Mark reported before scoring to confirm late SCORE resets hub_reported_at & advances updated_at
+      mem.markDispatchesHubReported([linkedDsp.dispatchId], "2026-12-30T10:00:00.000Z");
+      const beforeUpdatedAt = mem.getBotDispatch(linkedDsp.dispatchId)!.updatedAt;
+
+      // Wrong version -> silent no_match, never cross-version writes
+      const wrongVer = mem.applyScoreLineToTaskDispatches(
+        taskExact.taskId,
+        "SCORE: code-review@v3 | pass | 95 | miss=none",
+      );
+      expect(wrongVer).toMatchObject({ ok: false, matched: false, reason: "no_match" });
+      expect(mem.getBotDispatch(linkedDsp.dispatchId)?.reviewScore).toBeNull();
+
+      // Different recipe -> silent no_match
+      const wrongRecipe = mem.applyScoreLineToTaskDispatches(
+        taskExact.taskId,
+        "SCORE: sec-audit@v1 | fail | 40 | miss=xss",
+      );
+      expect(wrongRecipe).toMatchObject({ ok: false, matched: false, reason: "no_match" });
+      expect(mem.getBotDispatch(linkedDsp.dispatchId)?.reviewScore).toBeNull();
+
+      // No SCORE line -> no-op
+      const noLine = mem.applyScoreLineToTaskDispatches(taskExact.taskId, "just a normal note");
+      expect(noLine).toMatchObject({ ok: false, matched: false, reason: "no_valid_score_line" });
+
+      // Exact match via bot_task_links persists score and clears hub_reported_at
+      const okRes = mem.applyScoreLineToTaskDispatches(
+        taskExact.taskId,
+        "Done!\nSCORE: code-review@v2 | pass | 91 | miss=edge_case",
+      );
+      expect(okRes.ok).toBe(true);
+      const afterExact = mem.getBotDispatch(linkedDsp.dispatchId)!;
+      expect(afterExact.reviewScore).toBe(91);
+      expect(afterExact.reviewOutcome).toBe("pass");
+      expect(afterExact.missTags).toEqual(["edge_case"]);
+      expect(afterExact.hubReportedAt).toBeNull();
+      expect(afterExact.updatedAt >= beforeUpdatedAt).toBe(true);
+
+      // Re-applying on already-scored dispatch must NOT overwrite
+      const dupRes = mem.applyScoreLineToTaskDispatches(
+        taskExact.taskId,
+        "SCORE: code-review@v2 | fail | 10 | miss=overwrite",
+      );
+      expect(dupRes).toMatchObject({ ok: false, matched: false, reason: "no_match" });
+      expect(mem.getBotDispatch(linkedDsp.dispatchId)?.reviewScore).toBe(91);
+
+      // Already-scored recipe + sibling NULL dispatch must NOT bleed onto NULL dispatch (same OR different version)
+      mem.createBotDispatch({
+        dispatchId: "dsp_sibling_null",
+        sourceBotId: "bot-cto",
+        targetAgentId: "ag-sib",
+        action: "create",
+        taskId: taskExact.taskId,
+      });
+      const bleedSameVer = mem.applyScoreLineToTaskDispatches(
+        taskExact.taskId,
+        "SCORE: code-review@v2 | fail | 20 | miss=bleed",
+      );
+      expect(bleedSameVer).toMatchObject({ ok: false, matched: false, reason: "no_match" });
+      const bleedDiffVer = mem.applyScoreLineToTaskDispatches(
+        taskExact.taskId,
+        "SCORE: code-review@v1 | fail | 25 | miss=bleed_v1",
+      );
+      expect(bleedDiffVer).toMatchObject({ ok: false, matched: false, reason: "no_match" });
+      expect(mem.getBotDispatch("dsp_sibling_null")?.reviewScore).toBeNull();
+
+      // Multi-candidate ambiguity skips, logs safe warning, and caps logged dispatchIds at 10
+      const taskAmb = mem.createTask({
+        title: "Ambiguous task",
+        ownerBotId: "bot-cto",
+        requesterKind: "member",
+        requesterId: "jerry",
+      });
+      for (let i = 1; i <= 12; i += 1) {
+        mem.createBotDispatch({
+          dispatchId: `dsp_amb_${i}`,
+          sourceBotId: "bot-cto",
+          targetAgentId: `ag-a${i}`,
+          action: "create",
+          taskId: taskAmb.taskId,
+          recipeId: "code-review",
+          recipeVersion: "v2",
+        });
+      }
+      warnSpy.mockClear();
+      const ambRes = mem.applyScoreLineToTaskDispatches(
+        taskAmb.taskId,
+        "SCORE: code-review@v2 | rework | 60 | miss=amb",
+      );
+      expect(ambRes).toMatchObject({
+        ok: false,
+        matched: false,
+        reason: "ambiguous",
+        candidateCount: 12,
+      });
+      const ambWarn = String(warnSpy.mock.calls[0]?.[0] ?? "");
+      expect(ambWarn).toContain("Ambiguous SCORE auto-ingest");
+      expect(ambWarn).toContain("candidates=12");
+      expect(ambWarn).toContain(",+2 more");
+      const loggedIdMatches = ambWarn.match(/dsp_amb_\d+/g) ?? [];
+      expect(loggedIdMatches).toHaveLength(10);
+      expect(mem.getBotDispatch("dsp_amb_1")?.reviewScore).toBeNull();
+      expect(mem.getBotDispatch("dsp_amb_12")?.reviewScore).toBeNull();
+
+      // Sole unscored NULL-recipe dispatch rejects when allowUnlabeledFallback=false, accepts by default
+      const taskLegacy = mem.createTask({
+        title: "Legacy task",
+        ownerBotId: "bot-cto",
+        requesterKind: "member",
+        requesterId: "jerry",
+      });
+      mem.createBotDispatch({
+        dispatchId: "dsp_legacy_null",
+        sourceBotId: "bot-cto",
+        targetAgentId: "ag-leg",
+        action: "create",
+        taskId: taskLegacy.taskId,
+      });
+      const legBlocked = mem.applyScoreLineToTaskDispatches(
+        taskLegacy.taskId,
+        "SCORE: adhoc:quick-fix | pass | 88 | miss=none",
+        { allowUnlabeledFallback: false },
+      );
+      expect(legBlocked).toMatchObject({ ok: false, matched: false, reason: "no_match" });
+      expect(mem.getBotDispatch("dsp_legacy_null")?.reviewScore).toBeNull();
+      const legRes = mem.applyScoreLineToTaskDispatches(
+        taskLegacy.taskId,
+        "SCORE: adhoc:quick-fix | pass | 88 | miss=none",
+      );
+      expect(legRes.ok).toBe(true);
+      const legAfter = mem.getBotDispatch("dsp_legacy_null")!;
+      expect(legAfter.recipeId).toBe("adhoc:quick-fix");
+      expect(legAfter.recipeVersion).toBeNull();
+      expect(legAfter.reviewScore).toBe(88);
+
+      // No dispatches at all -> silent no_match without warn
+      warnSpy.mockClear();
+      const taskEmpty = mem.createTask({
+        title: "Empty task",
+        ownerBotId: "bot-cto",
+        requesterKind: "member",
+        requesterId: "jerry",
+      });
+      expect(
+        mem.applyScoreLineToTaskDispatches(
+          taskEmpty.taskId,
+          "SCORE: adhoc:none | pass | 100 | miss=none",
+        ),
+      ).toMatchObject({ ok: false, matched: false, reason: "no_match" });
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      mem.close();
+    }
+  });
+
+  it("auto-ingests SCORE from bot_task_update progressNote, dispatch callback, and delegation settlement without blocking", async () => {
+    const dataDir = createTempDir("team-collab-score-e2e-");
+    const botStore = new BotStore({ dataDir });
+    const bot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot-cto",
+        name: "CTO Bot",
+        scope: "team",
+        teamSlug: "core",
+      }),
+    );
+    const memoryStore = new BotMemoryStore(botStore);
+    const secretStore = new SecretStore({ dataDir });
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "host-test",
+      getRosterMembers: () => [{ id: "jerry", name: "Jerry", teams: ["core"] }],
+    });
+    let scheduler: BotScheduler;
+    const roster = [
+      { id: "jerry", name: "Jerry", email: "jerry@example.test", teams: ["core"], enabled: true },
+    ];
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      getHostId: () => "host-test",
+      getRosterMembers: () => roster,
+      getScheduler: () => scheduler,
+    });
+    scheduler = new BotScheduler({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getHostId: () => "host-test",
+    });
+    const coordinator = new BotDelegationCoordinator({
+      botStore,
+      memoryStore,
+      botRuntime: runtime,
+      getScheduler: () => scheduler,
+      getHostId: () => "host-test",
+      getRosterMembers: () => roster,
+    });
+
+    try {
+      // 1. bot_task_update progressNote
+      const task1 = memoryStore.createTask({
+        title: "Progress note score task",
+        ownerBotId: bot.id,
+        requesterKind: "member",
+        requesterId: "jerry",
+      });
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_note_1",
+        sourceBotId: bot.id,
+        targetAgentId: "ag-note-1",
+        action: "create",
+        taskId: task1.taskId,
+        recipeId: "code-review",
+        recipeVersion: "v2",
+      });
+      await taskService.updateTaskForBotTool({
+        callerBot: bot,
+        taskId: task1.taskId,
+        progressNote: "Reviewed PR.\nSCORE: code-review@v2 | pass | 94 | miss=none",
+      });
+      expect(memoryStore.getBotDispatch("dsp_note_1")?.reviewScore).toBe(94);
+      expect(memoryStore.getBotDispatch("dsp_note_1")?.reviewOutcome).toBe("pass");
+
+      // 2. Dispatched sub-agent must NOT self-score via handleDispatchedAgentTurnAfter (completed or failed)
+      const taskSub = memoryStore.createTask({
+        title: "No self-score task",
+        ownerBotId: bot.id,
+        requesterKind: "member",
+        requesterId: "jerry",
+      });
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_cb_completed",
+        sourceBotId: bot.id,
+        targetAgentId: "ag-cb-1",
+        action: "create",
+        taskId: taskSub.taskId,
+        notifyOnComplete: false,
+        recipeId: "adhoc:smoke-check",
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: "ag-cb-1",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: "All green\nSCORE: adhoc:smoke-check | pass | 100 | miss=none",
+        paseo: null,
+      });
+      const cbCompleted = memoryStore.getBotDispatch("dsp_cb_completed")!;
+      expect(cbCompleted.status).toBe("completed");
+      expect(cbCompleted.reviewScore).toBeNull();
+
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_cb_failed",
+        sourceBotId: bot.id,
+        targetAgentId: "ag-cb-2",
+        action: "create",
+        notifyOnComplete: false,
+        recipeId: "adhoc:fail-check",
+      });
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: "ag-cb-2",
+        outcomeKind: "failed",
+        stopKind: "failed",
+        asksUser: false,
+        resultSummary: "Crashed\nSCORE: adhoc:fail-check | pass | 99 | miss=none",
+        paseo: null,
+      });
+      expect(memoryStore.getBotDispatch("dsp_cb_failed")?.status).toBe("failed");
+      expect(memoryStore.getBotDispatch("dsp_cb_failed")?.reviewScore).toBeNull();
+
+      // Controller can still write the real score via bot_task_update.progressNote
+      await taskService.updateTaskForBotTool({
+        callerBot: bot,
+        taskId: taskSub.taskId,
+        progressNote: "Verified.\nSCORE: adhoc:smoke-check | rework | 72 | miss=incomplete",
+      });
+      expect(memoryStore.getBotDispatch("dsp_cb_completed")?.reviewScore).toBe(72);
+      expect(memoryStore.getBotDispatch("dsp_cb_completed")?.reviewOutcome).toBe("rework");
+
+      // 3. Delegation settlement: plain intent="task" without taskId must NOT fall back to callerTaskId
+      const callerTaskPlain = memoryStore.createTask({
+        title: "Caller task plain",
+        ownerBotId: bot.id,
+        requesterKind: "member",
+        requesterId: "jerry",
+      });
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_plain_caller",
+        sourceBotId: bot.id,
+        targetAgentId: "ag-impl-plain",
+        action: "create",
+        taskId: callerTaskPlain.taskId,
+        recipeId: "code-review",
+        recipeVersion: "v1",
+      });
+      const nowIso = "2026-12-30T10:00:00.000Z";
+      memoryStore.upsertThread({
+        threadId: "thr_score_plain_1",
+        botId: bot.id,
+        agentId: "ag-bot-plain-1",
+        title: "Plain Task Thread",
+        isPrimary: false,
+        createdByMemberId: "jerry",
+        kind: "delegation",
+        createdAt: nowIso,
+        lastActivityAt: nowIso,
+      });
+      memoryStore.createDelegation({
+        delegationId: "del_score_plain_1",
+        callerAgentId: "ag-caller-plain",
+        callerWorkspaceId: "ws-1",
+        callerTitle: "Do work",
+        actorMemberId: "jerry",
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: "thr_score_plain_1",
+        botAgentId: "ag-bot-plain-1",
+        intent: "task",
+        taskId: null,
+        callerTaskId: callerTaskPlain.taskId,
+        taskSummary: "Implement helper",
+        mode: "async",
+        status: "running",
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+      });
+      await coordinator.handleBotTurnAfter({
+        botAgentId: "ag-bot-plain-1",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Done\nSCORE: code-review@v1 | pass | 99 | miss=none",
+        paseo: null,
+      });
+      expect(memoryStore.getBotDispatch("dsp_plain_caller")?.reviewScore).toBeNull();
+
+      // 4. Review delegation with wrapper taskId (no_match) falls back to callerTaskId with allowUnlabeledFallback=false
+      const callerTaskReview = memoryStore.createTask({
+        title: "Caller task review",
+        ownerBotId: bot.id,
+        requesterKind: "member",
+        requesterId: "jerry",
+      });
+      const wrapperTaskReview = memoryStore.createTask({
+        title: "Wrapper review task",
+        ownerBotId: bot.id,
+        requesterKind: "member",
+        requesterId: "jerry",
+      });
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_del_target",
+        sourceBotId: bot.id,
+        targetAgentId: "ag-impl-del",
+        action: "create",
+        taskId: callerTaskReview.taskId,
+        recipeId: "code-review",
+        recipeVersion: "v1",
+      });
+      memoryStore.upsertThread({
+        threadId: "thr_score_del_1",
+        botId: bot.id,
+        agentId: "ag-bot-del-1",
+        title: "Review Thread",
+        isPrimary: false,
+        createdByMemberId: "jerry",
+        kind: "delegation",
+        createdAt: nowIso,
+        lastActivityAt: nowIso,
+      });
+      memoryStore.createDelegation({
+        delegationId: "del_score_1",
+        callerAgentId: "ag-caller-1",
+        callerWorkspaceId: "ws-1",
+        callerTitle: "Review PR",
+        actorMemberId: "jerry",
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: "thr_score_del_1",
+        botAgentId: "ag-bot-del-1",
+        intent: "review_changes",
+        taskId: wrapperTaskReview.taskId,
+        callerTaskId: callerTaskReview.taskId,
+        taskSummary: "Score PR changes",
+        mode: "async",
+        status: "running",
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+      });
+      await coordinator.handleBotTurnAfter({
+        botAgentId: "ag-bot-del-1",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Looks solid\nSCORE: code-review@v1 | rework | 76 | miss=missing_edge_test",
+        paseo: null,
+      });
+      const delTarget = memoryStore.getBotDispatch("dsp_del_target")!;
+      expect(delTarget.reviewScore).toBe(76);
+      expect(delTarget.reviewOutcome).toBe("rework");
+      expect(delTarget.missTags).toEqual(["missing_edge_test"]);
+
+      // 5. Review delegation fallback to callerTaskId disables NULL-recipe fallback
+      const callerTaskNullOnly = memoryStore.createTask({
+        title: "Caller task null only",
+        ownerBotId: bot.id,
+        requesterKind: "member",
+        requesterId: "jerry",
+      });
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_caller_null_only",
+        sourceBotId: bot.id,
+        targetAgentId: "ag-impl-null",
+        action: "create",
+        taskId: callerTaskNullOnly.taskId,
+      });
+      memoryStore.upsertThread({
+        threadId: "thr_score_del_null",
+        botId: bot.id,
+        agentId: "ag-bot-del-null",
+        title: "Review Null Thread",
+        isPrimary: false,
+        createdByMemberId: "jerry",
+        kind: "delegation",
+        createdAt: nowIso,
+        lastActivityAt: nowIso,
+      });
+      memoryStore.createDelegation({
+        delegationId: "del_score_null_1",
+        callerAgentId: "ag-caller-null",
+        callerWorkspaceId: "ws-1",
+        callerTitle: "Review Null",
+        actorMemberId: "jerry",
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: "thr_score_del_null",
+        botAgentId: "ag-bot-del-null",
+        intent: "review_changes",
+        taskId: null,
+        callerTaskId: callerTaskNullOnly.taskId,
+        taskSummary: "Score unlabeled dispatch",
+        mode: "async",
+        status: "running",
+        resultSummary: null,
+        callbackDelivered: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        completedAt: null,
+      });
+      await coordinator.handleBotTurnAfter({
+        botAgentId: "ag-bot-del-null",
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultText: "Looks good\nSCORE: code-review@v1 | pass | 90 | miss=none",
+        paseo: null,
+      });
+      expect(memoryStore.getBotDispatch("dsp_caller_null_only")?.reviewScore).toBeNull();
+    } finally {
+      coordinator.dispose();
+      taskService.dispose();
+      memoryStore.close();
+    }
+  });
+
+  it("bindUniqueUnboundCreateDispatchToTurn binds strictly on count === 1 for running unbound create dispatches", () => {
+    const dataDir = createTempDir("team-collab-unique-create-turn-");
+    const botStore = new BotStore({ dataDir });
+    const mem = new BotMemoryStore(botStore);
+    try {
+      // 0 rows -> null
+      expect(mem.bindUniqueUnboundCreateDispatchToTurn("ag-none", "t-0")).toBeNull();
+
+      // Only send dispatch -> ignored
+      mem.createBotDispatch({
+        dispatchId: "dsp_send_only",
+        sourceBotId: "bot-cto",
+        targetAgentId: "ag-send",
+        action: "send",
+      });
+      expect(mem.bindUniqueUnboundCreateDispatchToTurn("ag-send", "t-send")).toBeNull();
+
+      // Exactly 1 running unbound create dispatch -> binds and returns dispatchId
+      mem.createBotDispatch({
+        dispatchId: "dsp_create_one",
+        sourceBotId: "bot-cto",
+        targetAgentId: "ag-one",
+        action: "create",
+      });
+      expect(mem.bindUniqueUnboundCreateDispatchToTurn("ag-one", "t-one")).toBe("dsp_create_one");
+      expect(mem.getBotDispatch("dsp_create_one")?.turnId).toBe("t-one");
+      // Second call sees 0 unbound rows -> null
+      expect(mem.bindUniqueUnboundCreateDispatchToTurn("ag-one", "t-one-2")).toBeNull();
+
+      // Terminal create dispatch -> ignored
+      mem.createBotDispatch({
+        dispatchId: "dsp_create_done",
+        sourceBotId: "bot-cto",
+        targetAgentId: "ag-done",
+        action: "create",
+      });
+      mem.updateBotDispatchStatus("dsp_create_done", { status: "completed" });
+      expect(mem.bindUniqueUnboundCreateDispatchToTurn("ag-done", "t-done")).toBeNull();
+
+      // 2 running unbound create dispatches -> returns null and modifies neither
+      mem.createBotDispatch({
+        dispatchId: "dsp_create_dup_1",
+        sourceBotId: "bot-cto",
+        targetAgentId: "ag-dup",
+        action: "create",
+      });
+      mem.createBotDispatch({
+        dispatchId: "dsp_create_dup_2",
+        sourceBotId: "bot-cto",
+        targetAgentId: "ag-dup",
+        action: "create",
+      });
+      expect(mem.bindUniqueUnboundCreateDispatchToTurn("ag-dup", "t-dup")).toBeNull();
+      expect(mem.getBotDispatch("dsp_create_dup_1")?.turnId).toBeNull();
+      expect(mem.getBotDispatch("dsp_create_dup_2")?.turnId).toBeNull();
+    } finally {
+      mem.close();
+    }
   });
 });

@@ -1252,4 +1252,193 @@ describe("hub-expert-recipe-client (P2-3)", () => {
       db.close();
     }
   });
+
+  it("supports labels.recipe fallback on action='create' while keeping conflict and send boundaries", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    const bot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot-label-recipe",
+        name: "Label Recipe Bot",
+        scope: "team",
+        teamSlug: "core",
+        guardrails: {
+          dailyBudgetUsd: 50,
+          maxAutoRunsPerHour: 10,
+          eventCooldownSec: 120,
+          writePolicy: "auto",
+          allowedProjectKeys: ["ws-allowed", "proj-alpha", "/tmp/proj-alpha"],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+      }),
+    );
+
+    const version = makeVersionDto();
+    const recipe = makeRecipeDto();
+    const resolveMock = vi.fn<
+      (opts: ResolveExpertRecipeWithCacheOptions) => Promise<ResolveExpertRecipeWithCacheResult>
+    >(async () => ({
+      ok: true,
+      status: "resolved",
+      recipeRef: "code-review@v1",
+      source: "hub",
+      notModified: false,
+      contentSha256: version.content_sha256 ?? null,
+      etag: version.content_sha256 ?? null,
+      recipe,
+      version,
+      suggestedModelDefaults: { profile: "review" },
+      permissionTemplate: { readonly: true, leaf: true },
+      localExcerpt: null,
+      fallbackReason: null,
+      warning: null,
+    }));
+
+    const { paseo: basePaseo, createdRequests } = makeDispatchPaseoStub();
+    const paseo = {
+      ...basePaseo,
+      agents: {
+        ref: (agentId: string) => ({
+          id: agentId,
+          refresh: async () => ({
+            agent: { id: agentId, workspaceId: "ws-allowed", status: "idle", activeTurn: null },
+          }),
+          current: () => ({
+            id: agentId,
+            workspaceId: "ws-allowed",
+            status: "idle",
+            activeTurn: null,
+          }),
+          send: vi.fn(async () => ({})),
+        }),
+      },
+    } as never;
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "host-test",
+      botStore,
+      memoryStore,
+      resolveExpertRecipe: resolveMock,
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+    const ctx = { paseo, agent: { id: "ag-bot-main" } } as never;
+
+    try {
+      // 1. labels.recipe adhoc:* (with surrounding whitespace) populates dispatch metadata and zero Hub calls
+      const adhocRes = await dispatchTool.execute(
+        {
+          action: "create",
+          workspaceId: "ws-allowed",
+          prompt: "adhoc via label",
+          provider: "claude/sonnet",
+          labels: { recipe: "  adhoc:quick-label  ", custom: "keep" },
+          confirmed: true,
+        },
+        ctx,
+      );
+      expect(adhocRes.isError).toBeUndefined();
+      expect(resolveMock).not.toHaveBeenCalled();
+      expect(createdRequests[0]!.labels).toMatchObject({
+        recipe: "adhoc:quick-label",
+        custom: "keep",
+      });
+      const adhocDspId = String((adhocRes.structuredContent as Record<string, unknown>).dispatchId);
+      expect(memoryStore.getBotDispatch(adhocDspId)?.recipeId).toBe("adhoc:quick-label");
+      expect(memoryStore.getBotDispatch(adhocDspId)?.recipeVersion).toBeNull();
+      expect(adhocRes.text).toContain("recipe=adhoc:quick-label");
+
+      // 2. labels.recipe formal <recipeId>@v<N> resolves via Hub and persists recipe metadata + digest
+      const formalRes = await dispatchTool.execute(
+        {
+          action: "create",
+          workspaceId: "ws-allowed",
+          prompt: "formal via label",
+          provider: "claude/sonnet",
+          labels: { recipe: "  code-review@v1  " },
+          confirmed: true,
+        },
+        ctx,
+      );
+      expect(formalRes.isError).toBeUndefined();
+      expect(resolveMock).toHaveBeenCalledTimes(1);
+      const formalDspId = String(
+        (formalRes.structuredContent as Record<string, unknown>).dispatchId,
+      );
+      const formalRow = memoryStore.getBotDispatch(formalDspId)!;
+      expect(formalRow.recipeId).toBe("code-review");
+      expect(formalRow.recipeVersion).toBe("v1");
+      expect(formalRow.recipeDigest).toBe(version.content_sha256);
+      expect(formalRes.text).toContain("recipe=code-review@v1");
+
+      // 3. Explicit recipe + conflicting labels.recipe -> recipe_label_conflict
+      const conflictRes = await dispatchTool.execute(
+        {
+          action: "create",
+          workspaceId: "ws-allowed",
+          prompt: "conflict",
+          recipe: "code-review@v1",
+          labels: { recipe: "other@v2" },
+          confirmed: true,
+        },
+        ctx,
+      );
+      expect(conflictRes.isError).toBe(true);
+      expect((conflictRes.structuredContent as Record<string, unknown>)?.errorCode).toBe(
+        "recipe_label_conflict",
+      );
+
+      // 4. Blank labels.recipe ignored and stripped from forwarded agent labels
+      resolveMock.mockClear();
+      const blankRes = await dispatchTool.execute(
+        {
+          action: "create",
+          workspaceId: "ws-allowed",
+          prompt: "blank label",
+          provider: "claude/sonnet",
+          labels: { recipe: "   ", keep: "yes" },
+          confirmed: true,
+        },
+        ctx,
+      );
+      expect(blankRes.isError).toBeUndefined();
+      expect(resolveMock).not.toHaveBeenCalled();
+      expect(createdRequests[2]!.labels).toMatchObject({ keep: "yes" });
+      expect((createdRequests[2]!.labels as Record<string, unknown>)?.recipe).toBeUndefined();
+
+      // 5. action="send" with labels.recipe only -> allowed, zero resolver calls
+      resolveMock.mockClear();
+      const sendLabelRes = await dispatchTool.execute(
+        {
+          action: "send",
+          agentId: "ag-existing",
+          prompt: "follow-up with label",
+          labels: { recipe: "code-review@v1" },
+          confirmed: true,
+        },
+        ctx,
+      );
+      expect(sendLabelRes.isError).toBeUndefined();
+      expect(resolveMock).not.toHaveBeenCalled();
+
+      // 6. action="send" with explicit recipe -> still rejected
+      const sendRecipeRes = await dispatchTool.execute(
+        {
+          action: "send",
+          agentId: "ag-existing",
+          prompt: "follow-up with recipe",
+          recipe: "code-review@v1",
+          confirmed: true,
+        },
+        ctx,
+      );
+      expect(sendRecipeRes.isError).toBe(true);
+      expect((sendRecipeRes.structuredContent as Record<string, unknown>)?.errorCode).toBe(
+        "recipe_unsupported_for_send",
+      );
+    } finally {
+      memoryStore.close();
+    }
+  });
 });

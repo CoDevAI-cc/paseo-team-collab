@@ -255,6 +255,22 @@ export type RecordDispatchScoreResult =
       message: string;
     };
 
+export type ApplyScoreLineToTaskDispatchesResult =
+  | {
+      ok: true;
+      matched: true;
+      dispatch: BotDispatchRecord;
+      droppedUnsafeTagCount: number;
+      truncated: boolean;
+    }
+  | {
+      ok: false;
+      matched: false;
+      reason: "store_closed" | "no_valid_score_line" | "no_match" | "ambiguous" | "apply_failed";
+      candidateCount: number;
+      errorCode?: string;
+    };
+
 export type DispatchUsageJoinQuality = "exact" | "unlinked";
 export type DispatchUsageJoinSource = "dispatch_id" | "agent_turn" | null;
 
@@ -4569,6 +4585,52 @@ export class BotMemoryStore {
   }
 
   /**
+   * Strict fallback for `action='create'` first-turn race: binds `turnId` only when
+   * there is exactly one running unbound `create` dispatch for `targetAgentId`.
+   * Never guesses by timestamp window.
+   */
+  bindUniqueUnboundCreateDispatchToTurn(targetAgentId: string, turnId: string): string | null {
+    const cleanAgentId = targetAgentId.trim();
+    const cleanTurnId = turnId.trim();
+    if (this.closed || !cleanAgentId || !cleanTurnId) return null;
+    return this.withImmediateTx(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT dispatch_id FROM bot_dispatches
+           WHERE target_agent_id = ?
+             AND status = 'running'
+             AND action = 'create'
+             AND turn_id IS NULL
+           LIMIT 2`,
+        )
+        .all(cleanAgentId) as Array<{ dispatch_id?: unknown }>;
+      if (rows.length !== 1) {
+        return null;
+      }
+      const dispatchId = typeof rows[0]?.dispatch_id === "string" ? rows[0].dispatch_id.trim() : "";
+      if (!dispatchId) {
+        return null;
+      }
+      const updatedAt = new Date().toISOString();
+      const res = this.db
+        .prepare(
+          `UPDATE bot_dispatches
+           SET turn_id = ?, updated_at = ?
+           WHERE dispatch_id = ?
+             AND status = 'running'
+             AND action = 'create'
+             AND turn_id IS NULL`,
+        )
+        .run(cleanTurnId, updatedAt, dispatchId);
+      if (Number(res.changes ?? 0) !== 1) {
+        return null;
+      }
+      this.bumpTaskWriteGen();
+      return dispatchId;
+    });
+  }
+
+  /**
    * Validates and persists a structured recipe review score on a `bot_dispatches` row.
    * Refuses mismatched attribution when `recipe_id` or `recipe_version` is already recorded.
    */
@@ -4771,6 +4833,127 @@ export class BotMemoryStore {
       ...res,
       droppedUnsafeTagCount: res.droppedUnsafeTagCount + parsed.droppedUnsafeTagCount,
       truncated: res.truncated || parsed.truncated,
+    };
+  }
+
+  /**
+   * Parses the last valid `SCORE:` line from `scoreText` and applies it to a unique
+   * unscored dispatch associated with `taskId` (direct `task_id` or `bot_task_links`).
+   * Never guesses by timestamp window, never overwrites already-scored rows, and never
+   * attributes a score across different recipes.
+   */
+  applyScoreLineToTaskDispatches(
+    taskId: string,
+    scoreText: string,
+    options?: { updatedAt?: string; allowUnlabeledFallback?: boolean },
+  ): ApplyScoreLineToTaskDispatchesResult {
+    const cleanTaskId = taskId.trim();
+    if (this.closed || !cleanTaskId) {
+      return {
+        ok: false,
+        matched: false,
+        reason: "store_closed",
+        candidateCount: 0,
+      };
+    }
+    const parsed = extractLatestRecipeScore(scoreText);
+    if (!parsed) {
+      return {
+        ok: false,
+        matched: false,
+        reason: "no_valid_score_line",
+        candidateCount: 0,
+      };
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_dispatches d
+         WHERE d.task_id = ?
+            OR EXISTS (
+              SELECT 1 FROM bot_task_links l
+              WHERE l.task_id = ? AND l.kind = 'dispatch' AND l.target_id = d.dispatch_id
+            )
+         ORDER BY d.created_at DESC, d.rowid DESC`,
+      )
+      .all(cleanTaskId, cleanTaskId) as Record<string, unknown>[];
+    const allDispatches = rows.map((row) => this.mapBotDispatchRow(row));
+    const unscored = allDispatches.filter((d) => d.reviewScore === null);
+    if (unscored.length === 0) {
+      return {
+        ok: false,
+        matched: false,
+        reason: "no_match",
+        candidateCount: 0,
+      };
+    }
+
+    const isExactRecipeMatch = (row: BotDispatchRecord): boolean => {
+      if (row.recipeId !== parsed.recipeId) return false;
+      if (parsed.isAdhoc) return row.recipeVersion === null;
+      return row.recipeVersion === parsed.recipeVersion;
+    };
+
+    const exactUnscored = unscored.filter(isExactRecipeMatch);
+    let candidates: BotDispatchRecord[] = [];
+    if (exactUnscored.length > 0) {
+      candidates = exactUnscored;
+    } else if (
+      options?.allowUnlabeledFallback !== false &&
+      allDispatches.length === 1 &&
+      allDispatches[0]!.recipeId === null &&
+      allDispatches[0]!.recipeVersion === null &&
+      allDispatches[0]!.reviewScore === null
+    ) {
+      candidates = allDispatches;
+    }
+
+    if (candidates.length === 0) {
+      return {
+        ok: false,
+        matched: false,
+        reason: "no_match",
+        candidateCount: 0,
+      };
+    }
+    if (candidates.length > 1) {
+      const maxLoggedIds = 10;
+      const loggedIds = candidates
+        .slice(0, maxLoggedIds)
+        .map((c) => c.dispatchId)
+        .join(",");
+      const extraSuffix =
+        candidates.length > maxLoggedIds ? `,+${candidates.length - maxLoggedIds} more` : "";
+      console.warn(
+        `[TeamCollab] Ambiguous SCORE auto-ingest skipped for task=${cleanTaskId} recipe=${parsed.recipeRef} candidates=${candidates.length} dispatchIds=${loggedIds}${extraSuffix}`,
+      );
+      return {
+        ok: false,
+        matched: false,
+        reason: "ambiguous",
+        candidateCount: candidates.length,
+      };
+    }
+
+    const target = candidates[0]!;
+    const applied = this.applyScoreLineToDispatch(target.dispatchId, scoreText, options);
+    if (!applied.ok) {
+      console.warn(
+        `[TeamCollab] SCORE auto-ingest failed for task=${cleanTaskId} dispatch=${target.dispatchId}: ${applied.errorCode}`,
+      );
+      return {
+        ok: false,
+        matched: false,
+        reason: "apply_failed",
+        candidateCount: 1,
+        errorCode: applied.errorCode,
+      };
+    }
+    return {
+      ok: true,
+      matched: true,
+      dispatch: applied.dispatch,
+      droppedUnsafeTagCount: applied.droppedUnsafeTagCount,
+      truncated: applied.truncated,
     };
   }
 
