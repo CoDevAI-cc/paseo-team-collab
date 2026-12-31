@@ -947,8 +947,17 @@ export function BotGraphBlockedDrawerBody({
       (thr.needsReply || thr.runtimeStatus === "needs_input") && !settledThreadIds[thr.threadId],
   );
   const botNeedsReplyThreads = needsReplyThreads.filter((thr) => thr.botId === bot.botId);
-  const displayedReplyThreads =
-    botNeedsReplyThreads.length > 0 ? botNeedsReplyThreads : needsReplyThreads;
+  let displayedReplyThreads: typeof needsReplyThreads;
+  if (focusRootId) {
+    const focusedThreads = needsReplyThreads.filter((thr) =>
+      (thr.relatedRootTaskIds ?? []).includes(focusRootId),
+    );
+    const focusedBotThreads = focusedThreads.filter((thr) => thr.botId === bot.botId);
+    displayedReplyThreads = focusedBotThreads.length > 0 ? focusedBotThreads : focusedThreads;
+  } else {
+    displayedReplyThreads =
+      botNeedsReplyThreads.length > 0 ? botNeedsReplyThreads : needsReplyThreads;
+  }
 
   const handleReplyAndDispatch = async (threadId: string, sourceBotId: string) => {
     if (inFlightReplyThreadsRef.current.has(threadId)) {

@@ -157,6 +157,18 @@ export function BotCommandCenterTaskPanel({
     return map;
   }, [topology.tasks]);
 
+  const replyRootTaskIds = useMemo(() => {
+    const set = new Set<string>();
+    (topology.threads ?? []).forEach((thr) => {
+      if (thr.needsReply || thr.runtimeStatus === "needs_input") {
+        (thr.relatedRootTaskIds ?? []).forEach((rootId) => {
+          if (rootId) set.add(rootId);
+        });
+      }
+    });
+    return set;
+  }, [topology.threads]);
+
   const sortedRootTasks = useMemo(() => {
     const rank = (stage: LiveBusinessStage): number => {
       if (stage === "blocked") return 0;
@@ -701,6 +713,24 @@ export function BotCommandCenterTaskPanel({
               const isBusy = Boolean(busyTaskIds[choice.rootTaskId]);
               const isTerminal = choice.status === "done" || choice.status === "cancelled";
               const hasTransferCandidates = visibleBots.some((b) => b.botId !== choice.ownerBotId);
+              const hasReplyThread = replyRootTaskIds.has(choice.rootTaskId);
+              const isNotStartedPending =
+                choice.status === "pending" &&
+                !hasReplyThread &&
+                (choice.subtreePendingRollupTasks ?? 0) === 0 &&
+                (choice.pendingConfirmTasks ?? 0) === 0;
+              const showPrimaryAccept =
+                !isTerminal &&
+                stage !== "blocked" &&
+                !hasReplyThread &&
+                (stage === "pending_review" ||
+                  (stage === "pending_confirm" && !isNotStartedPending));
+              const showSecondaryAccept =
+                !isTerminal &&
+                stage !== "blocked" &&
+                !hasReplyThread &&
+                (stage === "in_progress" || isNotStartedPending);
+              const showAcceptButton = showPrimaryAccept || showSecondaryAccept;
 
               const runsCaption = progress.hasRunCounts
                 ? t("botGraph.taskPanelRootSubCaption", {
@@ -892,7 +922,7 @@ export function BotCommandCenterTaskPanel({
                         </Pressable>
                       ) : null}
 
-                      {stage === "pending_confirm" ? (
+                      {!isTerminal && stage !== "blocked" && hasReplyThread ? (
                         <Pressable
                           testID={`cc-task-reply-${choice.rootTaskId}`}
                           accessibilityRole="button"
@@ -923,7 +953,7 @@ export function BotCommandCenterTaskPanel({
 
                       {!isTerminal ? (
                         <>
-                          {stage === "pending_review" || stage === "in_progress" ? (
+                          {showAcceptButton ? (
                             <Pressable
                               testID={`cc-task-accept-${choice.rootTaskId}`}
                               accessibilityRole="button"
@@ -940,10 +970,12 @@ export function BotCommandCenterTaskPanel({
                                 styles.actionBtn,
                                 compact && styles.actionBtnCompact,
                                 {
-                                  backgroundColor:
-                                    stage === "pending_review" ? palette.okSoft : palette.surface2,
-                                  borderColor:
-                                    stage === "pending_review" ? palette.okBorder : palette.border,
+                                  backgroundColor: showPrimaryAccept
+                                    ? palette.okSoft
+                                    : palette.surface2,
+                                  borderColor: showPrimaryAccept
+                                    ? palette.okBorder
+                                    : palette.border,
                                   opacity: isBusy ? 0.6 : 1,
                                 },
                               ]}
@@ -954,10 +986,7 @@ export function BotCommandCenterTaskPanel({
                                   styles.actionBtnText,
                                   compact && styles.actionBtnTextCompact,
                                   {
-                                    color:
-                                      stage === "pending_review"
-                                        ? palette.ok
-                                        : palette.textSecondary,
+                                    color: showPrimaryAccept ? palette.ok : palette.textSecondary,
                                   },
                                 ]}
                               >

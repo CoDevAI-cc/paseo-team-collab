@@ -2049,11 +2049,14 @@ export function BotGraphScreen({
   const renderP0ActionStrip = (compact: boolean) => {
     if (liveP0Items.length === 0 && blockedTaskCount === 0 && needsReplyThreadCount === 0) {
       return (
-        <View testID="bot-graph-p0-strip" style={styles.p0StripRow}>
+        <View
+          testID="bot-graph-p0-strip"
+          style={[styles.p0StripRow, compact && styles.p0StripRowCompact]}
+        >
           <View style={[styles.summaryDot, { backgroundColor: ccPalette.ok }]} />
           <Text
             testID="bot-graph-p0-empty"
-            numberOfLines={1}
+            numberOfLines={compact ? 2 : 1}
             style={{ fontSize: 12, fontWeight: "500", color: ccPalette.ok }}
           >
             {t("botGraph.p0Empty")}
@@ -2061,15 +2064,15 @@ export function BotGraphScreen({
           {upstreamWaitingBotCount > 0 ? (
             <Text
               testID="bot-graph-p0-upstream-note"
-              numberOfLines={1}
+              numberOfLines={compact ? 2 : 1}
               style={{ fontSize: 11, color: theme.colors.foregroundMuted, flexShrink: 1 }}
             >
-              {t(
+              {`· ${t(
                 upstreamWaitingBotCount === 1
                   ? "botGraph.p0EmptyUpstreamNoteOne"
                   : "botGraph.p0EmptyUpstreamNote",
                 { count: upstreamWaitingBotCount },
-              )}
+              )}`}
             </Text>
           ) : null}
         </View>
@@ -4415,6 +4418,10 @@ const styles = StyleSheet.create({
     gap: 8,
     width: "100%",
     minWidth: 0,
+  },
+  p0StripRowCompact: {
+    flexWrap: "wrap",
+    rowGap: 4,
   },
   p0ScrollFlex: {
     flex: 1,

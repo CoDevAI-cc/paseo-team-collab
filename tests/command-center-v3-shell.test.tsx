@@ -432,6 +432,11 @@ describe("command-center-v3 PR-3 shell", () => {
     const baseTopo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
     const topo: BotGraphTopologyPayload = {
       ...baseTopo,
+      threads: (baseTopo.threads ?? []).map((thr) =>
+        (thr.relatedRootTaskIds ?? []).includes("tsk_cc_01")
+          ? { ...thr, needsReply: false, runtimeStatus: "idle" }
+          : thr,
+      ),
       rootTaskChoices: baseTopo.rootTaskChoices.map((rc) =>
         rc.rootTaskId === "tsk_cc_01"
           ? {
@@ -625,6 +630,11 @@ describe("command-center-v3 PR-3 shell", () => {
     const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
     const topoWithStaleSubtree: BotGraphTopologyPayload = {
       ...base,
+      threads: (base.threads ?? []).map((thr) =>
+        (thr.relatedRootTaskIds ?? []).includes("tsk_cc_09")
+          ? { ...thr, needsReply: false, runtimeStatus: "idle" }
+          : thr,
+      ),
       rootTaskChoices: base.rootTaskChoices.map((rc) => {
         if (rc.rootTaskId === "tsk_cc_01") {
           return {

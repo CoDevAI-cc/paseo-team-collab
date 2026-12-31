@@ -776,6 +776,7 @@ export function BotGraphLiveView({
             <Pressable
               testID="bot-live-footer-idle-bots"
               accessibilityRole="button"
+              accessibilityState={{ expanded: showIdleBots }}
               onPress={onToggleIdleBots}
               style={[
                 styles.foldPill,

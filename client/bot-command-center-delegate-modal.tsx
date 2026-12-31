@@ -78,6 +78,9 @@ export function BotCommandCenterDelegateModal({
   const [summary, setSummary] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [wsContainerHeight, setWsContainerHeight] = useState(0);
+  const [wsContentHeight, setWsContentHeight] = useState(0);
+  const showDesktopWsFade = wsContainerHeight > 0 && wsContentHeight > wsContainerHeight + 2;
 
   const idempotencyRef = useRef<{ sig: string; key: string } | null>(null);
   const submittingRef = useRef(false);
@@ -399,10 +402,21 @@ export function BotCommandCenterDelegateModal({
           ) : (
             <View style={styles.workspaceScrollOuter}>
               <ScrollView
+                testID="cc-delegate-workspace-scroll"
                 nestedScrollEnabled
                 showsVerticalScrollIndicator
                 style={styles.workspaceScroll}
-                contentContainerStyle={[styles.chipWrap, styles.workspaceScrollContent]}
+                contentContainerStyle={[
+                  styles.chipWrap,
+                  showDesktopWsFade && styles.workspaceScrollContentOverflow,
+                ]}
+                onLayout={(ev) => {
+                  const h = ev.nativeEvent?.layout?.height ?? 0;
+                  if (h !== wsContainerHeight) setWsContainerHeight(h);
+                }}
+                onContentSizeChange={(_w, h) => {
+                  if (h !== wsContentHeight) setWsContentHeight(h);
+                }}
               >
                 <Pressable
                   testID="cc-delegate-ws-auto"
@@ -466,7 +480,7 @@ export function BotCommandCenterDelegateModal({
                   );
                 })}
               </ScrollView>
-              {selectableWorkspaces.length > 4 ? (
+              {showDesktopWsFade ? (
                 <View
                   testID="cc-delegate-workspace-scroll-fade"
                   pointerEvents="none"
@@ -783,7 +797,7 @@ const styles = StyleSheet.create({
   workspaceScroll: {
     maxHeight: 96,
   },
-  workspaceScrollContent: {
+  workspaceScrollContentOverflow: {
     paddingBottom: 14,
   },
   workspaceScrollFade: {
