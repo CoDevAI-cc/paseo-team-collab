@@ -396,7 +396,6 @@ export function buildStackedBarSegments(
 function buildWorkspaceEntry(
   wg: BotGraphTopologyWorkspaceGroup,
   ownerBotById: ReadonlyMap<string, BotGraphTopologyBotNode>,
-  botStatusBucketById: ReadonlyMap<string, CommandCenterStatusBucket>,
   fallbackWorkspaceLabel: string,
 ): CommandCenterWorkspaceEntry {
   const projectLabel =
@@ -547,18 +546,15 @@ export function buildCommandCenterGroups(params: {
   const { topology, visibleBots, visibleWorkspaces, groupBy } = params;
   const fallbackWs = params.fallbackWorkspaceLabel ?? "workspace";
   const ownerBotById = new Map<string, BotGraphTopologyBotNode>();
-  const botStatusBucketById = new Map<string, CommandCenterStatusBucket>();
   topology.bots.forEach((bot) => {
     ownerBotById.set(bot.botId, bot);
-    botStatusBucketById.set(bot.botId, classifyBotStatusBucket(bot));
   });
   visibleBots.forEach((bot) => {
     ownerBotById.set(bot.botId, bot);
-    botStatusBucketById.set(bot.botId, classifyBotStatusBucket(bot));
   });
 
   const allWorkspaces = visibleWorkspaces.map((wg) =>
-    buildWorkspaceEntry(wg, ownerBotById, botStatusBucketById, fallbackWs),
+    buildWorkspaceEntry(wg, ownerBotById, fallbackWs),
   );
   const totalCounts = sumCounts(allWorkspaces);
 
@@ -618,14 +614,137 @@ export function buildCommandCenterGroups(params: {
   return { groups, allWorkspaces, totalCounts };
 }
 
+interface ExclusionBox {
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+}
+
+function evalQuadraticBezier(
+  sx: number,
+  sy: number,
+  cx: number,
+  cy: number,
+  ex: number,
+  ey: number,
+  t: number,
+): { x: number; y: number } {
+  const u = 1 - t;
+  return {
+    x: u * u * sx + 2 * u * t * cx + t * t * ex,
+    y: u * u * sy + 2 * u * t * cy + t * t * ey,
+  };
+}
+
+function isInsideAnyBox(x: number, y: number, boxes: readonly ExclusionBox[], pad = 10): boolean {
+  return boxes.some(
+    (b) => x + pad >= b.minX && x - pad <= b.maxX && y + pad >= b.minY && y - pad <= b.maxY,
+  );
+}
+
+function trimLineToNodePerimeter(
+  sx: number,
+  sy: number,
+  ex: number,
+  ey: number,
+  startMargin: number,
+  endMargin: number,
+): { sx: number; sy: number; ex: number; ey: number } {
+  const dx = ex - sx;
+  const dy = ey - sy;
+  const dist = Math.hypot(dx, dy);
+  if (dist <= startMargin + endMargin + 4) {
+    return { sx, sy, ex, ey };
+  }
+  const ux = dx / dist;
+  const uy = dy / dist;
+  return {
+    sx: sx + ux * startMargin,
+    sy: sy + uy * startMargin,
+    ex: ex - ux * endMargin,
+    ey: ey - uy * endMargin,
+  };
+}
+
+function pickSafeEdgeCapsulePoint(params: {
+  sx: number;
+  sy: number;
+  cx: number;
+  cy: number;
+  ex: number;
+  ey: number;
+  exclusionBoxes: readonly ExclusionBox[];
+  placedCapsules: readonly { x: number; y: number }[];
+  preferredTs: readonly number[];
+}): { x: number; y: number } {
+  const { sx, sy, cx, cy, ex, ey, exclusionBoxes, placedCapsules, preferredTs } = params;
+  const isClearOfCaps = (x: number, y: number) =>
+    placedCapsules.every((p) => Math.hypot(x - p.x, y - p.y) >= 24);
+
+  let fallbackPt = evalQuadraticBezier(sx, sy, cx, cy, ex, ey, preferredTs[0] ?? 0.5);
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  const candidatePts = preferredTs.map((t) => evalQuadraticBezier(sx, sy, cx, cy, ex, ey, t));
+  const perfect = candidatePts.find(
+    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11) && isClearOfCaps(pt.x, pt.y),
+  );
+  if (perfect) {
+    return perfect;
+  }
+
+  candidatePts.forEach((pt) => {
+    const inside = isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11);
+    const minCapDist = placedCapsules.reduce(
+      (min, p) => Math.min(min, Math.hypot(pt.x - p.x, pt.y - p.y)),
+      100,
+    );
+    const score = (inside ? 1000 : 0) + Math.max(0, 26 - minCapDist) * 10;
+    if (score < bestScore) {
+      bestScore = score;
+      fallbackPt = pt;
+    }
+  });
+
+  // If still inside an exclusion box (or colliding with another capsule), search outward along
+  // perpendicular normals and midpoint candidates until strictly outside all exclusion boxes.
+  if (isInsideAnyBox(fallbackPt.x, fallbackPt.y, exclusionBoxes, 11)) {
+    const dx = ex - sx;
+    const dy = ey - sy;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const offsets = [24, -24, 42, -42, 60, -60, 78, -78, 96, -96, 118, -118];
+    const baseCandidates = [
+      fallbackPt,
+      evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.5),
+      evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.32),
+      evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.68),
+    ];
+    const clearPt = baseCandidates
+      .flatMap((base) => offsets.map((off) => ({ x: base.x + nx * off, y: base.y + ny * off })))
+      .find((pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11) && isClearOfCaps(pt.x, pt.y));
+    if (clearPt) {
+      return clearPt;
+    }
+    const nonOverlappingPt = baseCandidates
+      .flatMap((base) => offsets.map((off) => ({ x: base.x + nx * off, y: base.y + ny * off })))
+      .find((pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11));
+    if (nonOverlappingPt) {
+      return nonOverlappingPt;
+    }
+  }
+  return fallbackPt;
+}
+
 function buildQuadraticCurve(
   sx: number,
   sy: number,
   ex: number,
   ey: number,
   bend = 0.14,
-  labelT = 0.32,
-): { d: string; midX: number; midY: number } {
+  labelT = 0.45,
+): { d: string; cx: number; cy: number; midX: number; midY: number } {
   const dx = ex - sx;
   const dy = ey - sy;
   const mx = (sx + ex) / 2;
@@ -634,11 +753,13 @@ function buildQuadraticCurve(
   const ny = dx * bend;
   const cx = mx + nx;
   const cy = my + ny;
-  const u = 1 - labelT;
+  const mid = evalQuadraticBezier(sx, sy, cx, cy, ex, ey, labelT);
   return {
     d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
-    midX: u * u * sx + 2 * u * labelT * cx + labelT * labelT * ex,
-    midY: u * u * sy + 2 * u * labelT * cy + labelT * labelT * ey,
+    cx,
+    cy,
+    midX: mid.x,
+    midY: mid.y,
   };
 }
 
@@ -850,15 +971,16 @@ export function computeEcosystemGalaxyLayout(params: {
   };
 
   if (isProjectMode) {
-    // Wide perimeter ellipse surrounding the centered command orbit (zero CMO/design-kit touch, zero bottom crop)
+    // Wide perimeter ellipse surrounding the centered command orbit with extra bottom clearance
+    // so bottom cluster (e.g. docs-portal) stays cleanly clear of OPS "阻塞 1" pill.
     const count = Math.max(1, groups.length);
-    const ringRx = 456;
-    const ringRy = 224;
+    const ringRx = 458;
+    const ringRy = 250;
     groups.forEach((group, idx) => {
       const startAngle = -Math.PI * 0.82;
       const angle = startAngle + (idx / count) * Math.PI * 2;
       const rawCx = orbitCenterX + Math.cos(angle) * ringRx;
-      const rawCy = orbitCenterY + Math.sin(angle) * ringRy;
+      let rawCy = orbitCenterY + Math.sin(angle) * ringRy;
       let rx = 104;
       let ry = 88;
       if (group.workspaceCount >= 3) {
@@ -869,7 +991,11 @@ export function computeEcosystemGalaxyLayout(params: {
         ry = 94;
       }
       const cx = Math.max(rx + 18, Math.min(width - rx - 18, rawCx));
-      const cy = Math.max(ry + 32, Math.min(height - ry - 26, rawCy));
+      // Push any cluster sitting directly underneath the command orbit further down
+      if (Math.abs(cx - orbitCenterX) < 140 && rawCy > orbitCenterY) {
+        rawCy += 34;
+      }
+      const cy = Math.max(ry + 32, Math.min(height - ry - 38, rawCy));
       const wsCount = group.workspaces.length;
       const orbR = wsCount >= 3 ? 22 : 25;
       const cols = wsCount <= 1 ? 1 : 2;
@@ -902,7 +1028,7 @@ export function computeEcosystemGalaxyLayout(params: {
     });
   } else {
     // ALL status clusters live strictly inside the right hemisphere (x >= 398),
-    // cleanly separated from the left command orbit (x <= 357).
+    // with generous bottom breathing room so bottom "已停稳" pills never touch the edge.
     const rightLeft = 398;
     const rightRight = width - 22;
     const rightCenterX = Math.round((rightLeft + rightRight) / 2);
@@ -923,8 +1049,8 @@ export function computeEcosystemGalaxyLayout(params: {
       weights.reduce((s, w) => s + w, 0),
     );
     const gap = 22;
-    const usableH = Math.max(360, height - 48 - gap * Math.max(0, groups.length - 1));
-    let cursorY = 30;
+    const usableH = Math.max(360, height - 86 - gap * Math.max(0, groups.length - 1));
+    let cursorY = 26;
 
     groups.forEach((group, idx) => {
       const bandH = (weights[idx]! / totalWeight) * usableH;
@@ -1044,18 +1170,85 @@ export function computeEcosystemGalaxyLayout(params: {
     }
   });
 
+  // Build no-fly exclusion boxes covering every Owner, Bot (+ bottom status capsule), and Workspace node
+  // so edge count capsules never overlap Bot labels, OPS "阻塞 1", or workspace captions.
+  const exclusionBoxes: ExclusionBox[] = [];
+  if (ownerNode) {
+    exclusionBoxes.push({
+      minX: ownerNode.cx - 46,
+      maxX: ownerNode.cx + 46,
+      minY: ownerNode.cy - ownerNode.r - 12,
+      maxY: ownerNode.cy + ownerNode.r + 14,
+    });
+  }
+  botNodes.forEach((bn) => {
+    exclusionBoxes.push({
+      minX: bn.cx - 56,
+      maxX: bn.cx + 56,
+      minY: bn.cy - bn.r - 20,
+      maxY: bn.cy + bn.r + 42,
+    });
+  });
+  workspaceNodes.forEach((wn) => {
+    exclusionBoxes.push({
+      minX: wn.cx - 60,
+      maxX: wn.cx + 60,
+      minY: wn.cy - wn.r - 10,
+      maxY: wn.cy + wn.r + 42,
+    });
+  });
+
+  const placedCapsules: Array<{ x: number; y: number }> = [];
   let idx = 0;
   bucketedEdges.forEach((be, pairKey) => {
     const fromBot = botCoordByKey.get(be.fromKey)!;
     const toBot = botCoordByKey.get(be.toKey);
     const toWs = wsCoordByKey.get(be.toKey);
-    const tx = toBot ? toBot.cx : toWs!.cx;
-    const ty = toBot ? toBot.cy : toWs!.cy;
-    const bend = idx % 2 === 0 ? 0.1 : -0.09;
+    const rawTx = toBot ? toBot.cx : toWs!.cx;
+    const rawTy = toBot ? toBot.cy : toWs!.cy;
+
+    // Anchor line endpoints cleanly on node outer rims (never intersecting avatars/text inside circles)
+    const trimmed = trimLineToNodePerimeter(
+      fromBot.cx,
+      fromBot.cy,
+      rawTx,
+      rawTy,
+      fromBot.r + 4,
+      (toBot ? toBot.r : toWs!.r) + (toBot ? 4 : 8),
+    );
+
+    // Curve left-side Bot edges gracefully around the command orbit so lines stay off Curator/CMO/OPS text
+    let bend = idx % 2 === 0 ? 0.14 : -0.14;
+    if (toBot) {
+      bend = idx % 2 === 0 ? 0.28 : -0.28;
+    } else if (fromBot.cx < orbitCenterX - 30 && rawTx > orbitCenterX + 120) {
+      bend = rawTy >= orbitCenterY ? -0.3 : 0.3;
+    }
     idx += 1;
-    // Place edge capsules in the open moat near the command orbit so they never cover workspace labels
-    const labelT = toBot ? 0.48 : 0.3;
-    const curve = buildQuadraticCurve(fromBot.cx, fromBot.cy, tx, ty, bend, labelT);
+
+    const curve = buildQuadraticCurve(trimmed.sx, trimmed.sy, trimmed.ex, trimmed.ey, bend, 0.45);
+    const hasCapsule = be.sourceEdges.length > 0;
+    let midX = curve.midX;
+    let midY = curve.midY;
+    if (hasCapsule) {
+      const safePt = pickSafeEdgeCapsulePoint({
+        sx: trimmed.sx,
+        sy: trimmed.sy,
+        cx: curve.cx,
+        cy: curve.cy,
+        ex: trimmed.ex,
+        ey: trimmed.ey,
+        exclusionBoxes,
+        placedCapsules,
+        preferredTs: toBot
+          ? [0.5, 0.38, 0.62, 0.28, 0.72]
+          : [0.46, 0.56, 0.38, 0.66, 0.3, 0.74, 0.24],
+      });
+      midX = safePt.x;
+      midY = safePt.y;
+      placedCapsules.push(safePt);
+    }
+
     let targetBucket: CommandCenterStatusBucket = toBot ? toBot.bucket : "ok";
     if (be.isBlocked) {
       targetBucket = "bad";
@@ -1076,8 +1269,8 @@ export function computeEcosystemGalaxyLayout(params: {
       fromNodeKey: be.fromKey,
       toNodeKey: be.toKey,
       d: curve.d,
-      midX: curve.midX,
-      midY: curve.midY,
+      midX,
+      midY,
       bucket: be.isHistory ? "ok" : targetBucket,
       isHistory: be.isHistory,
       isBlocked: be.isBlocked,

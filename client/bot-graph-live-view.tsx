@@ -576,7 +576,7 @@ export function BotGraphLiveView({
           </ScrollView>
         )}
 
-        {graphPanelWidth < 920 && diagramMode === "eco" ? (
+        {graphPanelWidth < 908 && diagramMode === "eco" ? (
           <View
             testID="bot-live-canvas-scroll-fade"
             pointerEvents="none"

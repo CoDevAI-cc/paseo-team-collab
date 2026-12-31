@@ -387,6 +387,44 @@ describe("Command Center v3 — PR-4 Ecosystem Galaxy & Hierarchy Matrix", () =>
       expect(e.fromNodeKey.startsWith("trig:")).toBe(false);
     });
 
+    // Verify edge count capsules stay clear of all Bot rings + bottom status pills in both modes
+    (["status", "project"] as const).forEach((mode) => {
+      const g = buildCommandCenterGroups({
+        topology: topo,
+        visibleBots: topo.bots,
+        visibleWorkspaces: visibleWs,
+        groupBy: mode,
+      });
+      const lay = computeEcosystemGalaxyLayout({
+        topology: topo,
+        visibleBots: topo.bots,
+        groups: g.groups,
+        show30dOverlay: false,
+        palette,
+        width: 1260,
+        height: mode === "project" ? 768 : 784,
+      });
+      lay.edges
+        .filter((e) => e.sourceEdges.length > 0)
+        .forEach((e) => {
+          lay.bots.forEach((b) => {
+            const insideBot =
+              e.midX >= b.cx - 46 &&
+              e.midX <= b.cx + 46 &&
+              e.midY >= b.cy - b.r - 12 &&
+              e.midY <= b.cy + b.r + 32;
+            expect(insideBot, `${mode} capsule ${e.edgeKey} overlaps ${b.shortLabel}`).toBe(false);
+          });
+        });
+      if (mode === "project") {
+        const docsCluster = lay.clusters.find((c) => c.label === "docs-portal");
+        const opsBot = lay.bots.find((b) => b.shortLabel === "OPS");
+        if (docsCluster && opsBot) {
+          expect(docsCluster.cy - docsCluster.ry - (opsBot.cy + opsBot.r + 32)).toBeGreaterThan(10);
+        }
+      }
+    });
+
     // Mount BotGraphLiveView in default Ecosystem mode
     let tree!: TestRenderer.ReactTestRenderer;
     await act(async () => {

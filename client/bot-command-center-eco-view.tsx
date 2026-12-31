@@ -174,7 +174,7 @@ export function BotCommandCenterEcoView({
   const [hoveredEdgeKey, setHoveredEdgeKey] = useState<string | null>(null);
 
   const logicalWidth = 1260;
-  const logicalHeight = groupBy === "project" ? 720 : 756;
+  const logicalHeight = groupBy === "project" ? 768 : 784;
 
   const ecoLayout = useMemo(
     () =>
@@ -191,8 +191,11 @@ export function BotCommandCenterEcoView({
     [topology, extraEdges, visibleBots, groups, show30dOverlay, palette, logicalHeight],
   );
 
-  // Uniform fit-to-view scale shared by SVG + HTML inside one parent frame
+  // Uniform fit-to-view scale shared by SVG + HTML inside one parent frame (web only; native stays 1:1 inside scroll views)
   const fitScale = useMemo(() => {
+    if (Platform.OS !== "web") {
+      return 1;
+    }
     const safeContainerW = Math.max(320, containerWidth - 6);
     if (safeContainerW >= ecoLayout.width) {
       return 1;
