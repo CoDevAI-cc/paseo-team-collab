@@ -543,10 +543,12 @@ export default function contribute(
     }
   };
 
+  let botGraphServiceRef: BotGraphService | null = null;
   // Invariant: bots.list / bots.get / bots.brain_read do not embed unmanaged non-task-linked agent state, so !isManaged && !isTaskLinked only invalidates SNAPSHOT_CACHE_BUCKETS.
   const invalidateAgentLifecycleCaches = (isManaged: boolean, isTaskLinked: boolean): void => {
     if (isManaged || isTaskLinked) {
       botTaskService.invalidateTaskCountsCache();
+      botGraphServiceRef?.invalidateTopologyCache();
       invalidateRpcReadCache(
         isManaged ? PROFILE_AND_SNAPSHOT_CACHE_BUCKETS : BOT_AND_SNAPSHOT_CACHE_BUCKETS,
       );
@@ -557,6 +559,7 @@ export default function contribute(
 
   botTaskService.addSubscriber(() => {
     botTaskService.invalidateTaskCountsCache();
+    botGraphServiceRef?.invalidateTopologyCache();
     invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
   }, botTaskCacheAbort.signal);
   let serverDisposed = false;
@@ -1238,6 +1241,7 @@ export default function contribute(
     getPaseo: () => latestPaseo,
     hostSnapshotService,
   });
+  botGraphServiceRef = botGraphService;
   const circuitBreaker = new ProviderCircuitBreaker({
     getSettings: () => cachedSettings.modelRouting?.circuitBreaker,
   });

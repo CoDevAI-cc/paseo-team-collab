@@ -33,6 +33,9 @@ import {
   summarizeMemberBotLifecycle,
   type BotDefinition,
   type BotGraphBotThreadSummary,
+  type BotGraphCommandCenterCrossBotOwnership,
+  type BotGraphCommandCenterSummary,
+  type BotGraphCommandCenterTaskStats,
   type BotGraphHiddenSummary,
   type BotGraphOutgoingSummary,
   type BotGraphPendingPermissionEntry,
@@ -46,6 +49,7 @@ import {
   type BotGraphTaskFlowRootGroup,
   type BotGraphTopologyAgentSummary,
   type BotGraphTopologyBotNode,
+  type BotGraphTopologyDroppedCounts,
   type BotGraphTopologyHandoffTargetNode,
   type BotGraphTopologyMemberNode,
   type BotGraphTopologyMode,
@@ -58,6 +62,7 @@ import {
   type BotGraphTopologyTriggerStatus,
   type BotGraphTopologyTruncated,
   type BotGraphTopologyWorkspaceGroup,
+  type BotGraphTriggerRunSummary,
   type BotGraphUpcomingSchedule,
   type BotRuntimeStatus,
   type BotTaskLink,
@@ -119,6 +124,78 @@ const TOPOLOGY_DELEGATIONS_LIMIT = 200;
 const TOPOLOGY_TRIGGER_RUNS_LIMIT = 500;
 const TOPOLOGY_TASK_EVENTS_LIMIT = 300;
 const TOPOLOGY_BLOCKED_REASON_MAX_CHARS = 500;
+const TOPOLOGY_FALLBACK_REASON_MAX_CHARS = 80;
+const TOPOLOGY_TOP_FALLBACK_REASONS_LIMIT = 5;
+export const DEFAULT_TOPOLOGY_CACHE_TTL_MS = 3_000;
+const MAX_TOPOLOGY_CACHE_ENTRIES = 32;
+
+function createEmptyCommandCenterTaskStats(): BotGraphCommandCenterTaskStats {
+  return {
+    total: 0,
+    done: 0,
+    inProgress: 0,
+    pendingConfirm: 0,
+    blocked: 0,
+    cancelled: 0,
+  };
+}
+
+function classifyCommandCenterTaskBucket(
+  task: Pick<BotTaskRecord, "status" | "driftState">,
+): "done" | "cancelled" | "blocked" | "pendingConfirm" | "inProgress" {
+  if (task.status === "done") return "done";
+  if (task.status === "cancelled") return "cancelled";
+  if (task.status === "blocked" || task.driftState === "needs_review") return "blocked";
+  if (task.status === "waiting" || task.driftState === "pending_confirm") return "pendingConfirm";
+  return "inProgress";
+}
+
+function buildEmptyDroppedCounts(): BotGraphTopologyDroppedCounts {
+  return {
+    tasks: 0,
+    dispatches: 0,
+    delegations: 0,
+    triggerRuns: 0,
+    taskEvents: 0,
+  };
+}
+
+function buildEmptyTriggerRunSummary(): BotGraphTriggerRunSummary {
+  return {
+    total: 0,
+    succeeded: 0,
+    failed: 0,
+    unsettled: 0,
+    fallbackCount: 0,
+    topFallbackReasons: [],
+  };
+}
+
+function buildEmptyCommandCenterSummary(): BotGraphCommandCenterSummary {
+  return {
+    rootThreads: { total: 0, settled: 0, active: 0, needsReply: 0 },
+    rootTasks: createEmptyCommandCenterTaskStats(),
+    subtasks: createEmptyCommandCenterTaskStats(),
+    crossBotOwnership: [],
+  };
+}
+
+function isTriggerRunUnsettled(run: {
+  status: string;
+  settlementStatus?: string | null;
+  settledAt?: string | null;
+}): boolean {
+  return run.status === "queued" || (Boolean(run.settlementStatus) && !run.settledAt);
+}
+
+function isTriggerRunFailed(status: string): boolean {
+  return (
+    status === "failed" ||
+    status === "blocked_budget" ||
+    status === "blocked_rate_limit" ||
+    status === "blocked_paused"
+  );
+}
 
 export interface BotGraphTopologyTiming {
   hostId: string;
@@ -145,6 +222,7 @@ export interface BotGraphServiceOptions {
   listWorkspaces?: (paseo: PaseoApi | null | undefined) => Promise<GraphWorkspaceSnapshot[]>;
   canViewTask?: (row: BotTaskDbRow, actorMemberId: string | null | undefined) => boolean;
   hostSnapshotService?: HostSnapshotService;
+  topologyCacheTtlMs?: number;
   onTiming?: (timing: BotGraphTopologyTiming) => void;
 }
 
@@ -353,7 +431,13 @@ export class BotGraphService {
   ) => boolean;
   private readonly hostSnapshotService: HostSnapshotService;
   private readonly onTiming?: (timing: BotGraphTopologyTiming) => void;
+  private readonly topologyCacheTtlMs: number;
   private readonly topologyInFlight = new Map<string, Promise<BotGraphTopologyPayload>>();
+  private readonly topologyCache = new Map<
+    string,
+    { value: BotGraphTopologyPayload; expiresAtMs: number; writeGen: number }
+  >();
+  private writeGeneration = 0;
   private readonly paseoInstanceIds = new WeakMap<object, number>();
   private nextPaseoInstanceId = 1;
 
@@ -370,7 +454,33 @@ export class BotGraphService {
     this.listWorkspacesFn = options.listWorkspaces;
     this.canViewTaskFn = options.canViewTask;
     this.hostSnapshotService = options.hostSnapshotService ?? new HostSnapshotService();
+    const rawTtl = options.topologyCacheTtlMs;
+    this.topologyCacheTtlMs =
+      typeof rawTtl === "number" && Number.isFinite(rawTtl)
+        ? Math.max(0, Math.floor(rawTtl))
+        : DEFAULT_TOPOLOGY_CACHE_TTL_MS;
     this.onTiming = options.onTiming;
+  }
+
+  getWriteGeneration(): number {
+    return this.writeGeneration;
+  }
+
+  invalidateTopologyCache(): number {
+    this.writeGeneration += 1;
+    this.topologyCache.clear();
+    return this.writeGeneration;
+  }
+
+  private getThreadsByBotMap(botIds: readonly string[]): Map<string, BotThreadSummary[]> {
+    if (typeof this.memoryStore.listThreadsForBots === "function") {
+      return this.memoryStore.listThreadsForBots(botIds);
+    }
+    const map = new Map<string, BotThreadSummary[]>();
+    for (const botId of botIds) {
+      map.set(botId, this.memoryStore.listThreads(botId));
+    }
+    return map;
   }
 
   private emitTiming(timing: BotGraphTopologyTiming): void {
@@ -457,8 +567,9 @@ export class BotGraphService {
     const invisibleAgentIds = new Set<string>();
     const threadsByVisibleBot = new Map<string, BotThreadSummary[]>();
 
+    const threadsByAllBotId = this.getThreadsByBotMap(params.allBots.map((b) => b.id));
     for (const bot of params.allBots) {
-      const threads = this.memoryStore.listThreads(bot.id);
+      const threads = threadsByAllBotId.get(bot.id) ?? [];
       const isVisible = params.visibleBotIdSet.has(bot.id);
       if (isVisible) {
         threadsByVisibleBot.set(bot.id, threads);
@@ -750,10 +861,11 @@ export class BotGraphService {
       }
     >();
 
+    const threadsByCandidateBotId = this.getThreadsByBotMap(candidateBotIds);
     for (const bot of params.candidates) {
       const roomKey = toSafePrivateRoomKey(bot);
       const memberDisplayName = resolveSafeMemberDisplayName(bot.ownerMemberId, params.rosterById);
-      const threads = this.memoryStore.listThreads(bot.id);
+      const threads = threadsByCandidateBotId.get(bot.id) ?? [];
       const evalState = this.evaluateBotNodeStatus({
         bot,
         threads,
@@ -820,6 +932,7 @@ export class BotGraphService {
     focusRootIds: readonly string[];
     paseo: PaseoApi | null | undefined;
     taskWriteGen: number;
+    graphWriteGen: number;
     explicitNowMs: number | undefined;
   }): string {
     const actorProfile = params.actorMemberId
@@ -878,6 +991,7 @@ export class BotGraphService {
       params.focusRootIds,
       this.getPaseoInstanceKey(params.paseo),
       params.taskWriteGen,
+      params.graphWriteGen,
       params.explicitNowMs !== undefined ? String(params.explicitNowMs) : "__live__",
     ]);
   }
@@ -920,6 +1034,7 @@ export class BotGraphService {
       typeof this.memoryStore.getTaskWriteGeneration === "function"
         ? this.memoryStore.getTaskWriteGeneration()
         : 0;
+    const graphWriteGen = this.writeGeneration;
     const flightKey = this.buildTopologyFlightKey({
       hostId,
       hostName,
@@ -934,8 +1049,19 @@ export class BotGraphService {
       focusRootIds,
       paseo: activePaseo,
       taskWriteGen,
+      graphWriteGen,
       explicitNowMs: params.nowMs,
     });
+    const checkNowMs = params.nowMs ?? Date.now();
+    if (this.topologyCacheTtlMs > 0) {
+      const cached = this.topologyCache.get(flightKey);
+      if (cached) {
+        if (cached.writeGen === graphWriteGen && cached.expiresAtMs > checkNowMs) {
+          return cached.value;
+        }
+        this.topologyCache.delete(flightKey);
+      }
+    }
     const existing = this.topologyInFlight.get(flightKey);
     if (existing) {
       return existing;
@@ -954,11 +1080,34 @@ export class BotGraphService {
       focusRootSet,
       roster,
       allBots,
-    }).finally(() => {
-      if (this.topologyInFlight.get(flightKey) === promise) {
-        this.topologyInFlight.delete(flightKey);
-      }
-    });
+    })
+      .then((payload) => {
+        if (
+          this.topologyCacheTtlMs > 0 &&
+          this.writeGeneration === graphWriteGen &&
+          (typeof this.memoryStore.getTaskWriteGeneration !== "function" ||
+            this.memoryStore.getTaskWriteGeneration() === taskWriteGen)
+        ) {
+          if (this.topologyCache.size >= MAX_TOPOLOGY_CACHE_ENTRIES) {
+            const oldestKey = this.topologyCache.keys().next().value;
+            if (oldestKey !== undefined) {
+              this.topologyCache.delete(oldestKey);
+            }
+          }
+          const cacheNowMs = params.nowMs ?? Date.now();
+          this.topologyCache.set(flightKey, {
+            value: payload,
+            expiresAtMs: cacheNowMs + this.topologyCacheTtlMs,
+            writeGen: graphWriteGen,
+          });
+        }
+        return payload;
+      })
+      .finally(() => {
+        if (this.topologyInFlight.get(flightKey) === promise) {
+          this.topologyInFlight.delete(flightKey);
+        }
+      });
     this.topologyInFlight.set(flightKey, promise);
     return promise;
   }
@@ -1073,6 +1222,10 @@ export class BotGraphService {
         needsReplyBotCount: 0,
         needsReplyThreadCount: 0,
         truncated: emptyTruncated,
+        droppedCounts: buildEmptyDroppedCounts(),
+        droppedActiveCount: 0,
+        ...(mode !== "live" ? { triggerRunSummary: buildEmptyTriggerRunSummary() } : {}),
+        commandCenterSummary: buildEmptyCommandCenterSummary(),
         members: [],
         triggers: [],
         bots: [],
@@ -1124,9 +1277,25 @@ export class BotGraphService {
       since30dIso,
       TOPOLOGY_TASKS_LIMIT,
     );
-    const tasksTruncated =
-      rawRecentTasks.length >= TOPOLOGY_TASKS_LIMIT &&
-      this.memoryStore.hasMoreRecentTasksForBots(visibleBotIds, since30dIso, TOPOLOGY_TASKS_LIMIT);
+    const taskCounts =
+      typeof this.memoryStore.countRecentTasksForBots === "function"
+        ? this.memoryStore.countRecentTasksForBots(visibleBotIds, since30dIso)
+        : null;
+    const tasksDropped = taskCounts ? Math.max(0, taskCounts.total - rawRecentTasks.length) : 0;
+    const tasksTruncated = taskCounts
+      ? tasksDropped > 0
+      : rawRecentTasks.length >= TOPOLOGY_TASKS_LIMIT &&
+        this.memoryStore.hasMoreRecentTasksForBots(
+          visibleBotIds,
+          since30dIso,
+          TOPOLOGY_TASKS_LIMIT,
+        );
+    const activeTasksReturned = rawRecentTasks.filter((r) =>
+      isBotTaskActiveStatus(r.status),
+    ).length;
+    const droppedActiveTasks = taskCounts
+      ? Math.max(0, taskCounts.active - activeTasksReturned)
+      : 0;
 
     const rawDispatches = this.memoryStore.listRecentDispatchesForBots(
       visibleBotIds,
@@ -1137,6 +1306,20 @@ export class BotGraphService {
     const boundedDispatches = dispatchesTruncated
       ? rawDispatches.slice(0, TOPOLOGY_DISPATCHES_LIMIT)
       : rawDispatches;
+    const dispatchCounts =
+      typeof this.memoryStore.countRecentDispatchesForBots === "function"
+        ? this.memoryStore.countRecentDispatchesForBots(visibleBotIds, since30dIso)
+        : null;
+    let dispatchesDropped = 0;
+    if (dispatchCounts) {
+      dispatchesDropped = Math.max(0, dispatchCounts.total - boundedDispatches.length);
+    } else if (dispatchesTruncated) {
+      dispatchesDropped = rawDispatches.length - boundedDispatches.length;
+    }
+    const activeDispatchesReturned = boundedDispatches.filter((d) => d.status === "running").length;
+    const droppedActiveDispatches = dispatchCounts
+      ? Math.max(0, dispatchCounts.active - activeDispatchesReturned)
+      : 0;
 
     const rawDelegations = this.memoryStore.listRecentDelegationsForGraph(
       visibleBotIds,
@@ -1147,6 +1330,22 @@ export class BotGraphService {
     const recentDelegations = delegationsTruncated
       ? rawDelegations.slice(0, TOPOLOGY_DELEGATIONS_LIMIT)
       : rawDelegations;
+    const delegationCounts =
+      typeof this.memoryStore.countRecentDelegationsForGraph === "function"
+        ? this.memoryStore.countRecentDelegationsForGraph(visibleBotIds, since30dIso)
+        : null;
+    let delegationsDropped = 0;
+    if (delegationCounts) {
+      delegationsDropped = Math.max(0, delegationCounts.total - recentDelegations.length);
+    } else if (delegationsTruncated) {
+      delegationsDropped = rawDelegations.length - recentDelegations.length;
+    }
+    const activeDelegationsReturned = recentDelegations.filter((d) =>
+      isDelegationActiveStatus(d.status),
+    ).length;
+    const droppedActiveDelegations = delegationCounts
+      ? Math.max(0, delegationCounts.active - activeDelegationsReturned)
+      : 0;
 
     const skipTriggerRuns = mode === "live";
     const rawTriggerRuns = skipTriggerRuns
@@ -1155,15 +1354,44 @@ export class BotGraphService {
           visibleBotIds,
           since30dIso,
           TOPOLOGY_TRIGGER_RUNS_LIMIT,
+          { includeUnsettled: true },
         );
-    const triggerRunsTruncated =
-      !skipTriggerRuns &&
-      rawTriggerRuns.length >= TOPOLOGY_TRIGGER_RUNS_LIMIT &&
-      this.memoryStore.hasMoreRecentTriggerRunsForBots(
-        visibleBotIds,
-        since30dIso,
-        TOPOLOGY_TRIGGER_RUNS_LIMIT,
-      );
+    const triggerRunCounts =
+      !skipTriggerRuns && typeof this.memoryStore.countRecentTriggerRunsForBots === "function"
+        ? this.memoryStore.countRecentTriggerRunsForBots(visibleBotIds, since30dIso)
+        : null;
+    const triggerRunsDropped =
+      !skipTriggerRuns && triggerRunCounts
+        ? Math.max(0, triggerRunCounts.total - rawTriggerRuns.length)
+        : 0;
+    let triggerRunsTruncated = false;
+    if (!skipTriggerRuns) {
+      if (triggerRunCounts) {
+        triggerRunsTruncated = triggerRunsDropped > 0;
+      } else {
+        triggerRunsTruncated =
+          rawTriggerRuns.length >= TOPOLOGY_TRIGGER_RUNS_LIMIT &&
+          this.memoryStore.hasMoreRecentTriggerRunsForBots(
+            visibleBotIds,
+            since30dIso,
+            TOPOLOGY_TRIGGER_RUNS_LIMIT,
+          );
+      }
+    }
+    const triggerRunSummaryRows =
+      !skipTriggerRuns && typeof this.memoryStore.listTriggerRunSummaryRowsForBots === "function"
+        ? this.memoryStore.listTriggerRunSummaryRowsForBots(visibleBotIds, since30dIso, 2000)
+        : [];
+    const activeTriggerRunsReturned =
+      triggerRunSummaryRows.length > 0
+        ? triggerRunSummaryRows
+            .slice(0, TOPOLOGY_TRIGGER_RUNS_LIMIT)
+            .filter((r) => isTriggerRunUnsettled(r)).length
+        : rawTriggerRuns.filter((r) => r.status === "queued").length;
+    const droppedActiveTriggerRuns =
+      !skipTriggerRuns && triggerRunCounts
+        ? Math.max(0, triggerRunCounts.active - activeTriggerRunsReturned)
+        : 0;
     const recentTriggerRuns = rawTriggerRuns;
     const distinctTriggerKeysForHiddenSummary = skipTriggerRuns
       ? this.memoryStore.listDistinctTriggerKeysForBots(visibleBotIds, since30dIso)
@@ -1182,6 +1410,40 @@ export class BotGraphService {
     const recentTaskEvents = taskEventsTruncated
       ? rawTaskEvents.slice(0, TOPOLOGY_TASK_EVENTS_LIMIT)
       : rawTaskEvents;
+    const taskEventCounts =
+      !skipTaskEvents && typeof this.memoryStore.countRecentTaskEventsForBots === "function"
+        ? this.memoryStore.countRecentTaskEventsForBots(visibleBotIds, since30dIso)
+        : null;
+    let taskEventsDropped = 0;
+    if (!skipTaskEvents && taskEventCounts) {
+      taskEventsDropped = Math.max(0, taskEventCounts.total - recentTaskEvents.length);
+    } else if (taskEventsTruncated) {
+      taskEventsDropped = rawTaskEvents.length - recentTaskEvents.length;
+    }
+    let droppedActiveTaskEvents = 0;
+    if (!skipTaskEvents && taskEventCounts && taskEventCounts.active > 0) {
+      const returnedActiveTaskIds = new Set(
+        rawRecentTasks.filter((t) => isBotTaskActiveStatus(t.status)).map((t) => t.taskId),
+      );
+      const activeEventsReturned = recentTaskEvents.filter(
+        (ev) => ev.taskId && returnedActiveTaskIds.has(ev.taskId),
+      ).length;
+      droppedActiveTaskEvents = Math.max(0, taskEventCounts.active - activeEventsReturned);
+    }
+
+    const droppedCounts: BotGraphTopologyDroppedCounts = {
+      tasks: tasksDropped,
+      dispatches: dispatchesDropped,
+      delegations: delegationsDropped,
+      triggerRuns: triggerRunsDropped,
+      taskEvents: taskEventsDropped,
+    };
+    const droppedActiveCount =
+      droppedActiveTasks +
+      droppedActiveDispatches +
+      droppedActiveDelegations +
+      droppedActiveTriggerRuns +
+      droppedActiveTaskEvents;
 
     const truncated: BotGraphTopologyTruncated = {
       tasks: tasksTruncated,
@@ -1310,6 +1572,9 @@ export class BotGraphService {
     // Batch-prefetch all task IDs referenced by triggers, delegations, task events, parent links, and dependencies.
     const referencedTaskIds = new Set<string>();
     for (const run of recentTriggerRuns) {
+      if (run.taskId) referencedTaskIds.add(run.taskId);
+    }
+    for (const run of triggerRunSummaryRows) {
       if (run.taskId) referencedTaskIds.add(run.taskId);
     }
     for (const entry of distinctTriggerKeysForHiddenSummary) {
@@ -2354,10 +2619,100 @@ export class BotGraphService {
       }
     }
 
+    let triggerRunSummary: BotGraphTriggerRunSummary | undefined;
+    if (!skipTriggerRuns) {
+      const summary = buildEmptyTriggerRunSummary();
+      const reasonCounts = new Map<string, number>();
+      const sourceRows =
+        triggerRunSummaryRows.length > 0
+          ? triggerRunSummaryRows
+          : recentTriggerRuns.map((r) => ({
+              runId: r.runId,
+              botId: r.botId,
+              source: r.source,
+              triggerId: r.triggerId ?? null,
+              status: r.status,
+              settlementStatus: null as string | null,
+              settledAt: null as string | null,
+              fallbackReason: r.fallbackReason ?? null,
+              taskId: r.taskId ?? null,
+            }));
+      for (const run of sourceRows) {
+        if (!visibleBotIdSet.has(run.botId)) continue;
+        if (isDispatchCallbackTriggerRun(run)) continue;
+        const runTaskVis = run.taskId ? getTaskVisibility(run.taskId) : null;
+        if (runTaskVis?.state === "hidden") continue;
+        summary.total += 1;
+        if (run.status === "completed") {
+          summary.succeeded += 1;
+        } else if (isTriggerRunFailed(run.status)) {
+          summary.failed += 1;
+        }
+        if (isTriggerRunUnsettled(run)) {
+          summary.unsettled += 1;
+        }
+        const rawReason = run.fallbackReason?.trim();
+        if (rawReason) {
+          summary.fallbackCount += 1;
+          const safeReason =
+            sanitizeTextPreview(rawReason, TOPOLOGY_FALLBACK_REASON_MAX_CHARS) || "redacted";
+          reasonCounts.set(safeReason, (reasonCounts.get(safeReason) ?? 0) + 1);
+        }
+      }
+      summary.topFallbackReasons = Array.from(reasonCounts.entries())
+        .sort((a, b) => {
+          if (b[1] !== a[1]) return b[1] - a[1];
+          return a[0].localeCompare(b[0]);
+        })
+        .slice(0, TOPOLOGY_TOP_FALLBACK_REASONS_LIMIT)
+        .map(([reason, count]) => ({ reason, count }));
+      triggerRunSummary = summary;
+    }
+
     if (this.usageLedger) {
       try {
-        const handoffs = this.usageLedger.listWorkspaceHandoffs();
+        const actorMemberLower = params.actorMemberId?.trim().toLowerCase() || null;
+        const actorTeams = new Set(
+          actorMemberLower
+            ? (rosterById.get(actorMemberLower)?.teams ?? [])
+                .map((t) => t.trim().toLowerCase())
+                .filter(Boolean)
+            : [],
+        );
+        const visibleTaskLinkedWorkspaceIds = new Set<string>();
+        for (const task of hydratedTasks) {
+          for (const link of task.links) {
+            if (link.workspaceId) visibleTaskLinkedWorkspaceIds.add(link.workspaceId);
+            if (link.kind === "workspace") visibleTaskLinkedWorkspaceIds.add(link.targetId);
+          }
+        }
+        const visibleWorkspaceIdSet = new Set<string>();
+        for (const [wsId, wsInfo] of workspacesById.entries()) {
+          const wsBotId = extractWorkspaceBotOwnerId(wsInfo.ownerKind, wsInfo.ownerId);
+          if (wsBotId) {
+            if (visibleBotIdSet.has(wsBotId)) {
+              visibleWorkspaceIdSet.add(wsId);
+            }
+            continue;
+          }
+          if (wsInfo.ownerKind === "member" && wsInfo.ownerId) {
+            const wsOwnerLower = wsInfo.ownerId.trim().toLowerCase();
+            if (actorMemberLower && wsOwnerLower === actorMemberLower) {
+              visibleWorkspaceIdSet.add(wsId);
+            }
+            continue;
+          }
+          if (visibleTaskLinkedWorkspaceIds.has(wsId)) {
+            visibleWorkspaceIdSet.add(wsId);
+          }
+        }
+        const visibleWorkspaceIds = Array.from(visibleWorkspaceIdSet);
+        const handoffs =
+          visibleWorkspaceIds.length > 0
+            ? this.usageLedger.listWorkspaceHandoffs(visibleWorkspaceIds)
+            : new Map();
         for (const [wsId, rec] of handoffs.entries()) {
+          if (!visibleWorkspaceIdSet.has(wsId)) continue;
           if (rec.assignedAt < since30dIso) continue;
           const prevBot = rec.previousOwnerId?.startsWith("bot:")
             ? extractBotIdFromRequester(rec.previousOwnerId)
@@ -2388,6 +2743,13 @@ export class BotGraphService {
               ? rec.currentOwnerId.slice(7).trim()
               : rec.currentOwnerId.trim();
             if (!memberId) continue;
+            const memberLower = memberId.toLowerCase();
+            const memberProfile = rosterById.get(memberLower);
+            const sharesTeam =
+              actorMemberLower === null ||
+              memberLower === actorMemberLower ||
+              Boolean(memberProfile?.teams?.some((t) => actorTeams.has(t.trim().toLowerCase())));
+            if (!sharesTeam) continue;
             const acc = ensureHandoffTarget("member", memberId);
             semanticSignals.push({
               kind: "handoff",
@@ -3139,6 +3501,50 @@ export class BotGraphService {
       return b.updatedAt.localeCompare(a.updatedAt);
     });
 
+    const commandCenterSummary = buildEmptyCommandCenterSummary();
+    for (const thr of threadNodes) {
+      commandCenterSummary.rootThreads.total += 1;
+      if (thr.lifecycleState === "ready_to_archive") {
+        commandCenterSummary.rootThreads.settled += 1;
+      } else if (thr.needsReply || thr.runtimeStatus === "needs_input") {
+        commandCenterSummary.rootThreads.needsReply += 1;
+      } else {
+        commandCenterSummary.rootThreads.active += 1;
+      }
+    }
+    const crossBotSubtaskMap = new Map<string, BotGraphCommandCenterCrossBotOwnership>();
+    for (const task of hydratedTaskById.values()) {
+      const bucket = classifyCommandCenterTaskBucket(task);
+      const isRootTask = !task.parentTaskId || task.taskId === task.rootTaskId;
+      const targetStats = isRootTask
+        ? commandCenterSummary.rootTasks
+        : commandCenterSummary.subtasks;
+      targetStats.total += 1;
+      targetStats[bucket] += 1;
+      if (!isRootTask) {
+        let entry = crossBotSubtaskMap.get(task.ownerBotId);
+        if (!entry) {
+          entry = {
+            ownerBotId: task.ownerBotId,
+            totalSubtasks: 0,
+            done: 0,
+            inProgress: 0,
+            pendingConfirm: 0,
+            blocked: 0,
+          };
+          crossBotSubtaskMap.set(task.ownerBotId, entry);
+        }
+        entry.totalSubtasks += 1;
+        if (bucket === "done") entry.done += 1;
+        else if (bucket === "blocked") entry.blocked += 1;
+        else if (bucket === "pendingConfirm") entry.pendingConfirm += 1;
+        else if (bucket === "inProgress") entry.inProgress += 1;
+      }
+    }
+    commandCenterSummary.crossBotOwnership = Array.from(crossBotSubtaskMap.values()).sort((a, b) =>
+      a.ownerBotId.localeCompare(b.ownerBotId),
+    );
+
     const needsReplyBotCount = botNodes.filter(
       (b) => b.needsReplyThreadCount > 0 || b.status === "needs_input",
     ).length;
@@ -3189,6 +3595,10 @@ export class BotGraphService {
       needsReplyBotCount,
       needsReplyThreadCount,
       truncated,
+      droppedCounts,
+      droppedActiveCount,
+      ...(triggerRunSummary ? { triggerRunSummary } : {}),
+      commandCenterSummary,
       members: memberNodes,
       triggers: triggerNodes,
       bots: botNodes,
@@ -3425,6 +3835,46 @@ export class BotGraphService {
     const keptById = new Map(keptHydrated.map((t) => [t.taskId, t]));
     const keptTaskIdSet = new Set(keptById.keys());
 
+    // Batch-prefetch link targets (dispatches, delegations, threads) to avoid N+1 lookups
+    const linkDispatchIds = new Set<string>();
+    const linkDelegationIds = new Set<string>();
+    const linkThreadIds = new Set<string>();
+    for (const task of keptHydrated) {
+      for (const link of task.links) {
+        if (link.kind === "dispatch") linkDispatchIds.add(link.targetId);
+        else if (link.kind === "delegation") linkDelegationIds.add(link.targetId);
+        else if (link.kind === "thread") linkThreadIds.add(link.targetId);
+      }
+    }
+    const prefetchedDispatches =
+      linkDispatchIds.size > 0 && typeof this.memoryStore.getBotDispatchesByIds === "function"
+        ? this.memoryStore.getBotDispatchesByIds(Array.from(linkDispatchIds))
+        : new Map<string, BotDispatchRecord>();
+    const prefetchedDelegations =
+      linkDelegationIds.size > 0 && typeof this.memoryStore.getDelegationsByIds === "function"
+        ? this.memoryStore.getDelegationsByIds(Array.from(linkDelegationIds))
+        : null;
+    const prefetchedThreads =
+      linkThreadIds.size > 0 && typeof this.memoryStore.getThreadsByIds === "function"
+        ? this.memoryStore.getThreadsByIds(Array.from(linkThreadIds))
+        : null;
+
+    const getPrefetchedDispatch = (id: string) => {
+      if (prefetchedDispatches.has(id)) {
+        return prefetchedDispatches.get(id) ?? null;
+      }
+      if (typeof this.memoryStore.getBotDispatchesByIds === "function") {
+        return null;
+      }
+      return this.memoryStore.getBotDispatch(id);
+    };
+    const getPrefetchedDelegation = (id: string) =>
+      prefetchedDelegations
+        ? (prefetchedDelegations.get(id) ?? null)
+        : this.memoryStore.getDelegation(id);
+    const getPrefetchedThread = (id: string) =>
+      prefetchedThreads ? (prefetchedThreads.get(id) ?? null) : this.memoryStore.getThread(id);
+
     const isFlowLinkVisible = (link: {
       kind: BotTaskLink["kind"];
       targetId: string;
@@ -3438,12 +3888,12 @@ export class BotGraphService {
         return false;
       }
       if (link.kind === "dispatch") {
-        const d = this.memoryStore.getBotDispatch(link.targetId);
+        const d = getPrefetchedDispatch(link.targetId);
         if (d && (invisibleBotIdSet.has(d.sourceBotId) || invisibleAgentIds.has(d.targetAgentId))) {
           return false;
         }
       } else if (link.kind === "delegation") {
-        const del = this.memoryStore.getDelegation(link.targetId);
+        const del = getPrefetchedDelegation(link.targetId);
         if (
           del &&
           (invisibleBotIdSet.has(del.botId) ||
@@ -3453,7 +3903,7 @@ export class BotGraphService {
           return false;
         }
       } else if (link.kind === "thread") {
-        const thr = this.memoryStore.getThread(link.targetId);
+        const thr = getPrefetchedThread(link.targetId);
         const threadVisible = thr
           ? canViewThreadBot(thr.botId)
           : Boolean(link.targetBotId) && canViewThreadBot(link.targetBotId!);
@@ -3640,7 +4090,7 @@ export class BotGraphService {
           if (link.kind === "agent") {
             agentId = link.targetId;
           } else if (link.kind === "dispatch") {
-            const d = this.memoryStore.getBotDispatch(link.targetId);
+            const d = getPrefetchedDispatch(link.targetId);
             if (d && !invisibleBotIdSet.has(d.sourceBotId)) {
               agentId = d.targetAgentId;
               wsId = wsId ?? d.workspaceId;

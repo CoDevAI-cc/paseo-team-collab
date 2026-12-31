@@ -68,6 +68,7 @@ commandCenterSummary?: {
 ### 1.2 SQL 活跃/阻塞置顶与丢弃计数
 
 在 `server/bot-memory.ts` 为以下 5 类查询增加活跃/阻塞优先排序（`CASE WHEN <active_or_blocked> THEN 0 ELSE 1 END ASC`）与对应精确计数方法：
+
 - `bot_tasks`：`status IN ('pending', 'in_progress', 'waiting', 'blocked')` 置顶（其内部 `blocked` 最高），仅对终态记录按 `updated_at DESC` 截断；
 - `bot_dispatches`：`status = 'running'` 置顶；
 - `bot_delegations`：`status IN ('running', 'waiting_permission', 'needs_input')` 置顶；
@@ -75,6 +76,7 @@ commandCenterSummary?: {
 - `bot_task_events`：关联活跃/阻塞任务或近期 `created_at DESC` 优先（同时保留原有窗口语义，不误丢近期变更）。
 
 同步新增计数 SQL（按相同 `WHERE` 条件计算总量与活跃量）：
+
 - `droppedCounts[k] = max(0, totalMatching - returnedCount)`
 - `droppedActiveCount = sum(max(0, activeMatching[k] - activeReturned[k]))`
 - 保持 `truncated[k] = droppedCounts[k] > 0` 向后兼容。
@@ -83,6 +85,7 @@ commandCenterSummary?: {
 
 `server/usage-ledger.ts` 的 `listWorkspaceHandoffs(workspaceIds)` 在 `workspaceIds !== undefined && uniqueIds.length === 0` 时返回空 Map，不会退化为全表扫描。
 在 `BotGraphService.computeTopology` 中：
+
 1. 先计算 `visibleWorkspaceIds`：从 `workspacesById` 中仅保留**未归属他人私有 Bot**且（属于当前可见 Bot、或属于当前 `actorMemberId`、或被当前可见任务的 `links` 引用且未被不可见 Bot 拥有）的工作区 ID；
 2. 若 `visibleWorkspaceIds.length === 0`，直接跳过调用（或传入 `[]`）；
 3. 拿到 handoff 记录后，仍再次校验 `prevBot` 可见、`currBot`（若目标为 Bot）可见且 `currBot !== prevBot`、以及工作区未归属不可见 Bot；目标为 `member:` 时仅在当前成员可见范围内暴露（同成员、或存在可见关联任务/队伍成员）。
@@ -90,6 +93,7 @@ commandCenterSummary?: {
 ### 1.4 `flat` 误判修复与跨 `kind` 去重
 
 在 `shared/bot-graph-archetype.ts` 的 `inferOrgArchetype` 中：
+
 - 仅在解析协作边（`delegation` / `cross_bot_task` / `bot_bot_active`）时，允许传入可选映射或按拓扑结构将 `thread:<id>`、`task:<id>` 端点折叠为归属 `bot:<id>`；
 - 当输入同时包含 `threads` / `tasks`（或调用方传入 `resolveBotNodeKey`）时，先折叠端点再剔除自环与不可见 Bot，保留 PR #213 的 `filteredEdges.length === 0` 提前返回语义不变；
 - `shared/bot-graph-model.ts` 在 `aggregateFoldedTopologyEdges` 新增跨 `kind` 去重计数（按 `item.kind === "task" ? task:<id> : item.rootTaskId ? task:<rootTaskId> : <item.kind>:<item.id>` 去重），输出 `dedupedTaskCount` 与 `dedupedCount`；同时提供纯函数 `dedupeCrossKindEdgeItems(edges)` 供后续前端分层图/生态图直接复用，不破坏既有 `count` 与 `edgeKey` 字段。
