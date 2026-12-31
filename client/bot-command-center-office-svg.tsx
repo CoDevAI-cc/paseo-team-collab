@@ -8,7 +8,6 @@ import type {
   BotGraphTopologyWorkspaceGroup,
   OfficeDeskSlot,
   OfficeLayoutResult,
-  OfficePresenceInput,
   OfficeRoomLayout,
 } from "../shared/contracts.js";
 import { resolveIdentityForeground, type IdentityColorName } from "../shared/identity-palette.js";
@@ -125,8 +124,10 @@ interface WorkerEntry {
   readonly workspace: BotGraphTopologyWorkspaceGroup;
   readonly bucket: CommandCenterStatusBucket;
   readonly title: string;
+  readonly shortLabel: string;
   readonly statusLabel: string;
   readonly projectLabel: string;
+  readonly branchLabel: string;
   readonly workspaceLabel: string;
 }
 
@@ -792,6 +793,9 @@ function resolveBotBubbleInfo(
       isApproval: false,
     };
   }
+  if (bot.status === "paused") {
+    return { text: t("botGraph.officeStatusGuardrailPaused"), bucket: "warn", isApproval: false };
+  }
   if (activeRun && bot.status === "running") {
     return { text: t("botGraph.ccBotRunning"), bucket: "run", isApproval: false };
   }
@@ -801,9 +805,6 @@ function resolveBotBubbleInfo(
       bucket: "warn",
       isApproval: false,
     };
-  }
-  if (bot.status === "paused") {
-    return { text: t("botGraph.officeStatusPaused"), bucket: "ok", isApproval: false };
   }
   return { text: t("botGraph.ccBotIdle"), bucket: "ok", isApproval: false };
 }
@@ -869,7 +870,7 @@ function renderCartoonEmployee(params: {
   else if (st === "warn") animCls = "office-anim-wait";
 
   const showHeadset = st === "run" || st === "bad" || seed % 2 === 0;
-  const shortName = truncateVisual(worker.title, 54, 8.6);
+  const shortName = truncateVisual(worker.shortLabel, 60, 10);
   const aria = `${worker.title} · ${worker.workspaceLabel} · ${worker.statusLabel}`;
 
   // Face expression
@@ -1284,12 +1285,13 @@ export function CartoonDigitalOfficeSvg({
   const screenGlowId = `office-screen-${uid}`;
   const frostedHatchId = `office-frosted-${uid}`;
 
-  // Partition bots cleanly: active main desks vs archived/paused wall
+  // Partition bots strictly by `hidden`: only `hidden === true` goes to 1F Archive Wall.
+  // Guardrail-paused bots (`hidden !== true && status === "paused"`) remain visible on 1F desks with alerts.
   const { activeBots, archivedBots } = useMemo(() => {
     const active: BotGraphTopologyBotNode[] = [];
     const archived: BotGraphTopologyBotNode[] = [];
     topology.bots.forEach((b) => {
-      if (b.hidden === true || b.status === "paused") {
+      if (b.hidden === true) {
         archived.push(b);
       } else {
         active.push(b);
@@ -1299,7 +1301,7 @@ export function CartoonDigitalOfficeSvg({
   }, [topology.bots]);
 
   // Build workers & project groups strictly from real `topology.workspaceGroups`
-  const { projectGroups, allWorkers, totalCounts } = useMemo(() => {
+  const { projectGroups, allWorkers } = useMemo(() => {
     const map = new Map<
       string,
       { label: string; workspaces: BotGraphTopologyWorkspaceGroup[]; workers: WorkerEntry[] }
@@ -1321,17 +1323,28 @@ export function CartoonDigitalOfficeSvg({
       }
       entry.workspaces.push(ws);
 
-      ws.activeAgents.forEach((ag) => {
+      ws.activeAgents.forEach((ag, agIdx) => {
         if (ag.isArchived) return;
         const bucket = classifyAgentStatusBucket(ag);
+        const branchRaw = sanitizeLabel(ws.branch ?? "", "");
+        const branchTail = branchRaw ? branchRaw.split("/").filter(Boolean).pop() || branchRaw : "";
+        const dedupedBranch =
+          branchRaw && branchRaw.toLowerCase() !== projLabel.toLowerCase() ? branchRaw : "";
+        const cleanTitle = sanitizeLabel(ag.title, t("botGraph.liveFallbackWorkspace"));
+        const workerShort = branchTail ? `${branchTail}` : cleanTitle;
         const wEntry: WorkerEntry = {
           agent: ag,
           workspace: ws,
           bucket,
-          title: sanitizeLabel(ag.title, t("botGraph.liveFallbackWorkspace")),
+          title: cleanTitle,
+          shortLabel:
+            branchTail && ws.activeAgents.length > 1
+              ? `${branchTail.slice(0, 8)} #${agIdx + 1}`
+              : workerShort,
           statusLabel: resolveWorkerStatusText(ag, bucket, t),
           projectLabel: projLabel,
-          workspaceLabel: wsLabel,
+          branchLabel: dedupedBranch,
+          workspaceLabel: dedupedBranch ? `${projLabel} / ${dedupedBranch}` : wsLabel,
         };
         entry!.workers.push(wEntry);
         workers.push(wEntry);
@@ -1383,12 +1396,6 @@ export function CartoonDigitalOfficeSvg({
     return {
       projectGroups: groups,
       allWorkers: workers,
-      totalCounts: computeProgressCounts({
-        ok: totalOk,
-        run: totalRun,
-        warn: totalWarn,
-        bad: totalBad,
-      }),
     };
   }, [topology.workspaceGroups, t]);
 
@@ -1423,14 +1430,22 @@ export function CartoonDigitalOfficeSvg({
     return map;
   }, [topology.bots, allWorkers]);
 
-  // Organize 2F rooms by real Bot owners (or fallback when workspaces are unowned)
+  // Organize 2F rooms by real Bot owners (never mutating `zones[1]` blindly or hijacking bot 4+ projects)
   const botZones = useMemo<BotZoneGroup[]>(() => {
     const zones: BotZoneGroup[] = [];
     const assignedProj = new Set<string>();
     const rugs = [o.rugCoo, o.rugCto, o.rugOps, o.rugCmo];
 
-    activeBots.slice(0, 3).forEach((bot, idx) => {
-      const ownedProjects = projectGroups.filter((pg) => pg.ownerBotIds.has(bot.botId));
+    activeBots.forEach((bot, idx) => {
+      const ownedProjects = projectGroups.filter(
+        (pg) => !assignedProj.has(pg.key) && pg.ownerBotIds.has(bot.botId),
+      );
+      if (ownedProjects.length === 0 && zones.length >= 3) {
+        return;
+      }
+      if (ownedProjects.length > 0 && zones.length >= 4) {
+        return;
+      }
       ownedProjects.forEach((pg) => assignedProj.add(pg.key));
       const short = getBotDisplayShortLabel(bot, t("botGraph.liveFallbackBot"));
       const colorName: IdentityColorName = bot.avatar.color ?? "indigo";
@@ -1445,18 +1460,12 @@ export function CartoonDigitalOfficeSvg({
     });
 
     const unassigned = projectGroups.filter((pg) => !assignedProj.has(pg.key));
-    if (unassigned.length > 0 && zones.length > 0) {
-      zones[1] = {
-        ...zones[1]!,
-        projects: [...zones[1]!.projects, ...unassigned],
-        title: `${getBotDisplayShortLabel(zones[1]!.bot!, t("botGraph.liveFallbackBot"))} (${zones[1]!.projects.length + unassigned.length})`,
-      };
-    } else if (unassigned.length > 0) {
+    if (unassigned.length > 0) {
       zones.push({
-        zoneKey: "unassigned",
-        title: t("botGraph.officeRoomActiveAgents"),
+        zoneKey: "other-projects",
+        title: `${t("botGraph.officeZoneOtherProjects")} (${unassigned.length})`,
         accentHex: o.run,
-        rug: o.rugCto,
+        rug: o.rugCmo,
         bot: null,
         projects: unassigned,
       });
@@ -1480,40 +1489,20 @@ export function CartoonDigitalOfficeSvg({
     return out;
   }, [layout.rooms]);
 
-  // Compute dynamic 3F island rows cleanly (max 10 workers per row so nothing ever collides)
-  const ISLAND_MAX_COLS = 10;
-  const WORKER_STEP = 74;
-  const t1Y = 26;
-  const t1H = 156;
-  const cor1Y = t1Y + t1H + 4;
+  // Compact 3-column 3F island layout so 4-6 project islands fit comfortably above the fold
+  const t1Y = 24;
+  const t1H = 192;
+  const cor1Y = t1Y + t1H + 6;
   const t2Y = cor1Y + 22;
-  const t2H = 236;
-  const cor2Y = t2Y + t2H + 4;
+  const t2H = 238;
+  const cor2Y = t2Y + t2H + 6;
   const t3Y = cor2Y + 22;
 
   const islandPlacements = useMemo(() => {
     const innerW = OFFICE_W - 80;
-    const gap = 12;
-    const rows: Array<{ items: Array<{ pg: ProjectGroup; w: number; cols: number }> }> = [];
-    let curRow: Array<{ pg: ProjectGroup; w: number; cols: number }> = [];
-    let curW = 0;
-
-    projectGroups.forEach((pg) => {
-      const count = Math.max(1, pg.workers.length);
-      const cols = Math.min(ISLAND_MAX_COLS, Math.max(2, count));
-      const desiredW = Math.min(innerW, Math.max(176, cols * WORKER_STEP + 24));
-      if (curRow.length > 0 && curW + gap + desiredW > innerW) {
-        rows.push({ items: curRow });
-        curRow = [{ pg, w: desiredW, cols }];
-        curW = desiredW;
-      } else {
-        curRow.push({ pg, w: desiredW, cols });
-        curW += (curRow.length > 1 ? gap : 0) + desiredW;
-      }
-    });
-    if (curRow.length > 0) rows.push({ items: curRow });
-
-    // Stretch each row nicely to fill full innerW proportionally
+    const gap = 10;
+    const colCount = Math.min(3, Math.max(1, projectGroups.length));
+    const cellW = Math.floor((innerW - gap * (colCount - 1)) / colCount);
     const placements: Array<{
       pg: ProjectGroup;
       x: number;
@@ -1522,27 +1511,30 @@ export function CartoonDigitalOfficeSvg({
       h: number;
       cols: number;
     }> = [];
-    let yCursor = t3Y + 34;
-    rows.forEach((row) => {
-      const totalGap = gap * Math.max(0, row.items.length - 1);
-      const sumW = row.items.reduce((acc, it) => acc + it.w, 0);
-      const scale = sumW > 0 ? (innerW - totalGap) / sumW : 1;
-      let maxWorkersRows = 1;
-      row.items.forEach((it) => {
-        const wRows = Math.max(
-          1,
-          Math.ceil(Math.min(20, it.pg.workers.length) / Math.max(1, it.cols)),
-        );
-        if (wRows > maxWorkersRows) maxWorkersRows = wRows;
+
+    const rowChunks: ProjectGroup[][] = [];
+    for (let i = 0; i < projectGroups.length; i += colCount) {
+      rowChunks.push(projectGroups.slice(i, i + colCount));
+    }
+
+    let yCursor = t3Y + 32;
+    rowChunks.forEach((chunk) => {
+      const rowCols = chunk.length;
+      const chunkCellW =
+        rowCols === colCount ? cellW : Math.floor((innerW - gap * (rowCols - 1)) / rowCols);
+      const workersPerRow = Math.max(2, Math.floor((chunkCellW - 20) / 68));
+      let maxWorkerRows = 1;
+      chunk.forEach((pg) => {
+        const wRows = Math.max(1, Math.ceil(Math.min(20, pg.workers.length) / workersPerRow));
+        if (wRows > maxWorkerRows) maxWorkerRows = wRows;
       });
-      const rowH = 38 + maxWorkersRows * 98;
-      let xCursor = 40;
-      row.items.forEach((it, idx) => {
-        const w = idx === row.items.length - 1 ? 40 + innerW - xCursor : Math.round(it.w * scale);
-        placements.push({ pg: it.pg, x: xCursor, y: yCursor, w, h: rowH, cols: it.cols });
-        xCursor += w + gap;
+      const rowH = 34 + maxWorkerRows * 86;
+      chunk.forEach((pg, cIdx) => {
+        const x = 40 + cIdx * (chunkCellW + gap);
+        const w = cIdx === rowCols - 1 ? 40 + innerW - x : chunkCellW;
+        placements.push({ pg, x, y: yCursor, w, h: rowH, cols: workersPerRow });
       });
-      yCursor += rowH + 12;
+      yCursor += rowH + 10;
     });
 
     return { placements, endY: yCursor };
@@ -1560,19 +1552,26 @@ export function CartoonDigitalOfficeSvg({
   const ownerMember = topology.members[0] ?? null;
   const ownerDisplay = sanitizeLabel(ownerMember?.name, t("botGraph.officeRoomOwner"));
 
+  // Build 1F Archive Wall bounds (hidden bots only)
+  const archX = 1044;
+  const archY = t1Y + 18;
+  const archW = 232;
+  const archH = 148;
+  const maxRightBotX = archX - 96; // 948px: keeps rightmost desk + centered badges strictly clear of Archive Wall
+
   // Compute 1F active bot desk coordinates around the center director desk
-  const dirX = 528;
-  const dirY = t1Y + 94;
+  const dirX = 486;
+  const dirY = t1Y + 98;
   const botDeskPositions = useMemo(() => {
     const visible = activeBots.slice(0, 6);
     if (visible.length === 0) return [];
     const presetCoords = [
-      { x: 196, y: t1Y + 104 },
-      { x: 344, y: t1Y + 104 },
-      { x: 708, y: t1Y + 104 },
-      { x: 846, y: t1Y + 104 },
-      { x: 966, y: t1Y + 104 },
-      { x: 112, y: t1Y + 104 },
+      { x: 168, y: t1Y + 98 },
+      { x: 312, y: t1Y + 98 },
+      { x: 660, y: t1Y + 98 },
+      { x: 800, y: t1Y + 98 },
+      { x: maxRightBotX - 8, y: t1Y + 98 },
+      { x: 76, y: t1Y + 98 },
     ];
     if (visible.length <= 5) {
       return visible.map((bot, idx) => ({ bot, x: presetCoords[idx]!.x, y: presetCoords[idx]!.y }));
@@ -1581,66 +1580,87 @@ export function CartoonDigitalOfficeSvg({
     const rightCount = visible.length - leftCount;
     return visible.map((bot, idx) => {
       if (idx < leftCount) {
-        const step = Math.min(130, 320 / Math.max(1, leftCount));
-        const x = Math.round(dirX - 140 - (leftCount - 1 - idx) * step);
-        return { bot, x: Math.max(82, x), y: t1Y + 104 };
+        const step = Math.min(126, 290 / Math.max(1, leftCount));
+        const x = Math.round(dirX - 134 - (leftCount - 1 - idx) * step);
+        return { bot, x: Math.max(76, x), y: t1Y + 98 };
       }
       const rIdx = idx - leftCount;
-      const step = Math.min(126, 300 / Math.max(1, rightCount));
-      const x = Math.round(dirX + 148 + rIdx * step);
-      return { bot, x: Math.min(990, x), y: t1Y + 104 };
+      const step = Math.min(126, (maxRightBotX - (dirX + 134)) / Math.max(1, rightCount - 1));
+      const x = Math.round(dirX + 134 + rIdx * step);
+      return { bot, x: Math.min(maxRightBotX, x), y: t1Y + 98 };
     });
-  }, [activeBots, dirX, t1Y]);
+  }, [activeBots, dirX, maxRightBotX, t1Y]);
 
-  // Privacy-safe frosted room entries (ONLY roomKey, memberDisplayName, activeCount, blockedCount, hasPendingReply)
-  const frostedEntries: readonly OfficePresenceInput[] = useMemo(() => {
+  // Privacy-safe frosted room summary:
+  // - When `topology.roomPresence` is empty, NEVER fabricate counts from public `totalCounts`!
+  // - When `roomPresence` has entries, aggregate ALL rooms into one privacy-safe card (no member names leaked in SVG, zero dropped 3+ rooms, includes `hasPendingReply`).
+  const privateRoomSummary = useMemo(() => {
     const raw = topology.roomPresence ?? [];
-    if (raw.length > 0) {
-      return raw.slice(0, 2).map((rp) => ({
-        roomKey: rp.roomKey,
-        memberDisplayName: sanitizeLabel(rp.memberDisplayName, t("botGraph.officeRoomPrivate")),
-        activeCount: Math.max(0, Math.floor(rp.activeCount)),
-        blockedCount: Math.max(0, Math.floor(rp.blockedCount)),
-        hasPendingReply: rp.hasPendingReply === true,
-      }));
+    if (raw.length === 0) {
+      return null;
     }
-    // Aggregate privacy-safe fallback when no per-member roomPresence exists
-    return [
-      {
-        roomKey: "aggregate",
-        memberDisplayName: "",
-        activeCount: totalCounts.run,
-        blockedCount: totalCounts.bad,
-        hasPendingReply: false,
-      },
-    ];
-  }, [topology.roomPresence, totalCounts.run, totalCounts.bad, t]);
+    let activeCount = 0;
+    let blockedCount = 0;
+    let hasPendingReply = false;
+    raw.forEach((rp) => {
+      activeCount += Math.max(0, Math.floor(rp.activeCount));
+      blockedCount += Math.max(0, Math.floor(rp.blockedCount));
+      if (rp.hasPendingReply === true) {
+        hasPendingReply = true;
+      }
+    });
+    return {
+      roomKey: raw.length === 1 ? raw[0]!.roomKey : "aggregate-private",
+      roomCount: raw.length,
+      activeCount,
+      blockedCount,
+      hasPendingReply,
+    };
+  }, [topology.roomPresence]);
 
-  // Build 1F Archive Wall contents (hidden/paused bots)
-  const archX = 1044;
-  const archY = t1Y + 14;
-  const archW = 232;
-  const archH = 128;
-
-  // Compute clamped SVG tooltip box so it NEVER overflows canvas edges
+  // Smart wrapping + neighbor-avoiding tooltip clamped inside viewBox bounds
   const tooltipNode = useMemo(() => {
     if (!tooltip) return null;
+    const maxLineW = 300;
+    const wrapLine = (text: string, fontSize: number): string[] => {
+      if (!text) return [];
+      const words = text.split(" ");
+      const lines: string[] = [];
+      let cur = "";
+      words.forEach((word) => {
+        const next = cur ? `${cur} ${word}` : word;
+        if (cur && estimateTextWidth(next, fontSize) > maxLineW) {
+          lines.push(cur);
+          cur = word;
+        } else {
+          cur = next;
+        }
+      });
+      if (cur) lines.push(cur);
+      return lines.slice(0, 2);
+    };
+    const subLines = wrapLine(tooltip.subtitle, 10);
     const tipW = Math.min(
-      320,
+      336,
       Math.max(
-        180,
+        190,
         Math.max(
           estimateTextWidth(tooltip.title, 11.5),
-          estimateTextWidth(tooltip.subtitle, 10),
-          estimateTextWidth(tooltip.hint, 9.5),
+          ...subLines.map((ln) => estimateTextWidth(ln, 10)),
+          estimateTextWidth(tooltip.hint, 10),
         ) + 28,
       ),
     );
-    const tipH = tooltip.hint ? 64 : 48;
-    const rawX = tooltip.anchorX - tipW / 2;
-    const rawY = tooltip.anchorY - tipH - 10;
+    const subH = Math.max(1, subLines.length) * 14;
+    const tipH = 26 + subH + (tooltip.hint ? 18 : 6);
+    // Flip horizontally/vertically away from anchor edge so adjacent workers stay legible
+    let rawX = tooltip.anchorX + 34;
+    if (rawX + tipW + 16 > OFFICE_W) {
+      rawX = tooltip.anchorX - tipW - 34;
+    }
+    const rawY = tooltip.anchorY - tipH - 8;
     const clampedX = Math.max(16, Math.min(OFFICE_W - tipW - 16, rawX));
-    const clampedY = Math.max(16, rawY < 16 ? tooltip.anchorY + 32 : Math.min(H - tipH - 16, rawY));
+    const clampedY = Math.max(16, rawY < 16 ? tooltip.anchorY + 34 : Math.min(H - tipH - 16, rawY));
     const accent = tooltip.bucket ? getBucketColor(tooltip.bucket, o) : o.hubRing;
 
     return el(
@@ -1667,16 +1687,18 @@ export function CartoonDigitalOfficeSvg({
         { x: 12, y: 20, fontSize: 11.5, fontWeight: 700, fill: o.textMain },
         truncateVisual(tooltip.title, tipW - 22, 11.5),
       ),
-      el(
-        "text",
-        { x: 12, y: 36, fontSize: 10, fill: o.textSub },
-        truncateVisual(tooltip.subtitle, tipW - 22, 10),
+      ...subLines.map((ln, idx) =>
+        el(
+          "text",
+          { key: `tsub:${idx}`, x: 12, y: 36 + idx * 14, fontSize: 10, fill: o.textSub },
+          ln,
+        ),
       ),
       tooltip.hint
         ? el(
             "text",
-            { x: 12, y: 52, fontSize: 10, fill: accent },
-            truncateVisual(tooltip.hint, tipW - 22, 9.4),
+            { x: 12, y: 36 + subLines.length * 14 + 3, fontSize: 10, fill: accent },
+            truncateVisual(tooltip.hint, tipW - 22, 10),
           )
         : null,
     );
@@ -1733,6 +1755,11 @@ export function CartoonDigitalOfficeSvg({
   })();
 
   const handleBotPress = (bot: BotGraphTopologyBotNode) => {
+    const bubble = resolveBotBubbleInfo(bot, t);
+    if (bubble.bucket === "bad" && onOpenBotBlockedTasks) {
+      onOpenBotBlockedTasks(bot);
+      return;
+    }
     onSelectBot(bot);
   };
 
@@ -1861,6 +1888,21 @@ export function CartoonDigitalOfficeSvg({
         t("botGraph.officeFloor1Subtitle", { owner: ownerDisplay, count: activeBots.length }),
         o,
       ),
+      activeBots.length > 6
+        ? el(
+            "text",
+            {
+              "data-testid": "office-floor-1f-overflow",
+              x: archX - 16,
+              y: t1Y + 26,
+              textAnchor: "end",
+              fontSize: 10,
+              fontWeight: 700,
+              fill: o.textSub,
+            },
+            `+${activeBots.length - 6}`,
+          )
+        : null,
       renderDeskLamp("lamp-l", 108, t1Y + 76, lampGlowId, 54, o),
       renderDeskLamp("lamp-r", 616, t1Y + 74, lampGlowId, 52, o),
       renderPlant("plant-1f", 56, t1Y + 132, 0.92, o),
@@ -2251,10 +2293,7 @@ export function CartoonDigitalOfficeSvg({
         const innerX = x + 12;
         const innerW = w - 24;
         const cols = projCount >= 3 && innerW >= 340 ? 2 : 1;
-        const rows = Math.max(1, Math.ceil(Math.max(1, projCount) / cols));
         const cardGap = 8;
-        const cardW = cols > 1 ? Math.floor((innerW - cardGap) / cols) : innerW;
-        const cardH = Math.max(54, Math.floor((rmH - 42 - cardGap * (rows - 1)) / rows));
 
         return el(
           "g",
@@ -2323,11 +2362,19 @@ export function CartoonDigitalOfficeSvg({
             : el(
                 "g",
                 null,
-                ...zone.projects.slice(0, 4).map((pg, pIdx) => {
-                  const col = pIdx % cols;
-                  const row = Math.floor(pIdx / cols);
-                  const px = innerX + col * (cardW + cardGap);
-                  const py = rmY + 34 + row * (cardH + cardGap);
+                ...zone.projects.map((pg, pIdx) => {
+                  const effCols = projCount >= 5 ? 3 : cols;
+                  const effCardW =
+                    effCols > 1 ? Math.floor((innerW - cardGap * (effCols - 1)) / effCols) : innerW;
+                  const effRows = Math.max(1, Math.ceil(projCount / effCols));
+                  const effCardH = Math.max(
+                    62,
+                    Math.floor((rmH - 40 - cardGap * (effRows - 1)) / effRows),
+                  );
+                  const col = pIdx % effCols;
+                  const row = Math.floor(pIdx / effCols);
+                  const px = innerX + col * (effCardW + cardGap);
+                  const py = rmY + 34 + row * (effCardH + cardGap);
                   let borderCol = o.tierBorder;
                   if (pg.hasBlocked) borderCol = o.bad;
                   else if (pg.hasRunning) borderCol = o.run;
@@ -2338,14 +2385,31 @@ export function CartoonDigitalOfficeSvg({
                   const showProjTip = () =>
                     setTooltip({
                       title: pg.label,
-                      subtitle: `${pg.workspaces.length} ws · ${pg.counts.ok}/${pg.counts.total}`,
+                      subtitle: t("botGraph.officeProjectTooltipMeta", {
+                        ws: pg.workspaces.length,
+                        done: pg.counts.ok,
+                        total: pg.counts.total,
+                        run: pg.counts.run,
+                        bad: pg.counts.bad,
+                      }),
                       hint: pg.hasBlocked
                         ? t("botGraph.officeTooltipBlockerHint")
                         : t("botGraph.officeTooltipDetailHint"),
-                      anchorX: px + cardW / 2,
+                      anchorX: px + effCardW / 2,
                       anchorY: py,
                       bucket: projBucket,
                     });
+                  const statusParts: string[] = [];
+                  if (pg.counts.run > 0)
+                    statusParts.push(`${t("botGraph.ccBucketRunning")} ${pg.counts.run}`);
+                  if (pg.counts.warn > 0)
+                    statusParts.push(`${t("botGraph.liveStagePendingReview")} ${pg.counts.warn}`);
+                  if (pg.counts.bad > 0)
+                    statusParts.push(`${t("botGraph.ccBucketBlocked")} ${pg.counts.bad}`);
+                  const line2 =
+                    statusParts.length > 0
+                      ? statusParts.join(" · ")
+                      : t("botGraph.ccBucketSettled");
                   return el(
                     "g",
                     {
@@ -2368,8 +2432,8 @@ export function CartoonDigitalOfficeSvg({
                     el("rect", {
                       x: px,
                       y: py,
-                      width: cardW,
-                      height: cardH,
+                      width: effCardW,
+                      height: effCardH,
                       rx: 10,
                       fill: pg.hasBlocked ? o.rugBlk : o.rugSub[pIdx % o.rugSub.length]!,
                       stroke: borderCol,
@@ -2378,19 +2442,19 @@ export function CartoonDigitalOfficeSvg({
                     el(
                       "text",
                       {
-                        x: px + 10,
-                        y: py + 17,
-                        fontSize: 10.6,
+                        x: px + 9,
+                        y: py + 16,
+                        fontSize: 10.4,
                         fontWeight: 700,
                         fill: o.textMain,
                       },
-                      truncateVisual(pg.label, cardW - 58, 10.6),
+                      truncateVisual(pg.label, effCardW - 50, 10.4),
                     ),
                     el(
                       "text",
                       {
-                        x: px + cardW - 10,
-                        y: py + 17,
+                        x: px + effCardW - 9,
+                        y: py + 16,
                         textAnchor: "end",
                         fontSize: 10,
                         fontWeight: 700,
@@ -2400,26 +2464,28 @@ export function CartoonDigitalOfficeSvg({
                     ),
                     renderStackedBar(
                       `pbar:${pg.key}`,
-                      px + 10,
-                      py + 25,
-                      cardW - 20,
-                      6.5,
+                      px + 9,
+                      py + 23,
+                      effCardW - 18,
+                      6,
                       pg.counts,
                       o,
                     ),
                     el(
                       "text",
-                      { x: px + 10, y: py + 45, fontSize: 10, fill: o.textSub },
-                      truncateVisual(
-                        t("botGraph.officeProjectRoomMeta", {
-                          ws: pg.workspaces.length,
-                          run: pg.counts.run,
-                          warn: pg.counts.warn,
-                          bad: pg.counts.bad,
-                        }),
-                        cardW - 20,
-                        9.2,
-                      ),
+                      { x: px + 9, y: py + 41, fontSize: 10, fill: o.textSub },
+                      t("botGraph.officeProjectWsCount", { count: pg.workspaces.length }),
+                    ),
+                    el(
+                      "text",
+                      {
+                        x: px + 9,
+                        y: py + 55,
+                        fontSize: 10,
+                        fontWeight: pg.hasBlocked ? 700 : 500,
+                        fill: pg.hasBlocked ? o.badInk : o.textSub,
+                      },
+                      truncateVisual(line2, effCardW - 18, 10),
                     ),
                   );
                 }),
@@ -2492,22 +2558,69 @@ export function CartoonDigitalOfficeSvg({
         ),
       ),
 
-      // Right column bottom: Frosted glass `闭门办公` privacy room (STRICTLY non-interactive!)
-      ...frostedEntries.map((rp, idx) => {
-        const count = frostedEntries.length;
-        const privGap = 6;
-        const privTotalH = 92;
-        const privY = rmY + 96 + idx * ((privTotalH - privGap * (count - 1)) / count + privGap);
-        const privH = count === 1 ? privTotalH : Math.floor((privTotalH - privGap) / 2);
-        const summaryText =
-          rp.activeCount > 0 || rp.blockedCount > 0
-            ? `${t("botGraph.officeRoomPrivateActive", { count: rp.activeCount })} · ${t("botGraph.officeRoomPrivateBlocked", { count: rp.blockedCount })}`
-            : t("botGraph.officeRoomPrivateIdle");
+      // Right column bottom: Frosted glass `闭门办公` privacy room (STRICTLY non-interactive & aggregate-only!)
+      (() => {
+        const privY = rmY + 96;
+        const privH = 92;
+        if (!privateRoomSummary) {
+          return el(
+            "g",
+            {
+              key: "priv:empty",
+              "data-testid": "office-private-room-empty",
+              "aria-disabled": "true",
+              style: { pointerEvents: "none" },
+            },
+            el("rect", {
+              x: rightColX,
+              y: privY,
+              width: rightColW,
+              height: privH,
+              rx: 12,
+              fill: `url(#${frostedHatchId})`,
+              stroke: o.frostedStroke,
+              strokeWidth: 1.2,
+              strokeDasharray: "4 4",
+            }),
+            el(
+              "text",
+              { x: rightColX + 14, y: privY + 34, fontSize: 11, fontWeight: 700, fill: o.textMain },
+              t("botGraph.officeRoomPrivate"),
+            ),
+            el(
+              "text",
+              { x: rightColX + 14, y: privY + 56, fontSize: 10, fill: o.textSub },
+              t("botGraph.officeRoomPrivateNone"),
+            ),
+          );
+        }
+        const summaryParts: string[] = [];
+        if (privateRoomSummary.activeCount > 0) {
+          summaryParts.push(
+            t("botGraph.officeRoomPrivateActive", { count: privateRoomSummary.activeCount }),
+          );
+        }
+        if (privateRoomSummary.blockedCount > 0) {
+          summaryParts.push(
+            t("botGraph.officeRoomPrivateBlocked", { count: privateRoomSummary.blockedCount }),
+          );
+        }
+        let summaryLine1 = t("botGraph.officeRoomPrivateIdle");
+        if (summaryParts.length > 0) {
+          summaryLine1 = summaryParts.join(" · ");
+        } else if (privateRoomSummary.hasPendingReply) {
+          summaryLine1 = t("botGraph.officeRoomPrivatePendingReply");
+        }
+        const showReplyLine2 = summaryParts.length > 0 && privateRoomSummary.hasPendingReply;
+        const titleText =
+          privateRoomSummary.roomCount > 1
+            ? `${t("botGraph.officeRoomPrivate")} (${privateRoomSummary.roomCount})`
+            : t("botGraph.officeRoomPrivate");
         return el(
           "g",
           {
-            key: `priv:${rp.roomKey}`,
-            "data-testid": `office-private-room-${rp.roomKey}`,
+            key: `priv:${privateRoomSummary.roomKey}`,
+            "data-testid": `office-private-room-${privateRoomSummary.roomKey}`,
             "aria-disabled": "true",
             style: { pointerEvents: "none" },
           },
@@ -2522,13 +2635,12 @@ export function CartoonDigitalOfficeSvg({
             strokeWidth: 1.5,
             strokeDasharray: "5 3",
           }),
-          // Frosted door silhouette
           el("rect", {
-            "data-testid": `office-door-closed-${rp.roomKey}`,
+            "data-testid": `office-door-closed-${privateRoomSummary.roomKey}`,
             x: rightColX + 10,
             y: privY + 10,
             width: 11,
-            height: Math.max(18, privH - 20),
+            height: privH - 20,
             rx: 3,
             fill: o.isDark ? "rgba(203,213,225,0.28)" : "rgba(255,255,255,0.68)",
             stroke: o.textSub,
@@ -2537,65 +2649,52 @@ export function CartoonDigitalOfficeSvg({
           el("circle", { cx: rightColX + 17, cy: privY + privH / 2, r: 1.7, fill: o.lampCap }),
           el(
             "text",
+            { x: rightColX + 32, y: privY + 24, fontSize: 11, fontWeight: 700, fill: o.textMain },
+            titleText,
+          ),
+          el(
+            "text",
             {
               x: rightColX + 32,
-              y: privY + (count === 1 ? 24 : 16),
-              fontSize: count === 1 ? 11.4 : 9.8,
-              fontWeight: 700,
-              fill: o.textMain,
+              y: privY + 42,
+              fontSize: 10,
+              fontWeight: 600,
+              fill: privateRoomSummary.blockedCount > 0 ? o.badInk : o.runInk,
             },
-            t("botGraph.officeRoomPrivate"),
+            summaryLine1,
           ),
-          rp.memberDisplayName
+          showReplyLine2
             ? el(
                 "text",
                 {
                   x: rightColX + 32,
-                  y: privY + (count === 1 ? 38 : 28),
-                  fontSize: count === 1 ? 9.6 : 8.6,
+                  y: privY + 57,
+                  fontSize: 10,
                   fontWeight: 600,
-                  fill: o.textSub,
+                  fill: o.warnInk,
                 },
-                rp.memberDisplayName,
+                t("botGraph.officeRoomPrivatePendingReply"),
               )
             : null,
           el(
             "text",
             {
               x: rightColX + 32,
-              y: privY + (count === 1 ? 54 : 40),
-              fontSize: count === 1 ? 9.6 : 8.5,
-              fontWeight: 600,
-              fill: rp.blockedCount > 0 ? o.badInk : o.runInk,
+              y: privY + (showReplyLine2 ? 73 : 62),
+              fontSize: 10,
+              fill: o.textSub,
             },
-            truncateVisual(summaryText, rightColW - 42, count === 1 ? 9.6 : 8.5),
+            t("botGraph.officeRoomPrivateSubtitle"),
           ),
-          count === 1
+          !showReplyLine2
             ? el(
                 "text",
-                {
-                  x: rightColX + 32,
-                  y: privY + 69,
-                  fontSize: 10,
-                  fill: o.textSub,
-                },
-                t("botGraph.officeRoomPrivateSubtitle"),
-              )
-            : null,
-          count === 1
-            ? el(
-                "text",
-                {
-                  x: rightColX + 32,
-                  y: privY + 82,
-                  fontSize: 10,
-                  fill: o.textSub,
-                },
+                { x: rightColX + 32, y: privY + 79, fontSize: 10, fill: o.textSub },
                 t("botGraph.officeRoomPrivatePrivacyNote"),
               )
             : null,
         );
-      }),
+      })(),
     ),
 
     // Corridor 2 -> 3
@@ -2720,8 +2819,8 @@ export function CartoonDigitalOfficeSvg({
           ...displayedWorkers.map((worker, wIdx) => {
             const cIdx = wIdx % effCols;
             const rIdx = Math.floor(wIdx / effCols);
-            const wx = x + 14 + colSpacing * (cIdx + 0.5);
-            const wy = y + 66 + rIdx * 96;
+            const wx = x + 10 + colSpacing * (cIdx + 0.5);
+            const wy = y + 58 + rIdx * 84;
             const seed = hashSeed(worker.agent.agentId) + idx * 7 + wIdx;
             return renderCartoonEmployee({
               worker,
@@ -2737,7 +2836,9 @@ export function CartoonDigitalOfficeSvg({
               onHoverStart: (ax, ay) =>
                 setTooltip({
                   title: worker.title,
-                  subtitle: `${worker.projectLabel} · ${worker.workspaceLabel} · ${worker.statusLabel}`,
+                  subtitle: worker.branchLabel
+                    ? `${worker.projectLabel} / ${worker.branchLabel} · ${worker.statusLabel}`
+                    : `${worker.projectLabel} · ${worker.statusLabel}`,
                   hint:
                     worker.bucket === "bad"
                       ? t("botGraph.officeTooltipBlockerHint")
@@ -2855,57 +2956,6 @@ export function CartoonDigitalOfficeSvg({
           historyCount: historyCountsByBot.get(bot.botId) ?? 0,
           referenceIso: topology.generatedAt,
         });
-        if (corners.firstScheduleTime) {
-          const schedText =
-            corners.extraScheduleCount > 0
-              ? `${corners.firstScheduleTime} ${t("botGraph.liveScheduleMoreCount", { count: corners.extraScheduleCount })}`
-              : corners.firstScheduleTime;
-          const canOpenSched = Boolean(onOpenBotSchedules);
-          const onSchedPress = () => onOpenBotSchedules?.(bot);
-          items.push(
-            el(
-              "g",
-              {
-                key: `sched:${bot.botId}`,
-                "data-testid": `office-badge-schedule-${bot.botId}`,
-                ...(canOpenSched
-                  ? {
-                      role: "button",
-                      tabIndex: 0,
-                      "aria-label": schedText,
-                      style: { cursor: "pointer", outline: "none" },
-                      onClick: (ev?: { stopPropagation?: () => void }) => {
-                        ev?.stopPropagation?.();
-                        onSchedPress();
-                      },
-                      onKeyDown: makeKeyHandler(onSchedPress),
-                    }
-                  : { style: { pointerEvents: "none" } }),
-              },
-              el("rect", {
-                x: x - 26,
-                y: y + 48,
-                width: 52,
-                height: 13,
-                rx: 6.5,
-                fill: o.badgeBg,
-                stroke: o.tierBorder,
-                strokeWidth: 0.8,
-              }),
-              el(
-                "text",
-                {
-                  x,
-                  y: y + 57,
-                  textAnchor: "middle",
-                  fontSize: 10,
-                  fill: o.textSub,
-                },
-                truncateVisual(schedText, 46, 7.5),
-              ),
-            ),
-          );
-        }
         const blockedCount = Math.max(0, bot.outgoingSummary?.blockedCount ?? 0);
         const outgoingText = bot.outgoingSummary
           ? formatOutgoingSummaryLabel(bot.outgoingSummary, {
@@ -2933,7 +2983,9 @@ export function CartoonDigitalOfficeSvg({
                 ),
             })
           : null;
+        // Stack outgoing pill & schedule pill cleanly centered BELOW each bot ring (zero collision w/ Archive Wall or corridor divider!)
         if (outgoingText) {
+          const outW = Math.min(118, Math.max(54, estimateTextWidth(outgoingText, 10) + 14));
           const canOpenBlocked = blockedCount > 0 && Boolean(onOpenBotBlockedTasks);
           const onBlockedPress = () => onOpenBotBlockedTasks?.(bot);
           items.push(
@@ -2957,25 +3009,79 @@ export function CartoonDigitalOfficeSvg({
                   : { style: { pointerEvents: "none" } }),
               },
               el("rect", {
-                x: x + 22,
-                y: y + 19,
-                width: Math.min(58, Math.max(36, estimateTextWidth(outgoingText, 7.6) + 10)),
-                height: 13,
-                rx: 6.5,
+                x: x - outW / 2,
+                y: y + 50,
+                width: outW,
+                height: 16,
+                rx: 8,
                 fill: blockedCount > 0 ? o.rugBlk : o.badgeBg,
                 stroke: blockedCount > 0 ? o.bad : o.tierBorder,
+                strokeWidth: 0.9,
+              }),
+              el(
+                "text",
+                {
+                  x,
+                  y: y + 61.5,
+                  textAnchor: "middle",
+                  fontSize: 10,
+                  fontWeight: blockedCount > 0 ? 700 : 500,
+                  fill: blockedCount > 0 ? o.badInk : o.textSub,
+                },
+                truncateVisual(outgoingText, outW - 10, 10),
+              ),
+            ),
+          );
+        }
+        if (corners.firstScheduleTime) {
+          const schedText =
+            corners.extraScheduleCount > 0
+              ? `${corners.firstScheduleTime} ${t("botGraph.liveScheduleMoreCount", { count: corners.extraScheduleCount })}`
+              : corners.firstScheduleTime;
+          const schedW = Math.min(112, Math.max(58, estimateTextWidth(schedText, 10) + 14));
+          const schedY = outgoingText ? y + 69 : y + 50;
+          const canOpenSched = Boolean(onOpenBotSchedules);
+          const onSchedPress = () => onOpenBotSchedules?.(bot);
+          items.push(
+            el(
+              "g",
+              {
+                key: `sched:${bot.botId}`,
+                "data-testid": `office-badge-schedule-${bot.botId}`,
+                ...(canOpenSched
+                  ? {
+                      role: "button",
+                      tabIndex: 0,
+                      "aria-label": schedText,
+                      style: { cursor: "pointer", outline: "none" },
+                      onClick: (ev?: { stopPropagation?: () => void }) => {
+                        ev?.stopPropagation?.();
+                        onSchedPress();
+                      },
+                      onKeyDown: makeKeyHandler(onSchedPress),
+                    }
+                  : { style: { pointerEvents: "none" } }),
+              },
+              el("rect", {
+                x: x - schedW / 2,
+                y: schedY,
+                width: schedW,
+                height: 15,
+                rx: 7.5,
+                fill: o.badgeBg,
+                stroke: o.tierBorder,
                 strokeWidth: 0.8,
               }),
               el(
                 "text",
                 {
-                  x: x + 27,
-                  y: y + 28,
+                  x,
+                  y: schedY + 11,
+                  textAnchor: "middle",
                   fontSize: 10,
-                  fontWeight: blockedCount > 0 ? 700 : 500,
-                  fill: blockedCount > 0 ? o.badInk : o.textSub,
+                  fill: o.textSub,
                 },
-                truncateVisual(outgoingText, 48, 7.4),
+                truncateVisual(schedText, schedW - 10, 10),
               ),
             ),
           );

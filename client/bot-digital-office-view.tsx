@@ -52,6 +52,7 @@ export interface BotDigitalOfficeViewProps {
   theme: PluginHostProps["theme"];
   palette?: CommandCenterPalette;
   motionEnabled?: boolean;
+  embeddedInLiveView?: boolean;
   initialGroupBy?: OfficeGroupBy;
   onSelect(selection: BotGraphSelection): void;
   onOpenBotSchedules?(bot: BotGraphTopologyBotNode): void;
@@ -551,6 +552,7 @@ export function BotDigitalOfficeView({
   theme,
   palette,
   motionEnabled: controlledMotionEnabled,
+  embeddedInLiveView = false,
   initialGroupBy = "team",
   onSelect,
   onOpenBotSchedules,
@@ -708,108 +710,110 @@ export function BotDigitalOfficeView({
 
   return (
     <View testID="bot-digital-office-view" style={styles.root}>
-      <View
-        testID="office-toolbar"
-        style={[
-          styles.toolbar,
-          {
-            backgroundColor: activePalette.surface1,
-            borderColor: activePalette.border,
-          },
-        ]}
-      >
-        <View style={styles.toolbarLeft}>
-          {availableDims.length > 0 ? (
+      {!embeddedInLiveView ? (
+        <View
+          testID="office-toolbar"
+          style={[
+            styles.toolbar,
+            {
+              backgroundColor: activePalette.surface1,
+              borderColor: activePalette.border,
+            },
+          ]}
+        >
+          <View style={styles.toolbarLeft}>
+            {availableDims.length > 0 && useFallbackList ? (
+              <View
+                testID="office-groupby-toggle"
+                style={[
+                  styles.groupByWrap,
+                  {
+                    backgroundColor: activePalette.surface2,
+                    borderColor: activePalette.border,
+                  },
+                ]}
+              >
+                {availableDims.map((dim) => {
+                  const active = officeLayout.groupBy.effective === dim;
+                  return (
+                    <Pressable
+                      key={dim}
+                      testID={`office-groupby-${dim}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => {
+                        setGroupBy(dim);
+                        onGroupByChange?.(dim);
+                      }}
+                      style={[
+                        styles.groupByBtn,
+                        active && { backgroundColor: activePalette.surface1 },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.groupByText,
+                          {
+                            color: active ? activePalette.text : activePalette.textMuted,
+                            fontWeight: active ? "600" : "400",
+                          },
+                        ]}
+                      >
+                        {getGroupByLabel(dim, t)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : null}
+
             <View
-              testID="office-groupby-toggle"
+              testID="office-archetype-pill"
               style={[
-                styles.groupByWrap,
+                styles.metaPill,
                 {
                   backgroundColor: activePalette.surface2,
                   borderColor: activePalette.border,
                 },
               ]}
             >
-              {availableDims.map((dim) => {
-                const active = officeLayout.groupBy.effective === dim;
-                return (
-                  <Pressable
-                    key={dim}
-                    testID={`office-groupby-${dim}`}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    onPress={() => {
-                      setGroupBy(dim);
-                      onGroupByChange?.(dim);
-                    }}
-                    style={[
-                      styles.groupByBtn,
-                      active && { backgroundColor: activePalette.surface1 },
-                    ]}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.groupByText,
-                        {
-                          color: active ? activePalette.text : activePalette.textMuted,
-                          fontWeight: active ? "600" : "400",
-                        },
-                      ]}
-                    >
-                      {getGroupByLabel(dim, t)}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+              <Text style={[styles.metaPillText, { color: activePalette.text }]}>
+                {getArchetypeLabel(resolvedArchetype, t)}
+              </Text>
             </View>
-          ) : null}
-
-          <View
-            testID="office-archetype-pill"
-            style={[
-              styles.metaPill,
-              {
-                backgroundColor: activePalette.surface2,
-                borderColor: activePalette.border,
-              },
-            ]}
-          >
-            <Text style={[styles.metaPillText, { color: activePalette.text }]}>
-              {getArchetypeLabel(resolvedArchetype, t)}
-            </Text>
           </View>
-        </View>
 
-        <View style={styles.toolbarRight}>
-          <Text style={[styles.summaryStat, { color: activePalette.textMuted }]}>
-            {translateCount(
-              t,
-              officeLayout.totals.rooms,
-              "botGraph.officeSummaryRoomsOne",
-              "botGraph.officeSummaryRooms",
-            )}
-          </Text>
-          <Text style={[styles.summaryStat, { color: activePalette.textMuted }]}>
-            {t("botGraph.officeSummaryActive", { count: officeLayout.totals.activeBots })}
-          </Text>
-          {officeLayout.totals.subagents > 0 ? (
+          <View style={styles.toolbarRight}>
             <Text style={[styles.summaryStat, { color: activePalette.textMuted }]}>
               {translateCount(
                 t,
-                officeLayout.totals.subagents,
-                "botGraph.officeSummarySubagentsCountOne",
-                "botGraph.officeSummarySubagents",
+                officeLayout.totals.rooms,
+                "botGraph.officeSummaryRoomsOne",
+                "botGraph.officeSummaryRooms",
               )}
             </Text>
-          ) : null}
-          {officeLayout.totals.privateRooms > 0 ? (
             <Text style={[styles.summaryStat, { color: activePalette.textMuted }]}>
-              {t("botGraph.officeSummaryPrivate", { count: officeLayout.totals.privateRooms })}
+              {t("botGraph.officeSummaryActive", { count: officeLayout.totals.activeBots })}
             </Text>
-          ) : null}
+            {officeLayout.totals.subagents > 0 ? (
+              <Text style={[styles.summaryStat, { color: activePalette.textMuted }]}>
+                {translateCount(
+                  t,
+                  officeLayout.totals.subagents,
+                  "botGraph.officeSummarySubagentsCountOne",
+                  "botGraph.officeSummarySubagents",
+                )}
+              </Text>
+            ) : null}
+            {officeLayout.totals.privateRooms > 0 ? (
+              <Text style={[styles.summaryStat, { color: activePalette.textMuted }]}>
+                {t("botGraph.officeSummaryPrivate", { count: officeLayout.totals.privateRooms })}
+              </Text>
+            ) : null}
+          </View>
         </View>
-      </View>
+      ) : null}
 
       {isEmpty ? (
         <View

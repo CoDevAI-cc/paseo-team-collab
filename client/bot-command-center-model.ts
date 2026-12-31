@@ -833,7 +833,7 @@ export function computeEcosystemGalaxyLayout(params: {
   }));
 
   const botNodes: EcoBotNode[] = visibleBots
-    .filter((bot) => bot.hidden !== true && bot.status !== "paused")
+    .filter((bot) => bot.hidden !== true)
     .map((bot, idx, arr) => {
       const total = Math.max(1, arr.length);
       const angle = -Math.PI / 2 + (idx / total) * Math.PI * 2;

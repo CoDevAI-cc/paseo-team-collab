@@ -229,6 +229,7 @@ export interface BotGraphBlockedDrawerBodyProps {
   resolveBotName(targetBotId: string): string | undefined;
   onOpenTaskFlow(rootTaskId: string | readonly string[], taskId?: string | null): void;
   onTaskMutated(): void;
+  onToast?(toast: { tone: "ok" | "warn" | "bad"; message: string }): void;
 }
 
 export function BotGraphBlockedDrawerBody({
@@ -245,6 +246,7 @@ export function BotGraphBlockedDrawerBody({
   resolveBotName,
   onOpenTaskFlow,
   onTaskMutated,
+  onToast,
 }: BotGraphBlockedDrawerBodyProps) {
   const { t } = useTeamCollabTranslation();
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
@@ -1001,7 +1003,11 @@ export function BotGraphBlockedDrawerBody({
       });
       delete replyIdempRef.current[threadId];
       const targetName = resolveBotName(targetBotId) ?? targetBotId;
-      toast.show(t("botGraph.drawerFeedbackSuccessToast", { name: targetName }), {
+      const successMsg = t("botGraph.drawerFeedbackSuccessToast", { name: targetName });
+      if (onToast) {
+        onToast({ tone: "ok", message: successMsg });
+      }
+      toast.show(successMsg, {
         variant: "success",
       });
       onTaskMutated();

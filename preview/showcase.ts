@@ -10069,14 +10069,21 @@ function buildShowcaseBotTopologyCommandCenterV3(
   const workspaceGroups: BotGraphTopologyPayload["workspaceGroups"] = workspaceSpecs.map((ws) => {
     const activeAgents = Array.from({ length: ws.agentCount }, (_, idx) => {
       const agId = `ag-${ws.id}-${idx + 1}`;
-      const isRunning = idx < ws.runningCount;
+      let runtimeStatus: "running" | "failed" | "waiting_permission" | "idle" = "idle";
+      if (ws.id === "ws-cc-05" && idx === 0) {
+        runtimeStatus = "failed";
+      } else if (ws.id === "ws-cc-02" && idx === 1) {
+        runtimeStatus = "waiting_permission";
+      } else if (idx < ws.runningCount) {
+        runtimeStatus = "running";
+      }
       return {
         nodeKey: `agent:${agId}`,
         agentId: agId,
         title: `${ws.project} worker ${idx + 1}`,
         workspaceId: ws.id,
         ownerBotId: ws.ownerBotId,
-        runtimeStatus: (isRunning ? "running" : "idle") as "running" | "idle",
+        runtimeStatus,
         isArchived: false,
         pendingPermissions: [],
         relatedTaskIds: [],

@@ -151,7 +151,7 @@ export function BotGraphLiveView({
       (showIdleBots
         ? topology.bots
         : topology.bots.filter((bot) => !isSilentIdleBot(bot, visibleWorkspaces))
-      ).filter((bot) => bot.hidden !== true && bot.status !== "paused"),
+      ).filter((bot) => bot.hidden !== true),
     [topology.bots, visibleWorkspaces, showIdleBots],
   );
 
@@ -553,6 +553,7 @@ export function BotGraphLiveView({
               theme={theme}
               palette={activePalette}
               motionEnabled={motionEnabled}
+              embeddedInLiveView
               onSelect={onSelect}
               onOpenBotSchedules={onOpenBotSchedules}
               onOpenBotBlockedTasks={onOpenBotBlockedTasks}

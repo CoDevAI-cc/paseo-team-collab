@@ -59,7 +59,9 @@ import {
 import { buildCommandCenterPalette } from "../client/bot-command-center-theme.js";
 import { BotDigitalOfficeView } from "../client/bot-digital-office-view.js";
 import { filterLiveWorkspaces } from "../client/bot-graph-live-model.js";
+import { BotGraphBlockedDrawerBody } from "../client/bot-graph-blocked-drawer-body.js";
 import { BotGraphLiveView } from "../client/bot-graph-live-view.js";
+import { registerTeamCollabHost } from "../client/host-registry.js";
 import enMessages from "../client/locales/en.json" with { type: "json" };
 import zhMessages from "../client/locales/zh-CN.json" with { type: "json" };
 import { resetSidebarPreferencesForTests } from "../client/web.js";
@@ -447,5 +449,227 @@ describe("Command Center v3 PR-5 — Cartoon 3-Floor Digital Office & CMO Copy",
       palette: buildCommandCenterPalette(true),
     });
     expect(eco.edges.some((e) => e.isBlocked)).toBe(true);
+  });
+
+  it("handles R1 regressions: single-bot unassigned zone, guardrail-paused visibility, empty/multi roomPresence, cc_v3 red-flag worker, fontSize>=10, alertSummaryBlockedOnly, and reply toast", async () => {
+    const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+
+    // 1. Single bot + unassigned workspace must NOT throw (H1)
+    const singleBot = base.bots.find((b) => !b.hidden)!;
+    const singleTopo: BotGraphTopologyPayload = {
+      ...base,
+      bots: [singleBot],
+      workspaceGroups: base.workspaceGroups.slice(0, 2).map((wg) => ({
+        ...wg,
+        ownerId: null,
+        activeAgents: wg.activeAgents.map((ag) => ({ ...ag, ownerBotId: null })),
+      })),
+    };
+    let singleTree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      singleTree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={singleTopo}
+          selectedKey={null}
+          containerWidth={1440}
+          theme={DARK_THEME}
+          palette={buildCommandCenterPalette(true)}
+          motionEnabled={false}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    expect(
+      singleTree.root.findAll((n) => n.props?.["data-testid"] === "office-zone-other-projects"),
+    ).toHaveLength(1);
+    act(() => singleTree.unmount());
+
+    // 2. Guardrail-paused bot (`hidden: false && status: "paused"`) stays in Eco orbit & 1F desks (H2)
+    const guardrailBot = {
+      ...singleBot,
+      botId: "acme-guardrail",
+      nodeKey: "bot:acme-guardrail",
+      shortName: "GRD",
+      hidden: false,
+      status: "paused" as const,
+      waitingPermissionCount: 1,
+      driftAlertTaskCount: 0,
+    };
+    const guardrailTopo: BotGraphTopologyPayload = {
+      ...base,
+      bots: [...base.bots, guardrailBot],
+    };
+    const grdEco = computeEcosystemGalaxyLayout({
+      topology: guardrailTopo,
+      visibleBots: guardrailTopo.bots,
+      groups: buildCommandCenterGroups({
+        topology: guardrailTopo,
+        visibleBots: guardrailTopo.bots,
+        visibleWorkspaces: filterLiveWorkspaces(guardrailTopo.workspaceGroups).visible,
+        groupBy: "status",
+      }).groups,
+      show30dOverlay: false,
+      palette: buildCommandCenterPalette(true),
+    });
+    expect(grdEco.bots.some((b) => b.bot.botId === "acme-guardrail")).toBe(true);
+
+    // 3. Empty roomPresence shows empty frosted frame (NO fake public counts!), and 3+ rooms aggregate + show hasPendingReply (H3)
+    let emptyPrivTree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      emptyPrivTree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={{ ...base, roomPresence: [] }}
+          selectedKey={null}
+          containerWidth={1440}
+          theme={DARK_THEME}
+          palette={buildCommandCenterPalette(true)}
+          motionEnabled={false}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    expect(
+      emptyPrivTree.root.findAll((n) => n.props?.["data-testid"] === "office-private-room-empty"),
+    ).toHaveLength(1);
+    expect(
+      collectTextContent(
+        emptyPrivTree.root.findAll(
+          (n) => n.props?.["data-testid"] === "office-private-room-empty",
+        )[0]!,
+      ).join(" "),
+    ).toContain("暂无闭门房间");
+    act(() => emptyPrivTree.unmount());
+
+    const multiPrivTopo: BotGraphTopologyPayload = {
+      ...base,
+      roomPresence: [
+        {
+          roomKey: "m:1",
+          memberDisplayName: "SecretOne",
+          activeCount: 0,
+          blockedCount: 0,
+          hasPendingReply: true,
+        },
+        {
+          roomKey: "m:2",
+          memberDisplayName: "SecretTwo",
+          activeCount: 2,
+          blockedCount: 0,
+          hasPendingReply: false,
+        },
+        {
+          roomKey: "m:3",
+          memberDisplayName: "SecretThree",
+          activeCount: 1,
+          blockedCount: 1,
+          hasPendingReply: false,
+        },
+      ],
+    };
+    let multiPrivTree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      multiPrivTree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={multiPrivTopo}
+          selectedKey={null}
+          containerWidth={1440}
+          theme={DARK_THEME}
+          palette={buildCommandCenterPalette(true)}
+          motionEnabled={false}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    const aggNode = multiPrivTree.root.findAll(
+      (n) => n.props?.["data-testid"] === "office-private-room-aggregate-private",
+    )[0]!;
+    const aggText = collectTextContent(aggNode).join(" ");
+    expect(aggText).toContain("3");
+    expect(aggText).toContain("待你回复");
+    expect(aggText).not.toContain("SecretOne");
+    expect(aggText).not.toContain("SecretTwo");
+    expect(aggText).not.toContain("SecretThree");
+    // Verify EVERY SVG text fontSize >= 10 (including ternary outputs)
+    const allSvgText = multiPrivTree.root.findAll((n) => n.type === "text");
+    allSvgText.forEach((tn) => {
+      const fs = Number(tn.props?.fontSize);
+      if (Number.isFinite(fs)) {
+        expect(fs).toBeGreaterThanOrEqual(10);
+      }
+    });
+    // cc_v3 fixture renders at least 1 real blocked red-flag worker on 3F
+    const blockedWorkers = multiPrivTree.root.findAll(
+      (n) =>
+        typeof n.props?.["data-testid"] === "string" &&
+        n.props["data-testid"].startsWith("office-worker-") &&
+        n.props["data-status"] === "bad",
+    );
+    expect(blockedWorkers.length).toBeGreaterThanOrEqual(1);
+    act(() => multiPrivTree.unmount());
+
+    // 4. alertSummaryBlockedOnly has no redundant 0-reply suffix (M3)
+    const zhBg = zhMessages.botGraph as Record<string, string>;
+    expect(zhBg.alertSummaryBlockedOnly).toBeDefined();
+    expect(zhBg.alertSummaryBlockedOnly).not.toContain("待回复");
+
+    // 5. BotGraphBlockedDrawerBody fires onToast on reply-and-dispatch success (P1-4b)
+    const onToast = vi.fn();
+    const threadReplyAndDispatch = vi.fn(async () => ({
+      threadId: "thr-cc-ops-1",
+      dispatched: true,
+    }));
+    const reg = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      threadReplyAndDispatch: threadReplyAndDispatch as never,
+    });
+    try {
+      const opsBot = base.bots.find((b) => b.botId === "acme-ops")!;
+      let drawerTree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        drawerTree = TestRenderer.create(
+          <BotGraphBlockedDrawerBody
+            bot={opsBot}
+            hostId="mac-studio-01"
+            actorMemberId="acme-owner"
+            topology={base}
+            theme={DARK_THEME}
+            pendingBlockedRetries={{}}
+            onChangePendingBlockedRetries={vi.fn()}
+            dispatchedBlockedThreads={{}}
+            onChangeDispatchedBlockedThreads={vi.fn()}
+            resolveBotName={() => "OPS"}
+            onOpenTaskFlow={vi.fn()}
+            onTaskMutated={vi.fn()}
+            onToast={onToast}
+          />,
+        );
+        await flush();
+      });
+      const input = drawerTree.root.findAll(
+        (n) => n.props?.testID === "cc-drawer-reply-input-thr-cc-ops-1",
+      )[0];
+      const btn = drawerTree.root.findAll(
+        (n) => n.props?.testID === "cc-drawer-reply-dispatch-thr-cc-ops-1",
+      )[0];
+      if (input && btn) {
+        await act(async () => {
+          input.props.onChangeText("Approved, proceed now");
+          await flush();
+        });
+        await act(async () => {
+          btn.props.onPress();
+          await flush();
+        });
+        expect(onToast).toHaveBeenCalledTimes(1);
+        expect(onToast.mock.calls[0]![0].tone).toBe("ok");
+      }
+      await act(async () => drawerTree.unmount());
+    } finally {
+      reg.dispose();
+    }
   });
 });

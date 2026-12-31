@@ -1886,7 +1886,10 @@ export function BotGraphScreen({
   );
   const needsReplyThreadCount = needsReplyThreads.length;
   const needsReplyBotCount = useMemo(
-    () => new Set(needsReplyThreads.map((thr) => thr.botId)).size,
+    () =>
+      new Set(
+        needsReplyThreads.map((thr) => thr.botId?.trim()).filter((id): id is string => Boolean(id)),
+      ).size,
     [needsReplyThreads],
   );
   const alertPrimaryActionLabel =
@@ -1895,7 +1898,12 @@ export function BotGraphScreen({
       : t("botGraph.alertHandlePendingReplyAction");
   const handleOpenAlertDrawer = useCallback(() => {
     if (!topology || topology.bots.length === 0) return;
-    const blockedSubtask = (topology.tasks ?? []).find((tk) => tk.status === "blocked");
+    // Prefer leaf blocked subtask (e.g. OPS holding the concrete blocker) over its parent root task (e.g. COO).
+    const leafBlocked = (topology.tasks ?? []).find(
+      (tk) => tk.status === "blocked" && tk.taskId !== tk.rootTaskId,
+    );
+    const blockedSubtask =
+      leafBlocked ?? (topology.tasks ?? []).find((tk) => tk.status === "blocked");
     const replyThread = (topology.threads ?? []).find(
       (thr) => thr.needsReply || thr.runtimeStatus === "needs_input",
     );
@@ -1992,12 +2000,17 @@ export function BotGraphScreen({
 
     const hasBlockedOrReply = blockedTaskCount > 0 || needsReplyThreadCount > 0;
     let alertSummaryText = t("botGraph.liveP0LabelClean");
-    if (blockedTaskCount > 0) {
+    if (blockedTaskCount > 0 && needsReplyThreadCount > 0) {
       alertSummaryText = t("botGraph.alertSummaryBlockedAndReply", {
         blocked: blockedTaskCount,
         blockedRoots: Math.max(1, blockedRootTaskCount),
-        replyBots: needsReplyBotCount,
+        replyBots: Math.max(1, needsReplyBotCount),
         replies: needsReplyThreadCount,
+      });
+    } else if (blockedTaskCount > 0) {
+      alertSummaryText = t("botGraph.alertSummaryBlockedOnly", {
+        blocked: blockedTaskCount,
+        blockedRoots: Math.max(1, blockedRootTaskCount),
       });
     } else if (needsReplyThreadCount > 0) {
       alertSummaryText = t("botGraph.alertSummaryReplyOnly", {
@@ -3030,6 +3043,7 @@ export function BotGraphScreen({
             setSelection(null);
           }}
           onPermissionCompleted={refreshActiveTab}
+          onToast={showCommandCenterToast}
         />
       </View>
 

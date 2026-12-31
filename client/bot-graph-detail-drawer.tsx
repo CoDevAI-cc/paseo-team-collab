@@ -120,6 +120,7 @@ export interface BotGraphDetailDrawerProps {
   >;
   onOpenTriggersTab?(): void;
   onPermissionCompleted(): void;
+  onToast?(toast: { tone: "ok" | "warn" | "bad"; message: string }): void;
 }
 
 function isHttpUrl(ref: string): boolean {
@@ -236,6 +237,7 @@ export function BotGraphDetailDrawer({
   onChangeDispatchedBlockedThreads: controlledSetDispatchedThreads,
   onOpenTriggersTab,
   onPermissionCompleted,
+  onToast,
 }: BotGraphDetailDrawerProps) {
   const { t } = useTeamCollabTranslation();
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
@@ -1189,6 +1191,7 @@ export function BotGraphDetailDrawer({
           resolveBotName={resolveBotName}
           onOpenTaskFlow={onOpenTaskFlow}
           onTaskMutated={onPermissionCompleted}
+          onToast={onToast}
         />
       );
     }
