@@ -644,11 +644,11 @@ export const BotGuardrailsSchema = z.object({
     .array(z.string().trim().min(1).max(200))
     .catch(() => [])
     .default(() => []),
-  /** Composite `<serverId>:<projectKey>` allowlist for cross-host dispatches (empty = deny all). */
+  /** Composite `<serverId>:<projectKey>` allowlist for cross-host dispatches (missing/empty = deny all). */
   allowedRemoteProjectKeys: z
     .array(z.string().trim().min(1).max(260))
     .catch(() => [])
-    .default(() => []),
+    .optional(),
   pausedByGuardrail: z.boolean().catch(false).default(false),
   taskAutoArchiveHours: z
     .number()
@@ -674,7 +674,6 @@ export const DEFAULT_BOT_GUARDRAILS: BotGuardrails = {
   eventCooldownSec: 120,
   writePolicy: "confirm",
   allowedProjectKeys: [],
-  allowedRemoteProjectKeys: [],
   pausedByGuardrail: false,
   taskReconcileGraceMinutes: 10,
   unattendedChildModeGuard: "coerce",

@@ -494,6 +494,8 @@ export interface BotRuntimeOptions {
   routingEscalation?: RoutingEscalationService;
   routingKernel?: RoutingExecutionKernel;
   getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
+  getOriginSharedGroupId?: (teamSlug?: string | null) => number | null;
+  onRemoteDispatchCreated?: (dispatchId: string) => void;
   getHostId: () => string;
   getRosterMembers: () => readonly TeamMemberProfile[];
   usageLedger?: UsageLedger;
@@ -1011,6 +1013,8 @@ export class BotRuntime {
   private routingEscalation?: RoutingEscalationService;
   private readonly routingKernel: RoutingExecutionKernel;
   private readonly getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
+  private readonly getOriginSharedGroupId?: (teamSlug?: string | null) => number | null;
+  private readonly onRemoteDispatchCreated?: (dispatchId: string) => void;
   private readonly getHostId: () => string;
   private readonly getRosterMembers: () => readonly TeamMemberProfile[];
   private readonly usageLedger?: UsageLedger;
@@ -1161,6 +1165,8 @@ export class BotRuntime {
     this.routingFailover = options.routingFailover;
     this.routingEscalation = options.routingEscalation;
     this.getHostModelRoutingSettings = options.getHostModelRoutingSettings;
+    this.getOriginSharedGroupId = options.getOriginSharedGroupId;
+    this.onRemoteDispatchCreated = options.onRemoteDispatchCreated;
     this.getHostId = options.getHostId;
     this.getRosterMembers = options.getRosterMembers;
     this.usageLedger = options.usageLedger;
@@ -8803,6 +8809,73 @@ export class BotRuntime {
     });
   }
 
+  evaluateRemoteDispatchTimeline(
+    dispatch: BotDispatchRecord,
+    timelinePage: unknown,
+    lastActivityAt: string | null,
+  ) {
+    return this.evaluateTimelineForDispatch(dispatch, timelinePage, lastActivityAt);
+  }
+
+  isRemoteDispatchWithinClosedGrace(
+    dispatch: BotDispatchRecord,
+    lastActivityAt: string | null,
+    nowMs: number,
+  ): boolean {
+    return this.isWithinSweepClosedGrace(dispatch, lastActivityAt, nowMs);
+  }
+
+  markRemoteDispatchPaused(dispatchId: string): void {
+    this.settlementGuard.markDispatchPaused(dispatchId);
+  }
+
+  clearRemoteDispatchPaused(dispatchId: string): void {
+    this.settlementGuard.clearDispatchPaused(dispatchId);
+  }
+
+  async settleRemoteDispatchTerminal(params: {
+    dispatch: BotDispatchRecord;
+    status: "failed" | "closed";
+    resultSummary: string;
+    nowMs: number;
+    paseo: PaseoApi | null | undefined;
+  }): Promise<void> {
+    const nowIso = new Date(params.nowMs).toISOString();
+    await this.settlementGuard.withAgentLock(params.dispatch.targetAgentId, async () => {
+      if (this.disposed) return;
+      const current = this.memoryStore.getBotDispatch(params.dispatch.dispatchId);
+      if (!current || current.status !== "running") return;
+      this.settlementGuard.clearDispatchPaused(params.dispatch.dispatchId);
+      const updated = this.memoryStore.updateBotDispatchStatus(params.dispatch.dispatchId, {
+        status: params.status,
+        resultSummary: params.resultSummary,
+        completedAt: nowIso,
+        updatedAt: nowIso,
+      }) ?? { ...current, status: params.status, resultSummary: params.resultSummary };
+      this.memoryStore.markTaskLinksTerminalAt("dispatch", params.dispatch.dispatchId, nowIso);
+      if (!current.notifyOnComplete) {
+        this.memoryStore.deliveryGate.claimBotDispatchDelivery(params.dispatch.dispatchId, nowIso);
+        return;
+      }
+      const lines = [
+        "[Dispatched Agent Result]",
+        `Dispatch ID: ${current.dispatchId}`,
+        ...(current.taskId ? [`Task ID: ${current.taskId}`] : []),
+        ...(current.targetServerId ? [`Host: ${current.targetServerId}`] : []),
+        `Agent ID: ${current.targetAgentId}`,
+        ...(current.workspaceId ? [`Workspace ID: ${current.workspaceId}`] : []),
+        `Status: ${params.status}`,
+        `Summary:\n${params.resultSummary}`,
+      ];
+      await this.dispatchCallbackChannel.deliverTerminalCallback({
+        dispatch: updated,
+        nowIso,
+        paseo: params.paseo,
+        textOverride: lines.join("\n"),
+      });
+    });
+  }
+
   async sweepOrphanRunningDispatches(
     paseo: PaseoApi | null | undefined,
     nowMs: number = Date.now(),
@@ -8827,6 +8900,9 @@ export class BotRuntime {
         new Set(this.memoryStore.listAllActiveDelegations(200).map((d) => d.botThreadId));
       const allRunning = this.memoryStore.listAllRunningDispatches(200);
       const candidates = allRunning.filter((dsp) => {
+        if (dsp.targetServerId !== null) {
+          return false;
+        }
         if (options?.excludeDispatchIds?.has(dsp.dispatchId)) {
           return false;
         }
@@ -11313,6 +11389,8 @@ export class BotRuntime {
               paseoArg,
             ),
           getHostModelRoutingSettings: this.getHostModelRoutingSettings,
+          getOriginSharedGroupId: this.getOriginSharedGroupId,
+          onRemoteDispatchCreated: this.onRemoteDispatchCreated,
         })
       : [];
 

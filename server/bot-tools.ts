@@ -43,10 +43,12 @@ import {
   RoutingEscalationModeSchema,
   RoutingRiskLevelSchema,
   RoutingTierSchema,
+  scanRemoteDispatchPayloadForSecrets,
   sortEvolutionProposalsByPreflightQueue,
   SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
+  validateRemoteDispatchParams,
   type BotDefinition,
   type BotGuardrailStatus,
   type BotKnowledgeScopeInput,
@@ -80,7 +82,7 @@ import {
 } from "./bot-store.js";
 import type { BotTaskService } from "./bot-task-service.js";
 import { HostSnapshotService } from "./host-snapshot-service.js";
-import { DispatchExecutor } from "./dispatch-executor.js";
+import { DispatchExecutor, type DispatchToolOutcome } from "./dispatch-executor.js";
 import { isCallerMarkedDispatchLeaf } from "./dispatch-guards.js";
 import type { ModelRouter } from "./model-router.js";
 import type { RoutingExecutionKernel } from "./routing-execution-kernel.js";
@@ -165,6 +167,8 @@ export interface BotBuiltinToolsOptions {
     paseo: PaseoApi | null | undefined,
   ) => Promise<{ ok: boolean; threadId: string; agentId: string }>;
   getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
+  getOriginSharedGroupId?: (teamSlug?: string | null) => number | null;
+  onRemoteDispatchCreated?: (dispatchId: string) => void;
   resolveExpertRecipe?: (
     options: ResolveExpertRecipeWithCacheOptions,
   ) => Promise<ResolveExpertRecipeWithCacheResult>;
@@ -431,6 +435,8 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     createHandoffThread,
     sendThreadMessage,
     getHostModelRoutingSettings,
+    getOriginSharedGroupId,
+    onRemoteDispatchCreated,
     resolveExpertRecipe,
   } = options;
   const getLiveBot = () => botStore?.getBot(bot.id) ?? bot;
@@ -446,6 +452,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     routingKernel,
     getLiveBot,
     getHostModelRoutingSettings,
+    onRemoteDispatchCreated,
   });
   const enabledGroups = new Set(bot.enabledBuiltinToolGroups);
   const tools: AgentToolDefinition[] = [];
@@ -1328,9 +1335,11 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       name: "bot_dispatch_agent",
       title: "Dispatch Task to Workspace or Agent",
       description:
-        "Send a prompt to an existing agent ('send') or start a new agent inside an allowed workspace ('create'). Respects guardrails writePolicy and allowedProjectKeys.",
+        "Send a prompt to an existing agent ('send') or start a new agent inside an allowed workspace ('create'), optionally targeting an allowlisted remote Paseo host via serverId. Respects guardrails writePolicy, allowedProjectKeys, and allowedRemoteProjectKeys.",
       input: z.object({
         action: z.enum(["send", "create"]),
+        serverId: z.string().trim().min(1).max(128).optional(),
+        confirmServerId: z.string().trim().min(1).max(128).optional(),
         agentId: z.string().trim().min(1).optional(),
         workspaceId: z.string().trim().min(1).optional(),
         prompt: z.string().trim().min(1).max(16384),
@@ -1398,9 +1407,114 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             isError: true,
           };
         }
-        const gateErr = getConfirmGateError(liveBot, input.confirmed, botStore);
-        if (gateErr) {
-          return gateErr;
+        const requestedServerId = input.serverId?.trim() || null;
+        let effectiveOriginHostId = hostId?.trim() || "local";
+        if (requestedServerId && context.paseo?.hosts?.list) {
+          try {
+            const hostDir = await context.paseo.hosts.list();
+            if (hostDir?.self?.serverId?.trim()) {
+              effectiveOriginHostId = hostDir.self.serverId.trim();
+            }
+          } catch {
+            // Fall back to configured hostId
+          }
+        }
+        const isRemoteDispatch = Boolean(
+          requestedServerId && requestedServerId !== effectiveOriginHostId,
+        );
+
+        if (isRemoteDispatch) {
+          const paramCheck = validateRemoteDispatchParams({
+            lazyToolConfig: input.lazyToolConfig,
+            profile: input.profile,
+            risk: input.risk,
+            targetPaths: input.targetPaths,
+            producerProvider: input.producerProvider,
+            producerFamily: input.producerFamily,
+            requiredCaps: input.requiredCaps,
+            reviewMode: input.reviewMode,
+            leaf: input.leaf,
+            labels: input.labels,
+            env: (input as { env?: unknown }).env,
+          });
+          if (!paramCheck.ok) {
+            recordBotAudit(usageLedger, liveBot, {
+              category: "policy_guard",
+              action: `bot.dispatch_agent.${paramCheck.errorCode}`,
+              riskLevel: "high",
+              workspaceId: input.workspaceId ?? null,
+              agentId: input.agentId ?? null,
+              summary: `Blocked remote dispatch to '${requestedServerId}': ${paramCheck.errorCode}`,
+            });
+            return {
+              text: paramCheck.message,
+              isError: true,
+              structuredContent: {
+                ok: false,
+                errorCode: paramCheck.errorCode,
+                serverId: requestedServerId,
+              },
+            };
+          }
+
+          const secretScan = scanRemoteDispatchPayloadForSecrets({
+            prompt: input.prompt,
+            systemPrompt: input.systemPrompt,
+            title: input.title,
+            labels: input.labels,
+          });
+          if (!secretScan.ok) {
+            recordBotAudit(usageLedger, liveBot, {
+              category: "policy_guard",
+              action: "bot.dispatch_agent.remote_secret_blocked",
+              riskLevel: "high",
+              workspaceId: input.workspaceId ?? null,
+              agentId: input.agentId ?? null,
+              summary: `Blocked remote dispatch to '${requestedServerId}': secret detected in ${secretScan.field} (${secretScan.reason})`,
+              detail: JSON.stringify({
+                originServerId: effectiveOriginHostId,
+                targetServerId: requestedServerId,
+                field: secretScan.field,
+                reason: secretScan.reason,
+              }),
+            });
+            return {
+              text: `Refused: outbound remote dispatch payload blocked (${secretScan.reason} in ${secretScan.field}). Never send credentials or local socket paths across hosts.`,
+              isError: true,
+              structuredContent: {
+                ok: false,
+                errorCode: secretScan.errorCode,
+                field: secretScan.field,
+                reason: secretScan.reason,
+                serverId: requestedServerId,
+              },
+            };
+          }
+
+          const currentWritePolicy =
+            botStore?.getBot(liveBot.id)?.guardrails.writePolicy ?? liveBot.guardrails.writePolicy;
+          const requiresRemoteConfirm = input.readonly !== true || currentWritePolicy === "confirm";
+          if (
+            requiresRemoteConfirm &&
+            (input.confirmed !== true || input.confirmServerId !== requestedServerId)
+          ) {
+            return {
+              text: `Confirmation required: remote ${input.action} dispatch to '${requestedServerId}' requires confirmed=true and confirmServerId='${requestedServerId}'.`,
+              structuredContent: {
+                confirmationRequired: true,
+                targetServerId: requestedServerId,
+                requiredConfirmServerId: requestedServerId,
+                action: input.action,
+                workspaceId: input.workspaceId ?? null,
+                readonly: input.readonly === true,
+              },
+            };
+          }
+        } else {
+          const gateErr = getConfirmGateError(liveBot, input.confirmed, botStore);
+          if (gateErr) {
+            return gateErr;
+          }
         }
         if (input.taskId && botTaskService) {
           try {
@@ -1560,52 +1674,121 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           }
         }
 
-        const outcome =
-          input.action === "send"
-            ? await dispatchExecutor.executeSend({
-                agentId: input.agentId,
-                prompt: input.prompt,
-                title: input.title,
-                taskId: input.taskId ?? null,
-                taskTitle: input.taskTitle ?? null,
-                notifyOnComplete: input.notifyOnComplete,
-                sourceThreadId: sourceThreadId ?? null,
-                paseo: context.paseo,
-              })
-            : await dispatchExecutor.executeCreate({
-                workspaceId: input.workspaceId,
-                prompt: input.prompt,
-                title: input.title,
-                provider: input.provider,
-                modeId: input.modeId,
-                thinkingOptionId: input.thinkingOptionId,
-                systemPrompt: input.systemPrompt,
-                labels: effectiveLabels,
-                allowInteractiveMode: input.allowInteractiveMode,
-                profile: input.profile,
-                risk: input.risk,
-                targetPaths: input.targetPaths,
-                producerProvider: input.producerProvider,
-                producerFamily: input.producerFamily,
-                readonly: input.readonly,
-                leaf: input.leaf,
-                lazyToolConfig: input.lazyToolConfig,
-                requiredCaps: input.requiredCaps,
-                reviewMode: input.reviewMode,
-                taskId: input.taskId ?? null,
-                taskTitle: input.taskTitle ?? null,
-                notifyOnComplete: input.notifyOnComplete,
-                sourceThreadId: sourceThreadId ?? null,
-                callerAgentId: context.agent?.id ?? null,
-                ...(dispatchRecipeMeta
-                  ? {
-                      recipeId: dispatchRecipeMeta.recipeId,
-                      recipeVersion: dispatchRecipeMeta.recipeVersion,
-                      recipeDigest: dispatchRecipeMeta.recipeDigest,
-                    }
-                  : {}),
-                paseo: context.paseo,
-              });
+        let outcome: DispatchToolOutcome;
+        if (isRemoteDispatch && requestedServerId) {
+          const originMemberId =
+            options.triggeredByMemberId?.trim() || liveBot.ownerMemberId?.trim() || "";
+          if (!originMemberId) {
+            return {
+              text: "Refused: cannot verify originMemberId for cross-host dispatch.",
+              isError: true,
+              structuredContent: {
+                ok: false,
+                errorCode: "remote_authz_denied",
+                serverId: requestedServerId,
+              },
+            };
+          }
+          const originSharedGroupId = getOriginSharedGroupId?.(liveBot.teamSlug ?? null) ?? null;
+          outcome =
+            input.action === "send"
+              ? await dispatchExecutor.executeRemoteSend({
+                  serverId: requestedServerId,
+                  originServerId: effectiveOriginHostId,
+                  originMemberId,
+                  originTeamSlug: liveBot.teamSlug ?? null,
+                  originSharedGroupId,
+                  agentId: input.agentId,
+                  prompt: input.prompt,
+                  title: input.title,
+                  taskId: input.taskId ?? null,
+                  taskTitle: input.taskTitle ?? null,
+                  notifyOnComplete: input.notifyOnComplete,
+                  sourceThreadId: sourceThreadId ?? null,
+                  readonly: input.readonly,
+                  confirmed: input.confirmed,
+                  confirmServerId: input.confirmServerId,
+                  paseo: context.paseo,
+                })
+              : await dispatchExecutor.executeRemoteCreate({
+                  serverId: requestedServerId,
+                  originServerId: effectiveOriginHostId,
+                  originMemberId,
+                  originTeamSlug: liveBot.teamSlug ?? null,
+                  originSharedGroupId,
+                  workspaceId: input.workspaceId,
+                  prompt: input.prompt,
+                  title: input.title,
+                  provider: input.provider,
+                  modeId: input.modeId,
+                  thinkingOptionId: input.thinkingOptionId,
+                  systemPrompt: input.systemPrompt,
+                  labels: effectiveLabels,
+                  allowInteractiveMode: input.allowInteractiveMode,
+                  readonly: input.readonly,
+                  taskId: input.taskId ?? null,
+                  taskTitle: input.taskTitle ?? null,
+                  notifyOnComplete: input.notifyOnComplete,
+                  sourceThreadId: sourceThreadId ?? null,
+                  confirmed: input.confirmed,
+                  confirmServerId: input.confirmServerId,
+                  ...(dispatchRecipeMeta
+                    ? {
+                        recipeId: dispatchRecipeMeta.recipeId,
+                        recipeVersion: dispatchRecipeMeta.recipeVersion,
+                        recipeDigest: dispatchRecipeMeta.recipeDigest,
+                      }
+                    : {}),
+                  paseo: context.paseo,
+                });
+        } else {
+          outcome =
+            input.action === "send"
+              ? await dispatchExecutor.executeSend({
+                  agentId: input.agentId,
+                  prompt: input.prompt,
+                  title: input.title,
+                  taskId: input.taskId ?? null,
+                  taskTitle: input.taskTitle ?? null,
+                  notifyOnComplete: input.notifyOnComplete,
+                  sourceThreadId: sourceThreadId ?? null,
+                  paseo: context.paseo,
+                })
+              : await dispatchExecutor.executeCreate({
+                  workspaceId: input.workspaceId,
+                  prompt: input.prompt,
+                  title: input.title,
+                  provider: input.provider,
+                  modeId: input.modeId,
+                  thinkingOptionId: input.thinkingOptionId,
+                  systemPrompt: input.systemPrompt,
+                  labels: effectiveLabels,
+                  allowInteractiveMode: input.allowInteractiveMode,
+                  profile: input.profile,
+                  risk: input.risk,
+                  targetPaths: input.targetPaths,
+                  producerProvider: input.producerProvider,
+                  producerFamily: input.producerFamily,
+                  readonly: input.readonly,
+                  leaf: input.leaf,
+                  lazyToolConfig: input.lazyToolConfig,
+                  requiredCaps: input.requiredCaps,
+                  reviewMode: input.reviewMode,
+                  taskId: input.taskId ?? null,
+                  taskTitle: input.taskTitle ?? null,
+                  notifyOnComplete: input.notifyOnComplete,
+                  sourceThreadId: sourceThreadId ?? null,
+                  callerAgentId: context.agent?.id ?? null,
+                  ...(dispatchRecipeMeta
+                    ? {
+                        recipeId: dispatchRecipeMeta.recipeId,
+                        recipeVersion: dispatchRecipeMeta.recipeVersion,
+                        recipeDigest: dispatchRecipeMeta.recipeDigest,
+                      }
+                    : {}),
+                  paseo: context.paseo,
+                });
+        }
         if (outcome.isError || !recipeResolutionMeta || !recipeSummaryLine) {
           return outcome;
         }
