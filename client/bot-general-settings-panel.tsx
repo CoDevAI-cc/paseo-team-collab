@@ -1084,7 +1084,13 @@ export function BotGeneralSettingsPanel({
           }}
         />
 
-        <View testID="bot-general-office-section" style={botFormStyles.section}>
+        <View
+          testID="bot-general-office-section"
+          style={[
+            botFormStyles.section,
+            Platform.OS === "web" ? ({ scrollMarginBottom: 24 } as object) : undefined,
+          ]}
+        >
           <Text style={[botFormStyles.sectionLabel, { color: theme.colors.foregroundMuted }]}>
             {t("bots.officeSection")}
           </Text>
@@ -1148,6 +1154,7 @@ export function BotGeneralSettingsPanel({
               placeholderTextColor={theme.colors.foregroundMuted}
               style={[
                 botFormStyles.input,
+                Platform.OS === "web" ? ({ scrollMarginBottom: 24 } as object) : undefined,
                 {
                   color: theme.colors.foreground,
                   borderColor: officeRoomTooLong ? theme.colors.statusDanger : theme.colors.border,
@@ -1222,6 +1229,7 @@ export function BotGeneralSettingsPanel({
               placeholderTextColor={theme.colors.foregroundMuted}
               style={[
                 botFormStyles.input,
+                Platform.OS === "web" ? ({ scrollMarginBottom: 24 } as object) : undefined,
                 {
                   color: theme.colors.foreground,
                   borderColor: roleLabelTooLong ? theme.colors.statusDanger : theme.colors.border,
@@ -1288,6 +1296,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     padding: 16,
+    paddingBottom: 24,
     gap: 16,
   },
   officeHintText: {

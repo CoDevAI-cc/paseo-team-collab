@@ -343,6 +343,34 @@ export function inferOrgArchetype(input: {
   }
 
   if (filteredEdges.length === 0) {
+    if (primaryBotKeys.length === 1 && nonHiddenBotCount >= 2) {
+      return {
+        archetype: "hub_spoke",
+        nonHiddenBotCount,
+        hubBotNodeKeys,
+        scopes,
+        ownerMemberIds,
+        teamSlugs,
+        collabEdgeCount: 0,
+        hasLateralEdge: false,
+        hasCycle: false,
+        reasons: ["single_primary_hub", "no_collab_edges"],
+      };
+    }
+    if (primaryBotKeys.length > 1) {
+      return {
+        archetype: "hybrid",
+        nonHiddenBotCount,
+        hubBotNodeKeys,
+        scopes,
+        ownerMemberIds,
+        teamSlugs,
+        collabEdgeCount: 0,
+        hasLateralEdge: false,
+        hasCycle: false,
+        reasons: ["multiple_hubs", "no_collab_edges"],
+      };
+    }
     return {
       archetype: "flat",
       nonHiddenBotCount,

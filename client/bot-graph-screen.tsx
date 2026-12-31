@@ -1,15 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { type LayoutChangeEvent, Pressable, StyleSheet, Text, View } from "react-native";
-import { useHosts, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { type LayoutChangeEvent, Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  openExternalUrl,
+  useHosts,
+  useSettings,
+  type PluginScreenProps,
+} from "@getpaseo/plugin/client";
 import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
 import {
   BOT_GRAPH_TASK_FLOW_DEFAULT_ROOTS,
   BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
   BotGraphFutureViewModeSchema,
   aggregateFoldedTopologyEdges,
+  buildPluginSurfaceWebUrl,
   computeTopologyNeedsReplySummary,
   getActiveTopologyTruncationKeys,
   isBotTaskActiveStatus,
+  teamCollabSettings,
   type BotGraphFutureViewMode,
   type BotGraphRootTaskChoice,
   type BotGraphTaskFlowLayoutMode,
@@ -47,7 +54,7 @@ import {
   subscribeTeamBotsChanged,
   useTeamCollabHosts,
 } from "./host-registry.js";
-import { useTeamCollabTranslation } from "./messages.js";
+import { TEAM_BOT_GRAPH_SCREEN_ID, useTeamCollabTranslation } from "./messages.js";
 import { BoundNavHistoryControls } from "./nav-history-controls.js";
 import { ActionButton, SegmentedTabs } from "./ui-primitives.js";
 import {
@@ -218,6 +225,7 @@ export function BotGraphScreen({
   const { t } = useTeamCollabTranslation();
   const hosts = useTeamCollabHosts();
   const paseoHosts = useHosts();
+  const hostSettingsState = useSettings(teamCollabSettings);
   const [defaultMemberId] = useDefaultMemberId();
   const [sidebarPrefs] = useSidebarPreferences();
 
@@ -2036,6 +2044,38 @@ export function BotGraphScreen({
     </Pressable>
   );
 
+  const configuredWebBaseUrl =
+    hostSettingsState?.status === "ready" ? hostSettingsState.values?.webBaseUrl : undefined;
+  const hasConfiguredWebBaseUrl = Boolean(configuredWebBaseUrl?.trim());
+  const openInBrowserUrl = useMemo(() => {
+    if (!resolvedHostId) return null;
+    return buildPluginSurfaceWebUrl({
+      baseUrl: configuredWebBaseUrl,
+      serverId: resolvedHostId,
+      surfaceId: TEAM_BOT_GRAPH_SCREEN_ID,
+      params: {
+        hostId: resolvedHostId,
+        tab: viewMode,
+        viewMode: viewMode === "topology" ? futureViewMode : undefined,
+        rootTaskIds: selectedRootTaskIds.length > 0 ? selectedRootTaskIds.join(",") : undefined,
+        taskId: paramTaskId,
+      },
+    });
+  }, [
+    configuredWebBaseUrl,
+    futureViewMode,
+    paramTaskId,
+    resolvedHostId,
+    selectedRootTaskIds,
+    viewMode,
+  ]);
+  const showOpenInBrowser =
+    Boolean(openInBrowserUrl) && (Platform.OS !== "web" || hasConfiguredWebBaseUrl);
+  const handleOpenInBrowser = useCallback(() => {
+    if (!openInBrowserUrl) return;
+    void openExternalUrl(openInBrowserUrl).catch(() => {});
+  }, [openInBrowserUrl]);
+
   return (
     <View
       testID="bot-graph-screen"
@@ -2077,6 +2117,20 @@ export function BotGraphScreen({
               <View style={styles.compactHeaderActions}>
                 {viewMode === "topology" ? renderTruncatedPill(true) : null}
                 {viewMode === "topology" ? renderFilterPopoverButton(true) : null}
+                {showOpenInBrowser ? (
+                  <ActionButton
+                    testID="bot-graph-open-browser-btn"
+                    accessibilityLabel={t("botGraph.openInBrowserAction")}
+                    icon="ExternalLink"
+                    variant="outline"
+                    compactSize
+                    hitSlop={layout.compact ? 5 : undefined}
+                    theme={theme}
+                    compactLayout
+                    style={styles.compactRefreshBtn}
+                    onPress={handleOpenInBrowser}
+                  />
+                ) : null}
                 <ActionButton
                   accessibilityLabel={t("botGraph.refreshAction")}
                   icon="RefreshCw"
@@ -2179,6 +2233,18 @@ export function BotGraphScreen({
                     {renderTruncatedPill(false)}
                     {renderFilterPopoverButton(false)}
                   </>
+                ) : null}
+                {showOpenInBrowser ? (
+                  <ActionButton
+                    testID="bot-graph-open-browser-btn"
+                    accessibilityLabel={t("botGraph.openInBrowserAction")}
+                    icon="ExternalLink"
+                    variant="outline"
+                    compactSize
+                    theme={theme}
+                    compactLayout={false}
+                    onPress={handleOpenInBrowser}
+                  />
                 ) : null}
                 <ActionButton
                   accessibilityLabel={t("botGraph.refreshAction")}

@@ -26,6 +26,7 @@ import {
   DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
   DEFAULT_HOST_NAMING_SETTINGS,
   DEFAULT_HOST_SOUND_ALERT_SETTINGS,
+  DEFAULT_PLUGIN_WEB_BASE_URL,
   DEFAULT_SIDEBAR_FIELD_PLACEMENTS,
   DEFAULT_TEAM_BOTS_OFFICE_SETTINGS,
   DEFAULT_TEAM_BOTS_SETTINGS,
@@ -45,6 +46,7 @@ import {
   teamCollabRosterStatusRpc,
   teamCollabSettings,
   teamCollabSyncHostAccountsRpc,
+  validatePluginWebBaseUrl,
   type ClientNotificationFilter,
   type ClientNotificationFilterEvents,
   type DetectedServerHint,
@@ -606,6 +608,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   const [modelsDevEndpointDraft, setModelsDevEndpointDraft] = useState<string>(
     DEFAULT_TEAM_COLLAB_SETTINGS.modelsDevEndpointUrl,
   );
+  const [webBaseUrlDraft, setWebBaseUrlDraft] = useState<string>("");
+  const [webBaseUrlError, setWebBaseUrlError] = useState<OptionalErrorText>(null);
   const [modelsDevCachedCount, setModelsDevCachedCount] = useState<number | null>(null);
   const [modelsDevRefreshing, setModelsDevRefreshing] = useState(false);
   const [overridePatternDraft, setOverridePatternDraft] = useState("");
@@ -1125,6 +1129,14 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       );
     }
   }, [persistedEndpointUrl, settings.status]);
+
+  const persistedWebBaseUrl = settings.status === "ready" ? (settings.values.webBaseUrl ?? "") : "";
+  useEffect(() => {
+    if (settings.status === "ready") {
+      setWebBaseUrlDraft(persistedWebBaseUrl);
+      setWebBaseUrlError(null);
+    }
+  }, [persistedWebBaseUrl, settings.status]);
 
   useEffect(() => {
     let cancelled = false;
@@ -3135,6 +3147,74 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
               disabled={!officePrivacyEditable}
               onValueChange={(val) => void updateOfficeSharePresence(val)}
             />
+            <ResponsiveSettingsRow
+              testID="settings-web-base-url-row"
+              label={t("settings.policyWebBaseUrl")}
+              hint={t("settings.policyWebBaseUrlHint", {
+                defaultUrl: DEFAULT_PLUGIN_WEB_BASE_URL,
+              })}
+              error={webBaseUrlError}
+              compact={layout.compact}
+              theme={theme}
+            >
+              <View style={[styles.budgetInputRow, styles.endpointInputRow]}>
+                <TextInput
+                  testID="settings-web-base-url-input"
+                  value={webBaseUrlDraft}
+                  onChangeText={(text) => {
+                    setWebBaseUrlDraft(text);
+                    if (webBaseUrlError) {
+                      setWebBaseUrlError(null);
+                    }
+                  }}
+                  editable={policiesEditable}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  placeholder={t("settings.policyWebBaseUrlPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.endpointInput,
+                    {
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: webBaseUrlError
+                        ? theme.colors.statusDanger
+                        : theme.colors.border,
+                      fontFamily: mono,
+                    },
+                  ]}
+                />
+                <ActionButton
+                  testID="settings-web-base-url-save-btn"
+                  label={t("settings.saveBudgetAction")}
+                  variant="secondary"
+                  compactSize
+                  disabled={!policiesEditable}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => {
+                    const trimmed = webBaseUrlDraft.trim();
+                    const checked = validatePluginWebBaseUrl(trimmed);
+                    if (!checked.ok) {
+                      let message = t("settings.validationWebBaseUrlInvalid");
+                      if (checked.error === "disallowed_protocol") {
+                        message = t("settings.validationWebBaseUrlProtocol");
+                      } else if (checked.error === "embedded_credentials") {
+                        message = t("settings.validationWebBaseUrlCredentials");
+                      } else if (checked.error === "query_or_hash") {
+                        message = t("settings.validationWebBaseUrlQueryOrHash");
+                      }
+                      setWebBaseUrlError(message);
+                      toast.error(message);
+                      return;
+                    }
+                    setWebBaseUrlError(null);
+                    setWebBaseUrlDraft(trimmed ? checked.value : "");
+                    void updatePolicy({ webBaseUrl: trimmed ? checked.value : undefined });
+                  }}
+                />
+              </View>
+            </ResponsiveSettingsRow>
             <ResponsiveSettingsSelect
               label={t("settings.policyRetention")}
               hint={t("settings.policyRetentionHint")}
@@ -5118,6 +5198,8 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   budgetInput: {
     width: 112,
@@ -5160,17 +5242,25 @@ const styles = StyleSheet.create({
   },
   customTeamInputRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     gap: 8,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   customTeamInputFlex: {
     flex: 1,
+    minWidth: 120,
+    maxWidth: "100%",
   },
   endpointInputRow: {
     flexWrap: "wrap",
+    minWidth: 0,
+    maxWidth: "100%",
   },
   endpointInput: {
-    minWidth: 200,
+    minWidth: 160,
+    maxWidth: "100%",
     flex: 1,
     paddingHorizontal: 10,
     paddingVertical: 6,
@@ -5181,15 +5271,20 @@ const styles = StyleSheet.create({
   overridesWrap: {
     gap: 8,
     flex: 1,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   overrideInputRow: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
     gap: 6,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   overridePatternInput: {
-    minWidth: 130,
+    minWidth: 100,
+    maxWidth: "100%",
     flex: 1.5,
     paddingHorizontal: 8,
     paddingVertical: 6,
@@ -5199,6 +5294,7 @@ const styles = StyleSheet.create({
   },
   overrideRateInput: {
     width: 82,
+    maxWidth: "100%",
     paddingHorizontal: 8,
     paddingVertical: 6,
     borderRadius: 8,

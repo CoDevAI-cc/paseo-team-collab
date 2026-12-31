@@ -1,16 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type LayoutChangeEvent,
+  Platform,
   Pressable,
   ScrollView as RNScrollView,
   StyleSheet,
   Text,
   View,
 } from "react-native";
-import { useHosts, type PluginScreenProps } from "@getpaseo/plugin/client";
+import {
+  openExternalUrl,
+  useHosts,
+  useSettings,
+  type PluginScreenProps,
+} from "@getpaseo/plugin/client";
 import { Icon, Loading } from "@getpaseo/plugin/client/ui";
 import {
+  buildPluginSurfaceWebUrl,
   partitionBotsByVisibility,
+  teamCollabSettings,
   type BotRuntimeSummary,
   type BotTaskListDirection,
   type BotThreadSummary,
@@ -30,7 +38,7 @@ import {
   subscribeTeamBotsChanged,
   useTeamCollabHosts,
 } from "./host-registry.js";
-import { useTeamCollabTranslation } from "./messages.js";
+import { TEAM_BOT_TASKS_SCREEN_ID, useTeamCollabTranslation } from "./messages.js";
 import { BoundNavHistoryControls } from "./nav-history-controls.js";
 import { ActionButton } from "./ui-primitives.js";
 import { useDefaultMemberId } from "./web.js";
@@ -64,6 +72,7 @@ export function BotTasksScreen({
   const { t } = useTeamCollabTranslation();
   const hosts = useTeamCollabHosts();
   const paseoHosts = useHosts();
+  const hostSettingsState = useSettings(teamCollabSettings);
   const [defaultMemberId] = useDefaultMemberId();
 
   const paramHostId = parseTrimmedString(params.hostId);
@@ -482,6 +491,37 @@ export function BotTasksScreen({
 
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const allChipActive = selectedBotId === null;
+  const configuredWebBaseUrl =
+    hostSettingsState?.status === "ready" ? hostSettingsState.values?.webBaseUrl : undefined;
+  const hasConfiguredWebBaseUrl = Boolean(configuredWebBaseUrl?.trim());
+  const openInBrowserUrl = useMemo(() => {
+    if (!resolvedHostId) return null;
+    return buildPluginSurfaceWebUrl({
+      baseUrl: configuredWebBaseUrl,
+      serverId: resolvedHostId,
+      surfaceId: TEAM_BOT_TASKS_SCREEN_ID,
+      params: {
+        hostId: resolvedHostId,
+        botId: selectedBotId,
+        direction: pendingDirection ?? paramDirection,
+        focusTaskId: pendingFocusTaskId ?? paramFocusTaskId,
+      },
+    });
+  }, [
+    configuredWebBaseUrl,
+    paramDirection,
+    paramFocusTaskId,
+    pendingDirection,
+    pendingFocusTaskId,
+    resolvedHostId,
+    selectedBotId,
+  ]);
+  const showOpenInBrowser =
+    Boolean(openInBrowserUrl) && (Platform.OS !== "web" || hasConfiguredWebBaseUrl);
+  const handleOpenInBrowser = useCallback(() => {
+    if (!openInBrowserUrl) return;
+    void openExternalUrl(openInBrowserUrl).catch(() => {});
+  }, [openInBrowserUrl]);
 
   return (
     <View
@@ -585,6 +625,19 @@ export function BotTasksScreen({
             onPress={handleOpenGraph}
             style={layout.compact ? styles.compactIconActionBtn : undefined}
           />
+          {showOpenInBrowser ? (
+            <ActionButton
+              testID="bot-tasks-screen-open-browser-btn"
+              accessibilityLabel={t("bots.openInBrowserAction")}
+              icon="ExternalLink"
+              variant="outline"
+              compactSize
+              theme={theme}
+              compactLayout={layout.compact}
+              onPress={handleOpenInBrowser}
+              style={layout.compact ? styles.compactIconActionBtn : undefined}
+            />
+          ) : null}
           <ActionButton
             testID="bot-tasks-screen-refresh-btn"
             accessibilityLabel={t("bots.tasksScreenRefreshAction")}

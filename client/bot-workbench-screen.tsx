@@ -3573,8 +3573,16 @@ export function BotWorkbenchScreen({
             ]}
           >
             <Icon name="Sparkles" size={12} color={theme.colors.accent} />
-            {!layout.compact ? (
-              <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "500" }}>
+            {!useCompactSettingsNav ? (
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: 11,
+                  fontWeight: "500",
+                  flexShrink: 1,
+                }}
+              >
                 {t("bots.openInEvolutionCenterAction")}
               </Text>
             ) : null}
@@ -5079,6 +5087,7 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     borderWidth: 1,
     flexShrink: 0,
+    maxWidth: "100%",
   },
   settingsHeaderTitle: {
     flex: 1,
