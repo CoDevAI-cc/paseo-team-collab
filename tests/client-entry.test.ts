@@ -880,6 +880,170 @@ describe("index.client.tsx entry wiring", () => {
     }
   });
 
+  it("reconnects teamCollabBotsTasksEventsSubscription with bounded backoff, broadcasts catch-up on reconnect, and clears timers on cleanup", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+    vi.useFakeTimers();
+
+    const attempts: Array<{
+      onClosed?: (closed: { error?: Error }) => void;
+      resolveReady: () => void;
+      rejectReady: (err: Error) => void;
+      unsub: ReturnType<typeof vi.fn>;
+    }> = [];
+    let callCount = 0;
+
+    const harness = createStrictPluginClientContext({
+      rpc: createTeamCollabRpcMock(),
+      subscribe: ((
+        def: unknown,
+        _input: unknown,
+        _listener: unknown,
+        options?: { signal?: AbortSignal; onClosed?: (closed: { error?: Error }) => void },
+      ) => {
+        if (def === teamCollabBotsTasksEventsSubscription) {
+          callCount += 1;
+          if (callCount === 2) {
+            throw new Error("sync subscribe failure");
+          }
+          let resolveReady!: () => void;
+          let rejectReady!: (err: Error) => void;
+          const ready = new Promise<void>((res, rej) => {
+            resolveReady = res;
+            rejectReady = rej;
+          });
+          const unsub = vi.fn();
+          attempts.push({ onClosed: options?.onClosed, resolveReady, rejectReady, unsub });
+          return Object.assign(unsub, {
+            ready,
+            release: async () => {},
+          });
+        }
+        return Object.assign(() => {}, {
+          ready: Promise.resolve(),
+          release: async () => {},
+        });
+      }) as PluginClientContext["subscribe"],
+    });
+
+    const onTasksChanged = vi.fn();
+    const onBotsChanged = vi.fn();
+    const unsubTasks = subscribeBotTasksChanged(onTasksChanged);
+    const unsubBots = subscribeTeamBotsChanged(onBotsChanged);
+    const cleanup = contributeClient(harness.client);
+    try {
+      expect(attempts).toHaveLength(1);
+      attempts[0]!.resolveReady();
+      await Promise.resolve();
+      // Initial connect must not trigger catch-up notifications
+      expect(onTasksChanged).toHaveBeenCalledTimes(0);
+      expect(onBotsChanged).toHaveBeenCalledTimes(0);
+
+      // Disconnect triggers reconnect after 1s (attempt #2 throws synchronously -> next after 2s)
+      attempts[0]!.onClosed?.({ error: new Error("stream dropped") });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(callCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(callCount).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(callCount).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(callCount).toBe(3);
+
+      // Attempt #3 rejects ready -> unsubscribes rejected handle and retries after 4s
+      attempts[1]!.rejectReady(new Error("refused"));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(attempts[1]!.unsub).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(3_999);
+      expect(callCount).toBe(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(callCount).toBe(4);
+
+      // Attempt #4 succeeds -> triggers catch-up notifications immediately
+      attempts[2]!.resolveReady();
+      await Promise.resolve();
+      expect(onTasksChanged).toHaveBeenCalledTimes(1);
+      expect(onBotsChanged).toHaveBeenCalledTimes(1);
+
+      // Disconnect and cleanup before reconnect timer fires -> no leaked reconnect
+      attempts[2]!.onClosed?.({ error: new Error("teardown drop") });
+      cleanup();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(callCount).toBe(4);
+    } finally {
+      unsubTasks();
+      unsubBots();
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it("resets reconnect backoff and emits catch-up notifications when reconnecting to a subscription without ready promise", async () => {
+    resetTeamCollabHostRegistry();
+    resetSidebarPreferencesForTests();
+    vi.useFakeTimers();
+
+    const attempts: Array<{
+      onClosed?: (closed: { error?: Error }) => void;
+      unsub: ReturnType<typeof vi.fn>;
+    }> = [];
+    const harness = createStrictPluginClientContext({
+      rpc: createTeamCollabRpcMock(),
+      subscribe: ((
+        def: unknown,
+        _input: unknown,
+        _listener: unknown,
+        options?: { signal?: AbortSignal; onClosed?: (closed: { error?: Error }) => void },
+      ) => {
+        if (def === teamCollabBotsTasksEventsSubscription) {
+          const unsub = vi.fn();
+          attempts.push({ onClosed: options?.onClosed, unsub });
+          return Object.assign(unsub, {
+            release: async () => {},
+          });
+        }
+        return Object.assign(() => {}, {
+          ready: Promise.resolve(),
+          release: async () => {},
+        });
+      }) as PluginClientContext["subscribe"],
+    });
+
+    const onTasksChanged = vi.fn();
+    const onBotsChanged = vi.fn();
+    const unsubTasks = subscribeBotTasksChanged(onTasksChanged);
+    const unsubBots = subscribeTeamBotsChanged(onBotsChanged);
+    const cleanup = contributeClient(harness.client);
+    try {
+      expect(attempts).toHaveLength(1);
+      expect(onTasksChanged).toHaveBeenCalledTimes(0);
+      expect(onBotsChanged).toHaveBeenCalledTimes(0);
+
+      // First disconnect -> 1s reconnect -> immediate catch-up (no ready promise)
+      attempts[0]!.onClosed?.({ error: new Error("drop 1") });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(attempts).toHaveLength(2);
+      expect(onTasksChanged).toHaveBeenCalledTimes(1);
+      expect(onBotsChanged).toHaveBeenCalledTimes(1);
+
+      // Second disconnect -> backoff was reset to 1s (not 2s)
+      attempts[1]!.onClosed?.({ error: new Error("drop 2") });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(attempts).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(attempts).toHaveLength(3);
+      expect(onTasksChanged).toHaveBeenCalledTimes(2);
+      expect(onBotsChanged).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubTasks();
+      unsubBots();
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
   it("registers every index.client.tsx contribution through strict validation and tears down cleanly", async () => {
     resetTeamCollabHostRegistry();
     resetSidebarPreferencesForTests();

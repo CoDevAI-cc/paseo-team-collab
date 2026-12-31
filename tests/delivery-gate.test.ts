@@ -678,4 +678,151 @@ describe("OneShotDeliveryGate", () => {
       reopenedMem.close();
     }
   });
+
+  it("emits onStateChange only on actual transitions across all 10 gate methods and ignores listener throws", () => {
+    const events: string[] = [];
+    memA.deliveryGate.setOnStateChange((kind) => {
+      events.push(kind);
+      if (kind === "bot_dispatch_claimed") {
+        throw new Error("boom listener");
+      }
+    });
+
+    const t0 = "2026-12-30T00:00:00.000Z";
+    const t1 = "2026-12-30T00:01:00.000Z";
+
+    memA.createBotDispatch({
+      dispatchId: "dsp_emit_1",
+      sourceBotId: "worker-bot",
+      sourceThreadId: "thr_emit_1",
+      targetAgentId: "ag_emit_1",
+      workspaceId: "ws_1",
+      action: "send",
+      notifyOnComplete: true,
+      promptPreview: "hello",
+      createdAt: t0,
+    });
+    expect(memA.deliveryGate.claimBotDispatchDelivery("dsp_emit_1", t0)).toBe(true);
+    expect(memA.deliveryGate.claimBotDispatchDelivery("dsp_emit_1", t1)).toBe(false);
+    expect(
+      memA.deliveryGate.releaseBotDispatchDeliveryForRetry("dsp_emit_1", {
+        attempts: 1,
+        lastError: "temp",
+        retryability: "retryable",
+        nextRetryAt: t1,
+        updatedAt: t1,
+      }),
+    ).toBe(true);
+    expect(
+      memA.deliveryGate.releaseBotDispatchDeliveryForRetry("dsp_emit_1", {
+        attempts: 2,
+        lastError: "temp2",
+        retryability: "retryable",
+        nextRetryAt: t1,
+        updatedAt: t1,
+      }),
+    ).toBe(false);
+    memA.deliveryGate.recordBotDispatchDeliverySuccess("dsp_emit_1", {
+      attempts: 1,
+      deliveredAt: t1,
+      updatedAt: t1,
+    });
+    // Repeat identical success must not re-emit
+    memA.deliveryGate.recordBotDispatchDeliverySuccess("dsp_emit_1", {
+      attempts: 1,
+      deliveredAt: t1,
+      updatedAt: t1,
+    });
+
+    memA.recordTriggerRun({
+      runId: "run_emit_1",
+      triggerId: "trg_emit_1",
+      botId: "worker-bot",
+      source: "schedule",
+      status: "completed",
+      summary: "ok",
+      createdAt: t0,
+    });
+    expect(memA.deliveryGate.claimTriggerRunNotification("run_emit_1", t0)).toBe(true);
+    expect(memA.deliveryGate.claimTriggerRunNotification("run_emit_1", t1)).toBe(false);
+
+    seedDelegation(memA, "del_emit_1", { status: "running", updatedAt: t0 });
+    expect(
+      memA.deliveryGate.claimDelegationTaskMilestoneNotification("del_emit_1", "blocked", t0),
+    ).toBe(true);
+    expect(
+      memA.deliveryGate.claimDelegationTaskMilestoneNotification("del_emit_1", "blocked", t1),
+    ).toBe(false);
+    expect(memA.deliveryGate.claimDelegationDelivery("del_emit_1", t0)).toBe(true);
+    expect(memA.deliveryGate.claimDelegationDelivery("del_emit_1", t1)).toBe(false);
+    expect(
+      memA.deliveryGate.releaseDelegationDeliveryForRetry("del_emit_1", {
+        attempts: 1,
+        lastError: "net",
+        retryability: "retryable",
+        nextRetryAt: t1,
+        updatedAt: t1,
+      }),
+    ).toBe(true);
+    expect(
+      memA.deliveryGate.releaseDelegationDeliveryForRetry("del_emit_1", {
+        attempts: 2,
+        lastError: "net2",
+        retryability: "retryable",
+        nextRetryAt: t1,
+        updatedAt: t1,
+      }),
+    ).toBe(false);
+    memA.deliveryGate.recordDelegationDeliverySuccess("del_emit_1", {
+      attempts: 1,
+      deliveredAt: t1,
+      updatedAt: t1,
+    });
+    memA.deliveryGate.recordDelegationDeliverySuccess("del_emit_1", {
+      attempts: 1,
+      deliveredAt: t1,
+      updatedAt: t1,
+    });
+
+    const inProgTask = memA.createTask({
+      title: "In progress task",
+      ownerBotId: "worker-bot",
+      status: "in_progress",
+      requesterKind: "member",
+      requesterId: "jerry",
+      nowIso: t0,
+    });
+    expect(memA.deliveryGate.claimTaskReconcileNudge(inProgTask.taskId, "fp_1", t0)).toBe(true);
+    expect(memA.deliveryGate.claimTaskReconcileNudge(inProgTask.taskId, "fp_1", t1)).toBe(false);
+
+    const waitingTask = memA.createTask({
+      title: "Waiting task",
+      ownerBotId: "worker-bot",
+      status: "waiting",
+      requesterKind: "member",
+      requesterId: "jerry",
+      nowIso: t0,
+    });
+    expect(memA.deliveryGate.claimWaitingPrWatchWakeup(waitingTask.taskId, "digest_1", t0)).toBe(
+      true,
+    );
+    expect(memA.deliveryGate.claimWaitingPrWatchWakeup(waitingTask.taskId, "digest_1", t1)).toBe(
+      false,
+    );
+
+    expect(events).toEqual([
+      "bot_dispatch_claimed",
+      "bot_dispatch_released",
+      "bot_dispatch_succeeded",
+      "trigger_run_notified",
+      "delegation_milestone_notified",
+      "delegation_claimed",
+      "delegation_released",
+      "delegation_succeeded",
+      "task_reconcile_nudged",
+      "waiting_pr_watch_nudged",
+    ]);
+
+    memA.deliveryGate.setOnStateChange(null);
+  });
 });

@@ -30,6 +30,18 @@ export interface RecordDelegationDeliverySuccessParams {
 export type ReleaseBotDispatchDeliveryForRetryParams = ReleaseDelegationDeliveryForRetryParams;
 export type RecordBotDispatchDeliverySuccessParams = RecordDelegationDeliverySuccessParams;
 
+export type DeliveryGateChangeKind =
+  | "bot_dispatch_claimed"
+  | "bot_dispatch_released"
+  | "bot_dispatch_succeeded"
+  | "trigger_run_notified"
+  | "delegation_milestone_notified"
+  | "delegation_claimed"
+  | "delegation_released"
+  | "delegation_succeeded"
+  | "task_reconcile_nudged"
+  | "waiting_pr_watch_nudged";
+
 /**
  * Single SQLite-backed one-shot delivery gate (v17 schema).
  *
@@ -46,10 +58,72 @@ export type RecordBotDispatchDeliverySuccessParams = RecordDelegationDeliverySuc
  * post-claim pre-send block and never release after a successful send.
  */
 export class OneShotDeliveryGate {
+  private onStateChange: ((kind: DeliveryGateChangeKind) => void) | null = null;
+
   constructor(
     private readonly db: DatabaseSync,
     private readonly isClosed: () => boolean,
   ) {}
+
+  setOnStateChange(listener: ((kind: DeliveryGateChangeKind) => void) | null): void {
+    this.onStateChange = listener;
+  }
+
+  private emitStateChange(kind: DeliveryGateChangeKind): void {
+    if (!this.onStateChange) return;
+    try {
+      this.onStateChange(kind);
+    } catch {
+      // Non-fatal subscriber error must not break atomic delivery claims.
+    }
+  }
+
+  private hasDeliverySuccessChanged(
+    table: "bot_dispatches" | "bot_delegations",
+    idColumn: "dispatch_id" | "delegation_id",
+    id: string,
+    attempts: number,
+    explicitDeliveredAt: string | null,
+  ): boolean {
+    if (!this.onStateChange) return false;
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT callback_delivered,
+                  callback_attempts,
+                  callback_last_error,
+                  callback_retryability,
+                  callback_next_retry_at,
+                  callback_delivered_at
+           FROM ${table}
+           WHERE ${idColumn} = ?`,
+        )
+        .get(id) as
+        | {
+            callback_delivered?: number | null;
+            callback_attempts?: number | null;
+            callback_last_error?: string | null;
+            callback_retryability?: string | null;
+            callback_next_retry_at?: string | null;
+            callback_delivered_at?: string | null;
+          }
+        | undefined;
+      if (!row) return false;
+      const deliveredChanged = Number(row.callback_delivered ?? 0) !== 1;
+      const attemptsChanged = Number(row.callback_attempts ?? 0) !== attempts;
+      const metaCleared =
+        row.callback_last_error != null ||
+        row.callback_retryability != null ||
+        row.callback_next_retry_at != null;
+      const deliveredAtChanged =
+        explicitDeliveredAt !== null
+          ? row.callback_delivered_at !== explicitDeliveredAt
+          : row.callback_delivered_at == null;
+      return deliveredChanged || attemptsChanged || metaCleared || deliveredAtChanged;
+    } catch {
+      return false;
+    }
+  }
 
   private runInImmediateTx<T>(fn: () => T): T {
     this.db.exec("BEGIN IMMEDIATE");
@@ -80,7 +154,11 @@ export class OneShotDeliveryGate {
          WHERE dispatch_id = ? AND callback_delivered = 0`,
       )
       .run(updatedAt, updatedAt, id);
-    return Number(res.changes ?? 0) > 0;
+    const changed = Number(res.changes ?? 0) > 0;
+    if (changed) {
+      this.emitStateChange("bot_dispatch_claimed");
+    }
+    return changed;
   }
 
   releaseBotDispatchDeliveryForRetry(
@@ -110,7 +188,11 @@ export class OneShotDeliveryGate {
         updatedAt,
         id,
       );
-    return Number(res.changes ?? 0) > 0;
+    const changed = Number(res.changes ?? 0) > 0;
+    if (changed) {
+      this.emitStateChange("bot_dispatch_released");
+    }
+    return changed;
   }
 
   recordBotDispatchDeliverySuccess(
@@ -121,7 +203,15 @@ export class OneShotDeliveryGate {
     if (this.isClosed() || !id) return;
     const updatedAt = params.updatedAt ?? new Date().toISOString();
     const explicitDeliveredAt = params.deliveredAt ?? null;
-    this.db
+    const attempts = Math.max(0, Math.floor(params.attempts));
+    const shouldEmit = this.hasDeliverySuccessChanged(
+      "bot_dispatches",
+      "dispatch_id",
+      id,
+      attempts,
+      explicitDeliveredAt,
+    );
+    const res = this.db
       .prepare(
         `UPDATE bot_dispatches
          SET callback_delivered = 1,
@@ -133,7 +223,10 @@ export class OneShotDeliveryGate {
              updated_at = ?
          WHERE dispatch_id = ?`,
       )
-      .run(Math.max(0, Math.floor(params.attempts)), explicitDeliveredAt, updatedAt, updatedAt, id);
+      .run(attempts, explicitDeliveredAt, updatedAt, updatedAt, id);
+    if (shouldEmit && Number(res.changes ?? 0) > 0) {
+      this.emitStateChange("bot_dispatch_succeeded");
+    }
   }
 
   claimTriggerRunNotification(runId: string, nowIso?: string): boolean {
@@ -146,7 +239,11 @@ export class OneShotDeliveryGate {
          WHERE run_id = ? AND notified_at IS NULL`,
       )
       .run(claimedAt, runId.trim());
-    return Number(res.changes ?? 0) > 0;
+    const changed = Number(res.changes ?? 0) > 0;
+    if (changed) {
+      this.emitStateChange("trigger_run_notified");
+    }
+    return changed;
   }
 
   claimDelegationTaskMilestoneNotification(
@@ -162,7 +259,11 @@ export class OneShotDeliveryGate {
          WHERE delegation_id = ? AND COALESCE(last_notified_task_status, '') != ?`,
       )
       .run(nextStatus, updatedAt, delegationId.trim(), nextStatus);
-    return Number(res.changes) > 0;
+    const changed = Number(res.changes) > 0;
+    if (changed) {
+      this.emitStateChange("delegation_milestone_notified");
+    }
+    return changed;
   }
 
   /**
@@ -185,7 +286,11 @@ export class OneShotDeliveryGate {
          WHERE delegation_id = ? AND callback_delivered = 0`,
       )
       .run(updatedAt, updatedAt, id);
-    return Number(res.changes) > 0;
+    const changed = Number(res.changes) > 0;
+    if (changed) {
+      this.emitStateChange("delegation_claimed");
+    }
+    return changed;
   }
 
   /**
@@ -220,7 +325,11 @@ export class OneShotDeliveryGate {
         updatedAt,
         id,
       );
-    return Number(res.changes) > 0;
+    const changed = Number(res.changes) > 0;
+    if (changed) {
+      this.emitStateChange("delegation_released");
+    }
+    return changed;
   }
 
   /**
@@ -237,7 +346,15 @@ export class OneShotDeliveryGate {
     if (this.isClosed() || !id) return;
     const updatedAt = params.updatedAt ?? new Date().toISOString();
     const explicitDeliveredAt = params.deliveredAt ?? null;
-    this.db
+    const attempts = Math.max(0, Math.floor(params.attempts));
+    const shouldEmit = this.hasDeliverySuccessChanged(
+      "bot_delegations",
+      "delegation_id",
+      id,
+      attempts,
+      explicitDeliveredAt,
+    );
+    const res = this.db
       .prepare(
         `UPDATE bot_delegations
          SET callback_delivered = 1,
@@ -249,7 +366,10 @@ export class OneShotDeliveryGate {
              updated_at = ?
          WHERE delegation_id = ?`,
       )
-      .run(Math.max(0, Math.floor(params.attempts)), explicitDeliveredAt, updatedAt, updatedAt, id);
+      .run(attempts, explicitDeliveredAt, updatedAt, updatedAt, id);
+    if (shouldEmit && Number(res.changes ?? 0) > 0) {
+      this.emitStateChange("delegation_succeeded");
+    }
   }
 
   claimEmittedPrEvent(input: ClaimEmittedPrEventInput): boolean {
@@ -299,7 +419,11 @@ export class OneShotDeliveryGate {
            AND (last_reconcile_fingerprint IS NULL OR last_reconcile_fingerprint != ?)`,
       )
       .run(fingerprint.trim(), nowIso.trim(), taskId.trim(), fingerprint.trim());
-    return Number(res.changes ?? 0) === 1;
+    const changed = Number(res.changes ?? 0) === 1;
+    if (changed) {
+      this.emitStateChange("task_reconcile_nudged");
+    }
+    return changed;
   }
 
   /**
@@ -328,6 +452,10 @@ export class OneShotDeliveryGate {
            AND (last_reconcile_fingerprint IS NULL OR last_reconcile_fingerprint != ?)`,
       )
       .run(fingerprint, nowIso.trim(), id, fingerprint);
-    return Number(res.changes ?? 0) === 1;
+    const changed = Number(res.changes ?? 0) === 1;
+    if (changed) {
+      this.emitStateChange("waiting_pr_watch_nudged");
+    }
+    return changed;
   }
 }

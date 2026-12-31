@@ -70,6 +70,21 @@ function isRpcContract(value: unknown): value is PluginRpcContract {
   );
 }
 
+function isSubscriptionContract(value: unknown): value is { name: string } {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.name === "string" &&
+    typeof candidate.input === "object" &&
+    candidate.input !== null &&
+    typeof candidate.event === "object" &&
+    candidate.event !== null &&
+    !("output" in candidate)
+  );
+}
+
 function createMockServer() {
   const registeredSettings: SettingsDefinition[] = [];
   const registeredRpcs = new Map<string, PluginRpcContract>();
@@ -231,6 +246,27 @@ describe("index.server.ts entry point", () => {
     }
 
     expect(mock.registeredRpcs.size).toBe(exportedRpcs.length);
+
+    // Collect every *Subscription contract exported from shared/contracts.ts (re-exporting shared/bot-contracts.ts)
+    const exportedSubscriptions = Object.entries(Contracts)
+      .filter(
+        ([exportName, value]) =>
+          exportName.endsWith("Subscription") && isSubscriptionContract(value),
+      )
+      .map(([, value]) => value as { name: string });
+
+    expect(exportedSubscriptions.length).toBeGreaterThan(0);
+
+    for (const sub of exportedSubscriptions) {
+      expect(sub.name).toMatch(RPC_NAME_PATTERN);
+      expect(mock.registeredSubscriptionHandlers.has(sub.name)).toBe(true);
+    }
+
+    for (const registeredSubName of mock.registeredSubscriptionHandlers.keys()) {
+      expect(registeredSubName).toMatch(RPC_NAME_PATTERN);
+    }
+
+    expect(mock.registeredSubscriptionHandlers.size).toBe(exportedSubscriptions.length);
 
     // Wait for background initialSettingsReady before teardown & temp dir cleanup
     await mock.flushInitialReads();
@@ -2270,7 +2306,7 @@ describe("index.server.ts entry point", () => {
         if (definition.id === "team-bots") {
           return {
             read: () => slowBotsReadPromise as never,
-            subscribe: (cb) => {
+            subscribe: (cb: unknown) => {
               botsSubscribers.push(cb as never);
               return () => {};
             },
@@ -2420,5 +2456,230 @@ describe("index.server.ts entry point", () => {
     } finally {
       await cleanup2();
     }
+  });
+
+  it("pushes team_collab.bots.tasks.events on office sharePresenceSummary changes and permission/turn hooks, and cleans up after abort", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot-sub-events",
+        name: "Sub Events Bot",
+        scope: "team",
+      }),
+    );
+
+    const mock = createMockServer();
+    const botsSubscribers: Array<
+      (state: {
+        status: "ready";
+        revision: string;
+        values: { bots: unknown[]; office: { sharePresenceSummary: boolean } };
+      }) => void
+    > = [];
+    const baseRegisterSettings = mock.server.registerSettings.bind(mock.server);
+    const customServer: PluginServerContext = {
+      ...mock.server,
+      registerSettings(definition) {
+        if (definition.id === "team-bots") {
+          return {
+            read: async () => ({
+              status: "ready" as const,
+              revision: "rev_init",
+              values: { bots: [], office: { sharePresenceSummary: true } },
+            }),
+            subscribe: (cb: unknown) => {
+              botsSubscribers.push(cb as never);
+              return () => {};
+            },
+          } as never;
+        }
+        return baseRegisterSettings(definition);
+      },
+    };
+
+    teardown = contribute(customServer, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const subHandler = mock.registeredSubscriptionHandlers.get(
+      teamCollabBotsTasksEventsSubscription.name,
+    )!;
+    const received: Array<{ eventKind?: string; botIds?: string[] }> = [];
+    const ac = new AbortController();
+    subHandler(
+      {},
+      {
+        push: (ev) => {
+          received.push(ev as { eventKind?: string; botIds?: string[] });
+        },
+        signal: ac.signal,
+      },
+    );
+
+    // 1. Live settings change: initial live state sets baseline, toggle emits, repeat no-op does not
+    botsSubscribers.forEach((cb) =>
+      cb({
+        status: "ready",
+        revision: "rev_1",
+        values: { bots: [], office: { sharePresenceSummary: true } },
+      }),
+    );
+    expect(received).toHaveLength(0);
+
+    botsSubscribers.forEach((cb) =>
+      cb({
+        status: "ready",
+        revision: "rev_2",
+        values: { bots: [], office: { sharePresenceSummary: false } },
+      }),
+    );
+    expect(received).toHaveLength(1);
+    expect(received[0]?.eventKind).toBe("sync");
+
+    botsSubscribers.forEach((cb) =>
+      cb({
+        status: "ready",
+        revision: "rev_3",
+        values: { bots: [], office: { sharePresenceSummary: false } },
+      }),
+    );
+    expect(received).toHaveLength(1);
+
+    // 2. Managed bot permission before/after and turn before emit sync events
+    const permBefore = mock.registeredHooks.get("agent.permission.before")?.[0];
+    const permAfter = mock.registeredHooks.get("agent.permission.after")?.[0];
+    const turnBefore = mock.registeredHooks.get("agent.turn.before")?.[0];
+    expect(permBefore).toBeTypeOf("function");
+    expect(permAfter).toBeTypeOf("function");
+    expect(turnBefore).toBeTypeOf("function");
+    const managedAgent = {
+      id: "ag_sub_managed",
+      cwd: tmpDir,
+      metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot-sub-events" },
+    };
+    await permBefore!(
+      { agent: managedAgent, requestId: "req_1", request: { name: "bash" } },
+      { paseo: {} },
+    );
+    await permAfter!(
+      { agent: managedAgent, requestId: "req_1", resolution: { behavior: "allow" } },
+      { paseo: {} },
+    );
+    await turnBefore!({ agent: managedAgent, turnId: "turn_1" }, { paseo: {} });
+    expect(received.length).toBeGreaterThanOrEqual(4);
+
+    // 3. Unmanaged unrelated agent turn must not emit
+    const countBeforeUnrelated = received.length;
+    await turnBefore!(
+      { agent: { id: "ag_unrelated", cwd: tmpDir, metadata: {} }, turnId: "turn_u" },
+      { paseo: {} },
+    );
+    expect(received).toHaveLength(countBeforeUnrelated);
+
+    // 4. After abort, no more events are delivered
+    ac.abort();
+    botsSubscribers.forEach((cb) =>
+      cb({
+        status: "ready",
+        revision: "rev_4",
+        values: { bots: [], office: { sharePresenceSummary: true } },
+      }),
+    );
+    expect(received).toHaveLength(countBeforeUnrelated);
+  });
+
+  it("sets office sharePresenceSummary baseline from read() without initial subscribe replay and omits personal botIds from sync events", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot-personal-quiet",
+        name: "Personal Quiet Bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+      }),
+    );
+
+    const mock = createMockServer();
+    const botsSubscribers: Array<
+      (state: {
+        status: "ready";
+        revision: string;
+        values: { bots: unknown[]; office: { sharePresenceSummary: boolean } };
+      }) => void
+    > = [];
+    const baseRegisterSettings = mock.server.registerSettings.bind(mock.server);
+    const customServer: PluginServerContext = {
+      ...mock.server,
+      registerSettings(definition) {
+        if (definition.id === "team-bots") {
+          return {
+            read: async () => ({
+              status: "ready" as const,
+              revision: "rev_read_only",
+              values: { bots: [], office: { sharePresenceSummary: true } },
+            }),
+            subscribe: (cb: unknown) => {
+              botsSubscribers.push(cb as never);
+              return () => {};
+            },
+          } as never;
+        }
+        return baseRegisterSettings(definition);
+      },
+    };
+
+    teardown = contribute(customServer, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const subHandler = mock.registeredSubscriptionHandlers.get(
+      teamCollabBotsTasksEventsSubscription.name,
+    )!;
+    const received: Array<{ eventKind?: string; botIds?: string[] }> = [];
+    const ac = new AbortController();
+    subHandler(
+      {},
+      {
+        push: (ev) => {
+          received.push(ev as { eventKind?: string; botIds?: string[] });
+        },
+        signal: ac.signal,
+      },
+    );
+
+    // First subscribe event toggles relative to read() baseline (no initial subscribe replay) -> emits immediately
+    botsSubscribers.forEach((cb) =>
+      cb({
+        status: "ready",
+        revision: "rev_sub_first",
+        values: { bots: [], office: { sharePresenceSummary: false } },
+      }),
+    );
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ eventKind: "sync", botIds: [] });
+
+    // Personal bot turn.before must emit sync with botIds: [] (no personal bot ID leak)
+    const turnBefore = mock.registeredHooks.get("agent.turn.before")?.[0];
+    expect(turnBefore).toBeTypeOf("function");
+    await turnBefore!(
+      {
+        agent: {
+          id: "ag_personal_quiet",
+          cwd: tmpDir,
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot-personal-quiet" },
+        },
+        turnId: "turn_p1",
+      },
+      { paseo: {} },
+    );
+    expect(received).toHaveLength(2);
+    expect(received[1]).toMatchObject({ eventKind: "sync", botIds: [] });
+
+    // Personal bot delete RPC must also emit sync with botIds: []
+    const deleteHandler = mock.registeredRpcHandlers.get(Contracts.teamCollabBotsDeleteRpc.name);
+    expect(deleteHandler).toBeTypeOf("function");
+    await deleteHandler!({ botId: "bot-personal-quiet", actorMemberId: "alice" }, { paseo: {} });
+    expect(received).toHaveLength(3);
+    expect(received[2]).toMatchObject({ eventKind: "sync", botIds: [] });
+
+    ac.abort();
   });
 });

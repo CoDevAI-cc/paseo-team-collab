@@ -2227,8 +2227,11 @@ export function isWebDocumentHidden(): boolean {
   }
 }
 
-/** Subscribes to Web tab visibility returning to visible. No-op on non-Web platforms. */
-export function subscribeWebVisibilityChange(onVisible: () => void): () => void {
+/** Subscribes to Web tab visibility transitions (visible and optional hidden). No-op on non-Web platforms. */
+export function subscribeWebVisibilityChange(
+  onVisible: () => void,
+  onHidden?: () => void,
+): () => void {
   if (Platform.OS !== "web") {
     return () => {};
   }
@@ -2242,7 +2245,9 @@ export function subscribeWebVisibilityChange(onVisible: () => void): () => void 
       return () => {};
     }
     const handleVisibility = () => {
-      if (doc.visibilityState !== "hidden") {
+      if (doc.visibilityState === "hidden") {
+        onHidden?.();
+      } else {
         onVisible();
       }
     };

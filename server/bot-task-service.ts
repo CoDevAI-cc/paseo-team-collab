@@ -1737,8 +1737,7 @@ export class BotTaskService {
       delegation.taskId?.trim() ||
       this.memoryStore.findTaskIdsByLink("delegation", delegation.delegationId)[0] ||
       null;
-    if (!taskId) return;
-    const task = this.memoryStore.getTask(taskId);
+    const task = taskId ? this.memoryStore.getTask(taskId) : null;
     const botIds = [
       delegation.botId,
       ...(delegation.callerBotId ? [delegation.callerBotId] : []),
@@ -1747,8 +1746,22 @@ export class BotTaskService {
     this.emitTaskChange({
       botIds,
       taskId,
-      eventKind: "updated",
+      eventKind: taskId ? "updated" : "sync",
       updatedAt: nowIso,
+    });
+  }
+
+  notifyGraphSync(params?: {
+    botIds?: readonly string[];
+    taskId?: string | null;
+    eventKind?: BotTaskEventKind | "sync";
+    updatedAt?: string;
+  }): void {
+    this.emitTaskChange({
+      botIds: params?.botIds ?? [],
+      taskId: params?.taskId ?? null,
+      eventKind: params?.eventKind ?? "sync",
+      updatedAt: params?.updatedAt,
     });
   }
 

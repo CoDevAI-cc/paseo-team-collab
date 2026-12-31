@@ -559,6 +559,11 @@ export default function contribute(
     botTaskService.invalidateTaskCountsCache();
     invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
   }, botTaskCacheAbort.signal);
+  let serverDisposed = false;
+  botMemoryStore.deliveryGate.setOnStateChange(() => {
+    if (serverDisposed) return;
+    botTaskService.notifyGraphSync({ eventKind: "sync" });
+  });
   const daemonStartedAtMs = Date.now();
   let botDelegationRef: BotDelegationCoordinator | null = null;
   let botRuntimeRef: BotRuntime | null = null;
@@ -581,13 +586,20 @@ export default function contribute(
       });
     }
   };
-  let serverDisposed = false;
   let cachedOfficeSharePresenceSummary = true;
+  let hasOfficeSharePresenceBaseline = false;
   let hasLiveBotsSettingsState = false;
   const unsubscribeBotsSettings = botsSettingsHandle.subscribe((state) => {
     if (state.status === "ready") {
+      const nextShare = state.values?.office?.sharePresenceSummary !== false;
+      const changed =
+        hasOfficeSharePresenceBaseline && nextShare !== cachedOfficeSharePresenceSummary;
+      hasOfficeSharePresenceBaseline = true;
       hasLiveBotsSettingsState = true;
-      cachedOfficeSharePresenceSummary = state.values?.office?.sharePresenceSummary !== false;
+      cachedOfficeSharePresenceSummary = nextShare;
+      if (changed && !serverDisposed) {
+        botTaskService.notifyGraphSync({ eventKind: "sync" });
+      }
     }
   });
   const initialBotsSettingsReady = botsSettingsHandle
@@ -595,6 +607,7 @@ export default function contribute(
     .then((botsState) => {
       if (serverDisposed) return botsState;
       if (!hasLiveBotsSettingsState && botsState.status === "ready") {
+        hasOfficeSharePresenceBaseline = true;
         cachedOfficeSharePresenceSummary = botsState.values?.office?.sharePresenceSummary !== false;
       }
       return botsState;
@@ -3151,7 +3164,11 @@ export default function contribute(
     reconcileInitialMemberPrimaryBotsIfReady();
     const res = await botRuntime.createBot(input, servicePaseo);
     invalidateSnapshotCache();
-    botTaskService.invalidateTaskCountsCache();
+    botTaskService.notifyGraphSync({
+      botIds:
+        res.summary?.bot?.scope === "team" && res.summary?.bot?.id ? [res.summary.bot.id] : [],
+      eventKind: "sync",
+    });
     invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     triageMonitor.bumpRevision();
     return res;
@@ -3171,7 +3188,12 @@ export default function contribute(
       giteaUdsServer.invalidateScopedSessionsForBot(input.botId);
     }
     invalidateSnapshotCache();
-    botTaskService.invalidateTaskCountsCache();
+    const isPersonalTransition = prevBot?.scope === "personal" || nextBot?.scope === "personal";
+    const isTeamBot = !isPersonalTransition && nextBot?.scope === "team";
+    botTaskService.notifyGraphSync({
+      botIds: isTeamBot ? [input.botId] : [],
+      eventKind: "sync",
+    });
     invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     triageMonitor.bumpRevision();
     return res;
@@ -3182,10 +3204,14 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
+    const prevBot = botStore.getBot(input.botId);
     const res = await botRuntime.deleteBot(input, servicePaseo);
     giteaUdsServer.invalidateScopedSessionsForBot(input.botId);
     invalidateSnapshotCache();
-    botTaskService.invalidateTaskCountsCache();
+    botTaskService.notifyGraphSync({
+      botIds: prevBot?.scope === "team" ? [input.botId] : [],
+      eventKind: "sync",
+    });
     invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     triageMonitor.bumpRevision();
     return res;
@@ -3197,7 +3223,11 @@ export default function contribute(
     await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
     const res = await botRuntime.ensurePrimaryBot(input, servicePaseo);
-    botTaskService.invalidateTaskCountsCache();
+    botTaskService.notifyGraphSync({
+      botIds:
+        res.summary?.bot?.scope === "team" && res.summary?.bot?.id ? [res.summary.bot.id] : [],
+      eventKind: "sync",
+    });
     invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
   });
@@ -4409,6 +4439,7 @@ export default function contribute(
         isManagedBotMetadata(payload.agent?.metadata) || isManagedBotDirectory(payload.agent?.cwd);
       if (isManagedBot && payload.agent?.id) {
         botDelegation.handleBotPermissionRequested(payload.agent.id);
+        botTaskService.notifyGraphSync({ eventKind: "sync" });
         const permSummary = payload.request
           ? buildTriagePermissionSummary(payload.request as PermissionRequestLike)
           : null;
@@ -4418,6 +4449,8 @@ export default function contribute(
         void botRuntime
           .handleScheduledRunPermissionRequested(payload.agent.id, permDetail)
           .catch(() => {});
+      } else if (payload.agent?.id && isAgentTaskAssociated(payload.agent)) {
+        botTaskService.notifyGraphSync({ eventKind: "sync" });
       }
       if (
         !isManagedBot &&
@@ -4704,9 +4737,12 @@ export default function contribute(
         isManagedBotDirectory(payload.agent.cwd)
       ) {
         botDelegation.handleBotPermissionResolved(payload.agent.id);
-        botTaskService.invalidateTaskCountsCache();
+        botTaskService.notifyGraphSync({ eventKind: "sync" });
         invalidateRpcReadCache(BRAIN_READ_CACHE_BUCKETS);
         return;
+      }
+      if (isAgentTaskAssociated(payload.agent)) {
+        botTaskService.notifyGraphSync({ eventKind: "sync" });
       }
       if (
         payload.agent.background ||
@@ -4811,6 +4847,7 @@ export default function contribute(
     if (!isManagedBot && agent.background) {
       if (botTaskService.hasLinkedTaskForAgent(agent.id)) {
         botTaskService.invalidateLiveAgentCache();
+        botTaskService.notifyGraphSync({ eventKind: "sync" });
       }
       return;
     }
@@ -4823,6 +4860,10 @@ export default function contribute(
       const threadByAgent = botMemoryStore.getThreadByAgentId(agent.id);
       const resolvedBotId = threadByAgent?.botId ?? managedBotMeta?.botId ?? null;
       const managedBot = resolvedBotId ? botStore.getBot(resolvedBotId) : null;
+      botTaskService.notifyGraphSync({
+        botIds: managedBot?.scope === "team" ? [managedBot.id] : [],
+        eventKind: "sync",
+      });
       const activeThreadId =
         threadByAgent?.threadId ??
         (!isChildSubagent ? managedBotMeta?.threadId : null) ??
@@ -4863,6 +4904,9 @@ export default function contribute(
       triageMonitor.clearLiveIssueForAgent(agent.id);
       if (typeof turnId === "string" && turnId.trim()) {
         botMemoryStore.bindNextActiveDispatchToTurn(agent.id, turnId.trim());
+      }
+      if (botTaskService.hasLinkedTaskForAgent(agent.id)) {
+        botTaskService.notifyGraphSync({ eventKind: "sync" });
       }
     }
     if (agent.cwd) {
@@ -5096,6 +5140,7 @@ export default function contribute(
 
   return () => {
     serverDisposed = true;
+    botMemoryStore.deliveryGate.setOnStateChange(null);
     clearInterval(routingQualityTimer);
     botTaskCacheAbort.abort();
     botRuntime.dispose();

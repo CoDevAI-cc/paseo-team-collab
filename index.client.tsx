@@ -286,6 +286,8 @@ interface ObservedAgent {
 
 const TASKS_EVENT_PULSE_DEBOUNCE_MS = 200;
 const TASKS_EVENT_PULSE_MAX_WAIT_MS = 1_000;
+const TASKS_EVENT_RECONNECT_BASE_MS = 1_000;
+const TASKS_EVENT_RECONNECT_MAX_MS = 30_000;
 
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
@@ -2416,6 +2418,112 @@ export default function contribute(client: PluginClientContext) {
 
   let soundEventsSub: PluginSubscriptionHandle | null = null;
   let tasksEventsSub: PluginSubscriptionHandle | null = null;
+  let tasksEventsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let tasksEventsReconnectAttempts = 0;
+
+  const clearTasksEventsReconnectTimer = () => {
+    if (tasksEventsReconnectTimer !== null) {
+      clearTimeout(tasksEventsReconnectTimer);
+      tasksEventsReconnectTimer = null;
+    }
+  };
+  lifetime.signal.addEventListener("abort", clearTasksEventsReconnectTimer, { once: true });
+
+  const scheduleTasksEventsReconnect = () => {
+    if (stopped || lifetime.signal.aborted || tasksEventsReconnectTimer !== null) {
+      return;
+    }
+    const delayMs = Math.min(
+      TASKS_EVENT_RECONNECT_MAX_MS,
+      TASKS_EVENT_RECONNECT_BASE_MS * 2 ** Math.min(tasksEventsReconnectAttempts, 5),
+    );
+    tasksEventsReconnectAttempts += 1;
+    tasksEventsReconnectTimer = setTimeout(() => {
+      tasksEventsReconnectTimer = null;
+      connectTasksEventsSubscription(true);
+    }, delayMs);
+  };
+
+  const connectTasksEventsSubscription = (isReconnect: boolean) => {
+    if (stopped || lifetime.signal.aborted || typeof client.subscribe !== "function") {
+      return;
+    }
+    const prevSub = tasksEventsSub;
+    tasksEventsSub = null;
+    if (prevSub) {
+      try {
+        prevSub();
+      } catch {
+        // Ignore teardown error for previous closed stream
+      }
+    }
+    let attemptClosed = false;
+    let activeSub: PluginSubscriptionHandle | null = null;
+    const handleAttemptDisconnect = () => {
+      if (attemptClosed || stopped || lifetime.signal.aborted) {
+        return;
+      }
+      attemptClosed = true;
+      if (activeSub) {
+        try {
+          activeSub();
+        } catch {
+          // Ignore teardown error for rejected/disconnected stream
+        }
+      }
+      if (tasksEventsSub === activeSub) {
+        tasksEventsSub = null;
+      }
+      scheduleTasksEventsReconnect();
+    };
+    const handleAttemptConnected = () => {
+      if (attemptClosed || stopped || lifetime.signal.aborted) {
+        return;
+      }
+      tasksEventsReconnectAttempts = 0;
+      if (isReconnect) {
+        notifyBotTasksChanged();
+        notifyTeamBotsChanged();
+      }
+    };
+    try {
+      activeSub = client.subscribe(
+        teamCollabBotsTasksEventsSubscription,
+        {},
+        (event) => {
+          if (stopped || lifetime.signal.aborted || attemptClosed) return;
+          if (event.hostId && !resolvedHostId) {
+            publishResolvedHostId(event.hostId);
+          }
+          scheduleTasksEventBroadcast();
+        },
+        {
+          signal: lifetime.signal,
+          onClosed: () => {
+            handleAttemptDisconnect();
+          },
+        },
+      );
+      if (attemptClosed) {
+        try {
+          activeSub?.();
+        } catch {
+          // Ignore teardown error if closed synchronously during subscribe
+        }
+      } else {
+        tasksEventsSub = activeSub;
+      }
+      if (activeSub?.ready) {
+        void activeSub.ready.then(handleAttemptConnected, handleAttemptDisconnect);
+      } else {
+        handleAttemptConnected();
+      }
+    } catch {
+      tasksEventsSub = null;
+      scheduleTasksEventsReconnect();
+    }
+  };
+
   if (typeof client.subscribe === "function") {
     try {
       soundEventsSub = client.subscribe(
@@ -2434,23 +2542,7 @@ export default function contribute(client: PluginClientContext) {
     } catch {
       soundEventsSub = null;
     }
-    try {
-      tasksEventsSub = client.subscribe(
-        teamCollabBotsTasksEventsSubscription,
-        {},
-        (event) => {
-          if (stopped || lifetime.signal.aborted) return;
-          if (event.hostId && !resolvedHostId) {
-            publishResolvedHostId(event.hostId);
-          }
-          scheduleTasksEventBroadcast();
-        },
-        { signal: lifetime.signal },
-      );
-      void tasksEventsSub?.ready?.catch(() => {});
-    } catch {
-      tasksEventsSub = null;
-    }
+    connectTasksEventsSubscription(false);
   }
 
   void readAndCacheHostSoundSettings();
@@ -3006,7 +3098,9 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(() => {
     stopped = true;
     lifetime.signal.removeEventListener("abort", clearTasksEventsDebounceTimer);
+    lifetime.signal.removeEventListener("abort", clearTasksEventsReconnectTimer);
     clearTasksEventsDebounceTimer();
+    clearTasksEventsReconnectTimer();
     lifetime.abort();
     soundEventsSub?.();
     tasksEventsSub?.();
