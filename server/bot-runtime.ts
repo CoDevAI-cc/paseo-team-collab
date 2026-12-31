@@ -1125,6 +1125,19 @@ export class BotRuntime {
     this.routingKernel.setBotTaskService(service);
   }
 
+  private notifyGraphSyncForBot(
+    botId: string | null | undefined,
+    botScope?: BotDefinition["scope"] | null,
+  ): void {
+    if (!this.botTaskService) return;
+    const cleanBotId = typeof botId === "string" ? botId.trim() : "";
+    const resolvedScope = botScope ?? (cleanBotId ? this.botStore.getBot(cleanBotId)?.scope : null);
+    this.botTaskService.notifyGraphSync({
+      botIds: resolvedScope === "team" && cleanBotId ? [cleanBotId] : [],
+      eventKind: "sync",
+    });
+  }
+
   setRoutingEscalation(service: RoutingEscalationService | undefined): void {
     this.routingEscalation = service;
   }
@@ -1669,6 +1682,10 @@ export class BotRuntime {
       }
     }
 
+    for (const botId of reopenedBotIdSet) {
+      this.notifyGraphSyncForBot(botId);
+    }
+
     return {
       reopenedThreadIds,
       reopenedBotIds: Array.from(reopenedBotIdSet),
@@ -1680,6 +1697,9 @@ export class BotRuntime {
     const res = this.memoryStore.reopenSoftArchivedThread(threadId, {
       allowedReasons: ["tasks_completed", "user", "auto_stale"],
     });
+    if (res.reopened) {
+      this.notifyGraphSyncForBot(botId);
+    }
     return res.reopened;
   }
 
@@ -1820,6 +1840,7 @@ export class BotRuntime {
       lastActivityAt: now,
     };
     this.memoryStore.upsertThread(record);
+    this.notifyGraphSyncForBot(params.bot.id, params.bot.scope);
     return record;
   }
 
@@ -1935,6 +1956,7 @@ export class BotRuntime {
       lastActivityAt: now,
     };
     this.memoryStore.upsertThread(record);
+    this.notifyGraphSyncForBot(bot.id, bot.scope);
     return record;
   }
 
@@ -2707,6 +2729,7 @@ export class BotRuntime {
           createdAt: now,
           lastActivityAt: now,
         });
+        this.notifyGraphSyncForBot(bot.id, bot.scope);
         return {
           ok: true,
           summary: await this.buildSummary(updatedBot, actorMemberId, paseo),
@@ -3283,7 +3306,11 @@ export class BotRuntime {
     if (bot && (res.wasPrimary || bot.primaryAgentId === agentId)) {
       this.syncBotPrimaryAgentId(bot.id, res.nextPrimary ? res.nextPrimary.agentId : null);
     }
-    return !wasAlreadyPaseoArchived && res.thread.archivedReason === "paseo_archived";
+    const changed = !wasAlreadyPaseoArchived && res.thread.archivedReason === "paseo_archived";
+    if (changed) {
+      this.notifyGraphSyncForBot(res.thread.botId, bot?.scope);
+    }
+    return changed;
   }
 
   handleManagedAgentArchived(agentId: string, archivedAt?: string): void {
@@ -3313,6 +3340,7 @@ export class BotRuntime {
       }
       this.syncBotPrimaryAgentId(bot.id, nextPrimary ? nextPrimary.agentId : null);
     }
+    this.notifyGraphSyncForBot(botId, bot?.scope);
     return { ...res, nextPrimary };
   }
 
@@ -5190,6 +5218,7 @@ export class BotRuntime {
       lastActivityAt: now,
     };
     this.memoryStore.upsertThread(record);
+    this.notifyGraphSyncForBot(params.bot.id, params.bot.scope);
     return record;
   }
 
@@ -5440,6 +5469,7 @@ export class BotRuntime {
         lastActivityAt: now,
       };
       this.memoryStore.upsertThread(record);
+      this.notifyGraphSyncForBot(bot.id, bot.scope);
       return record;
     }
 
@@ -5496,6 +5526,7 @@ export class BotRuntime {
             timestamp: new Date().toISOString(),
           });
           if (revived) {
+            this.notifyGraphSyncForBot(bot.id, bot.scope);
             if (paseo?.agents?.ref) {
               const ref = paseo.agents.ref(revived.agentId) as {
                 setTitle?: (title: string) => Promise<unknown>;
@@ -5615,6 +5646,7 @@ export class BotRuntime {
     if (isPrimary) {
       this.syncBotPrimaryAgentId(bot.id, agentId, now);
     }
+    this.notifyGraphSyncForBot(bot.id, bot.scope);
     return { ok: true, thread };
   }
 
@@ -5654,8 +5686,10 @@ export class BotRuntime {
       throw new Error("Cannot update primary status on an archived thread");
     }
 
+    let threadMutated = false;
     if (input.title !== undefined) {
       thread = this.memoryStore.renameThread(thread.threadId, input.title, "user") ?? thread;
+      threadMutated = true;
       if (paseo?.agents?.ref) {
         const ref = paseo.agents.ref(thread.agentId) as {
           setTitle?: (title: string) => Promise<unknown>;
@@ -5690,6 +5724,7 @@ export class BotRuntime {
         }
         throw err;
       }
+      threadMutated = true;
       try {
         this.usageLedger?.recordAuditEvent({
           category: "policy_change",
@@ -5744,6 +5779,7 @@ export class BotRuntime {
         throw err;
       }
       if (cleared.previousPrimaryThreadId === thread.threadId) {
+        threadMutated = true;
         try {
           this.usageLedger?.recordAuditEvent({
             category: "policy_change",
@@ -5784,6 +5820,7 @@ export class BotRuntime {
           archiveRes.nextPrimary ? archiveRes.nextPrimary.agentId : null,
         );
       }
+      threadMutated = true;
     } else if (input.setPrimary !== true && input.archived === false && thread.archivedAt) {
       await this.reopenThreadIfSoftArchived({
         threadIds: [thread.threadId],
@@ -5846,6 +5883,10 @@ export class BotRuntime {
           ? { ...item, liveModeId: syncedModeId }
           : item,
       );
+
+    if (threadMutated) {
+      this.notifyGraphSyncForBot(bot.id, bot.scope);
+    }
 
     return {
       ok: true,
@@ -5963,6 +6004,7 @@ export class BotRuntime {
       const remainingRaw = this.memoryStore.listThreads(bot.id);
       const activePrimary = remainingRaw.find((t) => t.isPrimary) ?? null;
       this.syncBotPrimaryAgentId(bot.id, activePrimary ? activePrimary.agentId : null);
+      this.notifyGraphSyncForBot(bot.id, bot.scope);
     }
 
     const rawActive = this.memoryStore.listThreads(bot.id);
@@ -7511,6 +7553,9 @@ export class BotRuntime {
       return null;
     }
     const updated = this.memoryStore.renameThread(latest.threadId, autoTitle, "auto");
+    if (updated) {
+      this.notifyGraphSyncForBot(params.bot.id, params.bot.scope);
+    }
     if (updated && params.paseo?.agents?.ref) {
       const ref = params.paseo.agents.ref(updated.agentId) as {
         setTitle?: (title: string) => Promise<unknown>;
@@ -7544,7 +7589,11 @@ export class BotRuntime {
     ) {
       return null;
     }
-    return this.memoryStore.renameThread(latest.threadId, candidate, "auto");
+    const updated = this.memoryStore.renameThread(latest.threadId, candidate, "auto");
+    if (updated) {
+      this.notifyGraphSyncForBot(params.bot.id, params.bot.scope);
+    }
+    return updated;
   }
 
   private async sendMarkedTextWithQueueFallback(

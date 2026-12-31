@@ -109,7 +109,13 @@ import {
 export { isPlaceholderPrUrl };
 import type { TriagePermissionSummary } from "../shared/permission-view.js";
 import { parseWorkspaceOwnerMetadata, type TeamMemberProfile } from "../shared/settings.js";
-import { BotMemoryStore, type BotDispatchRecord, type BotTaskDbRow } from "./bot-memory.js";
+import {
+  BotMemoryStore,
+  DELEGATION_TASK_SETTLED_TERMINAL_REASON,
+  type BotDispatchRecord,
+  type BotTaskDbRow,
+  type SettledStaleDelegationEntry,
+} from "./bot-memory.js";
 import { BotStore } from "./bot-store.js";
 import {
   authorizeBotTaskListAllScope,
@@ -1763,6 +1769,119 @@ export class BotTaskService {
       eventKind: params?.eventKind ?? "sync",
       updatedAt: params?.updatedAt,
     });
+  }
+
+  private notifySanitizedGraphSyncForBots(
+    botIds: readonly (string | null | undefined)[],
+    options?: {
+      eventKind?: BotTaskEventKind | "sync";
+      updatedAt?: string;
+    },
+  ): void {
+    const unique = Array.from(
+      new Set(botIds.map((id) => (typeof id === "string" ? id.trim() : "")).filter(Boolean)),
+    );
+    const allTeam =
+      unique.length > 0 && unique.every((id) => this.botStore.getBot(id)?.scope === "team");
+    this.notifyGraphSync({
+      botIds: allTeam ? unique : [],
+      taskId: null,
+      eventKind: options?.eventKind ?? "sync",
+      updatedAt: options?.updatedAt,
+    });
+  }
+
+  private handleSettledStaleDelegations(
+    settled: readonly SettledStaleDelegationEntry[],
+    nowIso: string = new Date().toISOString(),
+    actorId: string = "delegation-terminal-settler",
+  ): void {
+    if (settled.length === 0) return;
+    this.invalidateLiveAgentCache();
+    this.invalidateTaskCountsCache();
+    const involvedBotIds: string[] = [];
+    for (const entry of settled) {
+      involvedBotIds.push(entry.botId);
+      if (entry.callerBotId) {
+        involvedBotIds.push(entry.callerBotId);
+      }
+      const taskRow = this.memoryStore.getTask(entry.taskId);
+      if (taskRow?.ownerBotId) {
+        involvedBotIds.push(taskRow.ownerBotId);
+      }
+      try {
+        this.usageLedger?.recordAuditEvent({
+          category: "workspace_lifecycle",
+          action: "bot.delegation.task_settled_terminal",
+          riskLevel: "info",
+          actorSource: "system",
+          actorId,
+          targetOwnerId: `bot:${entry.botId}`,
+          summary: `Auto-settled stale needs_input delegation ${entry.delegationId} as canceled (task ${entry.taskId} is ${entry.taskStatus})`,
+          detail: JSON.stringify({
+            reason: DELEGATION_TASK_SETTLED_TERMINAL_REASON,
+            delegationId: entry.delegationId,
+            taskId: entry.taskId,
+            taskStatus: entry.taskStatus,
+            botId: entry.botId,
+            callerBotId: entry.callerBotId,
+            previousStatus: entry.previousStatus,
+            nextStatus: entry.nextStatus,
+          }),
+          timestamp: nowIso,
+        });
+      } catch {
+        // Ignore audit persistence failure
+      }
+    }
+    this.notifySanitizedGraphSyncForBots(involvedBotIds, {
+      eventKind: "sync",
+      updatedAt: nowIso,
+    });
+  }
+
+  settleStaleNeedsInputDelegationsForTask(
+    taskId: string,
+    options?: {
+      actorKind?: "member" | "bot" | "system" | "hook";
+      actorId?: string | null;
+      nowIso?: string;
+    },
+  ): SettledStaleDelegationEntry[] {
+    const nowIso = options?.nowIso?.trim() || new Date().toISOString();
+    const settled = this.memoryStore.settleStaleNeedsInputDelegationsForTask(taskId, {
+      ...options,
+      nowIso,
+    });
+    if (settled.length > 0) {
+      this.handleSettledStaleDelegations(
+        settled,
+        nowIso,
+        options?.actorId ?? "delegation-terminal-settler",
+      );
+    }
+    return settled;
+  }
+
+  settleStaleNeedsInputDelegationsForTerminalTasks(options?: {
+    limit?: number;
+    actorKind?: "member" | "bot" | "system" | "hook";
+    actorId?: string | null;
+    nowIso?: string;
+  }): SettledStaleDelegationEntry[] {
+    const nowIso = options?.nowIso?.trim() || new Date().toISOString();
+    const settled = this.memoryStore.settleStaleNeedsInputDelegationsForTerminalTasks({
+      ...options,
+      nowIso,
+    });
+    if (settled.length > 0) {
+      this.handleSettledStaleDelegations(
+        settled,
+        nowIso,
+        options?.actorId ?? "delegation-terminal-settler",
+      );
+    }
+    return settled;
   }
 
   notifyTaskUpdated(
@@ -4058,6 +4177,13 @@ export class BotTaskService {
             eventActorId: actorId,
             eventSummary: `Cascaded ${targetStatus} from parent task ${parent.taskId}`,
           });
+          if (cascaded.settledDelegations.length > 0) {
+            this.handleSettledStaleDelegations(
+              cascaded.settledDelegations,
+              cascaded.task.updatedAt,
+              actorId ?? undefined,
+            );
+          }
           this.emitTaskChange({
             botIds: [cascaded.task.ownerBotId],
             taskId: cascaded.task.taskId,
@@ -5486,6 +5612,9 @@ export class BotTaskService {
       eventKind,
       updatedAt: task!.updatedAt,
     });
+    if (updated.settledDelegations.length > 0) {
+      this.handleSettledStaleDelegations(updated.settledDelegations, updated.task.updatedAt, actor);
+    }
     await this.notifyDelegationTaskTransitionIfNeeded({
       task: task!,
       previousStatus: updated.previousStatus,
@@ -6492,6 +6621,13 @@ export class BotTaskService {
       eventKind,
       updatedAt: task!.updatedAt,
     });
+    if (updated.settledDelegations.length > 0) {
+      this.handleSettledStaleDelegations(
+        updated.settledDelegations,
+        updated.task.updatedAt,
+        params.callerBot.id,
+      );
+    }
     await this.notifyDelegationTaskTransitionIfNeeded({
       task: task!,
       previousStatus: updated.previousStatus,
@@ -8833,6 +8969,13 @@ export class BotTaskService {
       eventKind: "status_changed",
       updatedAt: updated.updatedAt,
     });
+    if (updateRes.settledDelegations.length > 0) {
+      this.handleSettledStaleDelegations(
+        updateRes.settledDelegations,
+        updated.updatedAt,
+        meta.actorId,
+      );
+    }
 
     if (updated.sourceThreadId) {
       const srcThread = this.memoryStore.getThread(updated.sourceThreadId);
@@ -9159,6 +9302,13 @@ export class BotTaskService {
   }> {
     const nowMs = params.nowMs ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
+    // Settle stale needs_input delegations on already-terminal tasks before liveMap gating
+    // since this reconciliation depends strictly on local SQLite state.
+    this.settleStaleNeedsInputDelegationsForTerminalTasks({
+      nowIso,
+      actorKind: "system",
+      actorId: "delegation-orphan-reconciler",
+    });
     const minAgeMs = Math.max(
       0,
       params.minCompletedAgeMs ?? BOT_TASK_DELEGATION_ORPHAN_AUTO_DONE_MS,
@@ -9847,6 +9997,13 @@ export class BotTaskService {
         eventKind: "status_changed",
         updatedAt: updated.updatedAt,
       });
+      if (updateRes.settledDelegations.length > 0) {
+        this.handleSettledStaleDelegations(
+          updateRes.settledDelegations,
+          updated.updatedAt,
+          "pr-reconciler",
+        );
+      }
 
       const visitedAncestors = new Set<string>([updated.taskId]);
       let nextParentId = updated.parentTaskId?.trim() || null;

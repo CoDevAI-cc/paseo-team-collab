@@ -143,6 +143,43 @@ import {
   normalizeArchiveMemoryRelPath,
 } from "./bot-store.js";
 
+export const DELEGATION_TASK_SETTLED_TERMINAL_REASON = "task_settled_terminal";
+
+export interface SettledStaleDelegationEntry {
+  delegationId: string;
+  taskId: string;
+  taskStatus: "done" | "cancelled";
+  botId: string;
+  callerBotId: string | null;
+  botAgentId: string;
+  previousStatus: "needs_input";
+  nextStatus: "canceled";
+  reason: typeof DELEGATION_TASK_SETTLED_TERMINAL_REASON;
+}
+
+export function formatTaskSettledDelegationSummary(
+  existingSummary: string | null | undefined,
+  taskId: string,
+  taskStatus: "done" | "cancelled",
+): string {
+  const marker = `[${DELEGATION_TASK_SETTLED_TERMINAL_REASON}] Task ${taskId} reached terminal status '${taskStatus}'.`;
+  const trimmed = existingSummary?.trim() ?? "";
+  if (!trimmed) {
+    return marker.slice(0, 1000);
+  }
+  if (trimmed.includes(`[${DELEGATION_TASK_SETTLED_TERMINAL_REASON}]`)) {
+    return trimmed.slice(0, 1000);
+  }
+  const maxTotal = 1000;
+  const separator = "\n";
+  const maxPrefix = maxTotal - separator.length - marker.length;
+  if (maxPrefix <= 0) {
+    return marker.slice(0, maxTotal);
+  }
+  const prefix = trimmed.length > maxPrefix ? trimmed.slice(0, maxPrefix).trimEnd() : trimmed;
+  return prefix ? `${prefix}${separator}${marker}` : marker;
+}
+
 export type BotDispatchStatus = "running" | "completed" | "failed" | "aborted" | "closed";
 
 export type BotScheduleRunSettlementStatus =
@@ -4161,6 +4198,11 @@ export class BotMemoryStore {
             botId,
             nowIso,
           );
+          this.settleStaleNeedsInputDelegationsForTaskInner(row.task_id, {
+            actorKind: "system",
+            actorId: `bot:${botId}`,
+            nowIso,
+          });
         }
       }
       this.db
@@ -8544,6 +8586,224 @@ export class BotMemoryStore {
     });
   }
 
+  private settleStaleNeedsInputDelegationsForTaskInner(
+    taskId: string,
+    options?: {
+      actorKind?: BotTaskActorKind;
+      actorId?: string | null;
+      nowIso?: string;
+    },
+  ): SettledStaleDelegationEntry[] {
+    const cleanTaskId = taskId.trim();
+    if (!cleanTaskId) return [];
+    const taskRow = this.db
+      .prepare(`SELECT task_id, status, owner_bot_id FROM bot_tasks WHERE task_id = ?`)
+      .get(cleanTaskId) as { task_id: string; status: string; owner_bot_id: string } | undefined;
+    if (!taskRow || (taskRow.status !== "done" && taskRow.status !== "cancelled")) {
+      return [];
+    }
+    const terminalStatus = taskRow.status;
+    const nowIso = options?.nowIso?.trim() || new Date().toISOString();
+    const actorKind: BotTaskActorKind = options?.actorKind ?? "system";
+    const actorId = options?.actorId ?? "delegation-terminal-settler";
+
+    const candidates = this.db
+      .prepare(
+        `SELECT d.delegation_id, d.bot_id, d.caller_bot_id, d.bot_agent_id, d.result_summary
+         FROM bot_delegations d
+         WHERE d.status = 'needs_input'
+           AND (
+             d.task_id = ?
+             OR (
+               (d.task_id IS NULL OR TRIM(d.task_id) = '')
+               AND EXISTS (
+                 SELECT 1
+                 FROM bot_task_links l
+                 WHERE l.kind = 'delegation'
+                   AND l.target_id = d.delegation_id
+                   AND l.task_id = ?
+               )
+             )
+           )
+           AND NOT EXISTS (
+             SELECT 1
+             FROM bot_task_links al
+             JOIN bot_tasks at ON at.task_id = al.task_id
+             WHERE al.kind = 'delegation'
+               AND al.target_id = d.delegation_id
+               AND at.status IN ('pending', 'in_progress', 'waiting', 'blocked')
+           )
+         ORDER BY d.created_at ASC, d.rowid ASC`,
+      )
+      .all(cleanTaskId, cleanTaskId) as Array<{
+      delegation_id: string;
+      bot_id: string;
+      caller_bot_id: string | null;
+      bot_agent_id: string;
+      result_summary: string | null;
+    }>;
+
+    if (candidates.length === 0) {
+      return [];
+    }
+
+    const updateDelegationStmt = this.db.prepare(
+      `UPDATE bot_delegations
+       SET status = 'canceled',
+           result_summary = ?,
+           completed_at = COALESCE(completed_at, ?),
+           updated_at = ?,
+           callback_delivered = 1,
+           callback_delivered_at = COALESCE(callback_delivered_at, ?),
+           callback_retryability = 'permanent',
+           callback_last_error = NULL,
+           callback_next_retry_at = NULL
+       WHERE delegation_id = ?
+         AND status = 'needs_input'`,
+    );
+    const markLinkTerminalStmt = this.db.prepare(
+      `UPDATE bot_task_links
+       SET last_terminal_at = ?
+       WHERE kind = 'delegation' AND target_id = ?`,
+    );
+
+    const settled: SettledStaleDelegationEntry[] = [];
+    for (const candidate of candidates) {
+      const nextSummary = formatTaskSettledDelegationSummary(
+        candidate.result_summary,
+        cleanTaskId,
+        terminalStatus,
+      );
+      const res = updateDelegationStmt.run(
+        nextSummary,
+        nowIso,
+        nowIso,
+        nowIso,
+        candidate.delegation_id,
+      );
+      if (Number(res.changes ?? 0) !== 1) {
+        continue;
+      }
+      markLinkTerminalStmt.run(nowIso, candidate.delegation_id);
+      this.insertTaskEventInner({
+        taskId: cleanTaskId,
+        eventKind: "updated",
+        actorKind,
+        actorId,
+        fromStatus: terminalStatus,
+        toStatus: terminalStatus,
+        fromBotId: candidate.caller_bot_id ?? taskRow.owner_bot_id,
+        toBotId: candidate.bot_id,
+        summary:
+          `Auto-settled stale needs_input delegation ${candidate.delegation_id} (${candidate.bot_id}) as canceled: task ${cleanTaskId} is ${terminalStatus}`.slice(
+            0,
+            500,
+          ),
+        detailJson: JSON.stringify({
+          kind: "delegation_settled_terminal",
+          reason: DELEGATION_TASK_SETTLED_TERMINAL_REASON,
+          delegationId: candidate.delegation_id,
+          previousDelegationStatus: "needs_input",
+          nextDelegationStatus: "canceled",
+          taskStatus: terminalStatus,
+          botId: candidate.bot_id,
+          callerBotId: candidate.caller_bot_id ?? null,
+        }),
+        createdAt: nowIso,
+      });
+      settled.push({
+        delegationId: candidate.delegation_id,
+        taskId: cleanTaskId,
+        taskStatus: terminalStatus,
+        botId: candidate.bot_id,
+        callerBotId: candidate.caller_bot_id ?? null,
+        botAgentId: candidate.bot_agent_id,
+        previousStatus: "needs_input",
+        nextStatus: "canceled",
+        reason: DELEGATION_TASK_SETTLED_TERMINAL_REASON,
+      });
+    }
+
+    if (settled.length > 0) {
+      this.bumpTaskWriteGen();
+    }
+    return settled;
+  }
+
+  settleStaleNeedsInputDelegationsForTask(
+    taskId: string,
+    options?: {
+      actorKind?: BotTaskActorKind;
+      actorId?: string | null;
+      nowIso?: string;
+    },
+  ): SettledStaleDelegationEntry[] {
+    if (this.closed || !taskId.trim()) return [];
+    return this.withImmediateTx(() =>
+      this.settleStaleNeedsInputDelegationsForTaskInner(taskId, options),
+    );
+  }
+
+  settleStaleNeedsInputDelegationsForTerminalTasks(options?: {
+    limit?: number;
+    actorKind?: BotTaskActorKind;
+    actorId?: string | null;
+    nowIso?: string;
+  }): SettledStaleDelegationEntry[] {
+    if (this.closed) return [];
+    const rawLimit = options?.limit ?? 200;
+    const boundedLimit = Math.max(
+      1,
+      Math.min(500, Math.floor(Number.isFinite(rawLimit) ? rawLimit : 200)),
+    );
+    return this.withImmediateTx(() => {
+      const taskRows = this.db
+        .prepare(
+          `SELECT DISTINCT t.task_id
+           FROM bot_tasks t
+           WHERE t.status IN ('done', 'cancelled')
+             AND EXISTS (
+               SELECT 1
+               FROM bot_delegations d
+               WHERE d.status = 'needs_input'
+                 AND (
+                   d.task_id = t.task_id
+                   OR (
+                     (d.task_id IS NULL OR TRIM(d.task_id) = '')
+                     AND EXISTS (
+                       SELECT 1
+                       FROM bot_task_links l
+                       WHERE l.kind = 'delegation'
+                         AND l.target_id = d.delegation_id
+                         AND l.task_id = t.task_id
+                     )
+                   )
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1
+                   FROM bot_task_links al
+                   JOIN bot_tasks at ON at.task_id = al.task_id
+                   WHERE al.kind = 'delegation'
+                     AND al.target_id = d.delegation_id
+                     AND at.status IN ('pending', 'in_progress', 'waiting', 'blocked')
+                 )
+             )
+           ORDER BY t.updated_at ASC, t.task_id ASC
+           LIMIT ?`,
+        )
+        .all(boundedLimit) as Array<{ task_id: string }>;
+
+      const settled: SettledStaleDelegationEntry[] = [];
+      for (const row of taskRows) {
+        const entries = this.settleStaleNeedsInputDelegationsForTaskInner(row.task_id, options);
+        if (entries.length > 0) {
+          settled.push(...entries);
+        }
+      }
+      return settled;
+    });
+  }
+
   updateTask(
     taskId: string,
     patch: BotTaskUpdateDbPatch,
@@ -8556,6 +8816,7 @@ export class BotMemoryStore {
     reassigned: boolean;
     statusChanged: boolean;
     reparentedSubtreeCount: number;
+    settledDelegations: SettledStaleDelegationEntry[];
   } {
     if (this.closed) {
       throw new Error("BotMemoryStore is closed");
@@ -8924,6 +9185,14 @@ export class BotMemoryStore {
         }
       }
 
+      const settledDelegations = isBotTaskTerminalStatus(nextStatus)
+        ? this.settleStaleNeedsInputDelegationsForTaskInner(taskId, {
+            actorKind: patch.eventActorKind ?? "system",
+            actorId: patch.eventActorId ?? null,
+            nowIso,
+          })
+        : [];
+
       return {
         task: this.getTaskInner(taskId)!,
         previousStatus: existing.status,
@@ -8933,6 +9202,7 @@ export class BotMemoryStore {
         reassigned,
         statusChanged,
         reparentedSubtreeCount,
+        settledDelegations,
       };
     });
   }

@@ -661,6 +661,10 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             schedules: nextSchedules,
             updatedAt: new Date().toISOString(),
           });
+          botTaskService?.notifyGraphSync({
+            botIds: liveBot.scope === "team" ? [liveBot.id] : [],
+            eventKind: "sync",
+          });
           recordBotAudit(usageLedger, liveBot, {
             category: "policy_change",
             action: "bot.schedule.upsert",
@@ -722,6 +726,10 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
           ...liveBot,
           schedules: nextSchedules,
           updatedAt: new Date().toISOString(),
+        });
+        botTaskService?.notifyGraphSync({
+          botIds: liveBot.scope === "team" ? [liveBot.id] : [],
+          eventKind: "sync",
         });
         recordBotAudit(usageLedger, liveBot, {
           category: "policy_change",
