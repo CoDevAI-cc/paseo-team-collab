@@ -334,6 +334,26 @@ export function normalizeArchiveMemoryRelPath(rawRelPath: string): string {
   if (!/^memory\/[a-zA-Z0-9._/-]+\.md$/.test(withExt)) {
     throw new Error(`Invalid archive memory filename: ${rawRelPath}`);
   }
+  // Keep reserved core-memory aliases (e.g. memory/./MEMORY.md, memory//MEMORY.md)
+  // canonicalized so write guards return ARCHIVE_CORE_MEMORY_WRITE_ERROR.
+  if (isReservedCoreMemoryArchivePath(withExt)) {
+    return path.posix.normalize(withExt);
+  }
+  if (cleaned.endsWith("/") || withExt.includes("//")) {
+    throw new Error(`Invalid archive memory path: ${rawRelPath}`);
+  }
+  for (const seg of withExt.split("/")) {
+    if (!seg || seg === "." || seg === ".." || seg === ".md") {
+      throw new Error(`Invalid archive memory path: ${rawRelPath}`);
+    }
+  }
+  if (
+    !/^memory\/(?:[a-zA-Z0-9._-]+\/)*[a-zA-Z0-9._-]+\.md$/.test(withExt) ||
+    path.posix.normalize(withExt) !== withExt ||
+    !withExt.startsWith("memory/")
+  ) {
+    throw new Error(`Invalid archive memory filename: ${rawRelPath}`);
+  }
   return withExt;
 }
 

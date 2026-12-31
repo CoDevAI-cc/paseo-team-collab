@@ -254,13 +254,22 @@ export function writeFileAtomicSecure(filePath: string, content: string, mode = 
   ensurePrivateDir(path.dirname(filePath));
   const suffix = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
   const tmpPath = `${filePath}.tmp.${suffix}`;
-  fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode });
   try {
-    fs.chmodSync(tmpPath, mode);
-  } catch {
-    // Ignore chmod error if unsupported
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode });
+    try {
+      fs.chmodSync(tmpPath, mode);
+    } catch {
+      // Ignore chmod error if unsupported
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup error on failed atomic write
+    }
+    throw err;
   }
-  fs.renameSync(tmpPath, filePath);
   try {
     fs.chmodSync(filePath, mode);
   } catch {

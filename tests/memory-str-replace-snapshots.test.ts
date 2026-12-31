@@ -527,6 +527,13 @@ describe("bot_memory_write str_replace & pre-overwrite snapshots", () => {
       "memory\\..\\escape.md",
       "C:\\temp\\a.md",
       "memory/topics/bad\0.md",
+      "memory/./private/alice/prefs.md",
+      "memory//private/alice/prefs.md",
+      "././private/alice/prefs.md",
+      "memory/topics/./a.md",
+      "memory/topics//a.md",
+      "memory/topics/a.md/",
+      "memory/.md",
     ];
     for (const bad of badPaths) {
       expect(() => normalizeArchiveMemoryRelPath(bad)).toThrow();
@@ -616,11 +623,7 @@ describe("bot_memory_write str_replace & pre-overwrite snapshots", () => {
     ).toThrow(/simulated disk full/);
 
     expect(store.readCoreMemory(botId).content).toBe("original core content\n");
-    expect(
-      listFilesRecursive(store.resolveBotMemorySnapshotsDir(botId)).filter((p) =>
-        p.endsWith(".md"),
-      ),
-    ).toEqual([]);
+    expect(listFilesRecursive(store.resolveBotMemorySnapshotsDir(botId))).toEqual([]);
     expect(memoryStore.searchMemory(botId, "mutated", 10)).toEqual([]);
     expect(memoryStore.searchMemory(botId, "original", 10).map((h) => h.relPath)).toEqual([
       "MEMORY.md",
