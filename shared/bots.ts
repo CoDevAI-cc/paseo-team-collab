@@ -162,7 +162,14 @@ export const DEFAULT_BOT_AVATAR: BotAvatar = {
 export const BotMemoryModeSchema = z.enum(["local", "mcp", "hybrid"]);
 export type BotMemoryMode = z.infer<typeof BotMemoryModeSchema>;
 
-export const BotMemoryPolicySchema = z.object({
+export const BotMemoryDreamingModeSchema = z.enum(["proposal", "auto_apply"]);
+export type BotMemoryDreamingMode = z.infer<typeof BotMemoryDreamingModeSchema>;
+
+export const BOT_MEMORY_DREAMING_DEFAULT_COOLDOWN_HOURS = 24 as const;
+export const BOT_MEMORY_DREAMING_MIN_COOLDOWN_HOURS = 6 as const;
+export const BOT_MEMORY_DREAMING_MAX_COOLDOWN_HOURS = 168 as const;
+
+const BotMemoryPolicyCoreSchema = z.object({
   mode: BotMemoryModeSchema.catch("local").default("local"),
   externalMcpIds: z
     .array(z.string().trim().min(1).max(64))
@@ -178,8 +185,30 @@ export const BotMemoryPolicySchema = z.object({
     .max(BOT_CORE_MEMORY_MAX_BYTES)
     .catch(BOT_CORE_MEMORY_DEFAULT_MAX_BYTES)
     .default(BOT_CORE_MEMORY_DEFAULT_MAX_BYTES),
+  dreamingEnabled: z.boolean().catch(false).default(false),
+  dreamingMode: BotMemoryDreamingModeSchema.catch("proposal").default("proposal"),
+  dreamingCooldownHours: z
+    .number()
+    .int()
+    .min(BOT_MEMORY_DREAMING_MIN_COOLDOWN_HOURS)
+    .max(BOT_MEMORY_DREAMING_MAX_COOLDOWN_HOURS)
+    .catch(BOT_MEMORY_DREAMING_DEFAULT_COOLDOWN_HOURS)
+    .default(BOT_MEMORY_DREAMING_DEFAULT_COOLDOWN_HOURS),
 });
-export type BotMemoryPolicy = z.infer<typeof BotMemoryPolicySchema>;
+
+export type BotMemoryPolicy = Omit<
+  z.output<typeof BotMemoryPolicyCoreSchema>,
+  "dreamingEnabled" | "dreamingMode" | "dreamingCooldownHours"
+> & {
+  dreamingEnabled?: boolean;
+  dreamingMode?: BotMemoryDreamingMode;
+  dreamingCooldownHours?: number;
+};
+
+export const BotMemoryPolicySchema: z.ZodType<
+  BotMemoryPolicy,
+  z.input<typeof BotMemoryPolicyCoreSchema>
+> = BotMemoryPolicyCoreSchema;
 
 export const DEFAULT_BOT_MEMORY_POLICY: BotMemoryPolicy = {
   mode: "local",
@@ -188,6 +217,9 @@ export const DEFAULT_BOT_MEMORY_POLICY: BotMemoryPolicy = {
   dailyAutoFold: false,
   recentDailyDays: 1,
   coreMemoryMaxBytes: BOT_CORE_MEMORY_DEFAULT_MAX_BYTES,
+  dreamingEnabled: false,
+  dreamingMode: "proposal",
+  dreamingCooldownHours: BOT_MEMORY_DREAMING_DEFAULT_COOLDOWN_HOURS,
 };
 
 export const BotKnowledgeModeSchema = z.enum(["local", "hub", "hybrid"]);
@@ -1435,9 +1467,13 @@ export function classifyMemoryRelPath(relPath: string): {
   if (/^memory\/topics\/.+\.md$/.test(normalized)) {
     return { scope: "topic", ownerMemberId: null };
   }
-  const privMatch = /^memory\/private\/([a-zA-Z0-9._-]+)\/.+\.md$/.exec(normalized);
+  const privMatch = /^memory\/private\/([a-zA-Z0-9._-]+)\/.+\.md$/i.exec(normalized);
   if (privMatch?.[1]) {
-    return { scope: "private", ownerMemberId: privMatch[1].toLowerCase() };
+    const owner = privMatch[1].toLowerCase();
+    if (owner !== "." && owner !== "..") {
+      return { scope: "private", ownerMemberId: owner };
+    }
+    return { scope: "private", ownerMemberId: null };
   }
   return { scope: "shared", ownerMemberId: null };
 }
@@ -4357,7 +4393,7 @@ export function buildDefaultLearningSchedule(
       "1. Call bot_recent_work_digest(days=7) to review recent user-agent sessions, repeated corrections/failures, and permission friction.",
       "2. Inspect current baseline: call bot_memory_read('MEMORY.md'), bot_memory_read('memory/anti-preferences.md'), and bot_knowledge_list() (ignore missing files), and cross-check your injected [Bot Soul], [Bot Operating Manual] (AGENTS.md), [User / Team Profile] (shared profile + USER.md), and [Skills Index].",
       "3. Summarize project details and session takeaways into memory/daily/<YYYY-MM-DD>.md (or memory/topics/<slug>.md) via bot_memory_write(target='archive').",
-      "4. Auto-merge & deduplicate durable user preferences and active working context into MEMORY.md via bot_memory_write(target='core', mode='replace'), pruning stale items and avoiding rules already defined in SOUL.md or AGENTS.md to stay within coreMemoryMaxBytes.",
+      "4. Auto-merge & deduplicate durable user preferences and active working context into MEMORY.md via bot_memory_write(target='core', mode='replace'), pruning stale items and avoiding rules already defined in SOUL.md or AGENTS.md to stay within coreMemoryMaxBytes. Focus here on 7-day work digests and bot_propose_evolution; leave cross-file contradiction cleanup and knowledge conflict resolution to offline dreaming (when enabled) to avoid overwriting each other.",
       "5. If a durable structural improvement or knowledge promotion emerges (and does not conflict with memory/anti-preferences.md), apply this routing order and submit COMPLETE updated Markdown via bot_propose_evolution (never edit protected files directly):",
       "   Routing order: (1) owner/team facts -> shared profile (human-only, NEVER propose) -> (2) bot-private supplement/override to owner profile -> user_override -> (3) volatile context/logs/preferences -> MEMORY.md / memory/ (direct bot_memory_write) -> (4) who I am / tone / red lines -> soul -> (5) per-turn routines / tools / gates -> agents -> (6) multi-step playbook for a task class -> private_skill -> (7) stable read-only reference facts -> knowledge.",
       "   7-layer definitions:",

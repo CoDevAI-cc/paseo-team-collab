@@ -7,6 +7,7 @@ import { createAgentTurnAfterHandler } from "./server/agent-turn-after.js";
 import { AttributionGuard } from "./server/attribution-guard.js";
 import { BotDelegationCoordinator } from "./server/bot-delegation.js";
 import { BotGraphService } from "./server/bot-graph-service.js";
+import { BotMemoryDreamer } from "./server/bot-memory-dreamer.js";
 import { BotMemoryStore } from "./server/bot-memory.js";
 import { BotNotifier } from "./server/bot-notifier.js";
 import { BotRuntime } from "./server/bot-runtime.js";
@@ -94,6 +95,8 @@ import {
 import {
   appearanceSettings,
   BotDefinitionSchema,
+  canMemberEditBot,
+  canMemberViewBot,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
   DEFAULT_TEAM_COLLAB_SETTINGS,
   DEFAULT_HOST_MODEL_ROUTING_SETTINGS,
@@ -156,6 +159,9 @@ import {
   teamCollabBotsListRpc,
   teamCollabBotsMarkReadRpc,
   teamCollabBotsMemoryDeleteRpc,
+  teamCollabBotsMemoryDreamApplyRpc,
+  teamCollabBotsMemoryDreamListRpc,
+  teamCollabBotsMemoryDreamRunRpc,
   teamCollabBotsMemoryFoldRpc,
   teamCollabBotsMemorySearchRpc,
   teamCollabBotsProfileGetRpc,
@@ -1381,6 +1387,15 @@ export default function contribute(
   const RESULT_OVERFLOW_GC_INITIAL_DELAY_MS = 2 * 60_000;
   const DAILY_MEMORY_FOLD_INTERVAL_MS = 6 * 60 * 60_000;
   const DAILY_MEMORY_FOLD_INITIAL_DELAY_MS = 5 * 60_000;
+  const MEMORY_DREAM_INTERVAL_MS = 6 * 60 * 60_000;
+  const MEMORY_DREAM_INITIAL_DELAY_MS = 10 * 60_000;
+  const botMemoryDreamer = new BotMemoryDreamer({
+    botStore,
+    memoryStore: botMemoryStore,
+    modelRouter,
+    usageLedger,
+    getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
+  });
   const RECIPE_RUNS_INGEST_INTERVAL_MS = 60_000;
   const RECIPE_RUNS_INGEST_INITIAL_DELAY_MS = 60_000;
   const hubRecipeRunsReporter = new HubRecipeRunsReporter({
@@ -1396,6 +1411,7 @@ export default function contribute(
   let lastOrphanDelegationReconcileMs = 0;
   let lastResultOverflowGcMs = 0;
   let lastDailyMemoryFoldMs = 0;
+  let lastMemoryDreamMs = 0;
   let lastRecipeRunsIngestMs = 0;
   let staleDelegationSweepInFlight = false;
   let taskCompletedSweepInFlight = false;
@@ -1404,6 +1420,7 @@ export default function contribute(
   let orphanDelegationReconcileInFlight = false;
   let resultOverflowGcInFlight = false;
   let dailyMemoryFoldInFlight = false;
+  let memoryDreamInFlight = false;
   botScheduler = new BotScheduler({
     botStore,
     memoryStore: botMemoryStore,
@@ -1547,6 +1564,27 @@ export default function contribute(
         } finally {
           dailyMemoryFoldInFlight = false;
         }
+      }
+      const memoryDreamDue =
+        lastMemoryDreamMs === 0
+          ? nowMs - daemonStartedAtMs >= MEMORY_DREAM_INITIAL_DELAY_MS
+          : nowMs - lastMemoryDreamMs >= MEMORY_DREAM_INTERVAL_MS;
+      if (paseo && !memoryDreamInFlight && memoryDreamDue) {
+        memoryDreamInFlight = true;
+        lastMemoryDreamMs = nowMs;
+        void botMemoryDreamer
+          .runForAllEligibleBots({ paseo, nowMs })
+          .then((dreamRes) => {
+            if (dreamRes.results.some((r) => r.metrics.opsApplied > 0)) {
+              invalidateRpcReadCache(BRAIN_READ_CACHE_BUCKETS);
+            }
+          })
+          .catch((err) => {
+            console.warn("[TeamCollab] Offline memory dreaming tick failed:", err);
+          })
+          .finally(() => {
+            memoryDreamInFlight = false;
+          });
       }
       const recipeRunsIngestDue =
         lastRecipeRunsIngestMs === 0
@@ -3334,6 +3372,63 @@ export default function contribute(
     await initialSettingsReady;
     const res = await botRuntime.foldDailyMemories(input);
     invalidateRpcReadCache(BRAIN_READ_CACHE_BUCKETS);
+    return res;
+  });
+  server.handle(teamCollabBotsMemoryDreamRunRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(servicePaseo);
+    const bot = botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    if (!canMemberEditBot(bot, input.actorMemberId)) {
+      throw new Error(`Permission denied: member cannot run dreaming for bot '${bot.id}'`);
+    }
+    const res = await botMemoryDreamer.runForBot(bot.id, {
+      paseo: servicePaseo,
+      source: "manual",
+      bypassEnabled: true,
+      bypassCooldown: input.bypassCooldown,
+      ignoreFingerprint: input.ignoreFingerprint,
+    });
+    if (res.metrics.opsApplied > 0) {
+      invalidateRpcReadCache(BRAIN_READ_CACHE_BUCKETS);
+    }
+    return res;
+  });
+  server.handle(teamCollabBotsMemoryDreamListRpc, async (input) => {
+    await initialSettingsReady;
+    const bot = botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    const roster = secretStore.getEffectiveRoster(cachedSettings.members);
+    const actorKey = input.actorMemberId.trim().toLowerCase();
+    const memberTeams = roster.find((m) => m.id.trim().toLowerCase() === actorKey)?.teams ?? [];
+    if (!canMemberViewBot(bot, input.actorMemberId, memberTeams)) {
+      throw new Error(`Permission denied: member cannot view dream proposals for bot '${bot.id}'`);
+    }
+    return {
+      ok: true,
+      botId: bot.id,
+      proposals: botMemoryDreamer.listProposals(bot.id, input.limit),
+    };
+  });
+  server.handle(teamCollabBotsMemoryDreamApplyRpc, async (input) => {
+    await initialSettingsReady;
+    const bot = botStore.getBot(input.botId);
+    if (!bot) {
+      throw new Error(`Bot '${input.botId}' not found`);
+    }
+    if (!canMemberEditBot(bot, input.actorMemberId)) {
+      throw new Error(`Permission denied: member cannot apply dream proposal for bot '${bot.id}'`);
+    }
+    const res = botMemoryDreamer.applyProposal(bot.id, input.proposalId);
+    if (res.opsApplied > 0) {
+      invalidateRpcReadCache(BRAIN_READ_CACHE_BUCKETS);
+    }
     return res;
   });
   server.handle(teamCollabBotsTriggerRunRpc, async (input, { paseo }) => {

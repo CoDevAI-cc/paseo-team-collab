@@ -1978,3 +1978,148 @@ export const teamCollabBotsDelegationFooterEventsSubscription = definePermittedS
 export type TeamCollabBotsDelegationFooterEventsSubscriptionEvent = z.infer<
   typeof teamCollabBotsDelegationFooterEventsSubscription.event
 >;
+
+export const BotDreamProposalIdSchema = z.string().regex(/^dream_[0-9]{13}_[a-f0-9]{8}$/);
+
+export const BotDreamConflictTypeSchema = z.enum([
+  "duplicate",
+  "stale",
+  "contradiction_with_knowledge",
+  "contradiction_internal",
+]);
+
+export const BotDreamProposalStatusSchema = z.enum([
+  "pending",
+  "applied",
+  "partial_applied",
+  "aborted_mismatch",
+]);
+
+export const BotDreamProposalOpSchema = z.object({
+  relPath: z.string().trim().min(1).max(240),
+  conflictType: BotDreamConflictTypeSchema,
+  reason: z.string().trim().min(1).max(500),
+  oldText: z.string().min(1).max(16_000),
+  newText: z.string().max(16_000),
+  expectedSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  diffPreview: z.string().max(4_000),
+});
+
+export const BotDreamRejectedOpSchema = z.object({
+  relPath: z.string().max(240),
+  reason: z.string().max(300),
+});
+
+export const BotDreamMetricsSchema = z.object({
+  conflictsDetected: z.number().int().nonnegative(),
+  opsApplied: z.number().int().nonnegative(),
+  bytesDelta: z.number().int(),
+  costUsd: z.number().nonnegative(),
+  durationMs: z.number().int().nonnegative(),
+  hashMismatchOrRollback: z.number().int().nonnegative(),
+});
+
+export const BotDreamProposalRecordSchema = z.object({
+  proposalId: BotDreamProposalIdSchema,
+  botId: z.string().min(1).max(128),
+  mode: z.enum(["proposal", "auto_apply"]),
+  status: BotDreamProposalStatusSchema,
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+  appliedAt: z.string().nullable().default(null),
+  providerUsed: z.string().nullable().default(null),
+  inputFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  summary: z.string().max(500),
+  ops: z.array(BotDreamProposalOpSchema).max(12),
+  rejectedOps: z.array(BotDreamRejectedOpSchema).default([]),
+  metrics: BotDreamMetricsSchema,
+});
+
+export const teamCollabBotsMemoryDreamRunRpc = definePermittedRpc({
+  name: "team-collab.bots.memory-dream.run",
+  permissions: ["daemon.manage"],
+  input: z.object({
+    botId: BotIdSchema,
+    actorMemberId: z.string().trim().min(1).max(64),
+    bypassCooldown: z.boolean().optional().default(true),
+    ignoreFingerprint: z.boolean().optional().default(false),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    botId: z.string(),
+    status: z.enum([
+      "succeeded",
+      "skipped_disabled",
+      "skipped_unchanged",
+      "skipped_cooldown",
+      "skipped_budget",
+      "skipped_quiet_hours",
+      "skipped_in_flight",
+      "failed",
+    ]),
+    proposalId: z.string().nullable(),
+    proposal: BotDreamProposalRecordSchema.nullable(),
+    rejectedOps: z.array(BotDreamRejectedOpSchema),
+    metrics: BotDreamMetricsSchema.extend({
+      runs: z.string(),
+    }),
+    providerUsed: z.string().nullable(),
+    error: z.string().nullable(),
+  }),
+});
+export type TeamCollabBotsMemoryDreamRunInput = z.infer<
+  typeof teamCollabBotsMemoryDreamRunRpc.input
+>;
+export type TeamCollabBotsMemoryDreamRunOutput = z.infer<
+  typeof teamCollabBotsMemoryDreamRunRpc.output
+>;
+
+export const teamCollabBotsMemoryDreamListRpc = definePermittedRpc({
+  name: "team-collab.bots.memory-dream.proposals",
+  permissions: ["workspace.read"],
+  input: z.object({
+    botId: BotIdSchema,
+    actorMemberId: z.string().trim().min(1).max(64),
+    limit: z.number().int().min(1).max(20).optional().default(20),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    botId: z.string(),
+    proposals: z.array(BotDreamProposalRecordSchema),
+  }),
+});
+export type TeamCollabBotsMemoryDreamListInput = z.infer<
+  typeof teamCollabBotsMemoryDreamListRpc.input
+>;
+export type TeamCollabBotsMemoryDreamListOutput = z.infer<
+  typeof teamCollabBotsMemoryDreamListRpc.output
+>;
+
+export const teamCollabBotsMemoryDreamApplyRpc = definePermittedRpc({
+  name: "team-collab.bots.memory-dream.apply",
+  permissions: ["daemon.manage"],
+  input: z.object({
+    botId: BotIdSchema,
+    actorMemberId: z.string().trim().min(1).max(64),
+    proposalId: BotDreamProposalIdSchema,
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    botId: z.string(),
+    proposalId: z.string(),
+    status: BotDreamProposalStatusSchema,
+    appliedFiles: z.array(z.string()),
+    snapshotsCreated: z.array(z.string()),
+    opsApplied: z.number().int().nonnegative(),
+    bytesDelta: z.number().int(),
+    hashMismatchOrRollback: z.number().int().nonnegative(),
+    errors: z.array(z.string()),
+    durationMs: z.number().int().nonnegative(),
+  }),
+});
+export type TeamCollabBotsMemoryDreamApplyInput = z.infer<
+  typeof teamCollabBotsMemoryDreamApplyRpc.input
+>;
+export type TeamCollabBotsMemoryDreamApplyOutput = z.infer<
+  typeof teamCollabBotsMemoryDreamApplyRpc.output
+>;
