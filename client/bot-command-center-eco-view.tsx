@@ -57,6 +57,8 @@ export const ECO_NARROW_BREAKPOINT = 640;
 export const ECO_DESKTOP_MIN_SCALE = 0.68;
 export const ECO_MOBILE_MIN_SCALE = 0.24;
 
+export const ECO_DESKTOP_MAX_UPSCALE = 1.24;
+
 export interface ComputeEcoFitScaleInput {
   platformOs: string;
   containerWidth: number;
@@ -64,6 +66,9 @@ export interface ComputeEcoFitScaleInput {
   canvasWidth: number;
   canvasHeight: number;
   groupBy: CommandCenterGroupBy;
+  contentWidth?: number;
+  contentHeight?: number;
+  maxScale?: number;
 }
 
 /**
@@ -71,7 +76,9 @@ export interface ComputeEcoFitScaleInput {
  * - Native (`ios`/`android`) always returns `1` (native renders `CommandCenterEcoListView`).
  * - Web narrow viewports (`< 640px`) relax the minimum floor to `0.24` so the full canvas fits
  *   without right-half clipping.
- * - Web desktop/tablet (`>= 640px`) preserves the `0.68` floor and exact frame-1 formula.
+ * - Web desktop/tablet (`>= 640px`) preserves the `0.68` floor and exact frame-1 formula when
+ *   called with default `maxScale = 1`. Sparse content callers may pass `contentWidth` /
+ *   `contentHeight` and `maxScale` (up to `ECO_DESKTOP_MAX_UPSCALE`) to center and gently zoom in.
  */
 export function computeEcoFitScale({
   platformOs,
@@ -80,22 +87,32 @@ export function computeEcoFitScale({
   canvasWidth,
   canvasHeight,
   groupBy,
+  contentWidth,
+  contentHeight,
+  maxScale = 1,
 }: ComputeEcoFitScaleInput): number {
   if (platformOs !== "web") {
     return 1;
   }
   const isNarrowWeb = containerWidth < ECO_NARROW_BREAKPOINT;
   const safeContainerW = Math.max(isNarrowWeb ? 240 : 320, containerWidth - 6);
-  const widthScale = Math.min(1, safeContainerW / Math.max(1, canvasWidth));
-  let heightScale = 1;
+  const fitW = Math.max(1, contentWidth ?? canvasWidth);
+  const fitH = Math.max(1, contentHeight ?? canvasHeight);
+  const effectiveMax = isNarrowWeb ? 1 : Math.max(1, Math.min(ECO_DESKTOP_MAX_UPSCALE, maxScale));
+  const widthScale = Math.min(effectiveMax, safeContainerW / fitW);
+  let heightScale = effectiveMax;
   if (availableHeight > 120) {
-    heightScale = Math.min(1, (availableHeight - 16) / Math.max(1, canvasHeight));
+    heightScale = Math.min(effectiveMax, (availableHeight - 16) / fitH);
   } else if (safeContainerW >= 960) {
     // Frame-1 conservative cap before onLayout reports stage height (keeps scaledH <= 580px at 1440×900)
-    heightScale = groupBy === "project" ? 0.74 : 0.78;
+    if (effectiveMax > 1) {
+      heightScale = Math.min(effectiveMax, 580 / fitH);
+    } else {
+      heightScale = groupBy === "project" ? 0.74 : 0.78;
+    }
   }
   const minScale = isNarrowWeb ? ECO_MOBILE_MIN_SCALE : ECO_DESKTOP_MIN_SCALE;
-  return Math.max(minScale, Math.min(1, widthScale, heightScale));
+  return Math.max(minScale, Math.min(effectiveMax, widthScale, heightScale));
 }
 
 export interface CommandCenterEcoListViewProps {
@@ -952,6 +969,12 @@ function BotCommandCenterEcoMapView({
     [topology, extraEdges, visibleBots, groups, show30dOverlay, palette, logicalHeight],
   );
 
+  const isSparseEco = ecoLayout.workspaceNodes.length <= 2;
+  const bounds = ecoLayout.contentBounds;
+  const useContentFraming = containerWidth >= ECO_NARROW_BREAKPOINT && isSparseEco;
+  const fitWidth = useContentFraming ? bounds.width : ecoLayout.width;
+  const fitHeight = useContentFraming ? bounds.height : ecoLayout.height;
+
   const fitScale = useMemo(
     () =>
       computeEcoFitScale({
@@ -961,12 +984,59 @@ function BotCommandCenterEcoMapView({
         canvasWidth: ecoLayout.width,
         canvasHeight: ecoLayout.height,
         groupBy,
+        ...(useContentFraming
+          ? {
+              contentWidth: fitWidth,
+              contentHeight: fitHeight,
+              maxScale: ECO_DESKTOP_MAX_UPSCALE,
+            }
+          : {}),
       }),
-    [availableHeight, containerWidth, ecoLayout.height, ecoLayout.width, groupBy],
+    [
+      availableHeight,
+      containerWidth,
+      ecoLayout.height,
+      ecoLayout.width,
+      fitHeight,
+      fitWidth,
+      groupBy,
+      useContentFraming,
+    ],
   );
 
-  const scaledW = Math.round(ecoLayout.width * fitScale);
-  const scaledH = Math.round(ecoLayout.height * fitScale);
+  const scaledW = Math.round(fitWidth * fitScale);
+  const scaledH = Math.round(fitHeight * fitScale);
+  const canvasOffsetX = useContentFraming ? Math.round(-bounds.minX * fitScale) : 0;
+  const canvasOffsetY = useContentFraming ? Math.round(-bounds.minY * fitScale) : 0;
+
+  const renderedNodeKeys = useMemo(() => {
+    const keys = new Set<string>();
+    if (ecoLayout.owner) keys.add(ecoLayout.owner.member.nodeKey);
+    ecoLayout.extraOwners.forEach((eo) => keys.add(eo.member.nodeKey));
+    ecoLayout.bots.forEach((bn) => keys.add(bn.bot.nodeKey));
+    ecoLayout.workspaceNodes.forEach((wn) => keys.add(wn.entry.workspace.nodeKey));
+    return keys;
+  }, [ecoLayout.bots, ecoLayout.extraOwners, ecoLayout.owner, ecoLayout.workspaceNodes]);
+
+  const wsLabelWidthByKey = useMemo(() => {
+    const map = new Map<string, number>();
+    const nodes = ecoLayout.workspaceNodes;
+    nodes.forEach((wn) => {
+      let minSameRowDx = Number.POSITIVE_INFINITY;
+      nodes.forEach((other) => {
+        if (other.entry.workspace.nodeKey === wn.entry.workspace.nodeKey) return;
+        if (Math.abs(other.cy - wn.cy) < 56) {
+          const dx = Math.abs(other.cx - wn.cx);
+          if (dx < minSameRowDx) minSameRowDx = dx;
+        }
+      });
+      const width = Number.isFinite(minSameRowDx)
+        ? Math.max(140, Math.min(208, Math.floor(minSameRowDx - 12)))
+        : 208;
+      map.set(wn.entry.workspace.nodeKey, width);
+    });
+    return map;
+  }, [ecoLayout.workspaceNodes]);
 
   const ownerRing = useMemo(() => resolveOwnerCenterRingTokens(palette), [palette]);
 
@@ -1068,51 +1138,60 @@ function BotCommandCenterEcoMapView({
 
   const svgEdges: CommandCenterEcoSvgEdgeSpec[] = useMemo(
     () =>
-      ecoLayout.edges.map((ep) => {
-        const isActive = hoveredEdgeKey === ep.edgeKey || selectedKey === ep.edgeKey;
-        let stroke = resolveBucketColor(ep.bucket, palette);
-        if (ep.isHistory) {
-          stroke = palette.textMuted;
-        } else if (ep.isBlocked) {
-          stroke = palette.bad;
-        }
-        let strokeWidth = 1.5;
-        if (isActive) {
-          strokeWidth = 2.6;
-        } else if (ep.isBlocked) {
-          strokeWidth = 2.1;
-        }
-        let dashArray: string | undefined;
-        if (ep.isHistory) {
-          dashArray = "2 4";
-        } else if (ep.isBlocked) {
-          dashArray = "5 4";
-        }
-        let opacity = 0.62;
-        if (isActive) {
-          opacity = 1;
-        } else if (ep.isHistory) {
-          opacity = 0.42;
-        } else if (ep.isBlocked) {
-          opacity = 0.85;
-        }
-        return {
-          edgeKey: ep.edgeKey,
-          d: ep.d,
-          stroke,
-          strokeWidth,
-          dashArray,
-          opacity,
-          animated: ep.animated,
-          pulseDurationSec: ep.pulseDurationSec,
-          ariaLabel: t("botGraph.ccEdgeAriaLabel", { count: ep.count }),
-          onPress:
-            ep.sourceEdges.length > 0 || ep.isBlocked ? () => handleEdgePress(ep) : undefined,
-          onHoverIn: () => setHoveredEdgeKey(ep.edgeKey),
-          onHoverOut: () => setHoveredEdgeKey((cur) => (cur === ep.edgeKey ? null : cur)),
-        };
-      }),
-    [ecoLayout.edges, handleEdgePress, hoveredEdgeKey, selectedKey, palette, t],
+      ecoLayout.edges
+        .filter(
+          (ep) =>
+            ep.d.trim().length > 0 &&
+            renderedNodeKeys.has(ep.fromNodeKey) &&
+            renderedNodeKeys.has(ep.toNodeKey),
+        )
+        .map((ep) => {
+          const isActive = hoveredEdgeKey === ep.edgeKey || selectedKey === ep.edgeKey;
+          let stroke = resolveBucketColor(ep.bucket, palette);
+          if (ep.isHistory) {
+            stroke = palette.ok;
+          } else if (ep.isBlocked) {
+            stroke = palette.bad;
+          }
+          let strokeWidth = 1.6;
+          if (isActive) {
+            strokeWidth = ep.isBlocked ? 2.8 : 2.6;
+          } else if (ep.isBlocked) {
+            strokeWidth = 2.2;
+          } else if (ep.isHistory) {
+            strokeWidth = 1.5;
+          }
+          let dashArray: string | undefined;
+          if (ep.isHistory) {
+            dashArray = "4 4";
+          } else if (ep.isBlocked) {
+            dashArray = "5 4";
+          }
+          let opacity = 0.76;
+          if (isActive) {
+            opacity = 1;
+          } else if (ep.isHistory) {
+            opacity = palette.isDark ? 0.72 : 0.68;
+          } else if (ep.isBlocked) {
+            opacity = 0.92;
+          }
+          return {
+            edgeKey: ep.edgeKey,
+            d: ep.d,
+            stroke,
+            strokeWidth,
+            dashArray,
+            opacity,
+            animated: ep.animated,
+            pulseDurationSec: ep.pulseDurationSec,
+            ariaLabel: t("botGraph.ccEdgeAriaLabel", { count: ep.count }),
+            onPress:
+              ep.sourceEdges.length > 0 || ep.isBlocked ? () => handleEdgePress(ep) : undefined,
+            onHoverIn: () => setHoveredEdgeKey(ep.edgeKey),
+            onHoverOut: () => setHoveredEdgeKey((cur) => (cur === ep.edgeKey ? null : cur)),
+          };
+        }),
+    [ecoLayout.edges, handleEdgePress, hoveredEdgeKey, renderedNodeKeys, selectedKey, palette, t],
   );
 
   const svgRings: CommandCenterEcoSvgRingSpec[] = useMemo(
@@ -1238,7 +1317,7 @@ function BotCommandCenterEcoMapView({
   };
 
   const scaleTransformStyle =
-    fitScale < 1
+    fitScale !== 1
       ? ({
           transform: `scale(${fitScale.toFixed(4)})`,
           transformOrigin: "top left",
@@ -1254,6 +1333,7 @@ function BotCommandCenterEcoMapView({
           {
             width: scaledW,
             height: scaledH,
+            alignSelf: "center",
             backgroundColor: palette.bg,
           },
         ]}
@@ -1262,6 +1342,8 @@ function BotCommandCenterEcoMapView({
           style={[
             styles.canvasShell,
             {
+              left: canvasOffsetX,
+              top: canvasOffsetY,
               width: ecoLayout.width,
               height: ecoLayout.height,
               backgroundColor: palette.bg,
@@ -1276,6 +1358,7 @@ function BotCommandCenterEcoMapView({
             orbitCenterX={ecoLayout.orbitCenterX}
             orbitCenterY={ecoLayout.orbitCenterY}
             orbitRadius={ecoLayout.orbitRadius}
+            ownerRadius={ecoLayout.owner?.r ?? 42}
             orbitStroke={withColorAlpha(palette.accent, palette.isDark ? 0.3 : 0.25)}
             accentColor={palette.accent}
             clusters={svgClusters}
@@ -1293,8 +1376,8 @@ function BotCommandCenterEcoMapView({
               pointerEvents="none"
               style={{
                 position: "absolute",
-                right: 16,
-                top: 10,
+                right: useContentFraming ? Math.max(12, ecoLayout.width - bounds.maxX + 12) : 16,
+                top: useContentFraming ? Math.max(8, bounds.minY + 4) : 10,
                 zIndex: 8,
                 paddingHorizontal: 8,
                 paddingVertical: 3,
@@ -1397,11 +1480,17 @@ function BotCommandCenterEcoMapView({
 
           {/* Clickable edge count capsules for real collaboration & 30d history edges */}
           {ecoLayout.edges
-            .filter((ep) => ep.sourceEdges.length > 0)
+            .filter(
+              (ep) =>
+                ep.sourceEdges.length > 0 &&
+                ep.d.trim().length > 0 &&
+                renderedNodeKeys.has(ep.fromNodeKey) &&
+                renderedNodeKeys.has(ep.toNodeKey),
+            )
             .map((ep) => {
               let stroke = resolveBucketColor(ep.bucket, palette);
               if (ep.isHistory) {
-                stroke = palette.textMuted;
+                stroke = palette.ok;
               } else if (ep.isBlocked) {
                 stroke = palette.bad;
               }
@@ -1472,8 +1561,7 @@ function BotCommandCenterEcoMapView({
               botBorderColor = palette.warn;
             }
 
-            const isTopCenterBot =
-              Math.abs(bn.cx - ecoLayout.orbitCenterX) < 30 && bn.cy < ecoLayout.orbitCenterY;
+            const isUpperHalfBot = bn.cy < ecoLayout.orbitCenterY - 12;
             const outLabel =
               blockedCount === 0
                 ? formatOutgoingSummaryLabel(bot.outgoingSummary, outgoingFormatters)
@@ -1521,49 +1609,63 @@ function BotCommandCenterEcoMapView({
                   />
                 </Pressable>
 
-                {/* Non-overlapping bot label + status badge (+ outgoing/history pills when clear of owner ring) */}
+                {/* Non-overlapping bot label + status badge (+ outgoing/history pills when in lower half) */}
                 <View
                   testID={`bot-caption-wrap-${bot.botId}`}
                   style={[
                     styles.botCaptionWrap,
                     {
-                      top: orbSize + (isTopCenterBot ? 2 : 4),
+                      top: orbSize + (isUpperHalfBot ? 2 : 4),
                       left: bn.r - 78,
-                      gap: isTopCenterBot ? 1 : 2,
+                      gap: isUpperHalfBot ? 2 : 3,
                     },
                   ]}
                 >
-                  <Text numberOfLines={1} style={[styles.botShortLabel, { color: palette.text }]}>
-                    {bn.shortLabel}
-                  </Text>
-                  <Pressable
-                    testID={`bot-badge-status-${bot.botId}`}
-                    accessibilityRole="button"
-                    accessibilityLabel={ariaLabel}
-                    onPress={() => {
-                      if (
-                        (blockedCount > 0 || bot.driftAlertTaskCount > 0) &&
-                        onOpenBotBlockedTasks
-                      ) {
-                        onOpenBotBlockedTasks(bot);
-                      } else {
-                        onBotPress();
-                      }
-                    }}
+                  <Text
+                    numberOfLines={1}
                     style={[
-                      styles.botStatusPill,
+                      styles.botShortLabel,
                       {
-                        backgroundColor: resolveBucketSoftColor(bn.bucket, palette),
-                        borderColor: resolveBucketBorderColor(bn.bucket, palette),
+                        color: palette.text,
+                        backgroundColor: withColorAlpha(palette.bg, 0.92),
                       },
                     ]}
                   >
-                    <Text numberOfLines={1} style={[styles.botStatusText, { color: bucketColor }]}>
-                      {badgeLabel}
-                    </Text>
-                  </Pressable>
+                    {bn.shortLabel}
+                  </Text>
+                  <View style={[styles.botStatusBackdrop, { backgroundColor: palette.surface1 }]}>
+                    <Pressable
+                      testID={`bot-badge-status-${bot.botId}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={ariaLabel}
+                      onPress={() => {
+                        if (
+                          (blockedCount > 0 || bot.driftAlertTaskCount > 0) &&
+                          onOpenBotBlockedTasks
+                        ) {
+                          onOpenBotBlockedTasks(bot);
+                        } else {
+                          onBotPress();
+                        }
+                      }}
+                      style={[
+                        styles.botStatusPill,
+                        {
+                          backgroundColor: resolveBucketSoftColor(bn.bucket, palette),
+                          borderColor: resolveBucketBorderColor(bn.bucket, palette),
+                        },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.botStatusText, { color: bucketColor }]}
+                      >
+                        {badgeLabel}
+                      </Text>
+                    </Pressable>
+                  </View>
 
-                  {!isTopCenterBot && outLabel ? (
+                  {!isUpperHalfBot && outLabel ? (
                     <Pressable
                       testID={`bot-badge-out-${bot.botId}`}
                       accessibilityRole="button"
@@ -1572,8 +1674,8 @@ function BotCommandCenterEcoMapView({
                       style={[
                         styles.botOutSummaryPill,
                         {
-                          backgroundColor: palette.surface2,
-                          borderColor: palette.border,
+                          backgroundColor: palette.surface1,
+                          borderColor: palette.borderStrong,
                         },
                       ]}
                     >
@@ -1586,13 +1688,13 @@ function BotCommandCenterEcoMapView({
                     </Pressable>
                   ) : null}
 
-                  {!isTopCenterBot && show30dOverlay ? (
+                  {!isUpperHalfBot && show30dOverlay ? (
                     <View
                       testID={`bot-badge-hist-${bot.botId}`}
                       style={[
                         styles.botHistPill,
                         {
-                          backgroundColor: palette.surface2,
+                          backgroundColor: palette.surface1,
                           borderColor: palette.borderStrong,
                         },
                       ]}
@@ -1637,13 +1739,14 @@ function BotCommandCenterEcoMapView({
                   </View>
                 ) : null}
 
-                {/* Top-center bot places outgoing summary cleanly above its schedule pill */}
-                {isTopCenterBot && outLabel ? (
+                {/* Upper-half bots stack outgoing summary cleanly above the schedule pill */}
+                {isUpperHalfBot && outLabel ? (
                   <View
+                    testID={`bot-out-top-wrap-${bot.botId}`}
                     pointerEvents="box-none"
                     style={[
                       styles.botOutSummaryTopWrap,
-                      { top: scheduleBadgeText ? -51 : -29, left: bn.r - 78 },
+                      { top: scheduleBadgeText ? -52 : -29, left: bn.r - 78 },
                     ]}
                   >
                     <Pressable
@@ -1654,8 +1757,8 @@ function BotCommandCenterEcoMapView({
                       style={[
                         styles.botOutSummaryPill,
                         {
-                          backgroundColor: palette.surface2,
-                          borderColor: palette.border,
+                          backgroundColor: palette.surface1,
+                          borderColor: palette.borderStrong,
                         },
                       ]}
                     >
@@ -1669,15 +1772,15 @@ function BotCommandCenterEcoMapView({
                   </View>
                 ) : null}
 
-                {/* Top-center bot places 30d history pill strictly above orb/schedule/out pills */}
-                {isTopCenterBot && show30dOverlay ? (
+                {/* Upper-half bots place 30d history pill strictly above orb/schedule/out pills */}
+                {isUpperHalfBot && show30dOverlay ? (
                   <View
                     testID={`bot-hist-wrap-${bot.botId}`}
                     pointerEvents="box-none"
                     style={[
                       styles.botOutSummaryTopWrap,
                       {
-                        top: -29 - (scheduleBadgeText ? 22 : 0) - (outLabel ? 22 : 0),
+                        top: -29 - (scheduleBadgeText ? 23 : 0) - (outLabel ? 23 : 0),
                         left: bn.r - 78,
                       },
                     ]}
@@ -1687,7 +1790,7 @@ function BotCommandCenterEcoMapView({
                       style={[
                         styles.botHistPill,
                         {
-                          backgroundColor: palette.surface2,
+                          backgroundColor: palette.surface1,
                           borderColor: palette.borderStrong,
                         },
                       ]}
@@ -1796,7 +1899,14 @@ function BotCommandCenterEcoMapView({
 
                 <View
                   pointerEvents="none"
-                  style={[styles.wsLabelWrap, { top: size + 5, left: wn.r - 72 }]}
+                  style={[
+                    styles.wsLabelWrap,
+                    {
+                      top: size + 5,
+                      width: wsLabelWidthByKey.get(wg.nodeKey) ?? 208,
+                      left: wn.r - (wsLabelWidthByKey.get(wg.nodeKey) ?? 208) / 2,
+                    },
+                  ]}
                 >
                   <Text
                     testID={`cc-eco-ws-label-${wg.workspaceId ?? wg.nodeKey}`}
@@ -1805,25 +1915,32 @@ function BotCommandCenterEcoMapView({
                       styles.wsLabelText,
                       {
                         color: palette.textSecondary,
-                        backgroundColor: withColorAlpha(palette.bg, 0.88),
+                        backgroundColor: withColorAlpha(palette.bg, 0.94),
                       },
                     ]}
                   >
                     {wn.label}
                   </Text>
                   <View
-                    testID={`ws-badge-status-${wg.workspaceId ?? wg.nodeKey}`}
                     style={[
-                      styles.wsStatusBadge,
-                      {
-                        backgroundColor: resolveBucketSoftColor(wn.entry.dominantBucket, palette),
-                        borderColor: resolveBucketBorderColor(wn.entry.dominantBucket, palette),
-                      },
+                      styles.botStatusBackdrop,
+                      { marginTop: 2, backgroundColor: palette.surface1 },
                     ]}
                   >
-                    <Text style={[styles.wsStatusBadgeText, { color: bucketColor }]}>
-                      {buildStatusLabel(wn.entry.dominantBucket, t)}
-                    </Text>
+                    <View
+                      testID={`ws-badge-status-${wg.workspaceId ?? wg.nodeKey}`}
+                      style={[
+                        styles.wsStatusBadge,
+                        {
+                          backgroundColor: resolveBucketSoftColor(wn.entry.dominantBucket, palette),
+                          borderColor: resolveBucketBorderColor(wn.entry.dominantBucket, palette),
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.wsStatusBadgeText, { color: bucketColor }]}>
+                        {buildStatusLabel(wn.entry.dominantBucket, t)}
+                      </Text>
+                    </View>
                   </View>
                 </View>
               </View>
@@ -1932,6 +2049,11 @@ const styles = StyleSheet.create({
     lineHeight: 13,
     fontWeight: "600",
     textAlign: "center",
+    paddingHorizontal: 4,
+    borderRadius: 4,
+  },
+  botStatusBackdrop: {
+    borderRadius: 999,
   },
   botStatusPill: {
     borderWidth: 1,
@@ -1974,14 +2096,14 @@ const styles = StyleSheet.create({
   },
   edgeCap: {
     position: "absolute",
-    minWidth: 20,
+    minWidth: 22,
     height: 18,
-    paddingHorizontal: 4,
+    paddingHorizontal: 5,
     borderRadius: 9,
-    borderWidth: 1,
+    borderWidth: 1.5,
     alignItems: "center",
     justifyContent: "center",
-    zIndex: 6,
+    zIndex: 7,
   },
   edgeCapText: {
     fontSize: 10,
@@ -2331,18 +2453,18 @@ const styles = StyleSheet.create({
   },
   wsLabelWrap: {
     position: "absolute",
-    width: 144,
+    width: 208,
     alignItems: "center",
   },
   wsLabelText: {
     fontSize: 10,
     fontWeight: "500",
     textAlign: "center",
-    paddingHorizontal: 4,
+    paddingHorizontal: 5,
     borderRadius: 4,
+    maxWidth: "100%",
   },
   wsStatusBadge: {
-    marginTop: 1,
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 5,

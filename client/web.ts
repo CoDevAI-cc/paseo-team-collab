@@ -5695,6 +5695,7 @@ export function CommandCenterEcoSvgLayer({
   orbitCenterX,
   orbitCenterY,
   orbitRadius,
+  ownerRadius = 42,
   orbitStroke,
   accentColor,
   clusters,
@@ -5709,6 +5710,7 @@ export function CommandCenterEcoSvgLayer({
   orbitCenterX: number;
   orbitCenterY: number;
   orbitRadius: number;
+  ownerRadius?: number;
   orbitStroke: string;
   accentColor: string;
   clusters: readonly CommandCenterEcoSvgClusterSpec[];
@@ -5816,7 +5818,7 @@ export function CommandCenterEcoSvgLayer({
     React.createElement("circle", {
       cx: orbitCenterX,
       cy: orbitCenterY,
-      r: Math.round(orbitRadius * 0.56),
+      r: Math.max(ownerRadius + 18, Math.round(orbitRadius * 0.58)),
       fill: "none",
       stroke: orbitStroke,
       strokeWidth: 1,
