@@ -73,6 +73,7 @@ import {
   type BotTaskEvent,
   type BotTaskEventKind,
   type BotTaskExecutionLinkSummary,
+  type BotTaskIconKey,
   type BotTaskLink,
   type BotTaskLinkKind,
   type BotTaskLinkRelation,
@@ -5307,6 +5308,7 @@ export class BotTaskService {
     dependsOn?: readonly string[];
     openspecRef?: string | null;
     blockedReason?: string | null;
+    iconKey?: BotTaskIconKey | null;
     acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
     sourceThreadId?: string | null;
     sourceAgentId?: string | null;
@@ -5367,6 +5369,7 @@ export class BotTaskService {
       sourceAgentId: params.sourceAgentId ?? null,
       openspecRef: params.openspecRef ?? null,
       blockedReason: params.blockedReason ?? null,
+      iconKey: params.iconKey ?? null,
       acceptanceCriteria: params.acceptanceCriteria,
       autoCreated: false,
       autoCreateSource: null,
@@ -5448,6 +5451,7 @@ export class BotTaskService {
     dependsOn?: readonly string[];
     blockedReason?: string | null;
     openspecRef?: string | null;
+    iconKey?: BotTaskIconKey | null;
     acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
     progressNote?: string;
     deliverablesAdd?: readonly BotTaskDeliverableInput[];
@@ -5538,6 +5542,7 @@ export class BotTaskService {
       dependsOn: params.dependsOn,
       blockedReason: params.blockedReason,
       openspecRef: params.openspecRef,
+      iconKey: params.iconKey,
       acceptanceCriteria: params.acceptanceCriteria,
       progressNote: params.progressNote,
       deliverablesAdd: params.deliverablesAdd?.map((d) => ({ ...d, createdBy: `member:${actor}` })),
@@ -6253,6 +6258,7 @@ export class BotTaskService {
     dependsOn?: readonly string[];
     openspecRef?: string | null;
     blockedReason?: string | null;
+    iconKey?: BotTaskIconKey | null;
     acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
     sourceThreadId?: string | null;
     sourceAgentId?: string | null;
@@ -6344,6 +6350,7 @@ export class BotTaskService {
       sourceAgentId: params.sourceAgentId ?? null,
       openspecRef: params.openspecRef ?? null,
       blockedReason: params.blockedReason ?? null,
+      iconKey: params.iconKey ?? null,
       acceptanceCriteria: params.acceptanceCriteria,
       dependsOn: params.dependsOn,
       initialLinks: originThread
@@ -6435,6 +6442,7 @@ export class BotTaskService {
     dependsOn?: readonly string[];
     blockedReason?: string | null;
     openspecRef?: string | null;
+    iconKey?: BotTaskIconKey | null;
     acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
     progressNote?: string;
     deliverablesAdd?: readonly BotTaskDeliverableInput[];
@@ -6524,6 +6532,7 @@ export class BotTaskService {
       dependsOn: params.dependsOn,
       blockedReason: params.blockedReason,
       openspecRef: params.openspecRef,
+      iconKey: params.iconKey,
       acceptanceCriteria: params.acceptanceCriteria,
       progressNote: params.progressNote,
       deliverablesAdd: params.deliverablesAdd?.map((d) => ({

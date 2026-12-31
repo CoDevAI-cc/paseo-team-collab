@@ -2336,6 +2336,7 @@ export class BotGraphService {
         delegationDepthLimitReached: task.delegationDepthLimitReached ?? false,
         delegationRunCount: task.delegationRunCount ?? 0,
         reopenCount: task.reopenCount ?? 0,
+        iconKey: task.iconKey ?? null,
         ...(task.status === "blocked" ? { blockedReason } : {}),
         ...(parentTaskCompleted ? { parentTaskCompleted: true } : {}),
         isExpanded: true,

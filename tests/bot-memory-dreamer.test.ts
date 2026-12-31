@@ -71,7 +71,7 @@ describe("BotMemoryDreamer (PR-M2)", () => {
   }
 
   it("keeps BOT_MEMORY_SCHEMA_VERSION at 18 and enforces strict RPC names", () => {
-    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(18);
+    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(19);
     const strictRe = /^[a-z][a-z0-9.-]*$/;
     expect(teamCollabBotsMemoryDreamRunRpc.name).toMatch(strictRe);
     expect(teamCollabBotsMemoryDreamListRpc.name).toMatch(strictRe);

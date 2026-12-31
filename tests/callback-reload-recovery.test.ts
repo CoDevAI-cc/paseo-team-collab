@@ -1022,10 +1022,10 @@ describe("callback reload recovery (G3-PR1)", () => {
       store2.close();
 
       const verifyDb = new DatabaseSync(dbPath);
-      expect(BOT_MEMORY_SCHEMA_VERSION).toBe(18);
+      expect(BOT_MEMORY_SCHEMA_VERSION).toBe(19);
       expect(
         (verifyDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
-      ).toBe(18);
+      ).toBe(19);
       const cols = (
         verifyDb.prepare("PRAGMA table_info(bot_dispatches)").all() as Array<{ name: string }>
       ).map((c) => c.name);
@@ -1077,7 +1077,7 @@ describe("callback reload recovery (G3-PR1)", () => {
       });
 
       // Verify higher user_version (18) is NOT rejected or downgraded
-      verifyDb.exec(`PRAGMA user_version = 18;`);
+      verifyDb.exec(`PRAGMA user_version = 19;`);
       verifyDb.close();
 
       const storeFuture = new BotMemoryStore(migBotStore);
@@ -1085,7 +1085,7 @@ describe("callback reload recovery (G3-PR1)", () => {
       const checkFuture = new DatabaseSync(dbPath, { readOnly: true });
       expect(
         (checkFuture.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
-      ).toBe(18);
+      ).toBe(19);
       checkFuture.close();
     } finally {
       fs.rmSync(migDir, { recursive: true, force: true });

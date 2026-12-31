@@ -29,9 +29,11 @@ import {
   deriveConciseDelegationTitle,
   detectTaskDependencyCycle,
   isBotTaskActiveStatus,
+  isBotTaskIconKey,
   isBotTaskTerminalStatus,
   isThreadTaskCooldownElapsed,
   normalizeAcceptanceCriteria,
+  normalizeBotTaskIconKey,
   pickLaterIsoTimestamp,
   resolveBotThreadKind,
   sanitizeDecisionOptions,
@@ -66,6 +68,7 @@ import {
   type BotTaskDeliverableKind,
   type BotTaskEvent,
   type BotTaskEventKind,
+  type BotTaskIconKey,
   type BotTaskLink,
   type BotTaskLinkKind,
   type BotTaskLinkRelation,
@@ -476,6 +479,7 @@ export interface BotTaskDbRow {
   sourceTriggerRunId: string | null;
   openspecRef: string | null;
   blockedReason: string | null;
+  iconKey?: BotTaskIconKey | null;
   acceptanceCriteria: BotTaskAcceptanceCriterion[];
   autoCreated: boolean;
   autoCreateSource: BotTaskAutoCreateSource | null;
@@ -503,6 +507,7 @@ export interface BotTaskCreateDbInput {
   sourceTriggerRunId?: string | null;
   openspecRef?: string | null;
   blockedReason?: string | null;
+  iconKey?: BotTaskIconKey | null;
   acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
   autoCreated?: boolean;
   autoCreateSource?: BotTaskAutoCreateSource | null;
@@ -546,6 +551,7 @@ export interface BotTaskUpdateDbPatch {
   dependsOn?: readonly string[];
   blockedReason?: string | null;
   openspecRef?: string | null;
+  iconKey?: BotTaskIconKey | null;
   acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
   progressNote?: string;
   deliverablesAdd?: ReadonlyArray<BotTaskDeliverableInput & { createdBy?: string | null }>;
@@ -938,7 +944,7 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-export const BOT_MEMORY_SCHEMA_VERSION = 18;
+export const BOT_MEMORY_SCHEMA_VERSION = 19;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -1030,7 +1036,7 @@ export class BotMemoryStore {
         }
       }
     } catch (err) {
-      // All v18 changes are nullable additive columns/indexes; warn without blocking daemon startup.
+      // All additive schema changes are nullable columns/indexes; warn without blocking daemon startup.
       console.warn(
         `[TeamCollab] Pre-v${BOT_MEMORY_SCHEMA_VERSION} backup failed; continuing additive migration:`,
         err instanceof Error ? err.message : String(err),
@@ -1243,6 +1249,7 @@ export class BotMemoryStore {
         source_trigger_run_id TEXT,
         openspec_ref TEXT,
         blocked_reason TEXT,
+        icon_key TEXT,
         acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
         auto_created INTEGER NOT NULL DEFAULT 0,
         auto_create_source TEXT,
@@ -1771,6 +1778,11 @@ export class BotMemoryStore {
       this.db.exec(`ALTER TABLE bot_tasks ADD COLUMN last_reconcile_nudged_at TEXT`);
       addedReconcileCols = true;
     }
+    let addedV19TaskCols = false;
+    if (!existingTaskCols.has("icon_key")) {
+      this.db.exec(`ALTER TABLE bot_tasks ADD COLUMN icon_key TEXT`);
+      addedV19TaskCols = true;
+    }
     const existingTaskLinkCols = new Set(
       (this.db.prepare(`PRAGMA table_info(bot_task_links)`).all() as Array<{ name: string }>).map(
         (c) => c.name,
@@ -1813,6 +1825,7 @@ export class BotMemoryStore {
       addedV16DelegationCols ||
       addedV17DispatchCols ||
       addedV18DispatchCols ||
+      addedV19TaskCols ||
       currentUserVersion < BOT_MEMORY_SCHEMA_VERSION
     ) {
       this.db.exec("BEGIN IMMEDIATE");
@@ -7896,6 +7909,7 @@ export class BotMemoryStore {
         typeof row.source_trigger_run_id === "string" ? row.source_trigger_run_id : null,
       openspecRef: typeof row.openspec_ref === "string" ? row.openspec_ref : null,
       blockedReason: typeof row.blocked_reason === "string" ? row.blocked_reason : null,
+      iconKey: normalizeBotTaskIconKey(row.icon_key),
       acceptanceCriteria,
       autoCreated: Number(row.auto_created ?? 0) === 1,
       autoCreateSource,
@@ -8236,15 +8250,23 @@ export class BotMemoryStore {
         nowIso,
       });
 
+      let iconKey: BotTaskIconKey | null = null;
+      if (input.iconKey !== undefined && input.iconKey !== null) {
+        if (!isBotTaskIconKey(input.iconKey)) {
+          throw new Error(`Invalid iconKey '${String(input.iconKey)}'`);
+        }
+        iconKey = input.iconKey;
+      }
+
       this.db
         .prepare(
           `INSERT INTO bot_tasks (
              task_id, root_task_id, parent_task_id, title, summary, status, priority,
              owner_bot_id, requester_kind, requester_id, source_thread_id, source_agent_id,
              source_schedule_id, source_trigger_run_id, openspec_ref, blocked_reason,
-             acceptance_criteria_json, auto_created, auto_create_source,
+             icon_key, acceptance_criteria_json, auto_created, auto_create_source,
              started_at, completed_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           taskId,
@@ -8263,6 +8285,7 @@ export class BotMemoryStore {
           input.sourceTriggerRunId?.trim() || null,
           input.openspecRef?.trim() || null,
           input.blockedReason?.trim() || null,
+          iconKey,
           JSON.stringify(criteria),
           input.autoCreated ? 1 : 0,
           input.autoCreateSource ?? null,
@@ -9023,6 +9046,16 @@ export class BotMemoryStore {
       if (patch.openspecRef !== undefined) {
         nextOpenspecRef = patch.openspecRef === null ? null : patch.openspecRef.trim() || null;
       }
+      let nextIconKey: BotTaskIconKey | null = existing.iconKey ?? null;
+      if (patch.iconKey !== undefined) {
+        if (patch.iconKey === null) {
+          nextIconKey = null;
+        } else if (!isBotTaskIconKey(patch.iconKey)) {
+          throw new Error(`Invalid iconKey '${String(patch.iconKey)}'`);
+        } else {
+          nextIconKey = patch.iconKey;
+        }
+      }
       const nextCriteria =
         patch.acceptanceCriteria !== undefined
           ? normalizeAcceptanceCriteria(patch.acceptanceCriteria, {
@@ -9083,6 +9116,7 @@ export class BotMemoryStore {
                source_thread_id = ?,
                openspec_ref = ?,
                blocked_reason = ?,
+               icon_key = ?,
                acceptance_criteria_json = ?,
                started_at = ?,
                completed_at = ?,
@@ -9100,6 +9134,7 @@ export class BotMemoryStore {
           nextSourceThreadId,
           nextOpenspecRef,
           nextBlockedReason,
+          nextIconKey,
           JSON.stringify(nextCriteria),
           nextStartedAt,
           nextCompletedAt,
@@ -9172,6 +9207,7 @@ export class BotMemoryStore {
         patch.dependsOn !== undefined ||
         patch.blockedReason !== undefined ||
         patch.openspecRef !== undefined ||
+        patch.iconKey !== undefined ||
         patch.acceptanceCriteria !== undefined;
       const summaryParts: string[] = [];
       if (statusChanged) {
