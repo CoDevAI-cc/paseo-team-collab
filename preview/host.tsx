@@ -3546,12 +3546,14 @@ function createInitialDevicePrefsValues(): Record<string, unknown> {
   const groupByParam = search.get("groupBy")?.trim();
   const resolvedGroupBy = groupByParam === "bot" || groupByParam === "status" ? groupByParam : null;
   const showHiddenBotsParam = search.get("showHiddenBots") === "1";
+  const show30dParam = search.get("show30d") === "1";
   return {
-    ...(resolvedGroupBy || showHiddenBotsParam
+    ...(resolvedGroupBy || showHiddenBotsParam || show30dParam
       ? {
           "sidebar-device-prefs": {
             ...(resolvedGroupBy ? { groupBy: resolvedGroupBy, defaultMemberId: "alice" } : {}),
             ...(showHiddenBotsParam ? { botWorkbenchUi: { showHiddenBots: true } } : {}),
+            ...(show30dParam ? { botGraphShowHistory30d: true } : {}),
           },
         }
       : {}),

@@ -815,13 +815,12 @@ export function computeEcosystemGalaxyLayout(params: {
 }): EcoGalaxyLayout {
   const { topology, extraEdges, visibleBots, groups, show30dOverlay, palette } = params;
   const isProjectMode = groups[0]?.groupKind === "project";
-  const width = Math.max(1220, Math.round(params.width ?? 1260));
+  const baseWidth = Math.max(1220, Math.round(params.width ?? 1260));
   const baseHeight = Math.max(700, Math.round(params.height ?? 720));
 
   const maxStatusSubCount = isProjectMode
     ? 0
     : groups.reduce((m, g) => Math.max(m, g.projectSubgroups.length), 0);
-  const height = !isProjectMode && maxStatusSubCount >= 5 ? Math.max(baseHeight, 756) : baseHeight;
 
   const activeBotList = visibleBots.filter((bot) => bot.hidden !== true);
   const totalBots = Math.max(1, activeBotList.length);
@@ -831,23 +830,50 @@ export function computeEcosystemGalaxyLayout(params: {
   if (totalBots <= 4) {
     orbitRadius = 168;
   } else if (totalBots === 5) {
-    orbitRadius = isProjectMode ? 152 : 156;
+    orbitRadius = 156;
   } else {
-    orbitRadius = 164;
+    orbitRadius = 172;
+  }
+
+  // Size project-mode canvas dynamically so 5/6-bot orbits and multi-workspace clusters
+  // always maintain >= 12px clearance without clipping.
+  const projectClusterRadii = isProjectMode
+    ? groups.map((group) => {
+        if (group.workspaceCount >= 3) return { rx: 188, ry: 112 };
+        if (group.workspaceCount === 2) return { rx: 166, ry: 94 };
+        if (groups.length === 1) return { rx: 128, ry: 94 };
+        return { rx: 122, ry: 86 };
+      })
+    : [];
+  const maxProjectClusterRx = projectClusterRadii.reduce((m, r) => Math.max(m, r.rx), 122);
+  const maxProjectClusterRy = projectClusterRadii.reduce((m, r) => Math.max(m, r.ry), 86);
+
+  let width = baseWidth;
+  let height = !isProjectMode && maxStatusSubCount >= 5 ? Math.max(baseHeight, 756) : baseHeight;
+  if (isProjectMode) {
+    if (groups.length === 1) {
+      const neededRx = Math.max(356, orbitRadius + 82 + maxProjectClusterRx + 24);
+      const minLeft = orbitRadius + 104;
+      width = Math.max(baseWidth, minLeft + neededRx + maxProjectClusterRx + 36);
+    } else if (groups.length === 2) {
+      const neededRx = Math.max(368, orbitRadius + 82 + maxProjectClusterRx + 24);
+      width = Math.max(baseWidth, 2 * (neededRx + maxProjectClusterRx + 28));
+    } else if (totalBots >= 5) {
+      width = Math.max(baseWidth, 1440);
+      height = Math.max(baseHeight, totalBots >= 6 ? 1020 : 960);
+    }
   }
 
   let orbitCenterX: number;
   if (isProjectMode) {
-    orbitCenterX = isSparseProject ? Math.round(width * 0.36) : Math.round(width * 0.5);
+    orbitCenterX = isSparseProject ? Math.round(width * 0.34) : Math.round(width * 0.5);
   } else {
     orbitCenterX = totalBots <= 4 ? 232 : 240;
   }
-  const orbitCenterY = isProjectMode
-    ? Math.round(height * (totalBots === 5 ? 0.47 : 0.5))
-    : Math.round(height * 0.48);
+  const orbitCenterY = isProjectMode ? Math.round(height * 0.5) : Math.round(height * 0.48);
 
   const primaryMember = topology.members[0] ?? null;
-  const ownerNode: EcoOwnerNode | null = primaryMember
+  let ownerNode: EcoOwnerNode | null = primaryMember
     ? {
         member: primaryMember,
         cx: orbitCenterX,
@@ -856,7 +882,7 @@ export function computeEcosystemGalaxyLayout(params: {
         label: sanitizeLiveText(primaryMember.name) || primaryMember.memberId,
       }
     : null;
-  const extraOwners: EcoOwnerNode[] = topology.members.slice(1).map((m, idx) => ({
+  let extraOwners: EcoOwnerNode[] = topology.members.slice(1).map((m, idx) => ({
     member: m,
     cx: orbitCenterX - 68 - idx * 52,
     cy: orbitCenterY + 132,
@@ -864,7 +890,7 @@ export function computeEcosystemGalaxyLayout(params: {
     label: sanitizeLiveText(m.name) || m.memberId,
   }));
 
-  const botNodes: EcoBotNode[] = activeBotList.map((bot, idx, arr) => {
+  let botNodes: EcoBotNode[] = activeBotList.map((bot, idx, arr) => {
     const total = Math.max(1, arr.length);
     // With 4 bots, diagonal placement (-45/+45/+135/+225°) eliminates vertical CTO/OPS caption collisions.
     const startAngle = total === 4 ? -Math.PI / 4 : -Math.PI / 2;
@@ -1017,41 +1043,161 @@ export function computeEcosystemGalaxyLayout(params: {
   };
 
   if (isProjectMode) {
-    // Wide perimeter ellipse surrounding the centered command orbit with extra bottom clearance
-    // so bottom cluster (e.g. docs-portal) stays cleanly clear of OPS "阻塞 1" pill.
-    // Sparse 1–2 project modes pull clusters closer for balanced framing.
+    // Wide perimeter ellipse surrounding the centered command orbit.
+    // Ring radii dynamically scale from orbitRadius + bot label half-width + cluster rx
+    // and follow up with deterministic cluster-vs-bot repulsion so 4/5/6-bot layouts keep >= 14px clearance.
     const count = Math.max(1, groups.length);
-    let ringRx = 458;
-    let ringRy = 264;
+    let ringRx = Math.max(460, Math.round(width / 2 - maxProjectClusterRx - 34));
+    let ringRy = Math.max(264, Math.round(height / 2 - maxProjectClusterRy - 42));
     let startAngle = -Math.PI * 0.82;
     if (count === 1) {
-      ringRx = 356;
+      ringRx = Math.max(356, orbitRadius + 82 + maxProjectClusterRx + 24);
       ringRy = 0;
       startAngle = 0;
     } else if (count === 2) {
-      ringRx = 368;
-      ringRy = 92;
+      ringRx = Math.max(368, orbitRadius + 82 + maxProjectClusterRx + 24);
+      ringRy = 0;
       startAngle = 0;
+    } else if (totalBots >= 5 && count === 6) {
+      // Shift 6 clusters off the vertical ±90° poles to keep top/bottom center bots wide open.
+      startAngle = -Math.PI * (2 / 3);
     }
-    groups.forEach((group, idx) => {
+
+    const botBoxes: ExclusionBox[] = botNodes.map((bn) => {
+      const isUpper = bn.cy < orbitCenterY - 12;
+      const hasSched = (bn.bot.upcomingSchedules?.length ?? 0) > 0;
+      let topPad = 12;
+      if (isUpper) {
+        topPad = hasSched ? 56 : 32;
+      } else if (hasSched) {
+        topPad = 32;
+      }
+      if (isUpper && show30dOverlay) {
+        topPad += 24;
+      }
+      let bottomPad = isUpper ? 40 : 66;
+      if (!isUpper && show30dOverlay) {
+        bottomPad += 24;
+      }
+      return {
+        minX: bn.cx - 82,
+        maxX: bn.cx + 82,
+        minY: bn.cy - bn.r - topPad,
+        maxY: bn.cy + bn.r + bottomPad,
+      };
+    });
+
+    interface MutableProjectCluster {
+      group: CommandCenterGroupEntry;
+      cx: number;
+      cy: number;
+      rx: number;
+      ry: number;
+    }
+    const placed: MutableProjectCluster[] = groups.map((group, idx) => {
+      const dims = projectClusterRadii[idx]!;
       const angle = startAngle + (idx / count) * Math.PI * 2;
       const rawCx = orbitCenterX + Math.cos(angle) * ringRx;
       let rawCy = orbitCenterY + Math.sin(angle) * ringRy;
-      let rx = count === 1 && group.workspaceCount <= 1 ? 128 : 104;
-      let ry = count === 1 && group.workspaceCount <= 1 ? 94 : 88;
-      if (group.workspaceCount >= 3) {
-        rx = 188;
-        ry = 112;
-      } else if (group.workspaceCount === 2) {
-        rx = 166;
-        ry = 94;
-      }
-      const cx = Math.max(rx + 18, Math.min(width - rx - 18, rawCx));
-      // Push any cluster sitting directly underneath the command orbit further down
-      if (Math.abs(cx - orbitCenterX) < 140 && rawCy > orbitCenterY) {
+      const cx = Math.max(dims.rx + 20, Math.min(width - dims.rx - 20, rawCx));
+      if (count >= 3 && Math.abs(cx - orbitCenterX) < 160 && rawCy > orbitCenterY) {
         rawCy += 46;
       }
-      const cy = Math.max(ry + 32, Math.min(height - ry - 26, rawCy));
+      const cy = Math.max(dims.ry + 32, Math.min(height - dims.ry - 26, rawCy));
+      return { group, cx, cy, rx: dims.rx, ry: dims.ry };
+    });
+
+    const clusterOuterBox = (pc: MutableProjectCluster): ExclusionBox => ({
+      minX: Math.min(pc.cx - pc.rx, pc.cx - 128),
+      maxX: Math.max(pc.cx + pc.rx, pc.cx + 128),
+      minY: pc.cy - pc.ry - 16,
+      maxY: pc.cy + pc.ry + 6,
+    });
+
+    const minClearance = 16;
+    // Resolve any residual bot-vs-cluster or cluster-vs-cluster overlap deterministically.
+    for (let iter = 0; iter < 10; iter += 1) {
+      let moved = false;
+      for (const pc of placed) {
+        for (const bb of botBoxes) {
+          const cb = clusterOuterBox(pc);
+          const overlapX = Math.min(cb.maxX, bb.maxX) - Math.max(cb.minX, bb.minX) + minClearance;
+          const overlapY = Math.min(cb.maxY, bb.maxY) - Math.max(cb.minY, bb.minY) + minClearance;
+          if (overlapX > 0 && overlapY > 0) {
+            const dxSign = pc.cx >= (bb.minX + bb.maxX) / 2 ? 1 : -1;
+            const dySign = pc.cy >= (bb.minY + bb.maxY) / 2 ? 1 : -1;
+            if (overlapX <= overlapY) {
+              pc.cx += dxSign * overlapX;
+            } else {
+              pc.cy += dySign * overlapY;
+            }
+            moved = true;
+          }
+        }
+      }
+      for (let i = 0; i < placed.length; i += 1) {
+        for (let j = i + 1; j < placed.length; j += 1) {
+          const a = placed[i]!;
+          const b = placed[j]!;
+          const ca = clusterOuterBox(a);
+          const cb = clusterOuterBox(b);
+          const overlapX = Math.min(ca.maxX, cb.maxX) - Math.max(ca.minX, cb.minX) + 14;
+          const overlapY = Math.min(ca.maxY, cb.maxY) - Math.max(ca.minY, cb.minY) + 14;
+          if (overlapX > 0 && overlapY > 0) {
+            if (overlapX <= overlapY) {
+              const shift = Math.ceil(overlapX / 2);
+              if (a.cx <= b.cx) {
+                a.cx -= shift;
+                b.cx += shift;
+              } else {
+                a.cx += shift;
+                b.cx -= shift;
+              }
+            } else {
+              const shift = Math.ceil(overlapY / 2);
+              if (a.cy <= b.cy) {
+                a.cy -= shift;
+                b.cy += shift;
+              } else {
+                a.cy += shift;
+                b.cy -= shift;
+              }
+            }
+            moved = true;
+          }
+        }
+      }
+      if (!moved) break;
+    }
+
+    // Shift everything inward if repulsion pushed any cluster past logical canvas origin,
+    // and expand width/height so nothing clips.
+    let shiftX = 0;
+    let shiftY = 0;
+    for (const pc of placed) {
+      const cb = clusterOuterBox(pc);
+      if (cb.minX < 18) shiftX = Math.max(shiftX, 18 - cb.minX);
+      if (cb.minY < 18) shiftY = Math.max(shiftY, 18 - cb.minY);
+    }
+    if (shiftX > 0 || shiftY > 0) {
+      for (const pc of placed) {
+        pc.cx += shiftX;
+        pc.cy += shiftY;
+      }
+      orbitCenterX += shiftX;
+      if (ownerNode) {
+        ownerNode = { ...ownerNode, cx: ownerNode.cx + shiftX, cy: ownerNode.cy + shiftY };
+      }
+      extraOwners = extraOwners.map((eo) => ({ ...eo, cx: eo.cx + shiftX, cy: eo.cy + shiftY }));
+      botNodes = botNodes.map((bn) => ({ ...bn, cx: bn.cx + shiftX, cy: bn.cy + shiftY }));
+    }
+    for (const pc of placed) {
+      const cb = clusterOuterBox(pc);
+      if (cb.maxX + 18 > width) width = Math.ceil(cb.maxX + 18);
+      if (cb.maxY + 18 > height) height = Math.ceil(cb.maxY + 18);
+    }
+
+    placed.forEach(({ group, cx, cy, rx, ry }) => {
       const wsCount = group.workspaces.length;
       const orbR = 26;
       const cols = wsCount <= 1 ? 1 : 2;
@@ -1453,7 +1599,13 @@ export function computeEcosystemGalaxyLayout(params: {
     } else if (hasSched) {
       topPad = 36;
     }
-    const bottomPad = isUpper ? 42 : 66;
+    if (isUpper && show30dOverlay) {
+      topPad += 24;
+    }
+    let bottomPad = isUpper ? 42 : 66;
+    if (!isUpper && show30dOverlay) {
+      bottomPad += 24;
+    }
     expandBounds(bn.cx - 82, bn.cy - bn.r - topPad, bn.cx + 82, bn.cy + bn.r + bottomPad);
   });
   clusters.forEach((c) => {
@@ -1475,17 +1627,17 @@ export function computeEcosystemGalaxyLayout(params: {
   const contentBounds: EcoContentBounds = Number.isFinite(minX)
     ? (() => {
         const pad = 20;
-        const bx0 = Math.max(0, Math.floor(minX - pad));
-        const by0 = Math.max(0, Math.floor(minY - pad));
-        const bx1 = Math.min(width, Math.ceil(maxX + pad));
-        const by1 = Math.min(height, Math.ceil(maxY + pad));
+        const bx0 = Math.max(0, Math.min(width - 120, Math.floor(minX - pad)));
+        const by0 = Math.max(0, Math.min(height - 120, Math.floor(minY - pad)));
+        const bx1 = Math.min(width, Math.max(bx0 + 120, Math.ceil(maxX + pad)));
+        const by1 = Math.min(height, Math.max(by0 + 120, Math.ceil(maxY + pad)));
         return {
           minX: bx0,
           minY: by0,
           maxX: bx1,
           maxY: by1,
-          width: Math.max(120, bx1 - bx0),
-          height: Math.max(120, by1 - by0),
+          width: bx1 - bx0,
+          height: by1 - by0,
         };
       })()
     : { minX: 0, minY: 0, maxX: width, maxY: height, width, height };
@@ -1497,7 +1649,7 @@ export function computeEcosystemGalaxyLayout(params: {
     owner: ownerNode,
     extraOwners,
     orbitCenterX,
-    orbitCenterY,
+    orbitCenterY: ownerNode ? ownerNode.cy : orbitCenterY,
     orbitRadius,
     bots: botNodes,
     clusters,

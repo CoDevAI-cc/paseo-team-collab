@@ -5863,13 +5863,14 @@ export function CommandCenterEcoSvgLayer({
           React.createElement(
             "circle",
             {
-              key: `epulse:${e.edgeKey}`,
+              key: `epulse:${e.edgeKey}:${e.d}`,
               r: 2.8,
               fill: e.stroke,
               opacity: 0.92,
               "data-testid": "cc-eco-flow-dot",
             },
             React.createElement("animateMotion", {
+              key: `amotion:${e.edgeKey}:${e.d}`,
               dur: `${e.pulseDurationSec}s`,
               repeatCount: "indefinite",
               path: e.d,

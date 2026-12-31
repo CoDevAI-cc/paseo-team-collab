@@ -15,6 +15,7 @@ import {
 } from "../client/bot-command-center-model.js";
 import { buildCommandCenterPalette } from "../client/bot-command-center-theme.js";
 import { filterLiveWorkspaces } from "../client/bot-graph-live-model.js";
+import { CommandCenterEcoSvgLayer } from "../client/web.js";
 import { buildShowcaseBotTopology } from "../preview/showcase.js";
 import { setPlatformOs } from "./helpers/rnw-test-utils.js";
 
@@ -376,8 +377,19 @@ describe("PC Ecosystem sparse layout & collision guards", () => {
       await flush();
     });
 
-    // Dangling edge capsule must NOT render
-    expect(findAllByTestIdPrefix(tree.root, "bot-live-edge-cap-eh:dangling-ghost")).toHaveLength(0);
+    // Dangling edge capsule must NOT render; rendered set contains only valid edges
+    const uniqueRenderedCaps = Array.from(
+      new Set(
+        findAllByTestIdPrefix(tree.root, "bot-live-edge-cap-").map((n) =>
+          String(n.props?.testID ?? ""),
+        ),
+      ),
+    ).sort();
+    expect(uniqueRenderedCaps.some((id) => id.includes("nonexistent-ghost"))).toBe(false);
+    expect(uniqueRenderedCaps).toEqual([
+      "bot-live-edge-cap-bot:acme-cto->bot:acme-coo:h",
+      "bot-live-edge-cap-bot:acme-cto->ws:ws-sparse-01:a",
+    ]);
 
     // Real 30d CTO -> COO edge capsule renders with count 10
     const realCap = findByTestId(tree.root, "bot-live-edge-cap-bot:acme-cto->bot:acme-coo:h");
@@ -407,5 +419,220 @@ describe("PC Ecosystem sparse layout & collision guards", () => {
     const paths = svgLayer.findAll((n) => n.type === "path" && n.props.strokeDasharray === "4 4");
     expect(paths.length).toBeGreaterThanOrEqual(1);
     expect(paths[0]!.props.opacity).toBeGreaterThanOrEqual(0.68);
+  });
+
+  it("prevents project-mode bot-vs-cluster overlap across 5-bot, 6-bot, 1/2-project 3ws, normal, and dense layouts", () => {
+    const palette = buildCommandCenterPalette(true);
+    const assertNoBotClusterOverlap = (
+      label: string,
+      layout: ReturnType<typeof computeEcosystemGalaxyLayout>,
+      show30dOverlay: boolean,
+    ) => {
+      for (const b of layout.bots) {
+        const isUpper = b.cy < layout.orbitCenterY - 12;
+        const hasSched = (b.bot.upcomingSchedules?.length ?? 0) > 0;
+        let topPad = 12;
+        if (isUpper) {
+          topPad = hasSched ? 56 : 32;
+        } else if (hasSched) {
+          topPad = 32;
+        }
+        if (isUpper && show30dOverlay) topPad += 24;
+        let bottomPad = isUpper ? 40 : 66;
+        if (!isUpper && show30dOverlay) bottomPad += 24;
+        const bb = {
+          left: b.cx - 82,
+          right: b.cx + 82,
+          top: b.cy - b.r - topPad,
+          bottom: b.cy + b.r + bottomPad,
+        };
+        for (const c of layout.clusters) {
+          const cb = {
+            left: Math.min(c.cx - c.rx, c.cx - 128),
+            right: Math.max(c.cx + c.rx, c.cx + 128),
+            top: c.cy - c.ry - 16,
+            bottom: c.cy + c.ry + 6,
+          };
+          const xGap = Math.max(bb.left - cb.right, cb.left - bb.right);
+          const yGap = Math.max(bb.top - cb.bottom, cb.top - bb.bottom);
+          expect(
+            Math.max(xGap, yGap),
+            `${label} bot ${b.shortLabel} vs cluster ${c.label}`,
+          ).toBeGreaterThanOrEqual(12);
+        }
+      }
+      for (const c of layout.clusters) {
+        expect(c.cx - c.rx, `${label} ${c.label} left`).toBeGreaterThanOrEqual(0);
+        expect(c.cx + c.rx, `${label} ${c.label} right`).toBeLessThanOrEqual(layout.width);
+        expect(c.cy - c.ry - 16, `${label} ${c.label} top`).toBeGreaterThanOrEqual(0);
+        expect(c.cy + c.ry, `${label} ${c.label} bottom`).toBeLessThanOrEqual(layout.height);
+      }
+    };
+
+    (["normal", "dense"] as const).forEach((scale) => {
+      const topo = buildShowcaseBotTopology("mac-studio-01", { graphScale: scale, mode: "live" });
+      const visibleWs = filterLiveWorkspaces(topo.workspaceGroups).visible;
+      const grouped = buildCommandCenterGroups({
+        topology: topo,
+        visibleBots: topo.bots,
+        visibleWorkspaces: visibleWs,
+        groupBy: "project",
+      });
+      [false, true].forEach((show30d) => {
+        const lay = computeEcosystemGalaxyLayout({
+          topology: topo,
+          visibleBots: topo.bots,
+          groups: grouped.groups,
+          show30dOverlay: show30d,
+          palette,
+          width: 1260,
+          height: 780,
+        });
+        assertNoBotClusterOverlap(`${scale}-5bot-30d:${show30d}`, lay, show30d);
+      });
+
+      // 6-bot case (append one active bot)
+      const sixthBot = {
+        ...topo.bots[0]!,
+        nodeKey: "bot:acme-qa",
+        botId: "acme-qa",
+        shortName: "QA",
+        hidden: false,
+      };
+      const lay6 = computeEcosystemGalaxyLayout({
+        topology: { ...topo, bots: [...topo.bots, sixthBot] },
+        visibleBots: [...topo.bots, sixthBot],
+        groups: grouped.groups,
+        show30dOverlay: false,
+        palette,
+        width: 1260,
+        height: 780,
+      });
+      assertNoBotClusterOverlap(`${scale}-6bot`, lay6, false);
+    });
+
+    // 1-project 3ws and 2-project 3ws cases
+    const denseTopo = buildShowcaseBotTopology("mac-studio-01", {
+      graphScale: "dense",
+      mode: "live",
+    });
+    const denseWs = filterLiveWorkspaces(denseTopo.workspaceGroups).visible;
+    const denseGrouped = buildCommandCenterGroups({
+      topology: denseTopo,
+      visibleBots: denseTopo.bots,
+      visibleWorkspaces: denseWs,
+      groupBy: "project",
+    });
+    const threeWsGroups = denseGrouped.groups.filter((g) => g.workspaceCount >= 3);
+    expect(threeWsGroups.length).toBeGreaterThanOrEqual(2);
+    [threeWsGroups.slice(0, 1), threeWsGroups.slice(0, 2)].forEach((subset, idx) => {
+      const lay = computeEcosystemGalaxyLayout({
+        topology: denseTopo,
+        visibleBots: denseTopo.bots.slice(0, 4),
+        groups: subset,
+        show30dOverlay: false,
+        palette,
+        width: 1260,
+        height: 780,
+      });
+      assertNoBotClusterOverlap(`${idx + 1}proj-3ws`, lay, false);
+    });
+  });
+
+  it("guards computeEcoFitScale against 0, negative, NaN, and Infinity inputs", () => {
+    const base = { platformOs: "web" as const, groupBy: "project" as const };
+    const cases = [
+      { ...base, containerWidth: 0, canvasWidth: 0, canvasHeight: 0, maxScale: 0 },
+      { ...base, containerWidth: -100, canvasWidth: -10, canvasHeight: -10, maxScale: -2 },
+      { ...base, containerWidth: Number.NaN, canvasWidth: Number.NaN, canvasHeight: Number.NaN },
+      {
+        ...base,
+        containerWidth: Number.POSITIVE_INFINITY,
+        availableHeight: Number.POSITIVE_INFINITY,
+        canvasWidth: Number.POSITIVE_INFINITY,
+        canvasHeight: Number.POSITIVE_INFINITY,
+        contentWidth: Number.NaN,
+        contentHeight: Number.POSITIVE_INFINITY,
+        maxScale: Number.POSITIVE_INFINITY,
+      },
+    ];
+    for (const input of cases) {
+      const scale = computeEcoFitScale(input);
+      expect(Number.isFinite(scale)).toBe(true);
+      expect(scale).toBeGreaterThan(0);
+    }
+  });
+
+  it("keys SMIL animateMotion flow dots by edge path so group switches rebuild animations", () => {
+    const el1 = CommandCenterEcoSvgLayer({
+      width: 400,
+      height: 300,
+      orbitCenterX: 200,
+      orbitCenterY: 150,
+      orbitRadius: 100,
+      orbitStroke: "#fff",
+      accentColor: "#00f",
+      clusters: [],
+      rings: [],
+      satellites: [],
+      motionEnabled: true,
+      isDark: true,
+      edges: [
+        {
+          edgeKey: "e1",
+          d: "M 0 0 Q 10 10 20 20",
+          stroke: "#0f0",
+          strokeWidth: 2,
+          opacity: 0.9,
+          animated: true,
+          pulseDurationSec: 2,
+        },
+      ],
+    });
+    const el2 = CommandCenterEcoSvgLayer({
+      width: 400,
+      height: 300,
+      orbitCenterX: 200,
+      orbitCenterY: 150,
+      orbitRadius: 100,
+      orbitStroke: "#fff",
+      accentColor: "#00f",
+      clusters: [],
+      rings: [],
+      satellites: [],
+      motionEnabled: true,
+      isDark: true,
+      edges: [
+        {
+          edgeKey: "e1",
+          d: "M 0 0 Q 50 10 120 40",
+          stroke: "#0f0",
+          strokeWidth: 2,
+          opacity: 0.9,
+          animated: true,
+          pulseDurationSec: 2,
+        },
+      ],
+    });
+
+    const findFlowKey = (node: React.ReactElement | null): string | null => {
+      const children = React.Children.toArray(
+        (node?.props as { children?: React.ReactNode } | undefined)?.children,
+      );
+      for (const ch of children) {
+        if (
+          React.isValidElement(ch) &&
+          (ch.props as Record<string, unknown>)["data-testid"] === "cc-eco-flow-dot"
+        ) {
+          return String(ch.key ?? "");
+        }
+      }
+      return null;
+    };
+    const k1 = findFlowKey(el1);
+    const k2 = findFlowKey(el2);
+    expect(k1).toBeTruthy();
+    expect(k2).toBeTruthy();
+    expect(k1).not.toBe(k2);
   });
 });

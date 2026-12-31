@@ -94,15 +94,30 @@ export function computeEcoFitScale({
   if (platformOs !== "web") {
     return 1;
   }
-  const isNarrowWeb = containerWidth < ECO_NARROW_BREAKPOINT;
-  const safeContainerW = Math.max(isNarrowWeb ? 240 : 320, containerWidth - 6);
-  const fitW = Math.max(1, contentWidth ?? canvasWidth);
-  const fitH = Math.max(1, contentHeight ?? canvasHeight);
-  const effectiveMax = isNarrowWeb ? 1 : Math.max(1, Math.min(ECO_DESKTOP_MAX_UPSCALE, maxScale));
+  const isNarrowWeb = Number.isFinite(containerWidth) && containerWidth < ECO_NARROW_BREAKPOINT;
+  const rawContainerW =
+    Number.isFinite(containerWidth) && containerWidth > 0 ? containerWidth : 1260;
+  const safeContainerW = Math.max(isNarrowWeb ? 240 : 320, rawContainerW - 6);
+  const safeCanvasW = Number.isFinite(canvasWidth) && canvasWidth > 0 ? canvasWidth : 1;
+  const safeCanvasH = Number.isFinite(canvasHeight) && canvasHeight > 0 ? canvasHeight : 1;
+  const fitW =
+    contentWidth !== undefined && Number.isFinite(contentWidth) && contentWidth > 0
+      ? contentWidth
+      : safeCanvasW;
+  const fitH =
+    contentHeight !== undefined && Number.isFinite(contentHeight) && contentHeight > 0
+      ? contentHeight
+      : safeCanvasH;
+  const safeMaxScale = Number.isFinite(maxScale) && maxScale > 0 ? maxScale : 1;
+  const effectiveMax = isNarrowWeb
+    ? 1
+    : Math.max(1, Math.min(ECO_DESKTOP_MAX_UPSCALE, safeMaxScale));
+  const safeAvailableH =
+    Number.isFinite(availableHeight) && availableHeight > 0 ? availableHeight : 0;
   const widthScale = Math.min(effectiveMax, safeContainerW / fitW);
   let heightScale = effectiveMax;
-  if (availableHeight > 120) {
-    heightScale = Math.min(effectiveMax, (availableHeight - 16) / fitH);
+  if (safeAvailableH > 120) {
+    heightScale = Math.min(effectiveMax, (safeAvailableH - 16) / fitH);
   } else if (safeContainerW >= 960) {
     // Frame-1 conservative cap before onLayout reports stage height (keeps scaledH <= 580px at 1440×900)
     if (effectiveMax > 1) {
@@ -112,7 +127,8 @@ export function computeEcoFitScale({
     }
   }
   const minScale = isNarrowWeb ? ECO_MOBILE_MIN_SCALE : ECO_DESKTOP_MIN_SCALE;
-  return Math.max(minScale, Math.min(effectiveMax, widthScale, heightScale));
+  const result = Math.max(minScale, Math.min(effectiveMax, widthScale, heightScale));
+  return Number.isFinite(result) ? result : 1;
 }
 
 export interface CommandCenterEcoListViewProps {
@@ -1031,7 +1047,7 @@ function BotCommandCenterEcoMapView({
         }
       });
       const width = Number.isFinite(minSameRowDx)
-        ? Math.max(140, Math.min(208, Math.floor(minSameRowDx - 12)))
+        ? Math.max(88, Math.min(208, Math.floor(minSameRowDx - 12)))
         : 208;
       map.set(wn.entry.workspace.nodeKey, width);
     });
@@ -1915,7 +1931,7 @@ function BotCommandCenterEcoMapView({
                       styles.wsLabelText,
                       {
                         color: palette.textSecondary,
-                        backgroundColor: withColorAlpha(palette.bg, 0.94),
+                        backgroundColor: withColorAlpha(palette.surface1, 0.92),
                       },
                     ]}
                   >
@@ -2460,7 +2476,8 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: "500",
     textAlign: "center",
-    paddingHorizontal: 5,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
     borderRadius: 4,
     maxWidth: "100%",
   },
