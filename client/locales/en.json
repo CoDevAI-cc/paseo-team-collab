@@ -3248,6 +3248,7 @@
     "runtimeStatusRunning": "Running",
     "runtimeStatusWaitingPermission": "Awaiting approval",
     "runtimeStatusNeedsInput": "Needs reply",
+    "runtimeStatusDelegationWaiting": "Awaiting upstream",
     "runtimeStatusUnread": "Unread",
     "runtimeStatusError": "Error",
     "runtimeStatusPaused": "Paused",

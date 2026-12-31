@@ -1253,6 +1253,8 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       needsReplyThreadCount: 1,
       waitingPermissionBots: 0,
       errorBots: 0,
+      unreadBots: 0,
+      delegationWaitingBots: 0,
       pausedBots: 0,
       idleBots: 0,
     });
@@ -1268,6 +1270,8 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       needsReplyThreadCount: 0,
       waitingPermissionBots: 0,
       errorBots: 0,
+      unreadBots: 0,
+      delegationWaitingBots: 0,
       pausedBots: 1,
       idleBots: 0,
     });
@@ -4007,7 +4011,7 @@ describe("Team Bots Phase 3: BotGraphService", () => {
               {
                 id: "ag_alice_secret",
                 title: "Secret Agent",
-                status: "running",
+                status: "idle",
                 workspaceId: "ws-secret-repo-77",
               },
             ],
@@ -4400,6 +4404,378 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       expect(timings).toHaveLength(1);
       expect(Number.isFinite(timings[0]!.sqlMs)).toBe(true);
       expect(timings[0]!.sqlMs).toBeGreaterThanOrEqual(0);
+    });
+  });
+
+  describe("status semantics split (Bug 1, Bug 2, multi-hop blockers, room presence)", () => {
+    it("emits unread for normal completed human turns and clears immediately on markRead + cache invalidate (Bug 1)", async () => {
+      const bot = makeTeamBot("bot-unread-bug1", "Reader Bot");
+      botStore.upsertBot(bot);
+      memoryStore.upsertThread({
+        threadId: "thr_unread_1",
+        botId: bot.id,
+        agentId: "ag_unread_1",
+        title: "Daily summary",
+        kind: "human",
+        isPrimary: true,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-30T09:00:00.000Z",
+        lastActivityAt: "2026-12-30T10:00:00.000Z",
+      });
+      memoryStore.recordThreadTurnCompletion("thr_unread_1", {
+        stopKind: "completed",
+        asksUser: false,
+        completedAt: "2026-12-30T10:00:00.000Z",
+      });
+
+      const graphSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+        listWorkspaces: async () => [],
+        topologyCacheTtlMs: 3_000,
+      });
+
+      const before = await graphSvc.getTopology({ actorMemberId: "alice" });
+      const nodeBefore = before.bots.find((b) => b.botId === bot.id)!;
+      expect(nodeBefore.status).toBe("unread");
+      expect(nodeBefore.unreadThreadCount).toBe(1);
+      expect(nodeBefore.needsReplyThreadCount).toBe(0);
+      expect(nodeBefore.threadSummaries[0]?.runtimeStatus).toBe("unread");
+      expect(nodeBefore.threadSummaries[0]?.needsReply).toBe(false);
+
+      // Mark read for Alice + invalidate topology cache -> immediately idle for Alice, still unread for Bob
+      memoryStore.markThreadRead(bot.id, "alice", "thr_unread_1", "2026-12-30T10:05:00.000Z");
+      graphSvc.invalidateTopologyCache();
+
+      const afterAlice = await graphSvc.getTopology({ actorMemberId: "alice" });
+      const nodeAlice = afterAlice.bots.find((b) => b.botId === bot.id)!;
+      expect(nodeAlice.status).toBe("idle");
+      expect(nodeAlice.unreadThreadCount).toBe(0);
+      expect(nodeAlice.threadSummaries[0]?.runtimeStatus).toBe("idle");
+
+      const afterBob = await graphSvc.getTopology({ actorMemberId: "bob" });
+      const nodeBob = afterBob.bots.find((b) => b.botId === bot.id)!;
+      expect(nodeBob.status).toBe("unread");
+      expect(nodeBob.unreadThreadCount).toBe(1);
+    });
+
+    it("excludes delegation threads from commandCenterSummary.rootThreads and avoids multi-hop double-counting (Bug 2)", async () => {
+      const coo = makeTeamBot("bot-coo", "COO");
+      const cto = makeTeamBot("bot-cto", "CTO");
+      const ops = makeTeamBot("bot-ops", "OPS");
+      botStore.upsertBot(coo);
+      botStore.upsertBot(cto);
+      botStore.upsertBot(ops);
+
+      // COO human root thread asking user
+      memoryStore.upsertThread({
+        threadId: "thr_coo_human",
+        botId: coo.id,
+        agentId: "ag_coo_human",
+        title: "Release decision",
+        kind: "human",
+        isPrimary: true,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-30T09:00:00.000Z",
+        lastActivityAt: "2026-12-30T10:00:00.000Z",
+      });
+      memoryStore.recordThreadTurnCompletion("thr_coo_human", {
+        stopKind: "asks_user",
+        asksUser: true,
+        completedAt: "2026-12-30T10:00:00.000Z",
+      });
+
+      // CTO delegation thread from COO (running)
+      memoryStore.upsertThread({
+        threadId: "thr_cto_del",
+        botId: cto.id,
+        agentId: "ag_cto_del",
+        title: "Investigate prod",
+        kind: "delegation",
+        isPrimary: true,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-30T09:05:00.000Z",
+        lastActivityAt: "2026-12-30T10:05:00.000Z",
+      });
+
+      // OPS delegation thread from CTO (asks caller)
+      memoryStore.upsertThread({
+        threadId: "thr_ops_del",
+        botId: ops.id,
+        agentId: "ag_ops_del",
+        title: "Check cluster",
+        kind: "delegation",
+        isPrimary: true,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-30T09:10:00.000Z",
+        lastActivityAt: "2026-12-30T10:10:00.000Z",
+      });
+      memoryStore.recordThreadTurnCompletion("thr_ops_del", {
+        stopKind: "asks_user",
+        asksUser: true,
+        completedAt: "2026-12-30T10:10:00.000Z",
+      });
+
+      // Propagated pause on both hops: del_1 (COO -> CTO) and del_2 (CTO -> OPS)
+      memoryStore.createDelegation({
+        delegationId: "del_hop_1",
+        callerAgentId: "ag_coo_human",
+        callerWorkspaceId: null,
+        callerBotId: coo.id,
+        callerTitle: "Release decision",
+        botId: cto.id,
+        botName: "CTO",
+        botThreadId: "thr_cto_del",
+        botAgentId: "ag_cto_del",
+        actorMemberId: "alice",
+        taskSummary: "Investigate prod",
+        intent: "task",
+        mode: "auto",
+        status: "needs_input",
+        resultSummary: null,
+        callbackDelivered: false,
+        updatedAt: "2026-12-30T10:10:00.000Z",
+        completedAt: null,
+        createdAt: "2026-12-30T09:05:00.000Z",
+      });
+      memoryStore.createDelegation({
+        delegationId: "del_hop_2",
+        callerAgentId: "ag_cto_del",
+        callerWorkspaceId: null,
+        callerBotId: cto.id,
+        callerTitle: "Investigate prod",
+        botId: ops.id,
+        botName: "OPS",
+        botThreadId: "thr_ops_del",
+        botAgentId: "ag_ops_del",
+        actorMemberId: "alice",
+        taskSummary: "Check cluster",
+        intent: "task",
+        mode: "auto",
+        status: "needs_input",
+        resultSummary: null,
+        callbackDelivered: false,
+        updatedAt: "2026-12-30T10:10:00.000Z",
+        completedAt: null,
+        createdAt: "2026-12-30T09:10:00.000Z",
+      });
+
+      const graphSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+        listWorkspaces: async () => [],
+        topologyCacheTtlMs: 0,
+      });
+
+      const topology = await graphSvc.getTopology({ actorMemberId: "alice" });
+      // Bug 2: rootThreads counts ONLY thr_coo_human, excluding both delegation threads
+      expect(topology.commandCenterSummary?.rootThreads).toEqual({
+        total: 1,
+        settled: 0,
+        needsReply: 1,
+        active: 0,
+      });
+      expect(topology.needsReplyBotCount).toBe(1);
+      expect(topology.needsReplyThreadCount).toBe(1);
+
+      const cooNode = topology.bots.find((b) => b.botId === coo.id)!;
+      const ctoNode = topology.bots.find((b) => b.botId === cto.id)!;
+      const opsNode = topology.bots.find((b) => b.botId === ops.id)!;
+
+      expect(cooNode.needsReplyThreadCount).toBe(1);
+      expect(cooNode.blockedByCalleeCount).toBe(1); // direct edge del_hop_1 only (no double-count)
+      expect(ctoNode.needsReplyThreadCount).toBe(0);
+      expect(ctoNode.blockedByCalleeCount).toBe(1); // direct edge del_hop_2 only
+      expect(opsNode.status).toBe("delegation_waiting");
+      expect(opsNode.delegationWaitingCount).toBe(1);
+      expect(opsNode.needsReplyThreadCount).toBe(0);
+      expect(opsNode.blockedByCalleeCount).toBe(0);
+      expect(opsNode.threadSummaries[0]?.runtimeStatus).toBe("delegation_waiting");
+      expect(opsNode.threadSummaries[0]?.needsReply).toBe(false);
+    });
+
+    it("uses bot.ownerMemberId read cursor and excludes delegation threads in buildRoomPresenceSummaries", async () => {
+      const alicePrivate = makeBotDefinition({
+        id: "bot-alice-presence",
+        name: "Alice Private",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+      });
+      botStore.upsertBot(alicePrivate);
+      memoryStore.upsertThread({
+        threadId: "thr_priv_human",
+        botId: alicePrivate.id,
+        agentId: "ag_priv_human",
+        title: "Human ask",
+        kind: "human",
+        isPrimary: true,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-30T09:00:00.000Z",
+        lastActivityAt: "2026-12-30T10:00:00.000Z",
+      });
+      memoryStore.upsertThread({
+        threadId: "thr_priv_del",
+        botId: alicePrivate.id,
+        agentId: "ag_priv_del",
+        title: "Delegated ask",
+        kind: "delegation",
+        isPrimary: false,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-30T09:05:00.000Z",
+        lastActivityAt: "2026-12-30T10:05:00.000Z",
+      });
+      memoryStore.recordThreadTurnCompletion("thr_priv_human", {
+        stopKind: "asks_user",
+        asksUser: true,
+        completedAt: "2026-12-30T10:00:00.000Z",
+      });
+      memoryStore.recordThreadTurnCompletion("thr_priv_del", {
+        stopKind: "asks_user",
+        asksUser: true,
+        completedAt: "2026-12-30T10:05:00.000Z",
+      });
+
+      const graphSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+        listWorkspaces: async () => [],
+        topologyCacheTtlMs: 0,
+      });
+
+      // Before Alice reads the human thread, Bob sees hasPendingReply = true
+      const before = await graphSvc.getTopology({
+        actorMemberId: "bob",
+        viewerHostId: "mac-studio-01",
+        mode: "live",
+      });
+      expect(before.roomPresence?.[0]?.hasPendingReply).toBe(true);
+
+      // Alice marks the human thread read (Bob has NOT marked anything read).
+      // Delegation thread remains unread with asks_user, yet hasPendingReply must become false.
+      memoryStore.markThreadRead(
+        alicePrivate.id,
+        "alice",
+        "thr_priv_human",
+        "2026-12-30T10:10:00.000Z",
+      );
+      const after = await graphSvc.getTopology({
+        actorMemberId: "bob",
+        viewerHostId: "mac-studio-01",
+        mode: "live",
+      });
+      expect(after.roomPresence?.[0]?.hasPendingReply).toBe(false);
+    });
+
+    it("obeys canonical mixed priority and preserves waiting_permission on delegation threads", async () => {
+      const bot = makeTeamBot("bot-mixed", "Mixed Bot");
+      botStore.upsertBot(bot);
+      memoryStore.upsertThread({
+        threadId: "thr_mix_run",
+        botId: bot.id,
+        agentId: "ag_mix_run",
+        title: "Running work",
+        kind: "human",
+        isPrimary: true,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-30T09:00:00.000Z",
+        lastActivityAt: "2026-12-30T10:00:00.000Z",
+      });
+      memoryStore.upsertThread({
+        threadId: "thr_mix_ask",
+        botId: bot.id,
+        agentId: "ag_mix_ask",
+        title: "Question",
+        kind: "human",
+        isPrimary: false,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-30T09:01:00.000Z",
+        lastActivityAt: "2026-12-30T10:01:00.000Z",
+      });
+      memoryStore.recordThreadTurnCompletion("thr_mix_ask", {
+        stopKind: "asks_user",
+        asksUser: true,
+        completedAt: "2026-12-30T10:01:00.000Z",
+      });
+      memoryStore.upsertThread({
+        threadId: "thr_mix_unread",
+        botId: bot.id,
+        agentId: "ag_mix_unread",
+        title: "Done note",
+        kind: "human",
+        isPrimary: false,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-30T09:02:00.000Z",
+        lastActivityAt: "2026-12-30T10:02:00.000Z",
+      });
+      memoryStore.recordThreadTurnCompletion("thr_mix_unread", {
+        stopKind: "completed",
+        asksUser: false,
+        completedAt: "2026-12-30T10:02:00.000Z",
+      });
+      memoryStore.upsertThread({
+        threadId: "thr_mix_del_perm",
+        botId: bot.id,
+        agentId: "ag_mix_del_perm",
+        title: "Delegated task",
+        kind: "delegation",
+        isPrimary: false,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-30T09:03:00.000Z",
+        lastActivityAt: "2026-12-30T10:03:00.000Z",
+      });
+
+      const liveEntries: Array<Record<string, unknown>> = [{ id: "ag_mix_run", status: "running" }];
+      const mockPaseo = {
+        agents: { list: async () => ({ entries: liveEntries }) },
+      };
+
+      const graphSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+        listWorkspaces: async () => [],
+        topologyCacheTtlMs: 0,
+      });
+
+      const topoRun = await graphSvc.getTopology({
+        actorMemberId: "alice",
+        paseo: mockPaseo as never,
+      });
+      const nodeRun = topoRun.bots.find((b) => b.botId === bot.id)!;
+      expect(nodeRun.status).toBe("running");
+      expect(nodeRun.needsReplyThreadCount).toBe(1);
+      expect(nodeRun.unreadThreadCount).toBe(1);
+
+      // Permission on delegation thread elevates status to waiting_permission without inflating needsReplyThreadCount
+      liveEntries.push({
+        id: "ag_mix_del_perm",
+        status: "idle",
+        pendingPermissions: [{ id: "perm_del_1", toolName: "shell" }],
+      });
+      const mockPaseoPerm = {
+        agents: { list: async () => ({ entries: liveEntries }) },
+      };
+      const topoPerm = await graphSvc.getTopology({
+        actorMemberId: "alice",
+        paseo: mockPaseoPerm as never,
+        nowMs: Date.now() + 60_000,
+      });
+      const nodePerm = topoPerm.bots.find((b) => b.botId === bot.id)!;
+      expect(nodePerm.status).toBe("waiting_permission");
+      expect(nodePerm.waitingPermissionCount).toBe(1);
+      expect(nodePerm.needsReplyThreadCount).toBe(1);
     });
   });
 });

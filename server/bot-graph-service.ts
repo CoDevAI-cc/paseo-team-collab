@@ -72,6 +72,11 @@ import {
   type TriagePermissionSummary,
   type WorkspaceMetadataLike,
 } from "../shared/contracts.js";
+import {
+  aggregateBotRuntimeStatus,
+  deriveBotThreadRuntimeStatus,
+  resolveBotReaderKey,
+} from "../shared/bot-status.js";
 import { fnv1aHash } from "../shared/identity-palette.js";
 import {
   parseWorkspaceOwnerMetadata,
@@ -640,6 +645,7 @@ export class BotGraphService {
     bot: BotDefinition;
     threads: readonly BotThreadSummary[];
     liveMap: Map<string, LiveAgentMeta> | null;
+    readMap?: ReadonlyMap<string, string>;
   }): {
     status: BotRuntimeStatus;
     primaryThreadId: string | null;
@@ -647,6 +653,9 @@ export class BotGraphService {
     pendingPermissions: TriagePermissionSummary[];
     pendingPermissionEntries: BotGraphPendingPermissionEntry[];
     waitingPermissionCount: number;
+    needsReplyThreadCount: number;
+    delegationWaitingCount: number;
+    unreadThreadCount: number;
   } {
     const activeThreads = params.threads.filter((t) => !t.archivedAt);
     const primaryThread =
@@ -660,71 +669,85 @@ export class BotGraphService {
         pendingPermissions: [],
         pendingPermissionEntries: [],
         waitingPermissionCount: 0,
+        needsReplyThreadCount: 0,
+        delegationWaitingCount: 0,
+        unreadThreadCount: 0,
       };
     }
 
+    const readMap = params.readMap;
     const pendingPermissions: TriagePermissionSummary[] = [];
     const pendingPermissionEntries: BotGraphPendingPermissionEntry[] = [];
     let waitingPermissionCount = 0;
+    let needsReplyThreadCount = 0;
+    let delegationWaitingCount = 0;
+    let unreadThreadCount = 0;
     let hasRunning = false;
     let hasNeedsInput = false;
     let hasError = false;
+    let hasDelegationWaiting = false;
     let hasUnread = false;
 
     for (const thr of activeThreads) {
       const live = params.liveMap?.get(thr.agentId);
       const perms = live?.pendingPermissionSummaries ?? [];
+      let threadPermCount = 0;
       if (perms.length > 0) {
         pendingPermissions.push(...perms);
         for (const perm of perms) {
           pendingPermissionEntries.push({ agentId: thr.agentId, permission: perm });
         }
+        threadPermCount = perms.length;
         waitingPermissionCount += perms.length;
       } else if (live?.requiresAttention && live.attentionReason === "permission") {
+        threadPermCount = 1;
         waitingPermissionCount += 1;
       }
 
       const isWaiting = Boolean(
         live && (live.status === "running" || live.waitingOn > 0 || live.localWaitingOn > 0),
       );
-      if (isWaiting) {
+      const derived = deriveBotThreadRuntimeStatus({
+        threadKind: resolveBotThreadKind(thr),
+        pendingPermissions: threadPermCount,
+        requiresAttention: live?.requiresAttention,
+        attentionReason: live?.attentionReason,
+        isLiveRunning: isWaiting,
+        isLiveError: Boolean(live?.error || live?.status === "error"),
+        lastTurnCompletedAt: thr.lastTurnCompletedAt,
+        lastTurnStopKind: thr.lastTurnStopKind,
+        lastTurnAsksUser: thr.lastTurnAsksUser,
+        lastReadAt: readMap?.get(thr.threadId) ?? null,
+      });
+
+      if (derived.runtimeStatus === "running") {
         hasRunning = true;
-      }
-      if (
-        thr.lastTurnAsksUser ||
-        thr.lastTurnStopKind === "asks_user" ||
-        (live?.requiresAttention &&
-          (live.attentionReason === "question" ||
-            live.attentionReason === "asks_user" ||
-            live.attentionReason === "input"))
-      ) {
+      } else if (derived.runtimeStatus === "needs_input") {
         hasNeedsInput = true;
-      }
-      if (
-        live?.error ||
-        live?.status === "error" ||
-        thr.lastTurnStopKind === "failed" ||
-        thr.lastTurnStopKind === "quota"
-      ) {
+      } else if (derived.runtimeStatus === "error") {
         hasError = true;
-      }
-      if (thr.lastTurnCompletedAt && thr.kind !== "delegation") {
+      } else if (derived.runtimeStatus === "delegation_waiting") {
+        hasDelegationWaiting = true;
+        delegationWaitingCount += 1;
+      } else if (derived.runtimeStatus === "unread") {
         hasUnread = true;
+        unreadThreadCount += 1;
+      }
+      if (derived.needsReply) {
+        needsReplyThreadCount += 1;
       }
     }
 
-    let status: BotRuntimeStatus = "idle";
-    if (waitingPermissionCount > 0) {
-      status = "waiting_permission";
-    } else if (hasRunning) {
-      status = "running";
-    } else if (hasNeedsInput) {
-      status = "needs_input";
-    } else if (hasError) {
-      status = "error";
-    } else if (hasUnread && activeThreads.some((t) => t.lastTurnStopKind && !t.lastTurnAsksUser)) {
-      status = "idle";
-    }
+    const status = aggregateBotRuntimeStatus({
+      hasPermission: waitingPermissionCount > 0,
+      hasRunning,
+      hasNeedsInput,
+      hasError,
+      hasDelegationWaiting,
+      hasUnread,
+      pausedByGuardrail: params.bot.guardrails.pausedByGuardrail,
+      pausePrecedesActiveSignals: true,
+    });
 
     return {
       status,
@@ -733,6 +756,9 @@ export class BotGraphService {
       pendingPermissions,
       pendingPermissionEntries,
       waitingPermissionCount,
+      needsReplyThreadCount,
+      delegationWaitingCount,
+      unreadThreadCount,
     };
   }
 
@@ -862,16 +888,36 @@ export class BotGraphService {
     >();
 
     const threadsByCandidateBotId = this.getThreadsByBotMap(candidateBotIds);
+    const threadIdsByOwnerKey = new Map<string, string[]>();
+    for (const bot of params.candidates) {
+      const ownerKey = bot.ownerMemberId.trim().toLowerCase();
+      if (!ownerKey) continue;
+      const activeIds = (threadsByCandidateBotId.get(bot.id) ?? [])
+        .filter((t) => !t.archivedAt)
+        .map((t) => t.threadId);
+      if (activeIds.length === 0) continue;
+      const bucket = threadIdsByOwnerKey.get(ownerKey) ?? [];
+      bucket.push(...activeIds);
+      threadIdsByOwnerKey.set(ownerKey, bucket);
+    }
+    const readMapByOwnerKey = new Map<string, Map<string, string>>();
+    if (typeof this.memoryStore.getThreadReadMapForThreads === "function") {
+      for (const [ownerKey, ids] of threadIdsByOwnerKey.entries()) {
+        readMapByOwnerKey.set(ownerKey, this.memoryStore.getThreadReadMapForThreads(ids, ownerKey));
+      }
+    }
+
     for (const bot of params.candidates) {
       const roomKey = toSafePrivateRoomKey(bot);
       const memberDisplayName = resolveSafeMemberDisplayName(bot.ownerMemberId, params.rosterById);
       const threads = threadsByCandidateBotId.get(bot.id) ?? [];
+      const ownerKey = bot.ownerMemberId.trim().toLowerCase();
       const evalState = this.evaluateBotNodeStatus({
         bot,
         threads,
         liveMap: params.liveMap,
+        readMap: readMapByOwnerKey.get(ownerKey),
       });
-      const activeThreads = threads.filter((t) => !t.archivedAt);
       const isBotActive =
         evalState.status === "running" ||
         evalState.status === "waiting_permission" ||
@@ -879,8 +925,7 @@ export class BotGraphService {
       const isBotBlocked =
         evalState.status === "waiting_permission" || evalState.status === "error";
       const botPendingReply =
-        evalState.status === "needs_input" ||
-        activeThreads.some((t) => t.lastTurnAsksUser || t.lastTurnStopKind === "asks_user");
+        evalState.status === "needs_input" || evalState.needsReplyThreadCount > 0;
       const botActiveTasks = activeTaskCountByBot.get(bot.id) ?? 0;
       const botBlockedTasks = blockedTaskCountByBot.get(bot.id) ?? 0;
 
@@ -1717,9 +1762,37 @@ export class BotGraphService {
     const rawThreadNodes: BotGraphTopologyThreadNode[] = [];
     const threadSummaryById = new Map<string, BotGraphBotThreadSummary>();
 
+    const threadIdsByReaderKey = new Map<string, string[]>();
+    for (const bot of visibleBots) {
+      const readerKey = resolveBotReaderKey(bot, params.actorMemberId);
+      const ids = (threadsByVisibleBot.get(bot.id) ?? [])
+        .filter((thr) => !thr.archivedAt)
+        .map((thr) => thr.threadId);
+      if (ids.length === 0) continue;
+      const bucket = threadIdsByReaderKey.get(readerKey) ?? [];
+      bucket.push(...ids);
+      threadIdsByReaderKey.set(readerKey, bucket);
+    }
+    const readMapByReaderKey = new Map<string, Map<string, string>>();
+    if (typeof this.memoryStore.getThreadReadMapForThreads === "function") {
+      for (const [readerKey, ids] of threadIdsByReaderKey.entries()) {
+        readMapByReaderKey.set(
+          readerKey,
+          this.memoryStore.getThreadReadMapForThreads(ids, readerKey),
+        );
+      }
+    }
+
     for (const bot of visibleBots) {
       const threads = threadsByVisibleBot.get(bot.id) ?? [];
-      const evalState = this.evaluateBotNodeStatus({ bot, threads, liveMap });
+      const readerKey = resolveBotReaderKey(bot, params.actorMemberId);
+      const botReadMap = readMapByReaderKey.get(readerKey);
+      const evalState = this.evaluateBotNodeStatus({
+        bot,
+        threads,
+        liveMap,
+        readMap: botReadMap,
+      });
       const activeTasks = hydratedTasks.filter(
         (t) => t.ownerBotId === bot.id && isBotTaskActiveStatus(t.status),
       );
@@ -1739,44 +1812,37 @@ export class BotGraphService {
           allTasksTerminal: Boolean(closure && closure.totalCount > 0 && closure.allTasksTerminal),
         });
         const live = liveMap?.get(thr.agentId);
-        const hasWaitingPerm =
-          (live?.pendingPermissionSummaries?.length ?? 0) > 0 ||
-          Boolean(live?.requiresAttention && live.attentionReason === "permission");
+        const summaryPermCount = live?.pendingPermissionSummaries?.length ?? 0;
+        let pendingPermCount = summaryPermCount;
+        if (
+          pendingPermCount === 0 &&
+          live?.requiresAttention &&
+          live.attentionReason === "permission"
+        ) {
+          pendingPermCount = 1;
+        }
         const hasRunning = Boolean(
           live && (live.status === "running" || live.waitingOn > 0 || live.localWaitingOn > 0),
         );
-        const hasNeedsInput = Boolean(
-          thr.lastTurnAsksUser ||
-          thr.lastTurnStopKind === "asks_user" ||
-          (live?.requiresAttention &&
-            (live.attentionReason === "question" ||
-              live.attentionReason === "asks_user" ||
-              live.attentionReason === "input")),
-        );
-        const hasError = Boolean(
-          live?.error ||
-          live?.status === "error" ||
-          thr.lastTurnStopKind === "failed" ||
-          thr.lastTurnStopKind === "quota",
-        );
-
-        let runtimeStatus: BotRuntimeStatus = "idle";
-        if (hasWaitingPerm) {
-          runtimeStatus = "waiting_permission";
-        } else if (hasRunning) {
-          runtimeStatus = "running";
-        } else if (hasNeedsInput) {
-          runtimeStatus = "needs_input";
-        } else if (hasError) {
-          runtimeStatus = "error";
-        }
-
-        const needsReply = runtimeStatus === "needs_input";
+        const derived = deriveBotThreadRuntimeStatus({
+          threadKind: kind,
+          pendingPermissions: pendingPermCount,
+          requiresAttention: live?.requiresAttention,
+          attentionReason: live?.attentionReason,
+          isLiveRunning: hasRunning,
+          isLiveError: Boolean(live?.error || live?.status === "error"),
+          lastTurnCompletedAt: thr.lastTurnCompletedAt,
+          lastTurnStopKind: thr.lastTurnStopKind,
+          lastTurnAsksUser: thr.lastTurnAsksUser,
+          lastReadAt: botReadMap?.get(thr.threadId) ?? null,
+        });
+        const runtimeStatus = derived.runtimeStatus;
+        const needsReply = derived.needsReply;
         let waitingSince: string | null = null;
         if (runtimeStatus === "waiting_permission") {
           waitingSince =
             live?.lastActivityAt ?? thr.lastActivityAt ?? thr.lastTurnCompletedAt ?? null;
-        } else if (runtimeStatus === "needs_input") {
+        } else if (runtimeStatus === "needs_input" || runtimeStatus === "delegation_waiting") {
           waitingSince = thr.lastTurnCompletedAt ?? live?.lastActivityAt ?? thr.lastActivityAt;
         }
         const parsedWaitingMs = waitingSince ? Date.parse(waitingSince) : Number.NaN;
@@ -1871,6 +1937,11 @@ export class BotGraphService {
         waitingPermissionCount: evalState.waitingPermissionCount,
         activeThreadCount: sortedThreads.length,
         needsReplyThreadCount: sortedThreads.filter((item) => item.needsReply).length,
+        delegationWaitingCount: sortedThreads.filter(
+          (item) => item.runtimeStatus === "delegation_waiting",
+        ).length,
+        blockedByCalleeCount: 0,
+        unreadThreadCount: sortedThreads.filter((item) => item.runtimeStatus === "unread").length,
         threadSummaries: sortedThreads.slice(0, BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT),
         extraThreads: sortedThreads.slice(
           BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT,
@@ -1892,6 +1963,31 @@ export class BotGraphService {
         ...(bot.roleLabel ? { roleLabel: bot.roleLabel } : {}),
         upcomingSchedules: buildBotUpcomingSchedules(bot, this.memoryStore, nowMs),
       });
+    }
+
+    const blockedDelegationIdsByCallerBotId = new Map<string, Set<string>>();
+    for (const del of recentDelegations) {
+      if (!isDelegationActiveStatus(del.status)) continue;
+      if (!del.callerBotId || del.callerBotId === del.botId) continue;
+      const calleeThreadStatus = del.botThreadId
+        ? threadSummaryById.get(del.botThreadId)?.runtimeStatus
+        : undefined;
+      const isBlocked =
+        del.status === "waiting_permission" ||
+        del.status === "needs_input" ||
+        calleeThreadStatus === "waiting_permission" ||
+        calleeThreadStatus === "delegation_waiting";
+      if (!isBlocked) continue;
+      let set = blockedDelegationIdsByCallerBotId.get(del.callerBotId);
+      if (!set) {
+        set = new Set<string>();
+        blockedDelegationIdsByCallerBotId.set(del.callerBotId, set);
+      }
+      set.add(del.delegationId);
+    }
+    for (const botNode of botNodes) {
+      botNode.blockedByCalleeCount =
+        blockedDelegationIdsByCallerBotId.get(botNode.botId)?.size ?? 0;
     }
 
     const resolveThreadOrBotNodeKey = (
@@ -3556,6 +3652,7 @@ export class BotGraphService {
 
     const commandCenterSummary = buildEmptyCommandCenterSummary();
     for (const thr of threadNodes) {
+      if (thr.kind === "delegation") continue;
       commandCenterSummary.rootThreads.total += 1;
       if (thr.lifecycleState === "ready_to_archive") {
         commandCenterSummary.rootThreads.settled += 1;

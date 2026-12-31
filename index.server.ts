@@ -3313,6 +3313,7 @@ export default function contribute(
     await resolveHostIdentity(servicePaseo);
     const res = await botRuntime.markRead(input, servicePaseo);
     invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
+    botGraphServiceRef?.invalidateTopologyCache();
     return res;
   });
   server.handle(teamCollabBotsBrainSaveRpc, async (input) => {
@@ -4971,6 +4972,7 @@ export default function contribute(
                 managedBot.ownerMemberId,
                 activeThreadId,
               );
+              botGraphServiceRef?.invalidateTopologyCache();
             }
           } catch {
             // Ignore thread turn-start state update errors

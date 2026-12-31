@@ -3248,6 +3248,7 @@
     "runtimeStatusRunning": "运行中",
     "runtimeStatusWaitingPermission": "等待审批",
     "runtimeStatusNeedsInput": "等待回复",
+    "runtimeStatusDelegationWaiting": "等上游确认",
     "runtimeStatusUnread": "有未读",
     "runtimeStatusError": "异常",
     "runtimeStatusPaused": "已暂停",

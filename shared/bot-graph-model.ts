@@ -172,6 +172,8 @@ export const BotGraphMemberLifecycleSummarySchema = z.object({
   needsReplyThreadCount: z.number().int().nonnegative().optional(),
   waitingPermissionBots: z.number().int().nonnegative().default(0),
   errorBots: z.number().int().nonnegative().default(0),
+  unreadBots: z.number().int().nonnegative().catch(0).optional(),
+  delegationWaitingBots: z.number().int().nonnegative().catch(0).optional(),
   pausedBots: z.number().int().nonnegative().default(0),
   idleBots: z.number().int().nonnegative().default(0),
 });
@@ -186,6 +188,8 @@ export function createEmptyMemberLifecycleSummary(): BotGraphMemberLifecycleSumm
     needsReplyThreadCount: 0,
     waitingPermissionBots: 0,
     errorBots: 0,
+    unreadBots: 0,
+    delegationWaitingBots: 0,
     pausedBots: 0,
     idleBots: 0,
   };
@@ -202,6 +206,8 @@ export function summarizeMemberBotLifecycle(
   let needsReplyThreadCount = 0;
   let waitingPermissionBots = 0;
   let errorBots = 0;
+  let unreadBots = 0;
+  let delegationWaitingBots = 0;
   let pausedBots = 0;
   let idleBots = 0;
   for (const bot of bots) {
@@ -209,6 +215,8 @@ export function summarizeMemberBotLifecycle(
     else if (bot.status === "needs_input") needsReplyBots += 1;
     else if (bot.status === "waiting_permission") waitingPermissionBots += 1;
     else if (bot.status === "error") errorBots += 1;
+    else if (bot.status === "delegation_waiting") delegationWaitingBots += 1;
+    else if (bot.status === "unread") unreadBots += 1;
     else if (bot.status === "paused") pausedBots += 1;
     else idleBots += 1;
     if (
@@ -233,6 +241,8 @@ export function summarizeMemberBotLifecycle(
     needsReplyThreadCount,
     waitingPermissionBots,
     errorBots,
+    unreadBots,
+    delegationWaitingBots,
     pausedBots,
     idleBots,
   };
@@ -321,9 +331,11 @@ function threadSummaryPriorityRank(thread: BotGraphBotThreadSummary): number {
   if (thread.runtimeStatus === "waiting_permission") return 0;
   if (thread.needsReply || thread.runtimeStatus === "needs_input") return 1;
   if (thread.runtimeStatus === "error") return 2;
-  if (thread.runtimeStatus === "running") return 3;
-  if (thread.lifecycleState === "ready_to_archive") return 5;
-  return 4;
+  if (thread.runtimeStatus === "delegation_waiting") return 3;
+  if (thread.runtimeStatus === "running") return 4;
+  if (thread.runtimeStatus === "unread") return 5;
+  if (thread.lifecycleState === "ready_to_archive") return 7;
+  return 6;
 }
 
 export function sortBotGraphThreadSummaries(
@@ -434,6 +446,9 @@ export const BotGraphTopologyBotNodeSchema = z.object({
   waitingPermissionCount: z.number().int().nonnegative().default(0),
   activeThreadCount: z.number().int().nonnegative().catch(0).default(0),
   needsReplyThreadCount: z.number().int().nonnegative().catch(0).default(0),
+  delegationWaitingCount: z.number().int().nonnegative().catch(0).optional(),
+  blockedByCalleeCount: z.number().int().nonnegative().catch(0).optional(),
+  unreadThreadCount: z.number().int().nonnegative().catch(0).optional(),
   threadSummaries: z
     .array(BotGraphBotThreadSummarySchema)
     .max(BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT)
@@ -580,10 +595,12 @@ function topologyThreadUrgencyRank(thread: BotGraphTopologyThreadNode): number {
   if (thread.runtimeStatus === "waiting_permission") return 0;
   if (thread.needsReply || thread.runtimeStatus === "needs_input") return 1;
   if (thread.runtimeStatus === "error") return 2;
-  if (thread.outboundCount > 0) return 3;
-  if (thread.runtimeStatus === "running") return 4;
-  if (thread.lifecycleState === "ready_to_archive") return 6;
-  return 5;
+  if (thread.runtimeStatus === "delegation_waiting") return 3;
+  if (thread.outboundCount > 0) return 4;
+  if (thread.runtimeStatus === "running") return 5;
+  if (thread.runtimeStatus === "unread") return 6;
+  if (thread.lifecycleState === "ready_to_archive") return 8;
+  return 7;
 }
 
 export function sortBotGraphTopologyThreads(
