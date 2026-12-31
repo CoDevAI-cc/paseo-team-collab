@@ -67,7 +67,7 @@ describe("OneShotDeliveryGate", () => {
     try {
       const version = (db.prepare("PRAGMA user_version").get() as { user_version: number })
         .user_version;
-      expect(version).toBe(18);
+      expect(version).toBe(19);
       const cols = db.prepare("PRAGMA table_info(bot_delegations)").all() as Array<{
         name: string;
       }>;

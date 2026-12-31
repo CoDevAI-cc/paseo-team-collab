@@ -1240,14 +1240,14 @@ describe("hub-expert-recipe-client (P2-3)", () => {
   });
 
   it("uses SQLite schema user_version 18 (P3-1 scoring columns)", () => {
-    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(18);
+    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(19);
     const memStore = new BotMemoryStore(botStore);
     memStore.close();
     const dbPath = path.join(botStore.botsRootDir, "bots.sqlite");
     const db = new DatabaseSync(dbPath, { open: true });
     try {
       const row = db.prepare("PRAGMA user_version").get() as { user_version: number };
-      expect(row.user_version).toBe(18);
+      expect(row.user_version).toBe(19);
     } finally {
       db.close();
     }

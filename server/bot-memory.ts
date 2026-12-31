@@ -29,9 +29,11 @@ import {
   deriveConciseDelegationTitle,
   detectTaskDependencyCycle,
   isBotTaskActiveStatus,
+  isBotTaskIconKey,
   isBotTaskTerminalStatus,
   isThreadTaskCooldownElapsed,
   normalizeAcceptanceCriteria,
+  normalizeBotTaskIconKey,
   pickLaterIsoTimestamp,
   resolveBotThreadKind,
   sanitizeDecisionOptions,
@@ -66,6 +68,7 @@ import {
   type BotTaskDeliverableKind,
   type BotTaskEvent,
   type BotTaskEventKind,
+  type BotTaskIconKey,
   type BotTaskLink,
   type BotTaskLinkKind,
   type BotTaskLinkRelation,
@@ -144,6 +147,23 @@ import {
 } from "./bot-store.js";
 
 export const DELEGATION_TASK_SETTLED_TERMINAL_REASON = "task_settled_terminal";
+
+export class OptimisticLockConflictError extends Error {
+  readonly code = "CONFLICT_STALE_VERSION" as const;
+  readonly taskId: string;
+  readonly expectedUpdatedAt: string;
+  readonly actualUpdatedAt: string;
+
+  constructor(taskId: string, expectedUpdatedAt: string, actualUpdatedAt: string) {
+    super(
+      `CONFLICT_STALE_VERSION: task '${taskId}' was modified concurrently (expected ${expectedUpdatedAt}, actual ${actualUpdatedAt}).`,
+    );
+    this.name = "OptimisticLockConflictError";
+    this.taskId = taskId;
+    this.expectedUpdatedAt = expectedUpdatedAt;
+    this.actualUpdatedAt = actualUpdatedAt;
+  }
+}
 
 export interface SettledStaleDelegationEntry {
   delegationId: string;
@@ -476,6 +496,7 @@ export interface BotTaskDbRow {
   sourceTriggerRunId: string | null;
   openspecRef: string | null;
   blockedReason: string | null;
+  iconKey?: BotTaskIconKey | null;
   acceptanceCriteria: BotTaskAcceptanceCriterion[];
   autoCreated: boolean;
   autoCreateSource: BotTaskAutoCreateSource | null;
@@ -503,6 +524,7 @@ export interface BotTaskCreateDbInput {
   sourceTriggerRunId?: string | null;
   openspecRef?: string | null;
   blockedReason?: string | null;
+  iconKey?: BotTaskIconKey | null;
   acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
   autoCreated?: boolean;
   autoCreateSource?: BotTaskAutoCreateSource | null;
@@ -546,6 +568,7 @@ export interface BotTaskUpdateDbPatch {
   dependsOn?: readonly string[];
   blockedReason?: string | null;
   openspecRef?: string | null;
+  iconKey?: BotTaskIconKey | null;
   acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
   progressNote?: string;
   deliverablesAdd?: ReadonlyArray<BotTaskDeliverableInput & { createdBy?: string | null }>;
@@ -555,6 +578,7 @@ export interface BotTaskUpdateDbPatch {
   eventActorId?: string | null;
   eventSummary?: string;
   eventDetailJson?: string | null;
+  expectedUpdatedAt?: string | null;
   nowIso?: string;
 }
 
@@ -938,7 +962,7 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-export const BOT_MEMORY_SCHEMA_VERSION = 18;
+export const BOT_MEMORY_SCHEMA_VERSION = 19;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -1030,7 +1054,7 @@ export class BotMemoryStore {
         }
       }
     } catch (err) {
-      // All v18 changes are nullable additive columns/indexes; warn without blocking daemon startup.
+      // All additive schema changes are nullable columns/indexes; warn without blocking daemon startup.
       console.warn(
         `[TeamCollab] Pre-v${BOT_MEMORY_SCHEMA_VERSION} backup failed; continuing additive migration:`,
         err instanceof Error ? err.message : String(err),
@@ -1243,6 +1267,7 @@ export class BotMemoryStore {
         source_trigger_run_id TEXT,
         openspec_ref TEXT,
         blocked_reason TEXT,
+        icon_key TEXT,
         acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
         auto_created INTEGER NOT NULL DEFAULT 0,
         auto_create_source TEXT,
@@ -1771,6 +1796,11 @@ export class BotMemoryStore {
       this.db.exec(`ALTER TABLE bot_tasks ADD COLUMN last_reconcile_nudged_at TEXT`);
       addedReconcileCols = true;
     }
+    let addedV19TaskCols = false;
+    if (!existingTaskCols.has("icon_key")) {
+      this.db.exec(`ALTER TABLE bot_tasks ADD COLUMN icon_key TEXT`);
+      addedV19TaskCols = true;
+    }
     const existingTaskLinkCols = new Set(
       (this.db.prepare(`PRAGMA table_info(bot_task_links)`).all() as Array<{ name: string }>).map(
         (c) => c.name,
@@ -1813,6 +1843,7 @@ export class BotMemoryStore {
       addedV16DelegationCols ||
       addedV17DispatchCols ||
       addedV18DispatchCols ||
+      addedV19TaskCols ||
       currentUserVersion < BOT_MEMORY_SCHEMA_VERSION
     ) {
       this.db.exec("BEGIN IMMEDIATE");
@@ -7896,6 +7927,7 @@ export class BotMemoryStore {
         typeof row.source_trigger_run_id === "string" ? row.source_trigger_run_id : null,
       openspecRef: typeof row.openspec_ref === "string" ? row.openspec_ref : null,
       blockedReason: typeof row.blocked_reason === "string" ? row.blocked_reason : null,
+      iconKey: normalizeBotTaskIconKey(row.icon_key),
       acceptanceCriteria,
       autoCreated: Number(row.auto_created ?? 0) === 1,
       autoCreateSource,
@@ -8236,15 +8268,23 @@ export class BotMemoryStore {
         nowIso,
       });
 
+      let iconKey: BotTaskIconKey | null = null;
+      if (input.iconKey !== undefined && input.iconKey !== null) {
+        if (!isBotTaskIconKey(input.iconKey)) {
+          throw new Error(`Invalid iconKey '${String(input.iconKey)}'`);
+        }
+        iconKey = input.iconKey;
+      }
+
       this.db
         .prepare(
           `INSERT INTO bot_tasks (
              task_id, root_task_id, parent_task_id, title, summary, status, priority,
              owner_bot_id, requester_kind, requester_id, source_thread_id, source_agent_id,
              source_schedule_id, source_trigger_run_id, openspec_ref, blocked_reason,
-             acceptance_criteria_json, auto_created, auto_create_source,
+             icon_key, acceptance_criteria_json, auto_created, auto_create_source,
              started_at, completed_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           taskId,
@@ -8263,6 +8303,7 @@ export class BotMemoryStore {
           input.sourceTriggerRunId?.trim() || null,
           input.openspecRef?.trim() || null,
           input.blockedReason?.trim() || null,
+          iconKey,
           JSON.stringify(criteria),
           input.autoCreated ? 1 : 0,
           input.autoCreateSource ?? null,
@@ -8926,6 +8967,7 @@ export class BotMemoryStore {
     statusChanged: boolean;
     reparentedSubtreeCount: number;
     settledDelegations: SettledStaleDelegationEntry[];
+    eventId?: string | null;
   } {
     if (this.closed) {
       throw new Error("BotMemoryStore is closed");
@@ -8934,6 +8976,17 @@ export class BotMemoryStore {
       const existing = this.getTaskInner(taskId);
       if (!existing) {
         throw new Error(`Task '${taskId}' not found`);
+      }
+      if (
+        typeof patch.expectedUpdatedAt === "string" &&
+        patch.expectedUpdatedAt.trim() !== "" &&
+        existing.updatedAt !== patch.expectedUpdatedAt.trim()
+      ) {
+        throw new OptimisticLockConflictError(
+          taskId,
+          patch.expectedUpdatedAt.trim(),
+          existing.updatedAt,
+        );
       }
 
       const nowIso = patch.nowIso?.trim() || new Date().toISOString();
@@ -9023,6 +9076,16 @@ export class BotMemoryStore {
       if (patch.openspecRef !== undefined) {
         nextOpenspecRef = patch.openspecRef === null ? null : patch.openspecRef.trim() || null;
       }
+      let nextIconKey: BotTaskIconKey | null = existing.iconKey ?? null;
+      if (patch.iconKey !== undefined) {
+        if (patch.iconKey === null) {
+          nextIconKey = null;
+        } else if (!isBotTaskIconKey(patch.iconKey)) {
+          throw new Error(`Invalid iconKey '${String(patch.iconKey)}'`);
+        } else {
+          nextIconKey = patch.iconKey;
+        }
+      }
       const nextCriteria =
         patch.acceptanceCriteria !== undefined
           ? normalizeAcceptanceCriteria(patch.acceptanceCriteria, {
@@ -9083,6 +9146,7 @@ export class BotMemoryStore {
                source_thread_id = ?,
                openspec_ref = ?,
                blocked_reason = ?,
+               icon_key = ?,
                acceptance_criteria_json = ?,
                started_at = ?,
                completed_at = ?,
@@ -9100,6 +9164,7 @@ export class BotMemoryStore {
           nextSourceThreadId,
           nextOpenspecRef,
           nextBlockedReason,
+          nextIconKey,
           JSON.stringify(nextCriteria),
           nextStartedAt,
           nextCompletedAt,
@@ -9172,6 +9237,7 @@ export class BotMemoryStore {
         patch.dependsOn !== undefined ||
         patch.blockedReason !== undefined ||
         patch.openspecRef !== undefined ||
+        patch.iconKey !== undefined ||
         patch.acceptanceCriteria !== undefined;
       const summaryParts: string[] = [];
       if (statusChanged) {
@@ -9195,8 +9261,9 @@ export class BotMemoryStore {
           ? `Updated task: ${summaryParts.join(", ")}`
           : `Updated task '${nextTitle}'`);
 
+      let primaryEventId: string | null = null;
       if (cleanProgressNote && !hasOtherChanges && !patch.eventKind) {
-        this.insertTaskEventInner({
+        primaryEventId = this.insertTaskEventInner({
           taskId,
           eventKind: "progress_note",
           actorKind: patch.eventActorKind ?? "system",
@@ -9208,10 +9275,10 @@ export class BotMemoryStore {
           summary: cleanProgressNote.slice(0, 500),
           detailJson: JSON.stringify({ kind: "progress_note", text: cleanProgressNote }),
           createdAt: nowIso,
-        });
+        }).eventId;
       } else if (toggledCriteria.length > 0 && !patch.eventKind && summaryParts.length === 0) {
         for (const toggled of toggledCriteria) {
-          this.insertTaskEventInner({
+          const ev = this.insertTaskEventInner({
             taskId,
             eventKind: "updated",
             actorKind: patch.eventActorKind ?? "system",
@@ -9228,6 +9295,7 @@ export class BotMemoryStore {
             }),
             createdAt: nowIso,
           });
+          if (!primaryEventId) primaryEventId = ev.eventId;
         }
         if (cleanProgressNote) {
           this.insertTaskEventInner({
@@ -9245,7 +9313,7 @@ export class BotMemoryStore {
           });
         }
       } else {
-        this.insertTaskEventInner({
+        primaryEventId = this.insertTaskEventInner({
           taskId,
           eventKind: defaultEventKind,
           actorKind: patch.eventActorKind ?? "system",
@@ -9257,7 +9325,7 @@ export class BotMemoryStore {
           summary: eventSummary,
           detailJson: patch.eventDetailJson ?? null,
           createdAt: nowIso,
-        });
+        }).eventId;
         for (const toggled of toggledCriteria) {
           this.insertTaskEventInner({
             taskId,
@@ -9312,7 +9380,397 @@ export class BotMemoryStore {
         statusChanged,
         reparentedSubtreeCount,
         settledDelegations,
+        eventId: primaryEventId,
       };
+    });
+  }
+
+  private insertTaskRowAndLinksForCommandCenterInner(params: {
+    taskId: string;
+    delegationId: string;
+    actorMemberId: string;
+    sourceBotId: string | null;
+    sourceThreadId: string | null;
+    targetBotId: string;
+    targetBotName: string;
+    title: string;
+    summary: string;
+    priority: BotTaskPriority;
+    iconKey: BotTaskIconKey | null;
+    workspaceId: string | null;
+    actionName: "thread_reply_and_dispatch" | "direct_delegate";
+    eventSummary: string;
+    eventDetailJson: string;
+    nowIso: string;
+  }): BotTaskDbRow {
+    if (params.iconKey !== null && !isBotTaskIconKey(params.iconKey)) {
+      throw new Error(`Invalid iconKey '${String(params.iconKey)}'`);
+    }
+    const title = params.title.trim().slice(0, 160);
+    const summary = params.summary.slice(0, 4000);
+    const callerAgentId = params.sourceThreadId
+      ? `thread:${params.sourceThreadId}`
+      : `member:${params.actorMemberId}`;
+
+    this.db
+      .prepare(
+        `INSERT INTO bot_tasks (
+           task_id, root_task_id, parent_task_id, title, summary, status, priority,
+           owner_bot_id, requester_kind, requester_id, source_thread_id, source_agent_id,
+           source_schedule_id, source_trigger_run_id, openspec_ref, blocked_reason,
+           icon_key, acceptance_criteria_json, auto_created, auto_create_source,
+           started_at, completed_at, created_at, updated_at
+         ) VALUES (?, ?, NULL, ?, ?, 'in_progress', ?, ?, 'member', ?, ?, NULL, NULL, NULL, NULL, NULL, ?, '[]', 0, 'delegation', ?, NULL, ?, ?)`,
+      )
+      .run(
+        params.taskId,
+        params.taskId,
+        title,
+        summary,
+        params.priority,
+        params.targetBotId,
+        params.actorMemberId,
+        params.sourceThreadId,
+        params.iconKey,
+        params.nowIso,
+        params.nowIso,
+        params.nowIso,
+      );
+
+    this.db
+      .prepare(
+        `INSERT INTO bot_delegations (
+           delegation_id, caller_agent_id, caller_workspace_id, caller_title,
+           caller_bot_id, caller_thread_id, caller_task_id, depth, delegation_chain,
+           bot_id, bot_name, bot_thread_id, bot_agent_id, actor_member_id,
+           task_summary, intent, mode, status, verdict, result_summary,
+           callback_delivered, created_at, updated_at, completed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, '', '', ?, ?, 'task', 'async', 'running', NULL, NULL, 0, ?, ?, NULL)`,
+      )
+      .run(
+        params.delegationId,
+        callerAgentId,
+        params.workspaceId,
+        title,
+        params.sourceBotId,
+        params.sourceThreadId,
+        params.sourceBotId ? 1 : 0,
+        JSON.stringify(
+          params.sourceBotId ? [params.sourceBotId, params.targetBotId] : [params.targetBotId],
+        ),
+        params.targetBotId,
+        params.targetBotName,
+        params.actorMemberId,
+        title,
+        params.nowIso,
+        params.nowIso,
+      );
+
+    this.addTaskLinkInner({
+      taskId: params.taskId,
+      kind: "delegation",
+      targetId: params.delegationId,
+      workspaceId: params.workspaceId,
+      targetBotId: params.targetBotId,
+      relation: "delegates",
+      label: params.targetBotName,
+      createdAt: params.nowIso,
+    });
+    if (params.sourceThreadId) {
+      this.addTaskLinkInner({
+        taskId: params.taskId,
+        kind: "thread",
+        targetId: params.sourceThreadId,
+        targetBotId: params.sourceBotId,
+        relation: "origin",
+        label: null,
+        createdAt: params.nowIso,
+      });
+    }
+    if (params.workspaceId) {
+      this.addTaskLinkInner({
+        taskId: params.taskId,
+        kind: "workspace",
+        targetId: params.workspaceId,
+        workspaceId: params.workspaceId,
+        targetBotId: params.targetBotId,
+        relation: "executes",
+        label: null,
+        createdAt: params.nowIso,
+      });
+    }
+    this.insertTaskEventInner({
+      taskId: params.taskId,
+      eventKind: "dispatched_to_bot",
+      actorKind: "member",
+      actorId: params.actorMemberId,
+      fromStatus: null,
+      toStatus: "in_progress",
+      fromBotId: params.sourceBotId,
+      toBotId: params.targetBotId,
+      summary: params.eventSummary,
+      detailJson: params.eventDetailJson,
+      createdAt: params.nowIso,
+    });
+    this.bumpTaskWriteGen();
+    return this.getTaskInner(params.taskId)!;
+  }
+
+  replyThreadAndDispatchAtomic(params: {
+    threadId: string;
+    actorMemberId: string;
+    sourceBotId: string;
+    targetBotId: string;
+    targetBotName: string;
+    title: string;
+    decisionText: string;
+    iconKey: BotTaskIconKey | null;
+    workspaceId: string | null;
+    taskId: string;
+    delegationId: string;
+    eventDetailJson: string;
+    nowIso: string;
+  }):
+    | { ok: false; reason: "thread_not_found" | "already_settled" }
+    | {
+        ok: true;
+        task: BotTaskDbRow;
+        settledAt: string;
+        previousThreadState: {
+          lastTurnAsksUser: number;
+          lastTurnStopKind: string | null;
+          delegationSettledAt: string | null;
+          lastActivityAt: string;
+        };
+      } {
+    if (this.closed) {
+      throw new Error("BotMemoryStore is closed");
+    }
+    return this.withImmediateTx(() => {
+      const threadRow = this.db
+        .prepare(
+          `SELECT thread_id, last_turn_asks_user, last_turn_stop_kind, delegation_settled_at, last_activity_at, archived_at
+           FROM bot_threads
+           WHERE thread_id = ?`,
+        )
+        .get(params.threadId) as
+        | {
+            thread_id: string;
+            last_turn_asks_user: number | null;
+            last_turn_stop_kind: string | null;
+            delegation_settled_at: string | null;
+            last_activity_at: string;
+            archived_at: string | null;
+          }
+        | undefined;
+      if (!threadRow) {
+        return { ok: false as const, reason: "thread_not_found" as const };
+      }
+      if (threadRow.archived_at !== null && threadRow.archived_at !== undefined) {
+        return { ok: false as const, reason: "already_settled" as const };
+      }
+      const prevAsksUser = Number(threadRow.last_turn_asks_user ?? 0);
+      const prevSettledAt = threadRow.delegation_settled_at ?? null;
+      if (prevSettledAt !== null && prevAsksUser !== 1) {
+        return { ok: false as const, reason: "already_settled" as const };
+      }
+
+      const updRes = this.db
+        .prepare(
+          `UPDATE bot_threads
+           SET last_turn_asks_user = 0,
+               last_turn_stop_kind = CASE WHEN last_turn_stop_kind = 'asks_user' THEN NULL ELSE last_turn_stop_kind END,
+               delegation_settled_at = ?,
+               last_activity_at = ?
+           WHERE thread_id = ?
+             AND archived_at IS NULL
+             AND (delegation_settled_at IS NULL OR last_turn_asks_user = 1)`,
+        )
+        .run(params.nowIso, params.nowIso, params.threadId);
+      if (Number(updRes.changes ?? 0) !== 1) {
+        return { ok: false as const, reason: "already_settled" as const };
+      }
+
+      const task = this.insertTaskRowAndLinksForCommandCenterInner({
+        taskId: params.taskId,
+        delegationId: params.delegationId,
+        actorMemberId: params.actorMemberId,
+        sourceBotId: params.sourceBotId,
+        sourceThreadId: params.threadId,
+        targetBotId: params.targetBotId,
+        targetBotName: params.targetBotName,
+        title: params.title,
+        summary: params.decisionText,
+        priority: "normal",
+        iconKey: params.iconKey,
+        workspaceId: params.workspaceId,
+        actionName: "thread_reply_and_dispatch",
+        eventSummary: `Replied on thread '${params.threadId}' and dispatched to '${params.targetBotId}'`,
+        eventDetailJson: params.eventDetailJson,
+        nowIso: params.nowIso,
+      });
+
+      return {
+        ok: true as const,
+        task,
+        settledAt: params.nowIso,
+        previousThreadState: {
+          lastTurnAsksUser: prevAsksUser,
+          lastTurnStopKind: threadRow.last_turn_stop_kind ?? null,
+          delegationSettledAt: prevSettledAt,
+          lastActivityAt: threadRow.last_activity_at,
+        },
+      };
+    });
+  }
+
+  rollbackReplyAndDispatchCompensation(params: {
+    threadId: string;
+    settledAt: string;
+    previousThreadState: {
+      lastTurnAsksUser: number;
+      lastTurnStopKind: string | null;
+      delegationSettledAt: string | null;
+      lastActivityAt: string;
+    };
+    taskId: string;
+    delegationId: string;
+  }): void {
+    if (this.closed) return;
+    this.withImmediateTx(() => {
+      this.db
+        .prepare(
+          `UPDATE bot_threads
+           SET last_turn_asks_user = ?,
+               last_turn_stop_kind = ?,
+               delegation_settled_at = ?,
+               last_activity_at = ?
+           WHERE thread_id = ?
+             AND archived_at IS NULL
+             AND delegation_settled_at = ?
+             AND last_activity_at = ?`,
+        )
+        .run(
+          params.previousThreadState.lastTurnAsksUser,
+          params.previousThreadState.lastTurnStopKind,
+          params.previousThreadState.delegationSettledAt,
+          params.previousThreadState.lastActivityAt,
+          params.threadId,
+          params.settledAt,
+          params.settledAt,
+        );
+      this.db.prepare(`DELETE FROM bot_task_events WHERE task_id = ?`).run(params.taskId);
+      this.db.prepare(`DELETE FROM bot_task_links WHERE task_id = ?`).run(params.taskId);
+      this.db
+        .prepare(`DELETE FROM bot_delegations WHERE delegation_id = ?`)
+        .run(params.delegationId);
+      this.db.prepare(`DELETE FROM bot_tasks WHERE task_id = ?`).run(params.taskId);
+      this.bumpTaskWriteGen();
+    });
+  }
+
+  directDelegateCreateAtomic(params: {
+    actorMemberId: string;
+    targetBotId: string;
+    targetBotName: string;
+    title: string;
+    summary: string;
+    priority: BotTaskPriority;
+    iconKey: BotTaskIconKey | null;
+    workspaceId: string | null;
+    taskId: string;
+    delegationId: string;
+    eventDetailJson: string;
+    nowIso: string;
+  }): BotTaskDbRow {
+    if (this.closed) {
+      throw new Error("BotMemoryStore is closed");
+    }
+    return this.withImmediateTx(() =>
+      this.insertTaskRowAndLinksForCommandCenterInner({
+        taskId: params.taskId,
+        delegationId: params.delegationId,
+        actorMemberId: params.actorMemberId,
+        sourceBotId: null,
+        sourceThreadId: null,
+        targetBotId: params.targetBotId,
+        targetBotName: params.targetBotName,
+        title: params.title,
+        summary: params.summary,
+        priority: params.priority,
+        iconKey: params.iconKey,
+        workspaceId: params.workspaceId,
+        actionName: "direct_delegate",
+        eventSummary: `Direct delegated task to '${params.targetBotId}'`,
+        eventDetailJson: params.eventDetailJson,
+        nowIso: params.nowIso,
+      }),
+    );
+  }
+
+  deleteUncommittedDirectDelegateCompensation(params: {
+    taskId: string;
+    delegationId: string;
+  }): void {
+    if (this.closed) return;
+    this.withImmediateTx(() => {
+      this.db.prepare(`DELETE FROM bot_task_events WHERE task_id = ?`).run(params.taskId);
+      this.db.prepare(`DELETE FROM bot_task_links WHERE task_id = ?`).run(params.taskId);
+      this.db
+        .prepare(`DELETE FROM bot_delegations WHERE delegation_id = ?`)
+        .run(params.delegationId);
+      this.db.prepare(`DELETE FROM bot_tasks WHERE task_id = ?`).run(params.taskId);
+      this.bumpTaskWriteGen();
+    });
+  }
+
+  updateDelegationTargetThread(
+    delegationId: string,
+    botThreadId: string,
+    botAgentId: string,
+    updatedAt: string = new Date().toISOString(),
+  ): void {
+    if (this.closed) return;
+    this.db
+      .prepare(
+        `UPDATE bot_delegations
+         SET bot_thread_id = ?, bot_agent_id = ?, updated_at = ?
+         WHERE delegation_id = ?`,
+      )
+      .run(botThreadId, botAgentId, updatedAt, delegationId);
+    this.bumpTaskWriteGen();
+  }
+
+  recordDispatchedTargetThread(params: {
+    delegationId: string;
+    taskId: string;
+    botThreadId: string;
+    botAgentId: string;
+    hostId: string;
+    targetBotId: string;
+    targetBotName: string;
+    updatedAt: string;
+  }): void {
+    if (this.closed) return;
+    this.withImmediateTx(() => {
+      this.db
+        .prepare(
+          `UPDATE bot_delegations
+           SET bot_thread_id = ?, bot_agent_id = ?, updated_at = ?
+           WHERE delegation_id = ?`,
+        )
+        .run(params.botThreadId, params.botAgentId, params.updatedAt, params.delegationId);
+      this.addTaskLinkInner({
+        taskId: params.taskId,
+        kind: "thread",
+        targetId: params.botThreadId,
+        hostId: params.hostId,
+        targetBotId: params.targetBotId,
+        relation: "executes",
+        label: params.targetBotName,
+        createdAt: params.updatedAt,
+      });
+      this.bumpTaskWriteGen();
     });
   }
 

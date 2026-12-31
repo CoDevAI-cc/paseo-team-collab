@@ -16,6 +16,7 @@ import {
   BotTaskDriftStateSchema,
   BotTaskExecutionSummarySchema,
   BotTaskExecutorKindSchema,
+  BotTaskIconKeySchema,
   BotTaskIdSchema,
   BotTaskLinkRuntimeStatusSchema,
   BotTaskLinkSchema,
@@ -556,6 +557,7 @@ export const BotGraphTopologyTaskNodeSchema = z.object({
   delegationRunCount: z.number().int().nonnegative().catch(0).default(0),
   reopenCount: z.number().int().nonnegative().catch(0).default(0),
   blockedReason: z.string().nullable().optional(),
+  iconKey: BotTaskIconKeySchema.nullable().optional(),
   parentTaskCompleted: z.boolean().optional(),
   isExpanded: z.boolean().default(true),
 });

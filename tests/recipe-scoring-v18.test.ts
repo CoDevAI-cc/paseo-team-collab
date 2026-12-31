@@ -307,12 +307,12 @@ describe("bots.sqlite v17 -> v18 migration and scoring repository", () => {
     legacyDb.close();
 
     const mem1 = new BotMemoryStore(botStore);
-    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(18);
+    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(19);
 
     // Pre-v18 hot backup created with 0o600 permissions and intact v17 snapshot
     const bakFilesAfterFirst = fs
       .readdirSync(botStore.botsRootDir)
-      .filter((name) => name.startsWith("bots.sqlite.pre-v18-") && name.endsWith(".bak"));
+      .filter((name) => name.startsWith("bots.sqlite.pre-v19-") && name.endsWith(".bak"));
     expect(bakFilesAfterFirst).toHaveLength(1);
     const bakPath = path.join(botStore.botsRootDir, bakFilesAfterFirst[0]!);
     if (process.platform !== "win32") {
@@ -348,7 +348,7 @@ describe("bots.sqlite v17 -> v18 migration and scoring repository", () => {
     try {
       const ver = (inspectDb.prepare("PRAGMA user_version").get() as { user_version: number })
         .user_version;
-      expect(ver).toBe(18);
+      expect(ver).toBe(19);
       const cols = new Set(
         (
           inspectDb.prepare("PRAGMA table_info(bot_dispatches)").all() as Array<{ name: string }>
@@ -390,7 +390,7 @@ describe("bots.sqlite v17 -> v18 migration and scoring repository", () => {
     const mem2 = new BotMemoryStore(botStore);
     const bakFilesAfterSecond = fs
       .readdirSync(botStore.botsRootDir)
-      .filter((name) => name.startsWith("bots.sqlite.pre-v18-") && name.endsWith(".bak"));
+      .filter((name) => name.startsWith("bots.sqlite.pre-v19-") && name.endsWith(".bak"));
     expect(bakFilesAfterSecond).toHaveLength(1);
     expect(mem2.getBotDispatch("dsp_legacy_v17")?.turnId).toBe("turn-legacy-1");
     mem2.close();
@@ -966,14 +966,14 @@ describe("P3-1 R1 review regression guards", () => {
     seedV17();
 
     // Seed 2 older backups to verify retention cap (max 2 newest kept)
-    fs.writeFileSync(`${dbPath}.pre-v18-2026-01-01T00-00-00-000Z.bak`, "old1", { mode: 0o600 });
-    fs.writeFileSync(`${dbPath}.pre-v18-2026-01-02T00-00-00-000Z.bak`, "old2", { mode: 0o600 });
+    fs.writeFileSync(`${dbPath}.pre-v19-2026-01-01T00-00-00-000Z.bak`, "old1", { mode: 0o600 });
+    fs.writeFileSync(`${dbPath}.pre-v19-2026-01-02T00-00-00-000Z.bak`, "old2", { mode: 0o600 });
 
     const mem1 = new BotMemoryStore(botStore);
     mem1.close();
 
     const entries = fs.readdirSync(botStore.botsRootDir);
-    const baks = entries.filter((n) => n.startsWith("bots.sqlite.pre-v18-") && n.endsWith(".bak"));
+    const baks = entries.filter((n) => n.startsWith("bots.sqlite.pre-v19-") && n.endsWith(".bak"));
     const tmps = entries.filter((n) => n.includes(".bak-tmp-"));
     expect(baks).toHaveLength(2);
     expect(baks.some((n) => n.includes("2026-01-01"))).toBe(false);
@@ -1015,14 +1015,14 @@ describe("P3-1 R1 review regression guards", () => {
     try {
       const memFail = new BotMemoryStore(failStore);
       expect(warnSpy).toHaveBeenCalledWith(
-        expect.stringContaining("Pre-v18 backup failed"),
+        expect.stringContaining("Pre-v19 backup failed"),
         expect.stringContaining("EACCES"),
       );
       const checkDb = new DatabaseSync(failDbPath, { readOnly: true });
       try {
         expect(
           (checkDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
-        ).toBe(18);
+        ).toBe(19);
       } finally {
         checkDb.close();
       }
@@ -1247,7 +1247,7 @@ describe("SCORE auto-ingestion & unique unbound create turn binding", () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     try {
-      expect(BOT_MEMORY_SCHEMA_VERSION).toBe(18);
+      expect(BOT_MEMORY_SCHEMA_VERSION).toBe(19);
       const taskExact = mem.createTask({
         title: "Exact match task",
         ownerBotId: "bot-cto",

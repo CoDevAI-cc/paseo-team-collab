@@ -73,6 +73,7 @@ import {
   type BotTaskEvent,
   type BotTaskEventKind,
   type BotTaskExecutionLinkSummary,
+  type BotTaskIconKey,
   type BotTaskLink,
   type BotTaskLinkKind,
   type BotTaskLinkRelation,
@@ -5307,6 +5308,7 @@ export class BotTaskService {
     dependsOn?: readonly string[];
     openspecRef?: string | null;
     blockedReason?: string | null;
+    iconKey?: BotTaskIconKey | null;
     acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
     sourceThreadId?: string | null;
     sourceAgentId?: string | null;
@@ -5367,6 +5369,7 @@ export class BotTaskService {
       sourceAgentId: params.sourceAgentId ?? null,
       openspecRef: params.openspecRef ?? null,
       blockedReason: params.blockedReason ?? null,
+      iconKey: params.iconKey ?? null,
       acceptanceCriteria: params.acceptanceCriteria,
       autoCreated: false,
       autoCreateSource: null,
@@ -5448,13 +5451,23 @@ export class BotTaskService {
     dependsOn?: readonly string[];
     blockedReason?: string | null;
     openspecRef?: string | null;
+    iconKey?: BotTaskIconKey | null;
     acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
     progressNote?: string;
     deliverablesAdd?: readonly BotTaskDeliverableInput[];
     deliverablesRemoveIds?: readonly string[];
     archiveLingeringAgents?: boolean;
+    expectedUpdatedAt?: string | null;
+    eventKind?: BotTaskEventKind;
+    eventSummary?: string;
+    eventDetailJson?: string | null;
     paseo?: PaseoApi | null;
-  }): Promise<{ ok: boolean; task: BotTaskRecord; lingeringAgents?: BotTaskLingeringAgent[] }> {
+  }): Promise<{
+    ok: boolean;
+    task: BotTaskRecord;
+    lingeringAgents?: BotTaskLingeringAgent[];
+    eventId?: string | null;
+  }> {
     const actor = params.actorMemberId.trim();
     if (!actor) {
       throw new Error("Permission denied: actorMemberId is required to update a task.");
@@ -5538,10 +5551,15 @@ export class BotTaskService {
       dependsOn: params.dependsOn,
       blockedReason: params.blockedReason,
       openspecRef: params.openspecRef,
+      iconKey: params.iconKey,
       acceptanceCriteria: params.acceptanceCriteria,
       progressNote: params.progressNote,
       deliverablesAdd: params.deliverablesAdd?.map((d) => ({ ...d, createdBy: `member:${actor}` })),
       deliverablesRemoveIds: params.deliverablesRemoveIds,
+      eventKind: params.eventKind,
+      eventSummary: params.eventSummary,
+      eventDetailJson: params.eventDetailJson,
+      expectedUpdatedAt: params.expectedUpdatedAt,
       eventActorKind: "member",
       eventActorId: actor,
     });
@@ -5663,6 +5681,7 @@ export class BotTaskService {
     return {
       ok: true,
       task: task!,
+      eventId: updated.eventId ?? null,
       ...(lingeringAgents.length > 0 ? { lingeringAgents } : {}),
     };
   }
@@ -6253,6 +6272,7 @@ export class BotTaskService {
     dependsOn?: readonly string[];
     openspecRef?: string | null;
     blockedReason?: string | null;
+    iconKey?: BotTaskIconKey | null;
     acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
     sourceThreadId?: string | null;
     sourceAgentId?: string | null;
@@ -6344,6 +6364,7 @@ export class BotTaskService {
       sourceAgentId: params.sourceAgentId ?? null,
       openspecRef: params.openspecRef ?? null,
       blockedReason: params.blockedReason ?? null,
+      iconKey: params.iconKey ?? null,
       acceptanceCriteria: params.acceptanceCriteria,
       dependsOn: params.dependsOn,
       initialLinks: originThread
@@ -6435,6 +6456,7 @@ export class BotTaskService {
     dependsOn?: readonly string[];
     blockedReason?: string | null;
     openspecRef?: string | null;
+    iconKey?: BotTaskIconKey | null;
     acceptanceCriteria?: readonly BotTaskAcceptanceCriterionInput[];
     progressNote?: string;
     deliverablesAdd?: readonly BotTaskDeliverableInput[];
@@ -6524,6 +6546,7 @@ export class BotTaskService {
       dependsOn: params.dependsOn,
       blockedReason: params.blockedReason,
       openspecRef: params.openspecRef,
+      iconKey: params.iconKey,
       acceptanceCriteria: params.acceptanceCriteria,
       progressNote: params.progressNote,
       deliverablesAdd: params.deliverablesAdd?.map((d) => ({

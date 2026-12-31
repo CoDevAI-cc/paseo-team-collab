@@ -170,6 +170,39 @@ export function formatAcceptanceCriteriaForPrompt(
   return lines.join("\n");
 }
 
+export const BOT_TASK_ICON_KEYS = [
+  "rocket",
+  "bug",
+  "shield",
+  "layers",
+  "cpu",
+  "database",
+  "message-square",
+  "file-text",
+  "compass",
+  "sparkles",
+] as const;
+
+export const BotTaskIconKeySchema = z.enum(BOT_TASK_ICON_KEYS);
+export type BotTaskIconKey = z.infer<typeof BotTaskIconKeySchema>;
+
+const BOT_TASK_ICON_KEY_SET: ReadonlySet<string> = new Set(BOT_TASK_ICON_KEYS);
+
+export function isBotTaskIconKey(raw: unknown): raw is BotTaskIconKey {
+  return typeof raw === "string" && BOT_TASK_ICON_KEY_SET.has(raw);
+}
+
+/**
+ * Normalizes a persisted `bot_tasks.icon_key` column value into a valid allowlisted
+ * icon key or `null` for legacy/empty rows. Does NOT coerce arbitrary input strings;
+ * write paths validate strictly against `BotTaskIconKeySchema`.
+ */
+export function normalizeBotTaskIconKey(raw: unknown): BotTaskIconKey | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return BOT_TASK_ICON_KEY_SET.has(trimmed) ? (trimmed as BotTaskIconKey) : null;
+}
+
 export const BotTaskIdSchema = z
   .string()
   .trim()
@@ -490,6 +523,7 @@ export const BotTaskRecordSchema = z.object({
   sourceTriggerRunId: z.string().trim().max(128).nullable().default(null),
   openspecRef: z.string().trim().max(240).nullable().default(null),
   blockedReason: z.string().trim().max(500).nullable().default(null),
+  iconKey: BotTaskIconKeySchema.nullable().optional(),
   acceptanceCriteria: z
     .array(BotTaskAcceptanceCriterionInputSchema)
     .max(BOT_TASK_MAX_ACCEPTANCE_CRITERIA)
