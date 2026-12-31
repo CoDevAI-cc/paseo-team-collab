@@ -256,6 +256,8 @@ export interface BotDispatchRecord {
   sourceThreadId: string | null;
   targetAgentId: string;
   workspaceId: string | null;
+  targetServerId: string | null;
+  originServerId: string | null;
   action: "send" | "create";
   status: BotDispatchStatus;
   notifyOnComplete: boolean;
@@ -962,7 +964,7 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-export const BOT_MEMORY_SCHEMA_VERSION = 19;
+export const BOT_MEMORY_SCHEMA_VERSION = 20;
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -1217,6 +1219,8 @@ export class BotMemoryStore {
         source_thread_id TEXT,
         target_agent_id TEXT NOT NULL,
         workspace_id TEXT,
+        target_server_id TEXT,
+        origin_server_id TEXT,
         action TEXT NOT NULL,
         status TEXT NOT NULL,
         notify_on_complete INTEGER NOT NULL DEFAULT 1,
@@ -1570,6 +1574,17 @@ export class BotMemoryStore {
         addedV18DispatchCols = true;
       }
     }
+    let addedV20DispatchCols = false;
+    const v20DispatchCols: ReadonlyArray<readonly [string, string]> = [
+      ["target_server_id", "TEXT"],
+      ["origin_server_id", "TEXT"],
+    ];
+    for (const [colName, colType] of v20DispatchCols) {
+      if (!existingDispatchCols.has(colName)) {
+        this.db.exec(`ALTER TABLE bot_dispatches ADD COLUMN ${colName} ${colType}`);
+        addedV20DispatchCols = true;
+      }
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_task_id
         ON bot_dispatches(task_id) WHERE task_id IS NOT NULL;
@@ -1579,6 +1594,9 @@ export class BotMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_running
         ON bot_dispatches(status, created_at ASC)
         WHERE status = 'running';
+      CREATE INDEX IF NOT EXISTS idx_bot_dispatches_remote_running
+        ON bot_dispatches(target_server_id, status, created_at ASC)
+        WHERE target_server_id IS NOT NULL AND status = 'running';
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_agent_turn
         ON bot_dispatches(target_agent_id, turn_id)
         WHERE turn_id IS NOT NULL;
@@ -1844,6 +1862,7 @@ export class BotMemoryStore {
       addedV17DispatchCols ||
       addedV18DispatchCols ||
       addedV19TaskCols ||
+      addedV20DispatchCols ||
       currentUserVersion < BOT_MEMORY_SCHEMA_VERSION
     ) {
       this.db.exec("BEGIN IMMEDIATE");
@@ -4328,6 +4347,14 @@ export class BotMemoryStore {
       sourceThreadId: typeof row.source_thread_id === "string" ? row.source_thread_id : null,
       targetAgentId: String(row.target_agent_id ?? ""),
       workspaceId: typeof row.workspace_id === "string" ? row.workspace_id : null,
+      targetServerId:
+        typeof row.target_server_id === "string" && row.target_server_id.trim()
+          ? row.target_server_id.trim()
+          : null,
+      originServerId:
+        typeof row.origin_server_id === "string" && row.origin_server_id.trim()
+          ? row.origin_server_id.trim()
+          : null,
       action: actionRaw === "create" ? "create" : "send",
       status,
       notifyOnComplete: Number(row.notify_on_complete ?? 1) === 1,
@@ -4385,6 +4412,8 @@ export class BotMemoryStore {
     sourceThreadId?: string | null;
     targetAgentId: string;
     workspaceId?: string | null;
+    targetServerId?: string | null;
+    originServerId?: string | null;
     action: "send" | "create";
     notifyOnComplete?: boolean;
     promptPreview?: string;
@@ -4421,6 +4450,8 @@ export class BotMemoryStore {
       sourceThreadId: input.sourceThreadId?.trim() || null,
       targetAgentId: input.targetAgentId,
       workspaceId: input.workspaceId?.trim() || null,
+      targetServerId: input.targetServerId?.trim() || null,
+      originServerId: input.originServerId?.trim() || null,
       action: input.action,
       status: "running",
       notifyOnComplete: input.notifyOnComplete !== false,
@@ -4454,11 +4485,11 @@ export class BotMemoryStore {
       .prepare(
         `INSERT INTO bot_dispatches (
            dispatch_id, source_bot_id, source_thread_id, target_agent_id,
-           workspace_id, action, status, notify_on_complete, callback_delivered,
+           workspace_id, target_server_id, origin_server_id, action, status, notify_on_complete, callback_delivered,
            prompt_preview, result_summary, task_id, turn_id, queued_behind_turn_id,
            recipe_id, recipe_version, recipe_digest, model_tier,
            created_at, updated_at, completed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         record.dispatchId,
@@ -4466,6 +4497,8 @@ export class BotMemoryStore {
         record.sourceThreadId,
         record.targetAgentId,
         record.workspaceId,
+        record.targetServerId,
+        record.originServerId,
         record.action,
         record.status,
         record.notifyOnComplete ? 1 : 0,
@@ -4608,6 +4641,20 @@ export class BotMemoryStore {
       .prepare(
         `SELECT * FROM bot_dispatches
          WHERE status = 'running'
+         ORDER BY created_at ASC, rowid ASC
+         LIMIT ?`,
+      )
+      .all(bounded) as Record<string, unknown>[];
+    return rows.map((row) => this.mapBotDispatchRow(row));
+  }
+
+  listRunningRemoteDispatches(limit = 200): BotDispatchRecord[] {
+    if (this.closed) return [];
+    const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(500, Math.floor(limit))) : 200;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM bot_dispatches
+         WHERE target_server_id IS NOT NULL AND status = 'running'
          ORDER BY created_at ASC, rowid ASC
          LIMIT ?`,
       )
