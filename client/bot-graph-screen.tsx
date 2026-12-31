@@ -2067,6 +2067,7 @@ export function BotGraphScreen({
     );
   };
 
+  const isEcoMode = futureViewMode === "indicator" || futureViewMode === "eco";
   const renderFutureViewModeToggle = (compact: boolean) => (
     <View
       testID="bot-graph-future-mode-toggle"
@@ -2081,12 +2082,38 @@ export function BotGraphScreen({
       <Pressable
         testID="bot-graph-future-mode-indicator"
         accessibilityRole="button"
-        accessibilityState={{ selected: futureViewMode === "indicator" }}
+        accessibilityState={{ selected: isEcoMode }}
         hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
         onPress={() => setFutureViewMode("indicator")}
         style={[
           styles.futureModeBtn,
-          futureViewMode === "indicator" && {
+          isEcoMode && {
+            backgroundColor: theme.colors.surface2,
+          },
+        ]}
+      >
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.futureModeText,
+            {
+              color: isEcoMode ? theme.colors.foreground : theme.colors.foregroundMuted,
+              fontWeight: isEcoMode ? "600" : "400",
+            },
+          ]}
+        >
+          {t("botGraph.viewModeEco")}
+        </Text>
+      </Pressable>
+      <Pressable
+        testID="bot-graph-future-mode-flow"
+        accessibilityRole="button"
+        accessibilityState={{ selected: futureViewMode === "flow" }}
+        hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
+        onPress={() => setFutureViewMode("flow")}
+        style={[
+          styles.futureModeBtn,
+          futureViewMode === "flow" && {
             backgroundColor: theme.colors.surface2,
           },
         ]}
@@ -2097,14 +2124,12 @@ export function BotGraphScreen({
             styles.futureModeText,
             {
               color:
-                futureViewMode === "indicator"
-                  ? theme.colors.foreground
-                  : theme.colors.foregroundMuted,
-              fontWeight: futureViewMode === "indicator" ? "600" : "400",
+                futureViewMode === "flow" ? theme.colors.foreground : theme.colors.foregroundMuted,
+              fontWeight: futureViewMode === "flow" ? "600" : "400",
             },
           ]}
         >
-          {t("botGraph.viewModeIndicator")}
+          {t("botGraph.viewModeFlow")}
         </Text>
       </Pressable>
       <Pressable
@@ -2838,6 +2863,7 @@ export function BotGraphScreen({
                       showIdleBots={showIdleBots}
                       hideRightRail={Boolean(resolvedSelection) && containerWidth < 1720}
                       isActive={futureViewMode !== "office"}
+                      diagramMode={futureViewMode === "flow" ? "flow" : "eco"}
                       selectedKey={selectedKey}
                       containerWidth={
                         wideDesktop && resolvedSelection

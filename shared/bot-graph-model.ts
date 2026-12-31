@@ -55,7 +55,7 @@ export const BotGraphTopologyModeSchema = z.enum([
 ]);
 export type BotGraphTopologyMode = z.infer<typeof BotGraphTopologyModeSchema>;
 
-export const BotGraphFutureViewModeSchema = z.enum(["indicator", "office"]);
+export const BotGraphFutureViewModeSchema = z.enum(["indicator", "eco", "flow", "office"]);
 export type BotGraphFutureViewMode = z.infer<typeof BotGraphFutureViewModeSchema>;
 
 export const BotGraphTopologyTruncatedSchema = z.object({

@@ -2821,13 +2821,81 @@ export function prefersReducedMotionWeb(): boolean {
   if (Platform.OS !== "web") {
     return false;
   }
-  const matchMediaFn = (globalThis as { matchMedia?: (query: string) => { matches: boolean } })
-    .matchMedia;
+  const win = (
+    globalThis as {
+      window?: { matchMedia?: (query: string) => { matches: boolean } };
+      matchMedia?: (query: string) => { matches: boolean };
+    }
+  ).window;
+  const matchMediaFn =
+    win?.matchMedia ??
+    (globalThis as { matchMedia?: (query: string) => { matches: boolean } }).matchMedia;
   try {
     return Boolean(matchMediaFn?.("(prefers-reduced-motion: reduce)").matches);
   } catch {
     return false;
   }
+}
+
+/**
+ * Subscribe to Web `prefers-reduced-motion: reduce` changes with guaranteed unmount cleanup.
+ * Returns a no-op unsubscribe on native platforms or environments without `matchMedia`.
+ */
+export function subscribePrefersReducedMotionWeb(onChange: (reduced: boolean) => void): () => void {
+  if (Platform.OS !== "web") {
+    return () => {};
+  }
+  const win = (
+    globalThis as {
+      window?: {
+        matchMedia?: (query: string) => {
+          matches: boolean;
+          addEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
+          removeEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
+          addListener?: (cb: (ev: { matches: boolean }) => void) => void;
+          removeListener?: (cb: (ev: { matches: boolean }) => void) => void;
+        };
+      };
+      matchMedia?: (query: string) => {
+        matches: boolean;
+        addEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
+        removeEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
+        addListener?: (cb: (ev: { matches: boolean }) => void) => void;
+        removeListener?: (cb: (ev: { matches: boolean }) => void) => void;
+      };
+    }
+  ).window;
+  const matchMediaFn =
+    win?.matchMedia ??
+    (globalThis as { matchMedia?: NonNullable<typeof win>["matchMedia"] }).matchMedia;
+  if (typeof matchMediaFn !== "function") {
+    return () => {};
+  }
+  let mql: ReturnType<NonNullable<typeof matchMediaFn>> | null = null;
+  try {
+    mql = matchMediaFn("(prefers-reduced-motion: reduce)");
+  } catch {
+    return () => {};
+  }
+  if (!mql) {
+    return () => {};
+  }
+  const listener = (ev: { matches: boolean }) => {
+    onChange(Boolean(ev.matches));
+  };
+  if (typeof mql.addEventListener === "function") {
+    mql.addEventListener("change", listener);
+    return () => {
+      mql?.removeEventListener?.("change", listener);
+    };
+  }
+  if (typeof mql.addListener === "function") {
+    mql.addListener(listener);
+    return () => {
+      mql?.removeListener?.(listener);
+    };
+  }
+  return () => {};
 }
 
 export function canShowFloatingDetailCard(): boolean {
@@ -5485,7 +5553,6 @@ export function subscribeEvolutionCenterShortcuts(options: {
     win.removeEventListener("keydown", onKeyDown, false);
   };
 }
-
 /**
  * Apply CSS custom properties onto a Web DOM element without using `filter: invert()`.
  * Safe no-op on native platforms and test stubs.
@@ -5558,4 +5625,362 @@ export function subscribeWebKeyShortcut(
   return () => {
     win.removeEventListener("keydown", onKeyDown, false);
   };
+}
+
+export interface CommandCenterEcoSvgClusterSpec {
+  readonly clusterKey: string;
+  readonly cx: number;
+  readonly cy: number;
+  readonly rx: number;
+  readonly ry: number;
+  readonly stroke: string;
+  readonly fill: string;
+  readonly subClusters: readonly {
+    readonly subKey: string;
+    readonly cx: number;
+    readonly cy: number;
+    readonly rx: number;
+    readonly ry: number;
+    readonly stroke: string;
+  }[];
+}
+
+export interface CommandCenterEcoSvgEdgeSpec {
+  readonly edgeKey: string;
+  readonly d: string;
+  readonly stroke: string;
+  readonly strokeWidth: number;
+  readonly dashArray?: string;
+  readonly opacity: number;
+  readonly animated: boolean;
+  readonly pulseDurationSec: number;
+  readonly ariaLabel?: string;
+  readonly onPress?: () => void;
+  readonly onHoverIn?: () => void;
+  readonly onHoverOut?: () => void;
+}
+
+export interface CommandCenterEcoSvgRingSpec {
+  readonly ringKey: string;
+  readonly cx: number;
+  readonly cy: number;
+  readonly r: number;
+  readonly trackColor: string;
+  readonly arcs: readonly {
+    readonly key: string;
+    readonly stroke: string;
+    readonly dashArray: string;
+    readonly dashOffset: number;
+  }[];
+}
+
+export interface CommandCenterEcoSvgSatelliteSpec {
+  readonly nodeKey: string;
+  readonly x: number;
+  readonly y: number;
+  readonly r: number;
+  readonly fill: string;
+  readonly stroke: string;
+  readonly ariaLabel: string;
+  readonly onPress?: () => void;
+}
+
+/**
+ * Web-only SVG layer for the Command Center v3 Ecosystem (Galaxy) View.
+ * Renders organic nebula ellipses, orbit rings, animated Bezier links (strictly gated by `motionEnabled`),
+ * circular segmented workspace progress rings, and keyboard-accessible 4-quadrant satellite dots.
+ * Zero `filter: invert()`, zero external CDN assets, returns `null` on native platforms.
+ */
+export function CommandCenterEcoSvgLayer({
+  width,
+  height,
+  orbitCenterX,
+  orbitCenterY,
+  orbitRadius,
+  orbitStroke,
+  accentColor,
+  clusters,
+  edges,
+  rings,
+  satellites,
+  motionEnabled,
+  isDark,
+}: {
+  width: number;
+  height: number;
+  orbitCenterX: number;
+  orbitCenterY: number;
+  orbitRadius: number;
+  orbitStroke: string;
+  accentColor: string;
+  clusters: readonly CommandCenterEcoSvgClusterSpec[];
+  edges: readonly CommandCenterEcoSvgEdgeSpec[];
+  rings: readonly CommandCenterEcoSvgRingSpec[];
+  satellites: readonly CommandCenterEcoSvgSatelliteSpec[];
+  motionEnabled: boolean;
+  isDark: boolean;
+}): React.ReactElement | null {
+  if (Platform.OS !== "web") {
+    return null;
+  }
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const handleKeyActivate =
+    (onPress?: () => void) => (ev: { key?: string; preventDefault?: () => void }) => {
+      if (!onPress) return;
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault?.();
+        onPress();
+      }
+    };
+  return React.createElement(
+    "svg",
+    {
+      width: safeW,
+      height: safeH,
+      viewBox: `0 0 ${safeW} ${safeH}`,
+      "data-testid": "cc-eco-svg-layer",
+      "data-motion": motionEnabled ? "on" : "off",
+      style: {
+        position: "absolute",
+        top: 0,
+        left: 0,
+        width: "100%",
+        height: "100%",
+        pointerEvents: "none",
+        overflow: "visible",
+        zIndex: 1,
+      },
+    },
+    React.createElement(
+      "defs",
+      null,
+      React.createElement(
+        "radialGradient",
+        { id: "cc-eco-core-glow", cx: "50%", cy: "50%", r: "50%" },
+        React.createElement("stop", {
+          offset: "0%",
+          stopColor: accentColor,
+          stopOpacity: isDark ? 0.16 : 0.1,
+        }),
+        React.createElement("stop", {
+          offset: "100%",
+          stopColor: accentColor,
+          stopOpacity: 0,
+        }),
+      ),
+    ),
+    // Subtle nebula glow behind the command orbit
+    React.createElement("circle", {
+      cx: orbitCenterX,
+      cy: orbitCenterY,
+      r: orbitRadius + 82,
+      fill: "url(#cc-eco-core-glow)",
+    }),
+    // Organic nebula cluster bubbles (zero sharp rectangular boxes)
+    ...clusters.flatMap((c) => [
+      React.createElement("ellipse", {
+        key: `cluster:${c.clusterKey}`,
+        cx: c.cx,
+        cy: c.cy,
+        rx: c.rx,
+        ry: c.ry,
+        fill: c.fill,
+        stroke: c.stroke,
+        strokeWidth: 1.4,
+        strokeDasharray: "6 5",
+      }),
+      ...c.subClusters.map((sc) =>
+        React.createElement("ellipse", {
+          key: `sub:${sc.subKey}`,
+          cx: sc.cx,
+          cy: sc.cy,
+          rx: sc.rx,
+          ry: sc.ry,
+          fill: "none",
+          stroke: sc.stroke,
+          strokeWidth: 1,
+          strokeDasharray: "3 4",
+          opacity: 0.72,
+        }),
+      ),
+    ]),
+    // Command orbit rings
+    React.createElement("circle", {
+      cx: orbitCenterX,
+      cy: orbitCenterY,
+      r: orbitRadius,
+      fill: "none",
+      stroke: orbitStroke,
+      strokeWidth: 1.25,
+      strokeDasharray: "4 4",
+    }),
+    React.createElement("circle", {
+      cx: orbitCenterX,
+      cy: orbitCenterY,
+      r: Math.round(orbitRadius * 0.56),
+      fill: "none",
+      stroke: orbitStroke,
+      strokeWidth: 1,
+      opacity: 0.55,
+    }),
+    // Curved galaxy links + optional flowing light dot (only when motionEnabled === true)
+    ...edges.flatMap((e) => {
+      const items: React.ReactElement[] = [];
+      if (e.onPress) {
+        items.push(
+          React.createElement("path", {
+            key: `ehit:${e.edgeKey}`,
+            d: e.d,
+            fill: "none",
+            stroke: "transparent",
+            strokeWidth: 14,
+            tabIndex: 0,
+            role: "button",
+            "aria-label": e.ariaLabel ?? e.edgeKey,
+            style: { pointerEvents: "stroke", cursor: "pointer" },
+            onClick: e.onPress,
+            onKeyDown: handleKeyActivate(e.onPress),
+            onMouseEnter: e.onHoverIn,
+            onMouseLeave: e.onHoverOut,
+          }),
+        );
+      }
+      items.push(
+        React.createElement("path", {
+          key: `epath:${e.edgeKey}`,
+          d: e.d,
+          fill: "none",
+          stroke: e.stroke,
+          strokeWidth: e.strokeWidth,
+          strokeLinecap: "round",
+          opacity: e.opacity,
+          ...(e.dashArray ? { strokeDasharray: e.dashArray } : {}),
+        }),
+      );
+      if (motionEnabled && e.animated) {
+        items.push(
+          React.createElement(
+            "circle",
+            {
+              key: `epulse:${e.edgeKey}`,
+              r: 2.8,
+              fill: e.stroke,
+              opacity: 0.92,
+              "data-testid": "cc-eco-flow-dot",
+            },
+            React.createElement("animateMotion", {
+              dur: `${e.pulseDurationSec}s`,
+              repeatCount: "indefinite",
+              path: e.d,
+            }),
+          ),
+        );
+      }
+      return items;
+    }),
+    // Circular segmented progress rings around each workspace node
+    ...rings.flatMap((ring) => [
+      React.createElement("circle", {
+        key: `rtrack:${ring.ringKey}`,
+        cx: ring.cx,
+        cy: ring.cy,
+        r: ring.r,
+        fill: "none",
+        stroke: ring.trackColor,
+        strokeWidth: 4.5,
+      }),
+      ...ring.arcs.map((arc) =>
+        React.createElement("circle", {
+          key: `rarc:${ring.ringKey}:${arc.key}`,
+          cx: ring.cx,
+          cy: ring.cy,
+          r: ring.r,
+          fill: "none",
+          stroke: arc.stroke,
+          strokeWidth: 4.5,
+          strokeLinecap: "round",
+          strokeDasharray: arc.dashArray,
+          strokeDashoffset: arc.dashOffset,
+          transform: `rotate(-90 ${ring.cx} ${ring.cy})`,
+          "data-testid": `cc-eco-ring-arc-${arc.key}`,
+        }),
+      ),
+    ]),
+    // 4-quadrant satellite agent dots (keyboard reachable with ARIA labels)
+    ...satellites.map((sat) =>
+      React.createElement("circle", {
+        key: `sat:${sat.nodeKey}`,
+        cx: sat.x,
+        cy: sat.y,
+        r: sat.r,
+        fill: sat.fill,
+        stroke: sat.stroke,
+        strokeWidth: 1.5,
+        tabIndex: 0,
+        role: "button",
+        "aria-label": sat.ariaLabel,
+        "data-testid": `cc-eco-sat-${sat.nodeKey}`,
+        style: { pointerEvents: "auto", cursor: sat.onPress ? "pointer" : "default" },
+        onClick: sat.onPress,
+        onKeyDown: handleKeyActivate(sat.onPress),
+      }),
+    ),
+  );
+}
+
+export interface CommandCenterFlowSvgEdgeSpec {
+  readonly edgeKey: string;
+  readonly d: string;
+  readonly stroke: string;
+  readonly strokeWidth: number;
+  readonly dashed?: boolean;
+  readonly opacity?: number;
+}
+
+/**
+ * Web-only SVG orthogonal connector rail for the Hierarchy / Flow Matrix View.
+ */
+export function CommandCenterFlowOrthogonalSvg({
+  width,
+  height,
+  edges,
+}: {
+  width: number;
+  height: number;
+  edges: readonly CommandCenterFlowSvgEdgeSpec[];
+}): React.ReactElement | null {
+  if (Platform.OS !== "web" || edges.length === 0) {
+    return null;
+  }
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  return React.createElement(
+    "svg",
+    {
+      width: safeW,
+      height: safeH,
+      viewBox: `0 0 ${safeW} ${safeH}`,
+      "data-testid": "cc-flow-orthogonal-svg",
+      style: {
+        width: safeW,
+        height: safeH,
+        pointerEvents: "none",
+        overflow: "visible",
+      },
+    },
+    ...edges.map((e) =>
+      React.createElement("path", {
+        key: e.edgeKey,
+        d: e.d,
+        fill: "none",
+        stroke: e.stroke,
+        strokeWidth: e.strokeWidth,
+        strokeLinejoin: "round",
+        strokeLinecap: "round",
+        opacity: e.opacity ?? 0.72,
+        ...(e.dashed ? { strokeDasharray: "4 3" } : {}),
+      }),
+    ),
+  );
 }
