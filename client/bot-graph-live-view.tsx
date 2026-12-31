@@ -209,12 +209,10 @@ export function BotGraphLiveView({
     | "botGraph.ccFlowHintProject"
     | "botGraph.ccEcoHintStatus"
     | "botGraph.ccEcoHintProject"
-    | "botGraph.officeFloor2Subtitle";
-  if (diagramMode === "office") {
-    modeHintKey = "botGraph.officeFloor2Subtitle";
-  } else if (diagramMode === "flow") {
+    | null = null;
+  if (diagramMode === "flow") {
     modeHintKey = groupBy === "status" ? "botGraph.ccFlowHintStatus" : "botGraph.ccFlowHintProject";
-  } else {
+  } else if (diagramMode === "eco") {
     modeHintKey = groupBy === "status" ? "botGraph.ccEcoHintStatus" : "botGraph.ccEcoHintProject";
   }
 
@@ -405,7 +403,7 @@ export function BotGraphLiveView({
         </View>
 
         <View style={styles.toolbarRight}>
-          {!isCompactHeader ? (
+          {!isCompactHeader && modeHintKey ? (
             <View
               style={[
                 styles.modeHintPill,

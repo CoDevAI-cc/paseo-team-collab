@@ -3763,7 +3763,14 @@
     "officeThemeNoteDark": "Night warm light · switch to light above",
     "officeThemeNoteLight": "Daylight warm oak · switch to dark above",
     "officeTooltipBlockerHint": "Click to open reply & blockers drawer",
-    "officeTooltipDetailHint": "Click to inspect details"
+    "officeTooltipDetailHint": "Click to inspect details",
+    "officeDioramaLegendSettled": "Settled",
+    "officeDioramaLegendRunning": "In progress",
+    "officeDioramaLegendReview": "Review",
+    "officeDioramaLegendReply": "Reply",
+    "officeDioramaLegendBlocked": "Blocked",
+    "officeDioramaLegendIdle": "Idle",
+    "officeDioramaLegendPrivate": "Private room"
   },
   "progressReport": {
     "mobileHeaderWithTime": "Progress {{time}}",

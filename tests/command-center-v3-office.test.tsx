@@ -59,7 +59,7 @@ import {
 } from "../client/bot-command-center-model.js";
 import { buildCommandCenterPalette } from "../client/bot-command-center-theme.js";
 import { BotDigitalOfficeView } from "../client/bot-digital-office-view.js";
-import { filterLiveWorkspaces } from "../client/bot-graph-live-model.js";
+import { extractLiveP0Items, filterLiveWorkspaces } from "../client/bot-graph-live-model.js";
 import { BotGraphBlockedDrawerBody } from "../client/bot-graph-blocked-drawer-body.js";
 import { BotGraphLiveView } from "../client/bot-graph-live-view.js";
 import { registerTeamCollabHost } from "../client/host-registry.js";
@@ -789,5 +789,38 @@ describe("Command Center v3 PR-5 — Cartoon 3-Floor Digital Office & CMO Copy",
       });
     });
     act(() => t3Tree.unmount());
+  });
+
+  it("keeps pending-reply counts strictly single-sourced across header, alert bar, and per-bot buttons before and after reply dispatch", () => {
+    const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const countFromThreads = (topo: BotGraphTopologyPayload) => {
+      const threads = (topo.threads ?? []).filter(
+        (thr) => thr.needsReply || thr.runtimeStatus === "needs_input",
+      );
+      const botIds = new Set(threads.map((thr) => thr.botId));
+      return { bots: botIds.size, threads: threads.length };
+    };
+
+    const beforeThreads = countFromThreads(base);
+    const beforeItems = extractLiveP0Items(base).filter((i) => i.kind === "reply");
+    const beforeItemSum = beforeItems.reduce((sum, i) => sum + i.count, 0);
+    expect(beforeThreads).toEqual({ bots: 2, threads: 3 });
+    expect(beforeItemSum).toBe(beforeThreads.threads);
+    expect(base.needsReplyBotCount).toBe(beforeThreads.bots);
+    expect(base.needsReplyThreadCount).toBe(beforeThreads.threads);
+
+    // Simulate settling 1 OPS thread via threadReplyAndDispatch -> counts drop together in lockstep
+    const afterSettled: BotGraphTopologyPayload = {
+      ...base,
+      threads: (base.threads ?? []).map((thr) =>
+        thr.threadId === "thr-cc-ops-1"
+          ? { ...thr, needsReply: false, runtimeStatus: "idle" as const }
+          : thr,
+      ),
+    };
+    const afterThreads = countFromThreads(afterSettled);
+    const afterItems = extractLiveP0Items(afterSettled).filter((i) => i.kind === "reply");
+    expect(afterThreads).toEqual({ bots: 2, threads: 2 });
+    expect(afterItems.reduce((sum, i) => sum + i.count, 0)).toBe(afterThreads.threads);
   });
 });

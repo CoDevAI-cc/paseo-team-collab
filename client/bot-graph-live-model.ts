@@ -555,13 +555,24 @@ function getEarliestWaitingMs(bot: BotGraphTopologyBotNode, referenceIso?: strin
 }
 
 export function extractLiveP0Items(topology: BotGraphTopologyPayload): LiveP0Item[] {
+  const hasThreadArray = Array.isArray(topology.threads) && topology.threads.length > 0;
+  const threadReplyCountByBot = new Map<string, number>();
+  if (hasThreadArray) {
+    (topology.threads ?? []).forEach((thr) => {
+      if (thr.needsReply || thr.runtimeStatus === "needs_input") {
+        const bid = thr.botId?.trim();
+        if (bid) {
+          threadReplyCountByBot.set(bid, (threadReplyCountByBot.get(bid) ?? 0) + 1);
+        }
+      }
+    });
+  }
   const items: LiveP0Item[] = [];
   topology.bots.forEach((bot) => {
     const waitingPerm = bot.waitingPermissionCount;
-    const needsReply = Math.max(
-      bot.needsReplyThreadCount ?? 0,
-      bot.status === "needs_input" ? 1 : 0,
-    );
+    const needsReply = hasThreadArray
+      ? (threadReplyCountByBot.get(bot.botId) ?? 0)
+      : Math.max(bot.needsReplyThreadCount ?? 0, bot.status === "needs_input" ? 1 : 0);
     const allThreads = [...(bot.threadSummaries ?? []), ...(bot.extraThreads ?? [])];
     const targetThread =
       allThreads.find(

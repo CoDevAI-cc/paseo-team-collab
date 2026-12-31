@@ -875,19 +875,19 @@ export function BotDigitalOfficeView({
             <View style={styles.legendItem}>
               <View style={[styles.legendDot, { backgroundColor: activePalette.ok }]} />
               <Text style={[styles.legendText, { color: activePalette.textSecondary }]}>
-                {t("botGraph.ccBucketSettled")}
+                {t("botGraph.officeDioramaLegendSettled")}
               </Text>
             </View>
             <View style={styles.legendItem}>
               <View style={[styles.legendDot, { backgroundColor: activePalette.run }]} />
               <Text style={[styles.legendText, { color: activePalette.textSecondary }]}>
-                {t("botGraph.officeLegendRunning")}
+                {t("botGraph.officeDioramaLegendRunning")}
               </Text>
             </View>
             <View style={styles.legendItem}>
               <View style={[styles.legendDot, { backgroundColor: activePalette.warn }]} />
               <Text style={[styles.legendText, { color: activePalette.textSecondary }]}>
-                {t("botGraph.officeLegendWaitingPermission")}
+                {t("botGraph.officeDioramaLegendReview")}
               </Text>
             </View>
             <View style={styles.legendItem}>
@@ -902,19 +902,25 @@ export function BotDigitalOfficeView({
                 ]}
               />
               <Text style={[styles.legendText, { color: activePalette.textSecondary }]}>
-                {t("botGraph.officeLegendPending")}
+                {t("botGraph.officeDioramaLegendReply")}
               </Text>
             </View>
             <View style={styles.legendItem}>
               <View style={[styles.legendDot, { backgroundColor: activePalette.bad }]} />
               <Text style={[styles.legendText, { color: activePalette.textSecondary }]}>
-                {t("botGraph.officeLegendBlocked")}
+                {t("botGraph.officeDioramaLegendBlocked")}
+              </Text>
+            </View>
+            <View style={styles.legendItem}>
+              <View style={[styles.legendDot, { backgroundColor: activePalette.textMuted }]} />
+              <Text style={[styles.legendText, { color: activePalette.textSecondary }]}>
+                {t("botGraph.officeDioramaLegendIdle")}
               </Text>
             </View>
             <View style={styles.legendItem}>
               <Icon name="Lock" size={11} color={activePalette.textMuted} />
               <Text style={[styles.legendText, { color: activePalette.textSecondary }]}>
-                {t("botGraph.officeLegendPrivate")}
+                {t("botGraph.officeDioramaLegendPrivate")}
               </Text>
             </View>
           </View>

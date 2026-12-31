@@ -873,7 +873,7 @@ export function computeEcosystemGalaxyLayout(params: {
     });
     const n = sub.workspaces.length;
     const orbR = n >= 3 ? 22 : 24;
-    const orbCenterY = Math.round(scy + 8);
+    const orbCenterY = Math.round(scy + 12);
     if (n === 1) {
       workspaceNodes.push(
         createEcoWorkspaceNode(sub.workspaces[0]!, Math.round(scx), orbCenterY, orbR, palette),
@@ -942,9 +942,9 @@ export function computeEcosystemGalaxyLayout(params: {
       }
 
       const numRows = rowBuckets.length;
-      const innerTop = cy - ry + 32;
-      const innerBottom = cy + ry - 14;
-      const innerH = Math.max(120, innerBottom - innerTop);
+      const innerTop = cy - ry + 42;
+      const innerBottom = cy + ry - 18;
+      const innerH = Math.max(124, innerBottom - innerTop);
       const rowH = innerH / numRows;
       const innerLeft = cx - rx + 18;
       const innerW = Math.max(240, (rx - 18) * 2);
@@ -955,7 +955,7 @@ export function computeEcosystemGalaxyLayout(params: {
           0,
         );
         const scy = innerTop + rowH * (rIdx + 0.5);
-        const sry = Math.min(72, Math.max(58, rowH * 0.44));
+        const sry = Math.min(72, Math.max(58, rowH * 0.43));
         let cursorX = innerLeft;
         rowItems.forEach((sub) => {
           const w = sub.workspaces.length >= 2 ? 2 : 1;
@@ -1061,9 +1061,9 @@ export function computeEcosystemGalaxyLayout(params: {
       1,
       weights.reduce((s, w) => s + w, 0),
     );
-    const gap = 22;
-    const usableH = Math.max(360, height - 86 - gap * Math.max(0, groups.length - 1));
-    let cursorY = 26;
+    const gap = 44;
+    const usableH = Math.max(360, height - 92 - gap * Math.max(0, groups.length - 1));
+    let cursorY = 24;
 
     groups.forEach((group, idx) => {
       const bandH = (weights[idx]! / totalWeight) * usableH;

@@ -2718,9 +2718,34 @@ export function initShowcaseHostRegistry(): void {
             : thr,
         );
 
+        // Single source of truth: recompute bot & top-level pending-reply counts strictly from `patchedThreads`
+        const replyCountByBot = new Map<string, number>();
+        let totalReplyThreads = 0;
+        patchedThreads.forEach((thr) => {
+          if (thr.needsReply || thr.runtimeStatus === "needs_input") {
+            totalReplyThreads += 1;
+            const bid = thr.botId?.trim();
+            if (bid) {
+              replyCountByBot.set(bid, (replyCountByBot.get(bid) ?? 0) + 1);
+            }
+          }
+        });
+        const syncedBots = mergedBots.map((b) => {
+          const nextReplyCount = replyCountByBot.get(b.botId) ?? 0;
+          const nextStatus =
+            b.status === "needs_input" && nextReplyCount === 0 ? ("idle" as const) : b.status;
+          return {
+            ...b,
+            needsReplyThreadCount: nextReplyCount,
+            status: nextStatus,
+          };
+        });
+
         return {
           ...localized,
-          bots: mergedBots,
+          bots: syncedBots,
+          needsReplyBotCount: replyCountByBot.size,
+          needsReplyThreadCount: totalReplyThreads,
           rootTaskChoices: patchedRoots,
           tasks: patchedTasks,
           threads: patchedThreads,

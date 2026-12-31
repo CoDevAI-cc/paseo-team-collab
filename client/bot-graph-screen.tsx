@@ -324,6 +324,14 @@ export function BotGraphScreen({
   const [futureViewMode, setFutureViewMode] = useState<BotGraphFutureViewMode>(() =>
     BotGraphFutureViewModeSchema.catch("indicator").parse(params.viewMode),
   );
+  // Clear lingering toast when switching between Eco / Flow / Office views
+  useEffect(() => {
+    if (toastTimerRef.current !== null) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastState(null);
+  }, [futureViewMode]);
   const [historySubTab, setHistorySubTab] = useState<BotGraphHistorySubTab>(() =>
     params.tab === "archived" ? "archived" : "events_30d",
   );
@@ -1127,10 +1135,32 @@ export function BotGraphScreen({
     }
   }, []);
 
-  const needsReplySummary = useMemo(
-    () => (topology ? computeTopologyNeedsReplySummary(topology) : null),
-    [topology],
+  const needsReplyThreads = useMemo(
+    () =>
+      (topology?.threads ?? []).filter(
+        (thr) => thr.needsReply || thr.runtimeStatus === "needs_input",
+      ),
+    [topology?.threads],
   );
+  const needsReplyThreadCountFromThreads = needsReplyThreads.length;
+  const needsReplyBotCountFromThreads = useMemo(
+    () =>
+      new Set(
+        needsReplyThreads.map((thr) => thr.botId?.trim()).filter((id): id is string => Boolean(id)),
+      ).size,
+    [needsReplyThreads],
+  );
+  const hasThreadList = Boolean(topology?.threads && topology.threads.length > 0);
+  const needsReplySummary = useMemo(() => {
+    if (!topology) return null;
+    if (hasThreadList) {
+      return {
+        botCount: needsReplyBotCountFromThreads,
+        threadCount: needsReplyThreadCountFromThreads,
+      };
+    }
+    return computeTopologyNeedsReplySummary(topology);
+  }, [topology, hasThreadList, needsReplyBotCountFromThreads, needsReplyThreadCountFromThreads]);
   const waitingPermissionSummary = useMemo(
     () => (topology ? computeTopologyWaitingPermissionSummary(topology) : null),
     [topology],
@@ -1877,21 +1907,8 @@ export function BotGraphScreen({
     () => new Set(blockedTasks.map((tk) => tk.rootTaskId || tk.taskId)).size,
     [blockedTasks],
   );
-  const needsReplyThreads = useMemo(
-    () =>
-      (topology?.threads ?? []).filter(
-        (thr) => thr.needsReply || thr.runtimeStatus === "needs_input",
-      ),
-    [topology?.threads],
-  );
-  const needsReplyThreadCount = needsReplyThreads.length;
-  const needsReplyBotCount = useMemo(
-    () =>
-      new Set(
-        needsReplyThreads.map((thr) => thr.botId?.trim()).filter((id): id is string => Boolean(id)),
-      ).size,
-    [needsReplyThreads],
-  );
+  const needsReplyThreadCount = needsReplySummary?.threadCount ?? 0;
+  const needsReplyBotCount = needsReplySummary?.botCount ?? 0;
   const alertPrimaryActionLabel =
     blockedTaskCount > 0
       ? t("botGraph.alertHandleBlockedAction")
