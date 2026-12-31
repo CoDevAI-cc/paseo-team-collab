@@ -9,6 +9,7 @@ import {
   type BotGraphTopologyAgentSummary,
   type BotGraphTopologyBotNode,
   type BotGraphTopologyPayload,
+  type BotGraphTopologyWorkspaceGroup,
   type OfficeDeskSlot,
   type OfficeGroupBy,
   type OfficeLayoutResult,
@@ -241,11 +242,21 @@ function resolveAccentHex(
   return resolveIdentityForeground(color, isDark) || IDENTITY_BASE_HEX[color] || fallback;
 }
 
+function formatShortBranchSuffix(rawBranch: string | null | undefined): string | null {
+  const clean = sanitizeLiveText(rawBranch);
+  if (!clean) return null;
+  if (clean.length <= 20) return clean;
+  const parts = clean.split("/").filter(Boolean);
+  const tail = parts[parts.length - 1] ?? clean;
+  return tail.length <= 20 ? tail : tail.slice(0, 19) + "…";
+}
+
 function OfficeFallbackList({
   layout,
   resolvedArchetype,
   botById,
   agentById,
+  workspaceById,
   selectedKey,
   compactPadding = false,
   theme,
@@ -258,6 +269,7 @@ function OfficeFallbackList({
   resolvedArchetype: BotGraphOrgArchetype;
   botById: ReadonlyMap<string, BotGraphTopologyBotNode>;
   agentById: ReadonlyMap<string, BotGraphTopologyAgentSummary>;
+  workspaceById: ReadonlyMap<string, BotGraphTopologyWorkspaceGroup>;
   selectedKey: string | null;
   compactPadding?: boolean;
   theme: PluginHostProps["theme"];
@@ -434,115 +446,165 @@ function OfficeFallbackList({
             ) : null}
           </View>
           <View style={styles.fallbackSlotsWrap}>
-            {room.desks.map((slot) => {
-              const bot = slot.botId ? botById.get(slot.botId) : undefined;
-              const agent = slot.agentId ? agentById.get(slot.agentId) : undefined;
-              const isSelected = Boolean(
-                selectedKey &&
-                ((slot.botId && selectedKey === `bot:${slot.botId}`) ||
-                  (slot.agentId && selectedKey === `agent:${slot.agentId}`)),
-              );
-              const tone = resolveDeskStatusTone(slot.status);
-              const slotAccent = resolveAccentHex(slot.avatarColor, isDark, accentHex);
-              const isOverflow =
-                slot.kind === "subagent_overflow" || slot.kind === "duty_lounge_overflow";
-              let slotLabel: string;
-              if (isOverflow) {
-                if (slot.kind === "subagent_overflow") {
-                  slotLabel = t("botGraph.officeRoomOverflowDesk", { count: slot.overflowCount });
-                } else if (room.roomKind === "pantry") {
-                  slotLabel = t("botGraph.officeRoomPantryOverflow", { count: slot.overflowCount });
-                } else {
-                  slotLabel = t("botGraph.officeRoomDutyLoungeCount", {
-                    count: slot.overflowCount,
-                  });
+            {(() => {
+              const baseLabelCounts = new Map<string, number>();
+              const baseLabels = room.desks.map((slot) => {
+                const isOverflow =
+                  slot.kind === "subagent_overflow" || slot.kind === "duty_lounge_overflow";
+                if (isOverflow) {
+                  if (slot.kind === "subagent_overflow") {
+                    return t("botGraph.officeRoomOverflowDesk", { count: slot.overflowCount });
+                  }
+                  if (room.roomKind === "pantry") {
+                    return t("botGraph.officeRoomPantryOverflow", { count: slot.overflowCount });
+                  }
+                  return t("botGraph.officeRoomDutyLoungeCount", { count: slot.overflowCount });
                 }
-              } else {
                 const fallbackName =
                   slot.kind === "subagent"
                     ? t("botGraph.liveFallbackWorkspace")
                     : t("botGraph.liveFallbackBot");
-                slotLabel = sanitizeOfficeLabel(slot.label, fallbackName);
-              }
-              let dotColor = theme.colors.foregroundMuted;
-              if (tone === "blocked") dotColor = theme.colors.statusDanger;
-              else if (tone === "waiting_permission" || tone === "pending") {
-                dotColor = theme.colors.statusWarning;
-              } else if (tone === "running") dotColor = theme.colors.statusSuccess;
+                const lbl = sanitizeOfficeLabel(slot.label, fallbackName);
+                baseLabelCounts.set(lbl, (baseLabelCounts.get(lbl) ?? 0) + 1);
+                return lbl;
+              });
 
-              return (
-                <Pressable
-                  key={slot.slotId}
-                  testID={`office-fallback-slot-${slot.botId ?? slot.agentId ?? slot.slotId}`}
-                  accessibilityRole="button"
-                  onPress={() => {
-                    if (slot.kind === "bot" && bot) {
-                      onSelectBot(bot);
-                    } else if (slot.kind === "subagent" && agent) {
-                      onSelectAgent(agent);
-                    } else if (slot.kind === "subagent" && bot) {
-                      onSelectBot(bot);
-                    } else {
-                      onSelectOverflow(slot);
-                    }
-                  }}
-                  style={[
-                    styles.fallbackSlotRow,
-                    compactPadding && styles.fallbackSlotRowCompact,
-                    {
-                      backgroundColor: isSelected ? theme.colors.surface2 : theme.colors.surface0,
-                      borderColor: isSelected ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <View style={styles.fallbackSlotLeft}>
-                    {bot ? (
-                      <BotAvatar
-                        avatar={bot.avatar}
-                        avatarDataUri={bot.avatarDataUri}
-                        size={22}
-                        status={bot.status}
-                        showBadges={false}
-                        theme={theme}
-                      />
-                    ) : (
-                      <View style={[styles.avatarSwatch, { backgroundColor: slotAccent }]} />
-                    )}
-                    <View style={styles.fallbackSlotTextWrap}>
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.fallbackSlotLabel, { color: theme.colors.foreground }]}
-                      >
-                        {slotLabel}
-                      </Text>
-                      {slot.roleLabel ? (
+              const candidateLabels = room.desks.map((slot, idx) => {
+                const base = baseLabels[idx]!;
+                const isOverflow =
+                  slot.kind === "subagent_overflow" || slot.kind === "duty_lounge_overflow";
+                if (isOverflow || (baseLabelCounts.get(base) ?? 0) <= 1) {
+                  return base;
+                }
+                const agent = slot.agentId ? agentById.get(slot.agentId) : undefined;
+                const ws = agent?.workspaceId ? workspaceById.get(agent.workspaceId) : undefined;
+                const branchSuffix = formatShortBranchSuffix(ws?.branch);
+                if (branchSuffix) {
+                  return `${base} · ${branchSuffix}`;
+                }
+                const wsShort = sanitizeLiveText(ws?.workspaceId ?? agent?.workspaceId);
+                if (wsShort) {
+                  return `${base} · ${wsShort.slice(-8)}`;
+                }
+                const idShort = sanitizeLiveText(slot.agentId ?? slot.botId);
+                return idShort ? `${base} · ${idShort.slice(-6)}` : base;
+              });
+
+              const candidateCounts = new Map<string, number>();
+              candidateLabels.forEach((lbl, idx) => {
+                const slot = room.desks[idx]!;
+                const isOverflow =
+                  slot.kind === "subagent_overflow" || slot.kind === "duty_lounge_overflow";
+                if (!isOverflow) {
+                  candidateCounts.set(lbl, (candidateCounts.get(lbl) ?? 0) + 1);
+                }
+              });
+              const seenDupIndex = new Map<string, number>();
+
+              return room.desks.map((slot, idx) => {
+                const bot = slot.botId ? botById.get(slot.botId) : undefined;
+                const agent = slot.agentId ? agentById.get(slot.agentId) : undefined;
+                const isSelected = Boolean(
+                  selectedKey &&
+                  ((slot.botId && selectedKey === `bot:${slot.botId}`) ||
+                    (slot.agentId && selectedKey === `agent:${slot.agentId}`)),
+                );
+                const tone = resolveDeskStatusTone(slot.status);
+                const slotAccent = resolveAccentHex(slot.avatarColor, isDark, accentHex);
+                const isOverflow =
+                  slot.kind === "subagent_overflow" || slot.kind === "duty_lounge_overflow";
+                let slotLabel = candidateLabels[idx]!;
+                if (!isOverflow && (candidateCounts.get(slotLabel) ?? 0) > 1) {
+                  const nextNum = (seenDupIndex.get(slotLabel) ?? 0) + 1;
+                  seenDupIndex.set(slotLabel, nextNum);
+                  slotLabel = `${slotLabel} #${nextNum}`;
+                }
+                let dotColor = theme.colors.foregroundMuted;
+                if (tone === "blocked") dotColor = theme.colors.statusDanger;
+                else if (tone === "waiting_permission" || tone === "pending") {
+                  dotColor = theme.colors.statusWarning;
+                } else if (tone === "running") dotColor = theme.colors.statusSuccess;
+
+                return (
+                  <Pressable
+                    key={slot.slotId}
+                    testID={`office-fallback-slot-${slot.botId ?? slot.agentId ?? slot.slotId}`}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      if (slot.kind === "bot" && bot) {
+                        onSelectBot(bot);
+                      } else if (slot.kind === "subagent" && agent) {
+                        onSelectAgent(agent);
+                      } else if (slot.kind === "subagent" && bot) {
+                        onSelectBot(bot);
+                      } else {
+                        onSelectOverflow(slot);
+                      }
+                    }}
+                    style={[
+                      styles.fallbackSlotRow,
+                      compactPadding && styles.fallbackSlotRowCompact,
+                      {
+                        backgroundColor: isSelected ? theme.colors.surface2 : theme.colors.surface0,
+                        borderColor: isSelected ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <View style={styles.fallbackSlotLeft}>
+                      {bot ? (
+                        <BotAvatar
+                          avatar={bot.avatar}
+                          avatarDataUri={bot.avatarDataUri}
+                          size={22}
+                          status={bot.status}
+                          showBadges={false}
+                          theme={theme}
+                        />
+                      ) : (
+                        <View style={[styles.avatarSwatch, { backgroundColor: slotAccent }]} />
+                      )}
+                      <View style={styles.fallbackSlotTextWrap}>
                         <Text
                           numberOfLines={1}
-                          style={[styles.fallbackSlotRole, { color: theme.colors.foregroundMuted }]}
+                          style={[styles.fallbackSlotLabel, { color: theme.colors.foreground }]}
                         >
-                          {slot.roleLabel}
+                          {slotLabel}
                         </Text>
-                      ) : null}
+                        {slot.roleLabel ? (
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.fallbackSlotRole,
+                              { color: theme.colors.foregroundMuted },
+                            ]}
+                          >
+                            {slot.roleLabel}
+                          </Text>
+                        ) : null}
+                      </View>
                     </View>
-                  </View>
-                  <View style={styles.fallbackSlotRight}>
-                    {!isOverflow ? (
-                      <>
-                        <View style={[styles.legendDot, { backgroundColor: dotColor }]} />
-                        <Text
-                          numberOfLines={1}
-                          style={[styles.fallbackMetaText, { color: theme.colors.foregroundMuted }]}
-                        >
-                          {resolveStatusLabel(slot.status, t)}
-                        </Text>
-                      </>
-                    ) : (
-                      <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} />
-                    )}
-                  </View>
-                </Pressable>
-              );
-            })}
+                    <View style={styles.fallbackSlotRight}>
+                      {!isOverflow ? (
+                        <>
+                          <View style={[styles.legendDot, { backgroundColor: dotColor }]} />
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.fallbackMetaText,
+                              { color: theme.colors.foregroundMuted },
+                            ]}
+                          >
+                            {resolveStatusLabel(slot.status, t)}
+                          </Text>
+                        </>
+                      ) : (
+                        <Icon name="ChevronRight" size={13} color={theme.colors.foregroundMuted} />
+                      )}
+                    </View>
+                  </Pressable>
+                );
+              });
+            })()}
           </View>
         </View>
       );
@@ -598,6 +660,16 @@ export function BotDigitalOfficeView({
       wg.activeAgents.forEach((ag) => {
         map.set(ag.agentId, ag);
       });
+    });
+    return map;
+  }, [topology.workspaceGroups]);
+
+  const workspaceById = useMemo(() => {
+    const map = new Map<string, BotGraphTopologyWorkspaceGroup>();
+    topology.workspaceGroups.forEach((wg) => {
+      if (wg.workspaceId) {
+        map.set(wg.workspaceId, wg);
+      }
     });
     return map;
   }, [topology.workspaceGroups]);
@@ -860,6 +932,7 @@ export function BotDigitalOfficeView({
             resolvedArchetype={resolvedArchetype}
             botById={botById}
             agentById={agentById}
+            workspaceById={workspaceById}
             selectedKey={selectedKey}
             compactPadding={isCompactPadding}
             theme={theme}
@@ -889,6 +962,7 @@ export function BotDigitalOfficeView({
             resolvedArchetype={resolvedArchetype}
             botById={botById}
             agentById={agentById}
+            workspaceById={workspaceById}
             selectedKey={selectedKey}
             compactPadding={isCompactPadding}
             theme={theme}

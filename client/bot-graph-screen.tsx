@@ -2063,9 +2063,12 @@ export function BotGraphScreen({
           { count: item.count },
         );
       } else if (item.kind === "reply") {
-        summary = t(item.count === 1 ? "botGraph.p0ReplyCountOne" : "botGraph.p0ReplyCount", {
-          count: item.count,
-        });
+        summary = t(
+          Number(item.count) === 1 ? "botGraph.p0ReplyCountOne" : "botGraph.p0ReplyCount",
+          {
+            count: item.count,
+          },
+        );
       } else if (item.kind === "review") {
         summary = t(item.count === 1 ? "botGraph.p0NeedsReviewOne" : "botGraph.p0NeedsReview", {
           count: item.count,
@@ -2111,23 +2114,41 @@ export function BotGraphScreen({
 
     const hasBlockedOrReply = blockedTaskCount > 0 || needsReplyThreadCount > 0;
     let alertSummaryText = t("botGraph.liveP0LabelClean");
+    const blockedRoots = Math.max(1, blockedRootTaskCount);
+    const replyBots = Math.max(1, needsReplyBotCount);
+    const formatBlockedSummary = () =>
+      t("botGraph.alertSummaryComposedBlocked", {
+        blockers: t(
+          blockedTaskCount === 1 ? "botGraph.alertPartBlockersOne" : "botGraph.alertPartBlockers",
+          { count: blockedTaskCount },
+        ),
+        roots: t(
+          blockedRoots === 1 ? "botGraph.alertPartMainTasksOne" : "botGraph.alertPartMainTasks",
+          { count: blockedRoots },
+        ),
+      });
+    const formatReplySummary = () =>
+      t("botGraph.alertSummaryComposedReply", {
+        replies: t(
+          needsReplyThreadCount === 1
+            ? "botGraph.alertPartReplyThreadsOne"
+            : "botGraph.alertPartReplyThreads",
+          { count: needsReplyThreadCount },
+        ),
+        assistants: t(
+          replyBots === 1 ? "botGraph.alertPartAssistantsOne" : "botGraph.alertPartAssistants",
+          { count: replyBots },
+        ),
+      });
     if (blockedTaskCount > 0 && needsReplyThreadCount > 0) {
-      alertSummaryText = t("botGraph.alertSummaryBlockedAndReply", {
-        blocked: blockedTaskCount,
-        blockedRoots: Math.max(1, blockedRootTaskCount),
-        replyBots: Math.max(1, needsReplyBotCount),
-        replies: needsReplyThreadCount,
+      alertSummaryText = t("botGraph.alertSummaryComposedBoth", {
+        blockedSummary: formatBlockedSummary(),
+        replySummary: formatReplySummary(),
       });
     } else if (blockedTaskCount > 0) {
-      alertSummaryText = t("botGraph.alertSummaryBlockedOnly", {
-        blocked: blockedTaskCount,
-        blockedRoots: Math.max(1, blockedRootTaskCount),
-      });
+      alertSummaryText = formatBlockedSummary();
     } else if (needsReplyThreadCount > 0) {
-      alertSummaryText = t("botGraph.alertSummaryReplyOnly", {
-        replyBots: Math.max(1, needsReplyBotCount),
-        replies: needsReplyThreadCount,
-      });
+      alertSummaryText = formatReplySummary();
     }
 
     if (compact) {
@@ -2465,7 +2486,7 @@ export function BotGraphScreen({
       ]}
     >
       <Icon
-        name="EyeOff"
+        name={includeHidden ? "EyeOff" : "Eye"}
         size={12}
         color={includeHidden ? theme.colors.accent : theme.colors.foregroundMuted}
       />
@@ -2477,7 +2498,7 @@ export function BotGraphScreen({
           color: includeHidden ? theme.colors.foreground : theme.colors.foregroundMuted,
         }}
       >
-        {t("botGraph.includeHiddenToggle")}
+        {includeHidden ? t("botGraph.hideHiddenToggle") : t("botGraph.includeHiddenToggle")}
       </Text>
     </Pressable>
   );
@@ -2544,7 +2565,14 @@ export function BotGraphScreen({
     const parts: string[] = [];
     const permCount = waitingPermissionSummary?.permissionCount ?? 0;
     if (blockedTaskCount > 0) {
-      parts.push(t("botGraph.mobileStatusBlockedCount", { count: blockedTaskCount }));
+      parts.push(
+        t(
+          blockedTaskCount === 1
+            ? "botGraph.mobileStatusBlockedCountOne"
+            : "botGraph.mobileStatusBlockedCount",
+          { count: blockedTaskCount },
+        ),
+      );
     }
     if (permCount > 0) {
       parts.push(t("botGraph.mobileStatusPermCount", { count: permCount }));
@@ -2741,7 +2769,7 @@ export function BotGraphScreen({
                   ]}
                 >
                   <Icon
-                    name="EyeOff"
+                    name={includeHidden ? "EyeOff" : "Eye"}
                     size={13}
                     color={includeHidden ? theme.colors.accent : theme.colors.foregroundMuted}
                   />
@@ -2752,7 +2780,9 @@ export function BotGraphScreen({
                       color: includeHidden ? theme.colors.foreground : theme.colors.foregroundMuted,
                     }}
                   >
-                    {t("botGraph.includeHiddenToggle")}
+                    {includeHidden
+                      ? t("botGraph.hideHiddenToggle")
+                      : t("botGraph.includeHiddenToggle")}
                   </Text>
                 </Pressable>
 
@@ -3912,6 +3942,8 @@ export function BotGraphScreen({
                 testID="cc-toast-banner"
                 style={[
                   styles.toastBottomLeft,
+                  layout.compact &&
+                    (Platform.OS === "web" ? styles.toastCompactWeb : styles.toastCompactNative),
                   {
                     backgroundColor: ccPalette.surfaceElevated,
                     borderColor: toastBorder,
@@ -3919,13 +3951,20 @@ export function BotGraphScreen({
                 ]}
               >
                 <View style={[styles.toastDot, { backgroundColor: toastDot }]} />
-                <Text style={[styles.toastText, { color: ccPalette.text }]}>
+                <Text
+                  style={[
+                    styles.toastText,
+                    layout.compact && styles.toastTextCompact,
+                    { color: ccPalette.text },
+                  ]}
+                >
                   {toastState.message}
                 </Text>
                 <Pressable
+                  testID="cc-toast-close-btn"
                   accessibilityRole="button"
                   accessibilityLabel={t("botGraph.closeDrawerA11y")}
-                  hitSlop={12}
+                  hitSlop={16}
                   onPress={() => setToastState(null)}
                 >
                   <Icon name="X" size={12} color={ccPalette.textMuted} />
@@ -4615,6 +4654,18 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 9,
   },
+  toastCompactWeb: {
+    left: 12,
+    right: 12,
+    bottom: 16,
+    maxWidth: "100%",
+  },
+  toastCompactNative: {
+    left: 12,
+    right: 12,
+    bottom: 36,
+    maxWidth: "100%",
+  },
   toastDot: {
     width: 7,
     height: 7,
@@ -4625,5 +4676,8 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "500",
     flexShrink: 1,
+  },
+  toastTextCompact: {
+    flex: 1,
   },
 });

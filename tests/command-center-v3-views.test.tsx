@@ -595,7 +595,7 @@ describe("Command Center v3 — PR-4 Ecosystem Galaxy & Hierarchy Matrix", () =>
     // Reduced motion defaults animation OFF
     const svgLayer = tree.root.find((n) => n.props?.["data-testid"] === "cc-eco-svg-layer");
     expect(svgLayer.props["data-motion"]).toBe("off");
-    expect(collectText(findByTestId(tree.root, "cc-motion-toggle")).join(" ")).toBe("动态: 关");
+    expect(collectText(findByTestId(tree.root, "cc-motion-toggle")).join(" ")).toBe("动态：关");
     expect(tree.root.findAll((n) => n.props?.["data-testid"] === "cc-eco-flow-dot")).toHaveLength(
       0,
     );
@@ -608,7 +608,7 @@ describe("Command Center v3 — PR-4 Ecosystem Galaxy & Hierarchy Matrix", () =>
     expect(
       tree.root.find((n) => n.props?.["data-testid"] === "cc-eco-svg-layer").props["data-motion"],
     ).toBe("on");
-    expect(collectText(findByTestId(tree.root, "cc-motion-toggle")).join(" ")).toBe("动态: 开");
+    expect(collectText(findByTestId(tree.root, "cc-motion-toggle")).join(" ")).toBe("动态：开");
     expect(
       tree.root.findAll((n) => n.props?.["data-testid"] === "cc-eco-flow-dot").length,
     ).toBeGreaterThan(0);

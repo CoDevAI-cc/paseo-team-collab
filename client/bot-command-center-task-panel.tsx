@@ -863,8 +863,10 @@ export function BotCommandCenterTaskPanel({
                     </View>
                   ) : null}
 
-                  <View style={styles.actionFooter}>
-                    <View style={styles.quickActionsRow}>
+                  <View style={[styles.actionFooter, compact && styles.actionFooterCompact]}>
+                    <View
+                      style={[styles.quickActionsRow, compact && styles.quickActionsRowCompact]}
+                    >
                       {stage === "blocked" && onOpenBlockedForRoot ? (
                         <Pressable
                           testID={`bot-live-root-handle-blocked-${choice.rootTaskId}`}
@@ -877,7 +879,14 @@ export function BotCommandCenterTaskPanel({
                             { backgroundColor: palette.badSoft, borderColor: palette.badBorder },
                           ]}
                         >
-                          <Text style={[styles.actionBtnText, { color: palette.bad }]}>
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.actionBtnText,
+                              compact && styles.actionBtnTextCompact,
+                              { color: palette.bad },
+                            ]}
+                          >
                             {t("botGraph.liveBlockedHandleAction")}
                           </Text>
                         </Pressable>
@@ -907,7 +916,14 @@ export function BotCommandCenterTaskPanel({
                               },
                             ]}
                           >
-                            <Text style={[styles.actionBtnText, { color: palette.ok }]}>
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.actionBtnText,
+                                compact && styles.actionBtnTextCompact,
+                                { color: palette.ok },
+                              ]}
+                            >
                               {t("botGraph.taskPanelAcceptAction")}
                             </Text>
                           </Pressable>
@@ -934,7 +950,14 @@ export function BotCommandCenterTaskPanel({
                               },
                             ]}
                           >
-                            <Text style={[styles.actionBtnText, { color: palette.textSecondary }]}>
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.actionBtnText,
+                                compact && styles.actionBtnTextCompact,
+                                { color: palette.textSecondary },
+                              ]}
+                            >
                               {t("botGraph.taskPanelCloseAction")}
                             </Text>
                           </Pressable>
@@ -974,8 +997,10 @@ export function BotCommandCenterTaskPanel({
                             ]}
                           >
                             <Text
+                              numberOfLines={1}
                               style={[
                                 styles.actionBtnText,
+                                compact && styles.actionBtnTextCompact,
                                 {
                                   color:
                                     transferOpenTaskId === choice.rootTaskId
@@ -1005,7 +1030,14 @@ export function BotCommandCenterTaskPanel({
                         }
                         style={[styles.expandBtn, compact && styles.expandBtnCompact]}
                       >
-                        <Text style={[styles.expandBtnText, { color: palette.textMuted }]}>
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.expandBtnText,
+                            compact && styles.expandBtnTextCompact,
+                            { color: palette.textMuted },
+                          ]}
+                        >
                           {t("botGraph.taskPanelSubtasksCount", { count: subs.length })}
                         </Text>
                         <Icon
@@ -1319,11 +1351,18 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     gap: 6,
   },
+  actionFooterCompact: {
+    gap: 4,
+  },
   quickActionsRow: {
     flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
     gap: 6,
+  },
+  quickActionsRowCompact: {
+    gap: 4,
+    flexShrink: 1,
   },
   actionBtn: {
     borderWidth: 1,
@@ -1334,11 +1373,14 @@ const styles = StyleSheet.create({
   },
   actionBtnCompact: {
     minHeight: 36,
-    paddingHorizontal: 10,
+    paddingHorizontal: 6,
   },
   actionBtnText: {
     fontSize: 11,
     fontWeight: "600",
+  },
+  actionBtnTextCompact: {
+    fontSize: 10,
   },
   expandBtn: {
     flexDirection: "row",
@@ -1349,10 +1391,14 @@ const styles = StyleSheet.create({
   },
   expandBtnCompact: {
     minHeight: 36,
-    paddingHorizontal: 8,
+    paddingHorizontal: 4,
+    marginLeft: "auto",
   },
   expandBtnText: {
     fontSize: 11,
+  },
+  expandBtnTextCompact: {
+    fontSize: 10,
   },
   transferBox: {
     borderWidth: 1,

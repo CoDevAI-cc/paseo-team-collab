@@ -383,7 +383,12 @@ export function BotCommandCenterFlowView({
         ]}
       >
         <Text style={[styles.zoneTitle, { color: palette.textSecondary }]}>
-          {t("botGraph.ccFlowLedgerTitle", { count: visibleBots.length })}
+          {t(
+            visibleBots.length === 1
+              ? "botGraph.ccFlowLedgerTitleOne"
+              : "botGraph.ccFlowLedgerTitle",
+            { count: visibleBots.length },
+          )}
         </Text>
 
         {primaryMember
