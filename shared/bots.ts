@@ -9,6 +9,7 @@ import {
 import { fnv1aHash, IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
 import { BotRoutingPolicySchema } from "./model-routing.js";
 import { TEAM_COLLAB_INTERNAL_META_KEY } from "./naming.js";
+import { isRemoteProjectAllowedByAllowlist } from "./remote-dispatch-guard.js";
 import { redactSecrets } from "./turn-classifier.js";
 
 export const TEAM_COLLAB_BOT_ID_META_KEY = "team-collab.bot-id" as const;
@@ -643,6 +644,11 @@ export const BotGuardrailsSchema = z.object({
     .array(z.string().trim().min(1).max(200))
     .catch(() => [])
     .default(() => []),
+  /** Composite `<serverId>:<projectKey>` allowlist for cross-host dispatches (empty = deny all). */
+  allowedRemoteProjectKeys: z
+    .array(z.string().trim().min(1).max(260))
+    .catch(() => [])
+    .default(() => []),
   pausedByGuardrail: z.boolean().catch(false).default(false),
   taskAutoArchiveHours: z
     .number()
@@ -668,6 +674,7 @@ export const DEFAULT_BOT_GUARDRAILS: BotGuardrails = {
   eventCooldownSec: 120,
   writePolicy: "confirm",
   allowedProjectKeys: [],
+  allowedRemoteProjectKeys: [],
   pausedByGuardrail: false,
   taskReconcileGraceMinutes: 10,
   unattendedChildModeGuard: "coerce",
@@ -4370,6 +4377,18 @@ export function isProjectAllowedByGuardrails(
   }
   return normalizedCandidates.some((cand) =>
     allowlist.some((rule) => cand === rule || cand.endsWith(`/${rule}`)),
+  );
+}
+
+export function isRemoteProjectAllowedByGuardrails(
+  guardrails: Pick<BotGuardrails, "allowedRemoteProjectKeys">,
+  serverId: string | null | undefined,
+  candidates: readonly (string | null | undefined)[],
+): boolean {
+  return isRemoteProjectAllowedByAllowlist(
+    guardrails.allowedRemoteProjectKeys,
+    serverId,
+    candidates,
   );
 }
 

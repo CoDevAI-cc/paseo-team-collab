@@ -1,6 +1,7 @@
 import { definePermittedRpc, definePermittedSubscription } from "./rpc-permissions.js";
 import { z } from "zod";
 import { BotIdentityColorSchema, BotScopeSchema } from "./bots.js";
+import { REMOTE_DISPATCH_AUTHZ_PROBE_RPC } from "./remote-dispatch-guard.js";
 import { escapeCsvCell } from "./csv.js";
 import { MemberSyncedPreferencesSchema, type MemberSyncedPreferences } from "./member-prefs.js";
 import {
@@ -3398,8 +3399,47 @@ export type TeamCollabModelRoutingPreviewOutput = z.infer<
   typeof teamCollabModelRoutingPreviewRpc.output
 >;
 
+export const RemoteDispatchAuthzSourceSchema = z.enum([
+  "roster_member",
+  "roster_team",
+  "hub_shared_group",
+]);
+
+export const teamCollabDispatchRemoteAuthzProbeRpc = definePermittedRpc({
+  name: REMOTE_DISPATCH_AUTHZ_PROBE_RPC,
+  permissions: ["workspace.read"],
+  input: z.object({
+    action: z.enum(["create", "send"]),
+    workspaceId: z.string().trim().min(1).max(256).optional(),
+    agentId: z.string().trim().min(1).max(256).optional(),
+    originServerId: z.string().trim().min(1).max(128),
+    originMemberId: z.string().trim().min(1).max(128),
+    originTeamSlug: z.string().trim().min(1).max(128).nullable().optional(),
+    originSharedGroupId: z.number().int().positive().nullable().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    authorized: z.boolean(),
+    authzSource: RemoteDispatchAuthzSourceSchema.nullable(),
+    errorCode: z.string().nullable().optional(),
+    message: z.string().nullable().optional(),
+    workspaceId: z.string().nullable().optional(),
+    projectCandidates: z.array(z.string()).default([]),
+    isManagedBot: z.boolean().default(false),
+    workspaceOwnerId: z.string().nullable().optional(),
+    remoteSharedGroupId: z.number().int().positive().nullable().optional(),
+  }),
+});
+export type TeamCollabDispatchRemoteAuthzProbeInput = z.infer<
+  typeof teamCollabDispatchRemoteAuthzProbeRpc.input
+>;
+export type TeamCollabDispatchRemoteAuthzProbeOutput = z.infer<
+  typeof teamCollabDispatchRemoteAuthzProbeRpc.output
+>;
+
 export * from "./model-routing.js";
 export * from "./bots.js";
+export * from "./remote-dispatch-guard.js";
 export * from "./evolution-preflight.js";
 export * from "./bot-tasks.js";
 export * from "./decision-proxy.js";
