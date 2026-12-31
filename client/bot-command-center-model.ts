@@ -299,6 +299,9 @@ export function classifyBotStatusBucket(
   ) {
     return "warn";
   }
+  if (bot.status === "paused") {
+    return "warn";
+  }
   if (bot.status === "running") {
     return "run";
   }

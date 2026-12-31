@@ -53,8 +53,9 @@ vi.mock("../client/messages.js", async () => {
 
 import { BotCommandCenterDelegateModal } from "../client/bot-command-center-delegate-modal.js";
 import {
-  computeEcosystemGalaxyLayout,
   buildCommandCenterGroups,
+  classifyBotStatusBucket,
+  computeEcosystemGalaxyLayout,
 } from "../client/bot-command-center-model.js";
 import { buildCommandCenterPalette } from "../client/bot-command-center-theme.js";
 import { BotDigitalOfficeView } from "../client/bot-digital-office-view.js";
@@ -650,26 +651,143 @@ describe("Command Center v3 PR-5 — Cartoon 3-Floor Digital Office & CMO Copy",
         await flush();
       });
       const input = drawerTree.root.findAll(
-        (n) => n.props?.testID === "cc-drawer-reply-input-thr-cc-ops-1",
+        (n) => n.props?.testID === "cc-feedback-input-thr-cc-ops-1",
       )[0];
       const btn = drawerTree.root.findAll(
-        (n) => n.props?.testID === "cc-drawer-reply-dispatch-thr-cc-ops-1",
+        (n) => n.props?.testID === "cc-feedback-submit-thr-cc-ops-1",
       )[0];
-      if (input && btn) {
-        await act(async () => {
-          input.props.onChangeText("Approved, proceed now");
-          await flush();
-        });
-        await act(async () => {
-          btn.props.onPress();
-          await flush();
-        });
-        expect(onToast).toHaveBeenCalledTimes(1);
-        expect(onToast.mock.calls[0]![0].tone).toBe("ok");
-      }
+      expect(input).toBeDefined();
+      expect(btn).toBeDefined();
+      await act(async () => {
+        input!.props.onChangeText("Approved, proceed now");
+        await flush();
+      });
+      await act(async () => {
+        btn!.props.onPress();
+        await flush();
+      });
+      expect(onToast).toHaveBeenCalledTimes(1);
+      expect(onToast.mock.calls[0]![0].tone).toBe("ok");
       await act(async () => drawerTree.unmount());
     } finally {
       reg.dispose();
     }
+
+    // 6. L3: Guardrail-paused bot classifies as "warn" in Eco/Flow bucket helper
+    expect(
+      classifyBotStatusBucket({
+        status: "paused",
+        waitingPermissionCount: 0,
+        needsReplyThreadCount: 0,
+        driftAlertTaskCount: 0,
+        blockedByCalleeCount: 0,
+        delegationWaitingCount: 0,
+      }),
+    ).toBe("warn");
+
+    // 7. M2 boundary: 5 uneven-weight zones stay <= rightColX (1076) and 3 bots × 3 projects never overflow 2F rmY+rmH
+    const makeWs = (id: string, project: string, ownerBotId: string) => ({
+      ...base.workspaceGroups[0]!,
+      nodeKey: `ws:${id}`,
+      workspaceId: id,
+      name: project,
+      projectName: project,
+      ownerId: `bot:${ownerBotId}`,
+      activeAgents: [
+        {
+          ...base.workspaceGroups[0]!.activeAgents[0]!,
+          agentId: `ag-${id}`,
+          nodeKey: `agent:ag-${id}`,
+          workspaceId: id,
+          ownerBotId,
+        },
+      ],
+    });
+    const fiveBots = base.bots.filter((b) => !b.hidden).slice(0, 5);
+    const unevenTopo: BotGraphTopologyPayload = {
+      ...base,
+      bots: fiveBots,
+      workspaceGroups: [
+        makeWs("u1", "proj-a1", fiveBots[0]!.botId),
+        makeWs("u2", "proj-a2", fiveBots[0]!.botId),
+        makeWs("u3", "proj-a3", fiveBots[0]!.botId),
+        makeWs("u4", "proj-a4", fiveBots[0]!.botId),
+        makeWs("u5", "proj-b1", fiveBots[1]!.botId),
+        makeWs("u6", "proj-c1", fiveBots[2]!.botId),
+        makeWs("u7", "proj-d1", fiveBots[3]!.botId),
+        makeWs("u8", "proj-e1", fiveBots[4]!.botId),
+      ],
+    };
+    const rightColX = 1320 - 40 - 204;
+    let unevenTree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      unevenTree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={unevenTopo}
+          selectedKey={null}
+          containerWidth={1440}
+          theme={DARK_THEME}
+          palette={buildCommandCenterPalette(true)}
+          motionEnabled={false}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    const zoneNodes = unevenTree.root.findAll(
+      (n) =>
+        typeof n.props?.["data-testid"] === "string" &&
+        n.props["data-testid"].startsWith("office-zone-") &&
+        !n.props["data-testid"].startsWith("office-zone-overflow-"),
+    );
+    expect(zoneNodes).toHaveLength(5);
+    zoneNodes.forEach((zn) => {
+      const rect = zn.findAll((c) => c.type === "rect")[0]!;
+      expect(Number(rect.props.x) + Number(rect.props.width)).toBeLessThanOrEqual(rightColX);
+    });
+    act(() => unevenTree.unmount());
+
+    const threeBots = base.bots.filter((b) => !b.hidden).slice(0, 3);
+    const threeByThreeTopo: BotGraphTopologyPayload = {
+      ...base,
+      bots: threeBots,
+      workspaceGroups: threeBots.flatMap((b, bIdx) =>
+        [1, 2, 3].map((pIdx) => makeWs(`t-${bIdx}-${pIdx}`, `p-${bIdx}-${pIdx}`, b.botId)),
+      ),
+    };
+    let t3Tree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      t3Tree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={threeByThreeTopo}
+          selectedKey={null}
+          containerWidth={1440}
+          theme={DARK_THEME}
+          palette={buildCommandCenterPalette(true)}
+          motionEnabled={false}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    const f2Zones = t3Tree.root.findAll(
+      (n) =>
+        typeof n.props?.["data-testid"] === "string" &&
+        n.props["data-testid"].startsWith("office-zone-") &&
+        !n.props["data-testid"].startsWith("office-zone-overflow-"),
+    );
+    expect(f2Zones).toHaveLength(3);
+    f2Zones.forEach((zn) => {
+      const zoneRect = zn.findAll((c) => c.type === "rect")[0]!;
+      const zoneBottom = Number(zoneRect.props.y) + Number(zoneRect.props.height);
+      const projCards = zn.findAll(
+        (c) =>
+          typeof c.props?.["data-testid"] === "string" &&
+          c.props["data-testid"].startsWith("office-project-room-"),
+      );
+      projCards.forEach((pc) => {
+        const pr = pc.findAll((r) => r.type === "rect")[0]!;
+        expect(Number(pr.props.y) + Number(pr.props.height)).toBeLessThanOrEqual(zoneBottom);
+      });
+    });
+    act(() => t3Tree.unmount());
   });
 });

@@ -1739,17 +1739,19 @@ export function CartoonDigitalOfficeSvg({
 
   const zoneWidths = (() => {
     if (botZones.length === 0) return [];
-    const totalGap = 12 * Math.max(0, botZones.length - 1);
+    const gap = 12;
+    const totalGap = gap * Math.max(0, botZones.length - 1);
+    const availableW = Math.max(0, mainZonesAreaW - totalGap);
+    const minZoneW = Math.min(160, Math.floor(availableW / botZones.length));
+    const extraW = Math.max(0, availableW - minZoneW * botZones.length);
     const weights = botZones.map((z) => Math.max(1, Math.min(2.6, 0.8 + z.projects.length * 0.5)));
     const sumW = weights.reduce((a, b) => a + b, 0);
     let cursor = 40;
     return botZones.map((z, idx) => {
-      const w =
-        idx === botZones.length - 1
-          ? 40 + mainZonesAreaW - cursor
-          : Math.round(((mainZonesAreaW - totalGap) * weights[idx]!) / sumW);
-      const out = { zone: z, x: cursor, w: Math.max(160, w) };
-      cursor += out.w + 12;
+      const share = sumW > 0 ? Math.floor((extraW * weights[idx]!) / sumW) : 0;
+      const w = idx === botZones.length - 1 ? 40 + mainZonesAreaW - cursor : minZoneW + share;
+      const out = { zone: z, x: cursor, w: Math.max(0, w) };
+      cursor += out.w + gap;
       return out;
     });
   })();
@@ -1979,7 +1981,7 @@ export function CartoonDigitalOfficeSvg({
         const stInk = getBucketInk(bubble.bucket, o);
         const shortLabel = getBotDisplayShortLabel(bot, t("botGraph.liveFallbackBot"));
         const isSelected = selectedKey === bot.nodeKey;
-        const bw = Math.max(58, estimateTextWidth(bubble.text, 9.4) + 14);
+        const bw = Math.max(58, estimateTextWidth(bubble.text, 10) + 14);
         const bx = x - bw / 2;
         const by = y - 60;
         const onPress = () => handleBotPress(bot);
@@ -2204,7 +2206,7 @@ export function CartoonDigitalOfficeSvg({
                       fontWeight: 600,
                       fill: o.textMain,
                     },
-                    truncateVisual(lbShort, 84, 9.8),
+                    truncateVisual(lbShort, 84, 10),
                   ),
                   el(
                     "text",
@@ -2292,8 +2294,18 @@ export function CartoonDigitalOfficeSvg({
         const projCount = zone.projects.length;
         const innerX = x + 12;
         const innerW = w - 24;
-        const cols = projCount >= 3 && innerW >= 340 ? 2 : 1;
+        let effCols = 1;
+        if (innerW >= 460) effCols = 3;
+        else if (innerW >= 280) effCols = 2;
         const cardGap = 8;
+        const maxVisibleRows = 2;
+        const maxVisibleCards = effCols * maxVisibleRows;
+        const visibleProjects = zone.projects.slice(0, maxVisibleCards);
+        const overflowProjectCount = Math.max(0, zone.projects.length - visibleProjects.length);
+        const effCardW =
+          effCols > 1 ? Math.floor((innerW - cardGap * (effCols - 1)) / effCols) : innerW;
+        const effRows = Math.max(1, Math.ceil(visibleProjects.length / effCols));
+        const effCardH = Math.max(54, Math.floor((rmH - 42 - cardGap * (effRows - 1)) / effRows));
 
         return el(
           "g",
@@ -2322,6 +2334,21 @@ export function CartoonDigitalOfficeSvg({
           }),
           renderRoomBadge(`zbadge:${zone.zoneKey}`, x + 10, rmY + 8, zone.title, zone.accentHex, o),
           renderPlant(`zplant:${zone.zoneKey}`, x + w - 22, rmY + 24, 0.68, o),
+          overflowProjectCount > 0
+            ? el(
+                "text",
+                {
+                  "data-testid": `office-zone-overflow-${zone.zoneKey}`,
+                  x: x + w - 36,
+                  y: rmY + 21,
+                  textAnchor: "end",
+                  fontSize: 10,
+                  fontWeight: 700,
+                  fill: o.textSub,
+                },
+                `+${overflowProjectCount}`,
+              )
+            : null,
           projCount === 0
             ? el(
                 "g",
@@ -2362,15 +2389,7 @@ export function CartoonDigitalOfficeSvg({
             : el(
                 "g",
                 null,
-                ...zone.projects.map((pg, pIdx) => {
-                  const effCols = projCount >= 5 ? 3 : cols;
-                  const effCardW =
-                    effCols > 1 ? Math.floor((innerW - cardGap * (effCols - 1)) / effCols) : innerW;
-                  const effRows = Math.max(1, Math.ceil(projCount / effCols));
-                  const effCardH = Math.max(
-                    62,
-                    Math.floor((rmH - 40 - cardGap * (effRows - 1)) / effRows),
-                  );
+                ...visibleProjects.map((pg, pIdx) => {
                   const col = pIdx % effCols;
                   const row = Math.floor(pIdx / effCols);
                   const px = innerX + col * (effCardW + cardGap);

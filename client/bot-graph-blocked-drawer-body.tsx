@@ -715,9 +715,7 @@ export function BotGraphBlockedDrawerBody({
       }));
       setBlockedActionPanel(null);
       setHandoffNote("");
-      toast.show(t("botGraph.liveBlockedDispatchedSuccess", { name: targetName }), {
-        variant: "success",
-      });
+      emitSuccessToast(t("botGraph.liveBlockedDispatchedSuccess", { name: targetName }));
       onTaskMutated();
     } catch (err) {
       if (!isStillCurrent()) return;
@@ -747,6 +745,14 @@ export function BotGraphBlockedDrawerBody({
       if (isStillCurrent()) {
         setBlockedMutatingTaskId(null);
       }
+    }
+  };
+
+  const emitSuccessToast = (message: string) => {
+    if (onToast) {
+      onToast({ tone: "ok", message });
+    } else {
+      toast.show(message, { variant: "success" });
     }
   };
 
@@ -802,9 +808,7 @@ export function BotGraphBlockedDrawerBody({
           observedNonBlocked: false,
         },
       }));
-      toast.show(t("botGraph.liveBlockedDispatchedSuccess", { name: targetName }), {
-        variant: "success",
-      });
+      emitSuccessToast(t("botGraph.liveBlockedDispatchedSuccess", { name: targetName }));
       onTaskMutated();
     } catch (err) {
       if (!isStillCurrent()) return;
@@ -852,13 +856,12 @@ export function BotGraphBlockedDrawerBody({
       });
       if (!isStillCurrent()) return;
       setBlockedActionPanel(null);
-      toast.show(
+      emitSuccessToast(
         t(
           nextStatus === "done"
             ? "botGraph.liveBlockedDoneToast"
             : "botGraph.liveBlockedCancelledToast",
         ),
-        { variant: "success" },
       );
       onTaskMutated();
     } catch (err) {
@@ -1003,13 +1006,7 @@ export function BotGraphBlockedDrawerBody({
       });
       delete replyIdempRef.current[threadId];
       const targetName = resolveBotName(targetBotId) ?? targetBotId;
-      const successMsg = t("botGraph.drawerFeedbackSuccessToast", { name: targetName });
-      if (onToast) {
-        onToast({ tone: "ok", message: successMsg });
-      }
-      toast.show(successMsg, {
-        variant: "success",
-      });
+      emitSuccessToast(t("botGraph.drawerFeedbackSuccessToast", { name: targetName }));
       onTaskMutated();
     } catch (err) {
       const errCode = extractCommandCenterErrorCode(err);
