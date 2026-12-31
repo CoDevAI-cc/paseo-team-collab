@@ -47,7 +47,7 @@ const FORBIDDEN_PATH_TOKENS = ["/", "\\", ".."] as const;
 /** Extra secret/token patterns beyond `redactSecrets` (aligned with `hub-skill-preflight.ts`). */
 export const RECIPE_EXTRA_SECRET_PATTERNS: readonly RegExp[] = [
   /cdah_(?:env|enroll|pat)_[A-Za-z0-9_-]{6,}/i,
-  /sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}/,
+  /(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}\b/,
   /\b(?:AIza[0-9A-Za-z_-]{20,80}|(?:AKIA|ASIA|AIDA)[0-9A-Z]{16,32}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,255}|github_pat_[A-Za-z0-9_]{20,255}|glpat[-_][A-Za-z0-9_-]{12,255}|gitea_[A-Za-z0-9_-]{12,255}|xox[baprs]-[A-Za-z0-9-]{12,255}|npm_[A-Za-z0-9]{20,255})\b/,
   /\beyJ[A-Za-z0-9_-]{8,512}\.eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,512}\b/,
   /\bBearer[ \t]+(?!\[REDACTED\])[A-Za-z0-9._~+/-]{8,512}={0,4}/i,
