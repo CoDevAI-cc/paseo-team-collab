@@ -35,7 +35,6 @@ import {
   resolveCommandCenterIsDark,
   type CommandCenterThemeMode,
 } from "./bot-command-center-theme.js";
-import { BotDigitalOfficeView } from "./bot-digital-office-view.js";
 import {
   reconcileBlockedPendingRetries,
   reconcileDispatchedBlockedThreads,
@@ -325,6 +324,14 @@ export function BotGraphScreen({
   const [futureViewMode, setFutureViewMode] = useState<BotGraphFutureViewMode>(() =>
     BotGraphFutureViewModeSchema.catch("indicator").parse(params.viewMode),
   );
+  // Clear lingering toast when switching between Eco / Flow / Office views
+  useEffect(() => {
+    if (toastTimerRef.current !== null) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastState(null);
+  }, [futureViewMode]);
   const [historySubTab, setHistorySubTab] = useState<BotGraphHistorySubTab>(() =>
     params.tab === "archived" ? "archived" : "events_30d",
   );
@@ -1869,24 +1876,29 @@ export function BotGraphScreen({
     </View>
   );
 
-  const blockedTaskCount = useMemo(
-    () => (topology?.tasks ?? []).filter((tk) => tk.status === "blocked").length,
+  const blockedTasks = useMemo(
+    () => (topology?.tasks ?? []).filter((tk) => tk.status === "blocked"),
     [topology?.tasks],
   );
-  const needsReplyThreadCount = useMemo(
-    () =>
-      (topology?.threads ?? []).filter(
-        (thr) => thr.needsReply || thr.runtimeStatus === "needs_input",
-      ).length,
-    [topology?.threads],
+  const blockedTaskCount = blockedTasks.length;
+  const blockedRootTaskCount = useMemo(
+    () => new Set(blockedTasks.map((tk) => tk.rootTaskId || tk.taskId)).size,
+    [blockedTasks],
   );
+  const needsReplyThreadCount = needsReplySummary?.threadCount ?? 0;
+  const needsReplyBotCount = needsReplySummary?.botCount ?? 0;
   const alertPrimaryActionLabel =
     blockedTaskCount > 0
       ? t("botGraph.alertHandleBlockedAction")
       : t("botGraph.alertHandlePendingReplyAction");
   const handleOpenAlertDrawer = useCallback(() => {
     if (!topology || topology.bots.length === 0) return;
-    const blockedSubtask = (topology.tasks ?? []).find((tk) => tk.status === "blocked");
+    // Prefer leaf blocked subtask (e.g. OPS holding the concrete blocker) over its parent root task (e.g. COO).
+    const leafBlocked = (topology.tasks ?? []).find(
+      (tk) => tk.status === "blocked" && tk.taskId !== tk.rootTaskId,
+    );
+    const blockedSubtask =
+      leafBlocked ?? (topology.tasks ?? []).find((tk) => tk.status === "blocked");
     const replyThread = (topology.threads ?? []).find(
       (thr) => thr.needsReply || thr.runtimeStatus === "needs_input",
     );
@@ -1983,13 +1995,21 @@ export function BotGraphScreen({
 
     const hasBlockedOrReply = blockedTaskCount > 0 || needsReplyThreadCount > 0;
     let alertSummaryText = t("botGraph.liveP0LabelClean");
-    if (blockedTaskCount > 0) {
+    if (blockedTaskCount > 0 && needsReplyThreadCount > 0) {
       alertSummaryText = t("botGraph.alertSummaryBlockedAndReply", {
         blocked: blockedTaskCount,
+        blockedRoots: Math.max(1, blockedRootTaskCount),
+        replyBots: Math.max(1, needsReplyBotCount),
         replies: needsReplyThreadCount,
+      });
+    } else if (blockedTaskCount > 0) {
+      alertSummaryText = t("botGraph.alertSummaryBlockedOnly", {
+        blocked: blockedTaskCount,
+        blockedRoots: Math.max(1, blockedRootTaskCount),
       });
     } else if (needsReplyThreadCount > 0) {
       alertSummaryText = t("botGraph.alertSummaryReplyOnly", {
+        replyBots: Math.max(1, needsReplyBotCount),
         replies: needsReplyThreadCount,
       });
     }
@@ -2842,35 +2862,20 @@ export function BotGraphScreen({
             return (
               <>
                 {viewMode === "topology" && loadingTopo && !topology ? <Loading /> : null}
-                {viewMode === "topology" && futureViewMode === "office" && topology ? (
-                  <BotDigitalOfficeView
-                    topology={topology}
-                    selectedKey={selectedKey}
-                    containerWidth={
-                      wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
-                    }
-                    theme={theme}
-                    onSelect={(nextSel) => setSelection(nextSel)}
-                    onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
-                    onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
-                  />
-                ) : null}
                 {viewMode === "topology" && topology ? (
-                  <View
-                    style={
-                      futureViewMode === "office"
-                        ? styles.hiddenPreservedView
-                        : styles.visibleLiveViewWrap
-                    }
-                  >
+                  <View style={styles.visibleLiveViewWrap}>
                     <BotGraphLiveView
                       topology={topology}
                       historyOverlayEdges={historyOverlayEdges}
                       show30dOverlay={show30dOverlay}
                       showIdleBots={showIdleBots}
                       hideRightRail={Boolean(resolvedSelection) && containerWidth < 1720}
-                      isActive={futureViewMode !== "office"}
-                      diagramMode={futureViewMode === "flow" ? "flow" : "eco"}
+                      isActive
+                      diagramMode={
+                        futureViewMode === "office" || futureViewMode === "flow"
+                          ? futureViewMode
+                          : "eco"
+                      }
                       selectedKey={selectedKey}
                       containerWidth={
                         wideDesktop && resolvedSelection
@@ -3033,6 +3038,7 @@ export function BotGraphScreen({
             setSelection(null);
           }}
           onPermissionCompleted={refreshActiveTab}
+          onToast={showCommandCenterToast}
         />
       </View>
 
@@ -3598,7 +3604,7 @@ const styles = StyleSheet.create({
   toastBottomLeft: {
     position: "absolute",
     left: 16,
-    bottom: 64,
+    bottom: 92,
     zIndex: 120,
     maxWidth: 360,
     flexDirection: "row",

@@ -9720,7 +9720,7 @@ function buildShowcaseBotTopologyCommandCenterV3(
       driftAlertTaskCount: 0,
       pendingConfirmTaskCount: 1,
       waitingPermissionCount: 0,
-      activeThreadCount: 3,
+      activeThreadCount: 1,
       needsReplyThreadCount: 1,
       threadSummaries: [],
       extraThreads: [],
@@ -9760,7 +9760,7 @@ function buildShowcaseBotTopologyCommandCenterV3(
       pendingConfirmTaskCount: 1,
       waitingPermissionCount: 0,
       activeThreadCount: 4,
-      needsReplyThreadCount: 1,
+      needsReplyThreadCount: 0,
       threadSummaries: [],
       extraThreads: [],
       primaryThreadId: "thr-cc-cto-1",
@@ -9803,8 +9803,8 @@ function buildShowcaseBotTopologyCommandCenterV3(
       driftAlertTaskCount: 1,
       pendingConfirmTaskCount: 0,
       waitingPermissionCount: 0,
-      activeThreadCount: 3,
-      needsReplyThreadCount: 3,
+      activeThreadCount: 2,
+      needsReplyThreadCount: 2,
       threadSummaries: [],
       extraThreads: [],
       primaryThreadId: "thr-cc-ops-1",
@@ -9890,6 +9890,37 @@ function buildShowcaseBotTopologyCommandCenterV3(
       roomKey: "team:acme-docs",
       upcomingSchedules: [],
       outgoingSummary: { label: "1 workspace", workspaceCount: 1, agentCount: 3, blockedCount: 0 },
+    },
+    {
+      nodeKey: "bot:acme-legacy-watch",
+      botId: "acme-legacy-watch",
+      name: "Legacy Watch",
+      shortName: "Legacy",
+      scope: "team",
+      hidden: true,
+      teamSlug: "acme-ops",
+      avatar: { kind: "preset", presetId: "messenger", color: "red" },
+      avatarDataUri: null,
+      status: "paused",
+      activeTaskCount: 0,
+      driftAlertTaskCount: 0,
+      pendingConfirmTaskCount: 0,
+      waitingPermissionCount: 0,
+      activeThreadCount: 0,
+      needsReplyThreadCount: 0,
+      threadSummaries: [],
+      extraThreads: [],
+      primaryThreadId: null,
+      primaryAgentId: null,
+      pendingPermissions: [],
+      pendingPermissionEntries: [],
+      relatedTaskIds: [],
+      ownerMemberId: "acme-owner",
+      isPrimaryPersonalBot: false,
+      allowedDelegateBotIds: [],
+      hostName: "Acme Studio",
+      roomKey: "team:acme-ops",
+      upcomingSchedules: [],
     },
   ];
 
@@ -10038,14 +10069,21 @@ function buildShowcaseBotTopologyCommandCenterV3(
   const workspaceGroups: BotGraphTopologyPayload["workspaceGroups"] = workspaceSpecs.map((ws) => {
     const activeAgents = Array.from({ length: ws.agentCount }, (_, idx) => {
       const agId = `ag-${ws.id}-${idx + 1}`;
-      const isRunning = idx < ws.runningCount;
+      let runtimeStatus: "running" | "failed" | "waiting_permission" | "idle" = "idle";
+      if (ws.id === "ws-cc-05" && idx === 0) {
+        runtimeStatus = "failed";
+      } else if (ws.id === "ws-cc-02" && idx === 1) {
+        runtimeStatus = "waiting_permission";
+      } else if (idx < ws.runningCount) {
+        runtimeStatus = "running";
+      }
       return {
         nodeKey: `agent:${agId}`,
         agentId: agId,
         title: `${ws.project} worker ${idx + 1}`,
         workspaceId: ws.id,
         ownerBotId: ws.ownerBotId,
-        runtimeStatus: (isRunning ? "running" : "idle") as "running" | "idle",
+        runtimeStatus,
         isArchived: false,
         pendingPermissions: [],
         relatedTaskIds: [],
@@ -10773,6 +10811,15 @@ function buildShowcaseBotTopologyCommandCenterV3(
       omittedEmptyWorkspaces: emptyWorkspaces.length,
       omittedIdleBots: 0,
     },
+    roomPresence: [
+      {
+        roomKey: "member:acme-private",
+        memberDisplayName: "Private Desk",
+        activeCount: 2,
+        blockedCount: 1,
+        hasPendingReply: false,
+      },
+    ],
   };
 }
 

@@ -229,6 +229,7 @@ export interface BotGraphBlockedDrawerBodyProps {
   resolveBotName(targetBotId: string): string | undefined;
   onOpenTaskFlow(rootTaskId: string | readonly string[], taskId?: string | null): void;
   onTaskMutated(): void;
+  onToast?(toast: { tone: "ok" | "warn" | "bad"; message: string }): void;
 }
 
 export function BotGraphBlockedDrawerBody({
@@ -245,6 +246,7 @@ export function BotGraphBlockedDrawerBody({
   resolveBotName,
   onOpenTaskFlow,
   onTaskMutated,
+  onToast,
 }: BotGraphBlockedDrawerBodyProps) {
   const { t } = useTeamCollabTranslation();
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
@@ -713,9 +715,7 @@ export function BotGraphBlockedDrawerBody({
       }));
       setBlockedActionPanel(null);
       setHandoffNote("");
-      toast.show(t("botGraph.liveBlockedDispatchedSuccess", { name: targetName }), {
-        variant: "success",
-      });
+      emitSuccessToast(t("botGraph.liveBlockedDispatchedSuccess", { name: targetName }));
       onTaskMutated();
     } catch (err) {
       if (!isStillCurrent()) return;
@@ -745,6 +745,14 @@ export function BotGraphBlockedDrawerBody({
       if (isStillCurrent()) {
         setBlockedMutatingTaskId(null);
       }
+    }
+  };
+
+  const emitSuccessToast = (message: string) => {
+    if (onToast) {
+      onToast({ tone: "ok", message });
+    } else {
+      toast.show(message, { variant: "success" });
     }
   };
 
@@ -800,9 +808,7 @@ export function BotGraphBlockedDrawerBody({
           observedNonBlocked: false,
         },
       }));
-      toast.show(t("botGraph.liveBlockedDispatchedSuccess", { name: targetName }), {
-        variant: "success",
-      });
+      emitSuccessToast(t("botGraph.liveBlockedDispatchedSuccess", { name: targetName }));
       onTaskMutated();
     } catch (err) {
       if (!isStillCurrent()) return;
@@ -850,13 +856,12 @@ export function BotGraphBlockedDrawerBody({
       });
       if (!isStillCurrent()) return;
       setBlockedActionPanel(null);
-      toast.show(
+      emitSuccessToast(
         t(
           nextStatus === "done"
             ? "botGraph.liveBlockedDoneToast"
             : "botGraph.liveBlockedCancelledToast",
         ),
-        { variant: "success" },
       );
       onTaskMutated();
     } catch (err) {
@@ -1001,9 +1006,7 @@ export function BotGraphBlockedDrawerBody({
       });
       delete replyIdempRef.current[threadId];
       const targetName = resolveBotName(targetBotId) ?? targetBotId;
-      toast.show(t("botGraph.drawerFeedbackSuccessToast", { name: targetName }), {
-        variant: "success",
-      });
+      emitSuccessToast(t("botGraph.drawerFeedbackSuccessToast", { name: targetName }));
       onTaskMutated();
     } catch (err) {
       const errCode = extractCommandCenterErrorCode(err);
@@ -1149,7 +1152,7 @@ export function BotGraphBlockedDrawerBody({
                 <Text
                   style={{ fontSize: 10, fontWeight: "600", color: theme.colors.statusWarning }}
                 >
-                  {t("botGraph.runtimeStatusNeedsInput")}
+                  {t("botGraph.drawerReplyBadge")}
                 </Text>
               </View>
             </View>

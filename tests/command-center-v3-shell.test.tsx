@@ -466,7 +466,7 @@ describe("command-center-v3 PR-3 shell", () => {
 
     // Shows global commandCenterSummary root/subtask ratio
     expect(collectText(findByTestId(tree.root, "cc-task-panel-summary")).join(" ")).toContain(
-      "根会话 9/12 已结束 · 子任务 31/43",
+      "主任务 9/12 已结束 · 子任务 31/43",
     );
 
     // First accept triggers CONFLICT_STALE_VERSION
@@ -667,7 +667,7 @@ describe("command-center-v3 PR-3 shell", () => {
 
     // Terminal root task must display settled/done label, never Blocked (P1-3)
     expect(collectText(findByTestId(tree.root, "bot-live-root-stage-tsk_cc_01")).join(" ")).toBe(
-      "已完成",
+      "已停稳",
     );
 
     // Network retry reuses same idempotencyKey (H1)

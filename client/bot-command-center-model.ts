@@ -249,13 +249,21 @@ export function resolveBucketBorderColor(
 export function classifyAgentStatusBucket(
   agent: Pick<BotGraphTopologyAgentSummary, "runtimeStatus" | "pendingPermissions">,
 ): CommandCenterStatusBucket {
-  if (agent.runtimeStatus === "failed") {
+  const rs = String(agent.runtimeStatus ?? "")
+    .trim()
+    .toLowerCase();
+  if (rs === "failed" || rs === "error" || rs === "blocked") {
     return "bad";
   }
-  if (agent.pendingPermissions.length > 0 || agent.runtimeStatus === "waiting_permission") {
+  if (
+    agent.pendingPermissions.length > 0 ||
+    rs === "waiting_permission" ||
+    rs === "needs_input" ||
+    rs === "delegation_waiting"
+  ) {
     return "warn";
   }
-  if (agent.runtimeStatus === "running" || agent.runtimeStatus === "initializing") {
+  if (rs === "running" || rs === "initializing") {
     return "run";
   }
   return "ok";
@@ -289,6 +297,9 @@ export function classifyBotStatusBucket(
     (bot.delegationWaitingCount ?? 0) > 0 ||
     bot.status === "delegation_waiting"
   ) {
+    return "warn";
+  }
+  if (bot.status === "paused") {
     return "warn";
   }
   if (bot.status === "running") {
@@ -824,18 +835,20 @@ export function computeEcosystemGalaxyLayout(params: {
     label: sanitizeLiveText(m.name) || m.memberId,
   }));
 
-  const botNodes: EcoBotNode[] = visibleBots.map((bot, idx) => {
-    const total = Math.max(1, visibleBots.length);
-    const angle = -Math.PI / 2 + (idx / total) * Math.PI * 2;
-    return {
-      bot,
-      cx: Math.round(orbitCenterX + Math.cos(angle) * orbitRadius),
-      cy: Math.round(orbitCenterY + Math.sin(angle) * orbitRadius),
-      r: 26,
-      bucket: classifyBotStatusBucket(bot),
-      shortLabel: getBotDisplayShortLabel(bot),
-    };
-  });
+  const botNodes: EcoBotNode[] = visibleBots
+    .filter((bot) => bot.hidden !== true)
+    .map((bot, idx, arr) => {
+      const total = Math.max(1, arr.length);
+      const angle = -Math.PI / 2 + (idx / total) * Math.PI * 2;
+      return {
+        bot,
+        cx: Math.round(orbitCenterX + Math.cos(angle) * orbitRadius),
+        cy: Math.round(orbitCenterY + Math.sin(angle) * orbitRadius),
+        r: 26,
+        bucket: classifyBotStatusBucket(bot),
+        shortLabel: getBotDisplayShortLabel(bot),
+      };
+    });
 
   const clusters: EcoClusterCircle[] = [];
   const workspaceNodes: EcoWorkspaceNode[] = [];
@@ -859,8 +872,8 @@ export function computeEcosystemGalaxyLayout(params: {
       bucket: sub.dominantBucket,
     });
     const n = sub.workspaces.length;
-    const orbR = n >= 3 ? 22 : 24;
-    const orbCenterY = Math.round(scy + 8);
+    const orbR = n >= 3 ? 21 : 23;
+    const orbCenterY = Math.round(scy + 2);
     if (n === 1) {
       workspaceNodes.push(
         createEcoWorkspaceNode(sub.workspaces[0]!, Math.round(scx), orbCenterY, orbR, palette),
@@ -929,9 +942,10 @@ export function computeEcosystemGalaxyLayout(params: {
       }
 
       const numRows = rowBuckets.length;
-      const innerTop = cy - ry + 32;
+      const subRowGap = numRows > 1 ? 26 : 0;
+      const innerTop = cy - ry + 38;
       const innerBottom = cy + ry - 14;
-      const innerH = Math.max(120, innerBottom - innerTop);
+      const innerH = Math.max(124, innerBottom - innerTop - subRowGap * Math.max(0, numRows - 1));
       const rowH = innerH / numRows;
       const innerLeft = cx - rx + 18;
       const innerW = Math.max(240, (rx - 18) * 2);
@@ -941,8 +955,8 @@ export function computeEcosystemGalaxyLayout(params: {
           (sum, s) => sum + (s.workspaces.length >= 2 ? 2 : 1),
           0,
         );
-        const scy = innerTop + rowH * (rIdx + 0.5);
-        const sry = Math.min(72, Math.max(58, rowH * 0.44));
+        const scy = innerTop + rIdx * (rowH + subRowGap) + rowH * 0.5;
+        const sry = Math.min(58, Math.max(48, rowH * 0.44));
         let cursorX = innerLeft;
         rowItems.forEach((sub) => {
           const w = sub.workspaces.length >= 2 ? 2 : 1;
@@ -1035,10 +1049,10 @@ export function computeEcosystemGalaxyLayout(params: {
     const rightRx = Math.round((rightRight - rightLeft) / 2);
 
     const rowWeight = (g: CommandCenterGroupEntry): number => {
-      if (g.projectSubgroups.length <= 1) return 1.05;
+      if (g.projectSubgroups.length <= 1) return 1.0;
       const hasMulti = g.projectSubgroups.some((s) => s.workspaces.length >= 2);
       if (g.projectSubgroups.length >= 4 || (hasMulti && g.projectSubgroups.length >= 3)) {
-        return 2.55;
+        return 3.05;
       }
       return 1.35;
     };
@@ -1048,9 +1062,9 @@ export function computeEcosystemGalaxyLayout(params: {
       1,
       weights.reduce((s, w) => s + w, 0),
     );
-    const gap = 22;
-    const usableH = Math.max(360, height - 86 - gap * Math.max(0, groups.length - 1));
-    let cursorY = 26;
+    const gap = 38;
+    const usableH = Math.max(360, height - 80 - gap * Math.max(0, groups.length - 1));
+    let cursorY = 24;
 
     groups.forEach((group, idx) => {
       const bandH = (weights[idx]! / totalWeight) * usableH;
@@ -1248,12 +1262,15 @@ export function computeEcosystemGalaxyLayout(params: {
         }
       : baseTrimmed;
 
-    // Curve left-side Bot edges gracefully around the command orbit so lines stay off Curator/CMO/OPS text
+    // Curve left-side Bot edges gracefully around the command orbit so lines stay off Curator/CMO/OPS text.
+    // Blocked links in project mode (e.g. OPS -> feat/blueprint-sync) bend wider to clear the Owner / COO gap.
     let bend = idx % 2 === 0 ? 0.14 : -0.14;
     if (toBot) {
       bend = idx % 2 === 0 ? 0.28 : -0.28;
     } else if (isLeftDownwardSweep) {
       bend = 0.46;
+    } else if (isProjectMode && be.isBlocked && toWs) {
+      bend = rawTy >= fromBot.cy ? -0.44 : 0.44;
     } else if (fromBot.cx < orbitCenterX - 30 && rawTx > orbitCenterX + 120) {
       bend = rawTy >= orbitCenterY ? -0.3 : 0.3;
     }
