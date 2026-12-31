@@ -993,9 +993,9 @@ export function computeEcosystemGalaxyLayout(params: {
       const cx = Math.max(rx + 18, Math.min(width - rx - 18, rawCx));
       // Push any cluster sitting directly underneath the command orbit further down
       if (Math.abs(cx - orbitCenterX) < 140 && rawCy > orbitCenterY) {
-        rawCy += 34;
+        rawCy += 46;
       }
-      const cy = Math.max(ry + 32, Math.min(height - ry - 38, rawCy));
+      const cy = Math.max(ry + 32, Math.min(height - ry - 26, rawCy));
       const wsCount = group.workspaces.length;
       const orbR = wsCount >= 3 ? 22 : 25;
       const cols = wsCount <= 1 ? 1 : 2;
@@ -1197,6 +1197,25 @@ export function computeEcosystemGalaxyLayout(params: {
       maxY: wn.cy + wn.r + 42,
     });
   });
+  // Protect every cluster and sub-cluster header pill from edge count capsule overlap
+  clusters.forEach((c) => {
+    const headerY = Math.max(8, c.cy - c.ry - 11);
+    exclusionBoxes.push({
+      minX: c.cx - 128,
+      maxX: c.cx + 128,
+      minY: headerY - 4,
+      maxY: headerY + 26,
+    });
+    c.subClusters.forEach((sc) => {
+      const subY = Math.max(20, sc.cy - sc.ry - 8);
+      exclusionBoxes.push({
+        minX: sc.cx - 74,
+        maxX: sc.cx + 74,
+        minY: subY - 4,
+        maxY: subY + 20,
+      });
+    });
+  });
 
   const placedCapsules: Array<{ x: number; y: number }> = [];
   let idx = 0;
@@ -1221,6 +1240,9 @@ export function computeEcosystemGalaxyLayout(params: {
     let bend = idx % 2 === 0 ? 0.14 : -0.14;
     if (toBot) {
       bend = idx % 2 === 0 ? 0.28 : -0.28;
+    } else if (isProjectMode && fromBot.cx < orbitCenterX - 20 && rawTy > fromBot.cy + 120) {
+      // Sweep outer left so line from Curator down to docs-portal clears Curator "空闲待命" & CMO
+      bend = 0.36;
     } else if (fromBot.cx < orbitCenterX - 30 && rawTx > orbitCenterX + 120) {
       bend = rawTy >= orbitCenterY ? -0.3 : 0.3;
     }

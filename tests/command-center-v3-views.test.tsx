@@ -402,7 +402,7 @@ describe("Command Center v3 — PR-4 Ecosystem Galaxy & Hierarchy Matrix", () =>
         show30dOverlay: false,
         palette,
         width: 1260,
-        height: mode === "project" ? 768 : 784,
+        height: mode === "project" ? 780 : 784,
       });
       lay.edges
         .filter((e) => e.sourceEdges.length > 0)
@@ -414,6 +414,18 @@ describe("Command Center v3 — PR-4 Ecosystem Galaxy & Hierarchy Matrix", () =>
               e.midY >= b.cy - b.r - 12 &&
               e.midY <= b.cy + b.r + 32;
             expect(insideBot, `${mode} capsule ${e.edgeKey} overlaps ${b.shortLabel}`).toBe(false);
+          });
+          lay.clusters.forEach((c) => {
+            const headerY = Math.max(8, c.cy - c.ry - 11);
+            const insideClusterHeader =
+              e.midX >= c.cx - 124 &&
+              e.midX <= c.cx + 124 &&
+              e.midY >= headerY - 2 &&
+              e.midY <= headerY + 24;
+            expect(
+              insideClusterHeader,
+              `${mode} capsule ${e.edgeKey} overlaps cluster header ${c.label}`,
+            ).toBe(false);
           });
         });
       if (mode === "project") {

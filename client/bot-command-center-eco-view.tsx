@@ -174,7 +174,7 @@ export function BotCommandCenterEcoView({
   const [hoveredEdgeKey, setHoveredEdgeKey] = useState<string | null>(null);
 
   const logicalWidth = 1260;
-  const logicalHeight = groupBy === "project" ? 768 : 784;
+  const logicalHeight = groupBy === "project" ? 780 : 784;
 
   const ecoLayout = useMemo(
     () =>
