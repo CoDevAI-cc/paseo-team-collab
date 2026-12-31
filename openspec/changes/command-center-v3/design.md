@@ -134,26 +134,28 @@ commandCenterSummary?: {
 全部使用 `team_collab.bots.*` 命名，满足 `^[a-z][a-z0-9._-]*$`，并仅使用 `PASEO_DAEMON_PERMISSIONS` 合法值：
 
 1. **`team_collab.bots.thread_reply_and_dispatch.request`**（`permissions: ["workspace.write"]`）
-   - 入参：`{ actorMemberId, threadId, decisionText (1..4000), targetBotId, title?, iconKey?, idempotencyKey? }`
-   - 语义：先校验 `actorMemberId` 对来源线程和目标 Bot 的写/派发权限 → 事务内回写决策、清 `last_turn_asks_user = 0`、回填 `delegation_settled_at` → 创建新委派并落关联任务（带 `iconKey`）→ 调 `notifyGraphSync` 失效拓扑缓存。
-   - 幂等：`idempotencyKey` 重复提交返回首次结果，不重复建委派。
+   - 入参：`{ actorMemberId, threadId, decisionText (1..4000), targetBotId, title?, iconKey?, workspaceId?, idempotencyKey? }`
+   - 语义：先校验 `actorMemberId` 对来源线程、目标 Bot 与可选工作区的写/派发权限 → 事务内回写决策、清 `last_turn_asks_user = 0`、回填 `delegation_settled_at`、创建新委派并落关联任务（带 `iconKey`）；若后置实时派发失败则补偿回滚线程结算态并清理新建任务/委派 → 调 `notifyGraphSync` 失效拓扑缓存。
+   - 幂等：`idempotencyKey` 重复提交（含并发 in-flight 双发）返回首次结果并置 `replayed: true`，不重复建委派。
 
 2. **`team_collab.bots.task_action.request`**（`permissions: ["workspace.write"]`）
-   - 入参：`{ actorMemberId, taskId, action: "accept" | "close" | "transfer", targetBotId?, note?, expectedUpdatedAt? }`
-   - 语义：严格写前鉴权（`transfer` 额外校验目标 Bot 可见且可派发）；支持 `expectedUpdatedAt` 乐观并发检查（冲突显式返回错误码，不静默覆盖）；更新 `bot_tasks` 状态/归属并同事务写 `bot_task_events`；触发 `notifyGraphSync`。
+   - 入参：`{ actorMemberId, taskId, action: "accept" | "close" | "transfer", targetBotId?, note?, expectedUpdatedAt?, idempotencyKey? }`
+   - 语义：严格写前鉴权（`transfer` 额外校验目标 Bot 可见且可派发）；支持 `expectedUpdatedAt` 事务内乐观并发检查（冲突显式返回 `CONFLICT_STALE_VERSION`，不静默覆盖）；更新 `bot_tasks` 状态/归属并同事务写 `bot_task_events`（含 `detail_json.action`、`note`、`actorMemberId`、`fromStatus/toStatus`、`fromBotId/toBotId`）；触发 `notifyGraphSync`。
 
 3. **`team_collab.bots.direct_delegate.request`**（`permissions: ["workspace.write"]`）
-   - 入参：`{ actorMemberId, targetBotId, title (1..160), summary (0..4000), priority?, iconKey? (10 图标白名单), idempotencyKey? }`
-   - 语义：校验 `actorMemberId` 对 `targetBotId` 权限 → 创建任务并持久化 `icon_key` → 触发直派委派 → 广播 `notifyGraphSync`。
+   - 入参：`{ actorMemberId, targetBotId, title (1..160), summary (0..4000), priority?, iconKey? (10 图标白名单), workspaceId?, idempotencyKey? }`
+   - 语义：校验 `actorMemberId` 对 `targetBotId`（及可选 `workspaceId`）权限 → 事务内创建任务（持久化 `icon_key`）与直派委派 → 触发实时派发（失败则补偿清理新建任务/委派）→ 广播 `notifyGraphSync`。
 
 #### 幂等键存储与冲突错误码约定（PR-2）
 
-- **幂等键（`idempotencyKey`）**：不新增 SQLite 幂等表；使用有界内存 TTL 表（按 `${actorMemberId}\0${rpcName}\0${idempotencyKey}` 分键，默认 TTL `5` 分钟、上限 `1000` 条 LRU 淘汰）缓存首次成功结果，防止双击/网络重试重复建委派。进程重启后的跨重启并发保护由 SQLite 乐观锁 `expectedUpdatedAt` 与线程结算态 `delegation_settled_at` 兜底。
+- **幂等键（`idempotencyKey`）**：不新增 SQLite 幂等表；使用有界内存 TTL 表（按 `${actorMemberId}\0${rpcName}\0${idempotencyKey}` 分键，默认 TTL `5` 分钟、上限 `1000` 条 LRU 淘汰，含并发 in-flight 去重与请求 SHA-256 指纹校验）缓存首次成功结果，防止双击/网络重试重复建委派。进程重启后的跨重启并发保护由 SQLite 乐观锁 `expectedUpdatedAt` 与线程结算态 `delegation_settled_at` 兜底。
 - **标准错误码**：
   - `CONFLICT_STALE_VERSION`：`expectedUpdatedAt` 与数据库当前 `updated_at` 不一致（拒绝静默覆盖）；
   - `CONFLICT_ALREADY_SETTLED`：目标线程已结算或任务已处终态且不支持该动作；
-  - `PERMISSION_DENIED`：`actorMemberId` 对来源线程、任务或目标 Bot 无操作权限；
-  - `INVALID_TARGET_BOT`：`targetBotId` 不存在、已隐藏/停用或不允许派发。
+  - `CONFLICT_IDEMPOTENCY_MISMATCH`：同一 `actorMemberId` 同一 `idempotencyKey` 传入不同请求体；
+  - `PERMISSION_DENIED`：`actorMemberId` 对来源线程、任务、工作区或目标 Bot 无操作权限；
+  - `INVALID_TARGET_BOT`：`targetBotId` 不存在、已隐藏/停用或不允许派发；
+  - `NOT_FOUND`：目标线程或任务不存在。
 
 ## 3. PR-3 ~ PR-5 边界约束
 

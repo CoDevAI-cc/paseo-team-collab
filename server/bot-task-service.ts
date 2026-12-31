@@ -5457,8 +5457,17 @@ export class BotTaskService {
     deliverablesAdd?: readonly BotTaskDeliverableInput[];
     deliverablesRemoveIds?: readonly string[];
     archiveLingeringAgents?: boolean;
+    expectedUpdatedAt?: string | null;
+    eventKind?: BotTaskEventKind;
+    eventSummary?: string;
+    eventDetailJson?: string | null;
     paseo?: PaseoApi | null;
-  }): Promise<{ ok: boolean; task: BotTaskRecord; lingeringAgents?: BotTaskLingeringAgent[] }> {
+  }): Promise<{
+    ok: boolean;
+    task: BotTaskRecord;
+    lingeringAgents?: BotTaskLingeringAgent[];
+    eventId?: string | null;
+  }> {
     const actor = params.actorMemberId.trim();
     if (!actor) {
       throw new Error("Permission denied: actorMemberId is required to update a task.");
@@ -5547,6 +5556,10 @@ export class BotTaskService {
       progressNote: params.progressNote,
       deliverablesAdd: params.deliverablesAdd?.map((d) => ({ ...d, createdBy: `member:${actor}` })),
       deliverablesRemoveIds: params.deliverablesRemoveIds,
+      eventKind: params.eventKind,
+      eventSummary: params.eventSummary,
+      eventDetailJson: params.eventDetailJson,
+      expectedUpdatedAt: params.expectedUpdatedAt,
       eventActorKind: "member",
       eventActorId: actor,
     });
@@ -5668,6 +5681,7 @@ export class BotTaskService {
     return {
       ok: true,
       task: task!,
+      eventId: updated.eventId ?? null,
       ...(lingeringAgents.length > 0 ? { lingeringAgents } : {}),
     };
   }

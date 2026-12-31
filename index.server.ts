@@ -16,6 +16,7 @@ import { BotStore } from "./server/bot-store.js";
 import { BotTaskService, pickTaskIdFromMetaAndLabels } from "./server/bot-task-service.js";
 import { BotTextOptimizer } from "./server/bot-text-optimizer.js";
 import { CacheWarmthInspector } from "./server/cache-warmth.js";
+import { CommandCenterWritesService } from "./server/command-center-writes.js";
 import { collectBranchChangedFiles } from "./server/cross-host-git.js";
 import { CrossHostHandoffCoordinator } from "./server/cross-host-handoff.js";
 import {
@@ -121,6 +122,7 @@ import {
   TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
   TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   TEAM_COLLAB_MODE_GUARD_META_KEY,
+  TEAM_COLLAB_OWNER_META_KEY,
   teamBotsSettings,
   teamCollabAuditExportRpc,
   teamCollabAuditQueryRpc,
@@ -178,6 +180,8 @@ import {
   teamCollabBotsThreadUpdateRpc,
   teamCollabBotsDecisionConfirmRpc,
   teamCollabBotsDecisionOverrideRpc,
+  teamCollabBotsDirectDelegateRpc,
+  teamCollabBotsTaskActionRpc,
   teamCollabBotsTaskCreateRpc,
   teamCollabBotsTaskDecisionsListRpc,
   teamCollabBotsTaskDispatchRpc,
@@ -187,6 +191,7 @@ import {
   teamCollabBotsTasksListRpc,
   teamCollabBotsTaskFlowRpc,
   teamCollabBotsTaskUpdateRpc,
+  teamCollabBotsThreadReplyAndDispatchRpc,
   teamCollabBotsTopologyRpc,
   teamCollabBotsTriggerRunRpc,
   teamCollabBotsUpdateRpc,
@@ -1716,6 +1721,53 @@ export default function contribute(
         ) as PluginHookContext["paseo"],
       ),
   );
+  const commandCenterWrites = new CommandCenterWritesService({
+    botStore,
+    memoryStore: botMemoryStore,
+    taskService: botTaskService,
+    getHostId: () => cachedHostId ?? "local",
+    getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
+    listWorkspaces: async (paseo) => {
+      const api = resolveServicePaseo(paseo);
+      if (!api?.workspaces?.list) return [];
+      const snapshot = await hostSnapshotService.getWorkspacesSnapshot(api);
+      return (snapshot?.entries ?? []).map((ws) => {
+        const metaOwner = (ws.metadata as Record<string, unknown> | undefined)?.[
+          TEAM_COLLAB_OWNER_META_KEY
+        ] as { kind?: string; id?: string } | undefined;
+        return {
+          id: ws.id,
+          ownerKind: typeof metaOwner?.kind === "string" ? metaOwner.kind : null,
+          ownerId: typeof metaOwner?.id === "string" ? metaOwner.id : null,
+        };
+      });
+    },
+    dispatchSender: ({ botId, threadId, actorMemberId, message, fallbackThreadTitle, paseo }) =>
+      botRuntime.sendMessage(
+        {
+          botId,
+          ...(threadId ? { threadId } : {}),
+          actorMemberId,
+          text: message,
+          allowArchivedFallback: true,
+          ...(fallbackThreadTitle ? { fallbackThreadTitle } : {}),
+        },
+        resolveServicePaseo(
+          paseo as PluginHookContext["paseo"] | null | undefined,
+        ) as PluginHookContext["paseo"],
+      ),
+    onGraphMutated: ({ botIds, taskId, eventKind }) => {
+      botTaskService.invalidateTaskCountsCache();
+      botTaskService.notifyGraphSync({
+        botIds,
+        taskId: taskId ?? null,
+        eventKind: "sync",
+      });
+      botGraphServiceRef?.invalidateTopologyCache();
+      invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
+      void eventKind;
+    },
+  });
   botTaskService.setThreadReopener(
     ({ threadIds, expectedBotId, allowedReasons, mode, probeOnly, skipProbe, paseo }) =>
       botRuntime.reopenThreadIfSoftArchived({
@@ -3654,6 +3706,27 @@ export default function contribute(
     botTaskService.invalidateTaskCountsCache();
     invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
+  });
+  server.handle(teamCollabBotsThreadReplyAndDispatchRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
+    await resolveHostIdentity(servicePaseo);
+    return commandCenterWrites.threadReplyAndDispatch(input, servicePaseo);
+  });
+  server.handle(teamCollabBotsTaskActionRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
+    await resolveHostIdentity(servicePaseo);
+    return commandCenterWrites.taskAction(input, servicePaseo);
+  });
+  server.handle(teamCollabBotsDirectDelegateRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
+    await resolveHostIdentity(servicePaseo);
+    return commandCenterWrites.directDelegate(input, servicePaseo);
   });
   server.handle(teamCollabBotsTaskDecisionsListRpc, async (input, { paseo }) => {
     capturePaseo(paseo);

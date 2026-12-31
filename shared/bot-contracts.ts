@@ -2126,3 +2126,106 @@ export type TeamCollabBotsMemoryDreamApplyInput = z.infer<
 export type TeamCollabBotsMemoryDreamApplyOutput = z.infer<
   typeof teamCollabBotsMemoryDreamApplyRpc.output
 >;
+
+export const CommandCenterErrorCodeSchema = z.enum([
+  "CONFLICT_STALE_VERSION",
+  "CONFLICT_ALREADY_SETTLED",
+  "CONFLICT_IDEMPOTENCY_MISMATCH",
+  "PERMISSION_DENIED",
+  "INVALID_TARGET_BOT",
+  "NOT_FOUND",
+]);
+export type CommandCenterErrorCode = z.infer<typeof CommandCenterErrorCodeSchema>;
+
+export const CommandCenterTaskActionKindSchema = z.enum(["accept", "close", "transfer"]);
+export type CommandCenterTaskActionKind = z.infer<typeof CommandCenterTaskActionKindSchema>;
+
+export const teamCollabBotsThreadReplyAndDispatchRpc = definePermittedRpc({
+  name: "team_collab.bots.thread_reply_and_dispatch.request",
+  permissions: ["workspace.write"],
+  input: z.object({
+    actorMemberId: z.string().trim().min(1).max(64),
+    threadId: z.string().trim().min(1).max(128),
+    decisionText: z.string().trim().min(1).max(4000),
+    targetBotId: BotIdSchema,
+    title: z.string().trim().min(1).max(160).optional(),
+    iconKey: BotTaskIconKeySchema.nullable().optional(),
+    workspaceId: z.string().trim().min(1).max(128).nullable().optional(),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    threadId: z.string(),
+    sourceBotId: z.string(),
+    targetBotId: z.string(),
+    taskId: BotTaskIdSchema,
+    delegationId: z.string(),
+    targetThreadId: z.string().nullable().default(null),
+    settledAt: z.string(),
+    iconKey: BotTaskIconKeySchema.nullable().default(null),
+    replayed: z.boolean().default(false),
+  }),
+});
+export type TeamCollabBotsThreadReplyAndDispatchInput = z.infer<
+  typeof teamCollabBotsThreadReplyAndDispatchRpc.input
+>;
+export type TeamCollabBotsThreadReplyAndDispatchOutput = z.infer<
+  typeof teamCollabBotsThreadReplyAndDispatchRpc.output
+>;
+
+export const teamCollabBotsTaskActionRpc = definePermittedRpc({
+  name: "team_collab.bots.task_action.request",
+  permissions: ["workspace.write"],
+  input: z.object({
+    actorMemberId: z.string().trim().min(1).max(64),
+    taskId: BotTaskIdSchema,
+    action: CommandCenterTaskActionKindSchema,
+    targetBotId: BotIdSchema.optional(),
+    note: z.string().trim().max(2000).optional(),
+    expectedUpdatedAt: z.string().trim().min(1).max(64).optional(),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    task: BotTaskRecordSchema,
+    action: CommandCenterTaskActionKindSchema,
+    previousStatus: BotTaskStatusSchema,
+    previousOwnerBotId: z.string(),
+    eventId: z.string().nullable().default(null),
+    replayed: z.boolean().default(false),
+  }),
+});
+export type TeamCollabBotsTaskActionInput = z.infer<typeof teamCollabBotsTaskActionRpc.input>;
+export type TeamCollabBotsTaskActionOutput = z.infer<typeof teamCollabBotsTaskActionRpc.output>;
+
+export const teamCollabBotsDirectDelegateRpc = definePermittedRpc({
+  name: "team_collab.bots.direct_delegate.request",
+  permissions: ["workspace.write"],
+  input: z.object({
+    actorMemberId: z.string().trim().min(1).max(64),
+    targetBotId: BotIdSchema,
+    title: z.string().trim().min(1).max(160),
+    summary: z.string().max(4000).optional().default(""),
+    priority: BotTaskPrioritySchema.optional().default("normal"),
+    iconKey: BotTaskIconKeySchema.nullable().optional(),
+    workspaceId: z.string().trim().min(1).max(128).nullable().optional(),
+    idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    taskId: BotTaskIdSchema,
+    delegationId: z.string(),
+    targetBotId: z.string(),
+    threadId: z.string().nullable().default(null),
+    agentId: z.string().nullable().default(null),
+    iconKey: BotTaskIconKeySchema.nullable().default(null),
+    task: BotTaskRecordSchema,
+    replayed: z.boolean().default(false),
+  }),
+});
+export type TeamCollabBotsDirectDelegateInput = z.infer<
+  typeof teamCollabBotsDirectDelegateRpc.input
+>;
+export type TeamCollabBotsDirectDelegateOutput = z.infer<
+  typeof teamCollabBotsDirectDelegateRpc.output
+>;
