@@ -1234,4 +1234,74 @@ describe("BotTasksScreen & Plan B PR-1 fullscreen tasks flows", () => {
     ).toBeTruthy();
     reg.dispose();
   });
+
+  it("shows connecting instead of offline while a hostId: null registration finishes cold-start and recovers on setHostId", async () => {
+    const bots = makeBots();
+    const listBots = vi.fn(async () => ({ hostId: "srv_xZ0OKidiIshH", bots }));
+    const listBotTasks = vi.fn(async () => ({
+      hostId: "srv_xZ0OKidiIshH",
+      tasks: [],
+      counts: makeCounts({}),
+      nextCursor: null,
+    }));
+    const reg = registerTeamCollabHost(
+      makeBaseHost({
+        hostId: null,
+        listBots,
+        listBotTasks,
+      }),
+    );
+
+    hostsOverrideBox.current = [
+      { serverId: "srv_xZ0OKidiIshH", label: "m4", status: "online" } as never,
+    ];
+    const tree = await mount(
+      <BotTasksScreen
+        theme={TEST_BOT_THEME}
+        layout={getLayout(false)}
+        host={{ id: "srv_xZ0OKidiIshH", label: "m4" }}
+        params={{ hostId: "srv_xZ0OKidiIshH", actorMemberId: "alice" }}
+        navigation={getNav()}
+      />,
+    );
+    expect(findByTestIdUnique(tree.root, "bot-tasks-screen-host-connecting")).toBeTruthy();
+    expect(findAllByTestIdUnique(tree.root, "bot-tasks-screen-host-offline")).toHaveLength(0);
+    expect(listBots).not.toHaveBeenCalled();
+
+    // Explicit unreachable statuses must still show offline even while another hostId: null registration exists.
+    for (const unreachableStatus of ["offline", "error"] as const) {
+      hostsOverrideBox.current = [
+        { serverId: "srv_xZ0OKidiIshH", label: "m4", status: unreachableStatus } as never,
+      ];
+      await act(async () => {
+        tree.update(
+          <BotTasksScreen
+            theme={TEST_BOT_THEME}
+            layout={getLayout(false)}
+            host={{ id: "srv_xZ0OKidiIshH", label: "m4" }}
+            params={{ hostId: "srv_xZ0OKidiIshH", actorMemberId: "alice" }}
+            navigation={getNav()}
+          />,
+        );
+        await flushUi();
+      });
+      expect(findAllByTestIdUnique(tree.root, "bot-tasks-screen-host-connecting")).toHaveLength(0);
+      expect(findByTestIdUnique(tree.root, "bot-tasks-screen-host-offline")).toBeTruthy();
+    }
+
+    // Back to online and finish hostId registration -> memo recomputes and triggers listBots.
+    hostsOverrideBox.current = [
+      { serverId: "srv_xZ0OKidiIshH", label: "m4", status: "online" } as never,
+    ];
+    await act(async () => {
+      reg.setHostId("srv_xZ0OKidiIshH");
+      await flushUi();
+    });
+    expect(findAllByTestIdUnique(tree.root, "bot-tasks-screen-host-connecting")).toHaveLength(0);
+    expect(findAllByTestIdUnique(tree.root, "bot-tasks-screen-host-offline")).toHaveLength(0);
+    expect(listBots).toHaveBeenCalledTimes(1);
+    expect(listBots).toHaveBeenCalledWith({ actorMemberId: "alice" });
+    expect(findByTestIdUnique(tree.root, "bot-tasks-panel")).toBeTruthy();
+    reg.dispose();
+  });
 });

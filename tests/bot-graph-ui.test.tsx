@@ -16,12 +16,15 @@ const copyTextMock = vi.hoisted(() => vi.fn());
 
 type PreviewHostModule = typeof import("../preview/host.js");
 const hostModuleBox = vi.hoisted(() => ({ current: null as PreviewHostModule | null }));
+const hostsOverrideBox = vi.hoisted(() => ({
+  current: null as ReadonlyArray<{ serverId: string; label: string; status?: string }> | null,
+}));
 hostModuleBox.current = previewHost;
 
 vi.mock("@getpaseo/plugin/client", async () => {
   const utils = await import("./helpers/rnw-test-utils.js");
   return {
-    ...utils.createBotUiClientMock({ hostModuleBox }),
+    ...utils.createBotUiClientMock({ hostModuleBox, hostsOverrideBox }),
     openExternalUrl: openExternalUrlMock,
   };
 });
@@ -67,6 +70,7 @@ import { buildShowcaseBotTaskFlow, buildShowcaseBotTopology } from "../preview/s
 import {
   capturePlatformAndWindow,
   collectTextContent,
+  findAllByTestIdUnique,
   findByTestIdUnique,
   restorePlatformAndWindow,
   setPlatformOs,
@@ -86,6 +90,7 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
+    hostsOverrideBox.current = null;
     previewHost.resetPreviewHostState();
     resetSidebarPreferencesForTests();
     resetTeamCollabHostRegistry();
@@ -5886,5 +5891,97 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     } finally {
       reg.dispose();
     }
+  });
+
+  it("shows connecting during cold-start hostId: null registration and recovers on setHostId", async () => {
+    const getBotTopology = vi.fn(async () => ({
+      ...buildShowcaseBotTopology("mac-studio-01", { mode: "live" }),
+      hostId: "srv_xZ0OKidiIshH",
+    }));
+    const reg = registerTeamCollabHost({
+      hostId: null,
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology,
+    });
+
+    try {
+      hostsOverrideBox.current = [{ serverId: "srv_xZ0OKidiIshH", label: "m4", status: "online" }];
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "srv_xZ0OKidiIshH", label: "m4" } as never}
+            layout={{ compact: false, platform: "web", width: 1200, height: 820 } as never}
+            params={{ hostId: "srv_xZ0OKidiIshH", actorMemberId: "alice" }}
+          />,
+        );
+        await flush();
+      });
+
+      expect(findByTestIdUnique(tree.root, "bot-graph-screen-host-connecting")).toBeTruthy();
+      expect(findAllByTestIdUnique(tree.root, "bot-graph-screen-host-offline")).toHaveLength(0);
+      expect(getBotTopology).not.toHaveBeenCalled();
+
+      // Explicit unreachable statuses must still show offline even while a hostId: null registration exists.
+      for (const unreachableStatus of ["offline", "error"] as const) {
+        hostsOverrideBox.current = [
+          { serverId: "srv_xZ0OKidiIshH", label: "m4", status: unreachableStatus },
+        ];
+        await act(async () => {
+          tree.update(
+            <BotGraphScreen
+              theme={TEST_THEME}
+              host={{ id: "srv_xZ0OKidiIshH", label: "m4" } as never}
+              layout={{ compact: false, platform: "web", width: 1200, height: 820 } as never}
+              params={{ hostId: "srv_xZ0OKidiIshH", actorMemberId: "alice" }}
+            />,
+          );
+          await flush();
+        });
+        expect(findAllByTestIdUnique(tree.root, "bot-graph-screen-host-connecting")).toHaveLength(
+          0,
+        );
+        expect(findByTestIdUnique(tree.root, "bot-graph-screen-host-offline")).toBeTruthy();
+      }
+
+      // Recover once hostId is registered asynchronously.
+      hostsOverrideBox.current = [{ serverId: "srv_xZ0OKidiIshH", label: "m4", status: "online" }];
+      await act(async () => {
+        reg.setHostId("srv_xZ0OKidiIshH");
+        await flush();
+      });
+      expect(findAllByTestIdUnique(tree.root, "bot-graph-screen-host-connecting")).toHaveLength(0);
+      expect(findAllByTestIdUnique(tree.root, "bot-graph-screen-host-offline")).toHaveLength(0);
+      expect(getBotTopology).toHaveBeenCalled();
+      expect(findByTestIdUnique(tree.root, "bot-live-graph-panel")).toBeTruthy();
+
+      await act(async () => tree.unmount());
+    } finally {
+      reg.dispose();
+    }
+
+    // Online host with NO pending hostId: null registration and NO matching entry renders offline.
+    hostsOverrideBox.current = [{ serverId: "remote-b", label: "Remote B", status: "online" }];
+    let offlineTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      offlineTree = TestRenderer.create(
+        <BotGraphScreen
+          theme={TEST_THEME}
+          host={{ id: "remote-b", label: "Remote B" } as never}
+          layout={{ compact: false, platform: "web", width: 1200, height: 820 } as never}
+          params={{ hostId: "remote-b", actorMemberId: "alice" }}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      findAllByTestIdUnique(offlineTree.root, "bot-graph-screen-host-connecting"),
+    ).toHaveLength(0);
+    expect(findByTestIdUnique(offlineTree.root, "bot-graph-screen-host-offline")).toBeTruthy();
+    await act(async () => offlineTree.unmount());
   });
 });
