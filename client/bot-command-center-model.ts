@@ -824,18 +824,20 @@ export function computeEcosystemGalaxyLayout(params: {
     label: sanitizeLiveText(m.name) || m.memberId,
   }));
 
-  const botNodes: EcoBotNode[] = visibleBots.map((bot, idx) => {
-    const total = Math.max(1, visibleBots.length);
-    const angle = -Math.PI / 2 + (idx / total) * Math.PI * 2;
-    return {
-      bot,
-      cx: Math.round(orbitCenterX + Math.cos(angle) * orbitRadius),
-      cy: Math.round(orbitCenterY + Math.sin(angle) * orbitRadius),
-      r: 26,
-      bucket: classifyBotStatusBucket(bot),
-      shortLabel: getBotDisplayShortLabel(bot),
-    };
-  });
+  const botNodes: EcoBotNode[] = visibleBots
+    .filter((bot) => bot.hidden !== true && bot.status !== "paused")
+    .map((bot, idx, arr) => {
+      const total = Math.max(1, arr.length);
+      const angle = -Math.PI / 2 + (idx / total) * Math.PI * 2;
+      return {
+        bot,
+        cx: Math.round(orbitCenterX + Math.cos(angle) * orbitRadius),
+        cy: Math.round(orbitCenterY + Math.sin(angle) * orbitRadius),
+        r: 26,
+        bucket: classifyBotStatusBucket(bot),
+        shortLabel: getBotDisplayShortLabel(bot),
+      };
+    });
 
   const clusters: EcoClusterCircle[] = [];
   const workspaceNodes: EcoWorkspaceNode[] = [];

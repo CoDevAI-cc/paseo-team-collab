@@ -20,6 +20,7 @@ import {
   buildCommandCenterPalette,
   type CommandCenterPalette,
 } from "./bot-command-center-theme.js";
+import { BotDigitalOfficeView } from "./bot-digital-office-view.js";
 import type { BotGraphSelection } from "./bot-graph-detail-drawer.js";
 import {
   buildTopologyNodeToBotResolver,
@@ -30,7 +31,7 @@ import {
 import { useTeamCollabTranslation, type TeamCollabTranslateFn } from "./messages.js";
 import { prefersReducedMotionWeb, subscribePrefersReducedMotionWeb } from "./web.js";
 
-export type CommandCenterDiagramMode = "eco" | "flow";
+export type CommandCenterDiagramMode = "eco" | "flow" | "office";
 
 export interface BotGraphLiveViewProps {
   topology: BotGraphTopologyPayload;
@@ -147,9 +148,10 @@ export function BotGraphLiveView({
 
   const visibleBots = useMemo(
     () =>
-      showIdleBots
+      (showIdleBots
         ? topology.bots
-        : topology.bots.filter((bot) => !isSilentIdleBot(bot, visibleWorkspaces)),
+        : topology.bots.filter((bot) => !isSilentIdleBot(bot, visibleWorkspaces))
+      ).filter((bot) => bot.hidden !== true && bot.status !== "paused"),
     [topology.bots, visibleWorkspaces, showIdleBots],
   );
 
@@ -206,8 +208,11 @@ export function BotGraphLiveView({
     | "botGraph.ccFlowHintStatus"
     | "botGraph.ccFlowHintProject"
     | "botGraph.ccEcoHintStatus"
-    | "botGraph.ccEcoHintProject";
-  if (diagramMode === "flow") {
+    | "botGraph.ccEcoHintProject"
+    | "botGraph.officeFloor2Subtitle";
+  if (diagramMode === "office") {
+    modeHintKey = "botGraph.officeFloor2Subtitle";
+  } else if (diagramMode === "flow") {
     modeHintKey = groupBy === "status" ? "botGraph.ccFlowHintStatus" : "botGraph.ccFlowHintProject";
   } else {
     modeHintKey = groupBy === "status" ? "botGraph.ccEcoHintStatus" : "botGraph.ccEcoHintProject";
@@ -329,8 +334,8 @@ export function BotGraphLiveView({
             </Text>
           </Pressable>
 
-          {/* Motion toggle (eco view only, respects prefers-reduced-motion) */}
-          {diagramMode === "eco" ? (
+          {/* Motion toggle (eco + office views, respects prefers-reduced-motion) */}
+          {diagramMode === "eco" || diagramMode === "office" ? (
             <Pressable
               testID="cc-motion-toggle"
               accessibilityRole="button"
@@ -536,6 +541,24 @@ export function BotGraphLiveView({
           }
         }}
       >
+        {diagramMode === "office" ? (
+          <ScrollView
+            style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
+            contentContainerStyle={styles.stageScrollVContent}
+          >
+            <BotDigitalOfficeView
+              topology={topology}
+              selectedKey={selectedKey}
+              containerWidth={graphPanelWidth}
+              theme={theme}
+              palette={activePalette}
+              motionEnabled={motionEnabled}
+              onSelect={onSelect}
+              onOpenBotSchedules={onOpenBotSchedules}
+              onOpenBotBlockedTasks={onOpenBotBlockedTasks}
+            />
+          </ScrollView>
+        ) : null}
         {diagramMode === "flow" ? (
           <ScrollView
             style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
@@ -554,7 +577,8 @@ export function BotGraphLiveView({
               onOpenBotBlockedTasks={onOpenBotBlockedTasks}
             />
           </ScrollView>
-        ) : (
+        ) : null}
+        {diagramMode === "eco" ? (
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator
@@ -584,7 +608,7 @@ export function BotGraphLiveView({
               />
             </ScrollView>
           </ScrollView>
-        )}
+        ) : null}
 
         {graphPanelWidth < 908 && diagramMode === "eco" ? (
           <View

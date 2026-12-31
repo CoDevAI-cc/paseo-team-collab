@@ -35,7 +35,6 @@ import {
   resolveCommandCenterIsDark,
   type CommandCenterThemeMode,
 } from "./bot-command-center-theme.js";
-import { BotDigitalOfficeView } from "./bot-digital-office-view.js";
 import {
   reconcileBlockedPendingRetries,
   reconcileDispatchedBlockedThreads,
@@ -2842,35 +2841,20 @@ export function BotGraphScreen({
             return (
               <>
                 {viewMode === "topology" && loadingTopo && !topology ? <Loading /> : null}
-                {viewMode === "topology" && futureViewMode === "office" && topology ? (
-                  <BotDigitalOfficeView
-                    topology={topology}
-                    selectedKey={selectedKey}
-                    containerWidth={
-                      wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
-                    }
-                    theme={theme}
-                    onSelect={(nextSel) => setSelection(nextSel)}
-                    onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
-                    onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
-                  />
-                ) : null}
                 {viewMode === "topology" && topology ? (
-                  <View
-                    style={
-                      futureViewMode === "office"
-                        ? styles.hiddenPreservedView
-                        : styles.visibleLiveViewWrap
-                    }
-                  >
+                  <View style={styles.visibleLiveViewWrap}>
                     <BotGraphLiveView
                       topology={topology}
                       historyOverlayEdges={historyOverlayEdges}
                       show30dOverlay={show30dOverlay}
                       showIdleBots={showIdleBots}
                       hideRightRail={Boolean(resolvedSelection) && containerWidth < 1720}
-                      isActive={futureViewMode !== "office"}
-                      diagramMode={futureViewMode === "flow" ? "flow" : "eco"}
+                      isActive
+                      diagramMode={
+                        futureViewMode === "office" || futureViewMode === "flow"
+                          ? futureViewMode
+                          : "eco"
+                      }
                       selectedKey={selectedKey}
                       containerWidth={
                         wideDesktop && resolvedSelection

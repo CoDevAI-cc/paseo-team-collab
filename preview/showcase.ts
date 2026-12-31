@@ -9891,6 +9891,37 @@ function buildShowcaseBotTopologyCommandCenterV3(
       upcomingSchedules: [],
       outgoingSummary: { label: "1 workspace", workspaceCount: 1, agentCount: 3, blockedCount: 0 },
     },
+    {
+      nodeKey: "bot:acme-legacy-watch",
+      botId: "acme-legacy-watch",
+      name: "Legacy Watch",
+      shortName: "Legacy",
+      scope: "team",
+      hidden: true,
+      teamSlug: "acme-ops",
+      avatar: { kind: "preset", presetId: "messenger", color: "red" },
+      avatarDataUri: null,
+      status: "paused",
+      activeTaskCount: 0,
+      driftAlertTaskCount: 0,
+      pendingConfirmTaskCount: 0,
+      waitingPermissionCount: 0,
+      activeThreadCount: 0,
+      needsReplyThreadCount: 0,
+      threadSummaries: [],
+      extraThreads: [],
+      primaryThreadId: null,
+      primaryAgentId: null,
+      pendingPermissions: [],
+      pendingPermissionEntries: [],
+      relatedTaskIds: [],
+      ownerMemberId: "acme-owner",
+      isPrimaryPersonalBot: false,
+      allowedDelegateBotIds: [],
+      hostName: "Acme Studio",
+      roomKey: "team:acme-ops",
+      upcomingSchedules: [],
+    },
   ];
 
   const workspaceSpecs: Array<{
@@ -10773,6 +10804,15 @@ function buildShowcaseBotTopologyCommandCenterV3(
       omittedEmptyWorkspaces: emptyWorkspaces.length,
       omittedIdleBots: 0,
     },
+    roomPresence: [
+      {
+        roomKey: "member:acme-private",
+        memberDisplayName: "Private Desk",
+        activeCount: 2,
+        blockedCount: 1,
+        hasPendingReply: false,
+      },
+    ],
   };
 }
 
