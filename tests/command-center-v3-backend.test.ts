@@ -915,7 +915,7 @@ describe("Command Center v3 PR-1 backend snapshot, auth, aggregation, and cache"
       topologyCacheTtlMs: 3_000,
       listWorkspaces: async () => {
         callIndex += 1;
-        if (callIndex === 1) {
+        if (callIndex === 1 || callIndex === 4) {
           return new Promise<[]>((resolve) => {
             deferredResolvers.push(resolve);
           });
@@ -924,8 +924,8 @@ describe("Command Center v3 PR-1 backend snapshot, auth, aggregation, and cache"
       },
     });
 
-    // TOCTOU race: req1 starts and hangs; write invalidates; req2 runs fresh; req1 resolves late and must NOT poison cache
-    const req1 = graphService.getTopology({ actorMemberId: "Member-A", mode: "full" });
+    // TOCTOU race (invalidateTopologyCache): req1 starts and hangs; write invalidates; req2 runs fresh; req1 resolves late and must NOT poison cache
+    const req1 = graphService.getTopology({ actorMemberId: "member-a", mode: "full" });
     graphService.invalidateTopologyCache();
     const req2 = await graphService.getTopology({ actorMemberId: "member-a", mode: "full" });
     expect(callIndex).toBe(2);
@@ -937,6 +937,11 @@ describe("Command Center v3 PR-1 backend snapshot, auth, aggregation, and cache"
     expect(callIndex).toBe(2);
     expect(req3).toBe(req2);
 
+    // Case-insensitive actorMemberId hits the exact same normalized cache entry (N1/N2)
+    const reqCaseHit = await graphService.getTopology({ actorMemberId: "Member-A", mode: "full" });
+    expect(callIndex).toBe(2);
+    expect(reqCaseHit).toBe(req2);
+
     // Roster team change immediately alters cache key (M2)
     currentRoster = [
       makeMember("member-a", "Alice", ["team-alpha"]),
@@ -944,6 +949,25 @@ describe("Command Center v3 PR-1 backend snapshot, auth, aggregation, and cache"
     ];
     await graphService.getTopology({ actorMemberId: "member-a", mode: "full" });
     expect(callIndex).toBe(3);
+
+    // TOCTOU race (memoryStore taskWriteGen): req4 hangs; trigger run write bumps taskWriteGen; req5 runs fresh; req4 resolves late and must NOT poison cache
+    const req4 = graphService.getTopology({ actorMemberId: "member-a", mode: "history_30d" });
+    memoryStore.recordTriggerRun({
+      runId: "run_toctou_bump",
+      botId: bot.id,
+      source: "schedule",
+      triggerId: "sch_1",
+      status: "completed",
+      summary: "bump gen",
+      createdAt: "2026-12-30T10:00:00.000Z",
+    });
+    const req5 = await graphService.getTopology({ actorMemberId: "member-a", mode: "history_30d" });
+    expect(callIndex).toBe(5);
+    deferredResolvers[1]?.([]);
+    await req4;
+    const req6 = await graphService.getTopology({ actorMemberId: "member-a", mode: "history_30d" });
+    expect(callIndex).toBe(5);
+    expect(req6).toBe(req5);
 
     // Live mode strictly skips all 30d trigger_runs queries (M4)
     listTriggerRunsSpy.mockClear();

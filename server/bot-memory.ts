@@ -5915,7 +5915,11 @@ export class BotMemoryStore {
         patch.fallbackReason ? truncateCodePoints(patch.fallbackReason, 400) : null,
         runId.trim(),
       );
-    return Number(res.changes ?? 0) > 0;
+    const changed = Number(res.changes ?? 0) > 0;
+    if (changed) {
+      this.bumpTaskWriteGen();
+    }
+    return changed;
   }
 
   updateTriggerRunSettlement(
@@ -5966,7 +5970,11 @@ export class BotMemoryStore {
         `UPDATE bot_trigger_runs SET ${sets.join(", ")} WHERE run_id = ? AND settled_at IS NULL`,
       )
       .run(...args);
-    return Number(res.changes ?? 0) > 0;
+    const changed = Number(res.changes ?? 0) > 0;
+    if (changed) {
+      this.bumpTaskWriteGen();
+    }
+    return changed;
   }
 
   listTriggerRuns(botId: string, limit = 25): BotTriggerRunRecord[] {

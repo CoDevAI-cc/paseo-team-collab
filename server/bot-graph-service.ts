@@ -986,7 +986,7 @@ export class BotGraphService {
       params.hostName ?? "",
       params.viewerHostId ?? "",
       params.sharePresenceSummary ? 1 : 0,
-      params.actorMemberId ?? "",
+      actorLower ?? "",
       actorFingerprint,
       rosterFingerprint,
       botsFingerprint,
