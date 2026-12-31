@@ -278,6 +278,7 @@ function getBotRuntimeTone(status: BotRuntimeStatus, theme: PluginTheme): string
   }
   if (status === "error") return theme.colors.statusDanger;
   if (status === "running") return theme.colors.accent;
+  if (status === "delegation_waiting") return theme.colors.foregroundMuted;
   return theme.colors.foregroundMuted;
 }
 

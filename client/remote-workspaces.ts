@@ -2153,6 +2153,7 @@ export function aggregateWorkspaceAgents(list: readonly ProjectedAgentMeta[]): A
   let runningMainCount = 0;
   let runningSubagentCount = 0;
   let hasPermissionWait = false;
+  let hasQuestionWait = false;
   let mainAgent: ProjectedAgentMeta | null = null;
   let fallbackOwner: WorkspaceOwnerMetadata | null = null;
   let backgroundWorkCount = 0;
@@ -2173,8 +2174,15 @@ export function aggregateWorkspaceAgents(list: readonly ProjectedAgentMeta[]): A
         isSubagent,
       });
     }
-    if (ag.attentionReason === "permission") {
+    const attentionReason: string | null = ag.attentionReason ?? null;
+    if (attentionReason === "permission") {
       hasPermissionWait = true;
+    } else if (
+      attentionReason === "question" ||
+      attentionReason === "asks_user" ||
+      attentionReason === "input"
+    ) {
+      hasQuestionWait = true;
     }
     if (!mainAgent && !ag.parentAgentId) {
       mainAgent = ag;
@@ -2193,6 +2201,8 @@ export function aggregateWorkspaceAgents(list: readonly ProjectedAgentMeta[]): A
 
   let agentStatus: SidebarAgentStatus = "idle";
   if (hasPermissionWait) {
+    agentStatus = "waiting_permission";
+  } else if (hasQuestionWait) {
     agentStatus = "needs_input";
   } else if (
     runningCount > 0 ||
@@ -2339,7 +2349,7 @@ export function buildSidebarWorkspaceItem(
   let agentStatus: SidebarAgentStatus = agentInfo?.agentStatus ?? "idle";
   if (agentStatus === "idle" && projected) {
     if (projected.indicator === "needs_input") {
-      agentStatus = "needs_input";
+      agentStatus = (baseTriage?.permissionCount ?? 0) > 0 ? "waiting_permission" : "needs_input";
     } else if (projected.indicator === "running") {
       agentStatus = "running";
     } else if (projected.indicator === "failed") {

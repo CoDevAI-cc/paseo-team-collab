@@ -38,12 +38,15 @@ import {
 } from "../shared/contracts.js";
 import { computeContrastRatio, ensureContrastColor } from "../client/appearance.js";
 import {
+  computeLiveBotCornerBadges,
   computeLiveGraphLayout,
   computeP1ScrollHintInfo,
   deriveRootTaskBusinessStage,
+  extractLiveP0Items,
   filterCleanUpcomingSchedules,
   filterLiveWorkspaces,
   formatOutgoingSummaryLabel,
+  isSilentIdleBot,
   resolveOutgoingSummaryKind,
   shouldShowBotSubtitle,
   sortRootTasksByUrgency,
@@ -1273,5 +1276,87 @@ describe("PR-B Live Redesign", () => {
     } finally {
       reg.dispose();
     }
+  });
+
+  it("handles delegation_waiting, blockedByCalleeCount priority, and unread in live helpers", () => {
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01", { density: "prod", mode: "live" });
+    const baseBot = baseTopo.bots[0]!;
+    const calleeBot = {
+      ...baseBot,
+      botId: "bot-callee",
+      nodeKey: "bot:bot-callee",
+      status: "delegation_waiting" as const,
+      waitingPermissionCount: 0,
+      driftAlertTaskCount: 0,
+      needsReplyThreadCount: 0,
+      delegationWaitingCount: 1,
+      blockedByCalleeCount: 0,
+      unreadThreadCount: 0,
+      activeTaskCount: 0,
+      threadSummaries: [
+        {
+          threadId: "thr-del-1",
+          botId: "bot-callee",
+          agentId: "ag-del-1",
+          title: "Delegated task",
+          kind: "delegation" as const,
+          lifecycleState: "active" as const,
+          runtimeStatus: "delegation_waiting" as const,
+          isPrimary: false,
+          needsReply: false,
+          waitingSince: "2026-12-01T10:00:00.000Z",
+          waitingDurationMs: 60_000,
+          lastActivityAt: "2026-12-01T10:01:00.000Z",
+        },
+      ],
+      extraThreads: [],
+    };
+    const midHopBot = {
+      ...calleeBot,
+      botId: "bot-mid",
+      nodeKey: "bot:bot-mid",
+      blockedByCalleeCount: 1,
+    };
+    const unreadBot = {
+      ...calleeBot,
+      botId: "bot-unread",
+      nodeKey: "bot:bot-unread",
+      status: "unread" as const,
+      delegationWaitingCount: 0,
+      unreadThreadCount: 2,
+      threadSummaries: [],
+    };
+
+    expect(
+      extractLiveP0Items({ ...baseTopo, bots: [calleeBot, midHopBot, unreadBot] }),
+    ).toHaveLength(0);
+    expect(isSilentIdleBot(calleeBot, [])).toBe(false);
+    expect(isSilentIdleBot(unreadBot, [])).toBe(false);
+    expect(computeLiveBotCornerBadges({ bot: calleeBot, historyCount: 0 }).status).toEqual({
+      kind: "upstream",
+      count: 1,
+    });
+    expect(computeLiveBotCornerBadges({ bot: midHopBot, historyCount: 0 }).status).toEqual({
+      kind: "downstream",
+      count: 1,
+    });
+    const permBot = {
+      ...calleeBot,
+      botId: "bot-perm",
+      nodeKey: "bot:bot-perm",
+      status: "waiting_permission" as const,
+      waitingPermissionCount: 1,
+      delegationWaitingCount: 0,
+      unreadThreadCount: 0,
+      threadSummaries: [],
+    };
+    expect(computeLiveBotCornerBadges({ bot: permBot, historyCount: 0 }).status).toEqual({
+      kind: "waiting_permission",
+      count: 1,
+    });
+    expect(computeLiveBotCornerBadges({ bot: unreadBot, historyCount: 0 }).status).toEqual({
+      kind: "unread",
+      count: 2,
+    });
   });
 });

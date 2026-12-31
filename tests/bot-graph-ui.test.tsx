@@ -836,7 +836,8 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     const aliceText = collectTextContent(aliceCard).join(" ");
     expect(aliceText).toContain("botGraph.memberBotsCount");
     expect(aliceText).toContain("botGraph.memberRunningCount");
-    expect(aliceText).toContain("botGraph.memberNeedsReplyCount");
+    expect(aliceText).toContain("botGraph.runtimeStatusDelegationWaiting");
+    expect(aliceText).not.toContain("botGraph.memberNeedsReplyCount");
     expect(aliceText).not.toContain("botGraph.activeTasksCount");
     expect(aliceText).not.toContain("botGraph.activeTasksCountOne");
 
@@ -873,7 +874,8 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
     const drawerText = collectTextContent(drawerTree.root).join(" ");
     expect(drawerText).toContain("botGraph.memberBotsCount");
     expect(drawerText).toContain("botGraph.memberRunningCount");
-    expect(drawerText).toContain("botGraph.memberNeedsReplyCount");
+    expect(drawerText).toContain("botGraph.runtimeStatusDelegationWaiting");
+    expect(drawerText).not.toContain("botGraph.memberNeedsReplyCount");
     expect(drawerText).not.toContain("botGraph.activeTasksCount");
     expect(drawerText).not.toContain("botGraph.activeTasksCountOne");
     await act(async () => drawerTree.unmount());

@@ -1215,6 +1215,9 @@ export const TeamCollabSidebar = memo(function TeamCollabSidebar({
             ? t("sidebarView.groupUncategorized")
             : sec.title;
         case "status":
+          if (sec.id === "status:waiting_permission") {
+            return t("sidebarView.statusWaitingPermission");
+          }
           if (sec.id === "status:needs_input") return t("sidebarView.statusNeedsInput");
           if (sec.id === "status:error") return t("sidebarView.statusError");
           if (sec.id === "status:unread") return t("sidebarView.statusUnread");
@@ -5159,7 +5162,10 @@ const SectionHeaderBar = memo(function SectionHeaderBar({
             isDark,
           ));
   } else if (section.kind === "status") {
-    if (section.id === "status:needs_input") {
+    if (section.id === "status:waiting_permission") {
+      leadingIcon = "ShieldAlert";
+      leadingColor = theme.colors.statusWarning;
+    } else if (section.id === "status:needs_input") {
       leadingIcon = "MessageSquare";
       leadingColor = theme.colors.statusWarning;
     } else if (section.id === "status:error") {
@@ -6606,6 +6612,7 @@ function resolveUrgencyDotSpec(
   theme: PluginTheme,
   t: (
     key:
+      | "sidebarView.urgencyWaitingPermission"
       | "sidebarView.urgencyNeedsInput"
       | "sidebarView.urgencyError"
       | "sidebarView.urgencyUnread"
@@ -6614,6 +6621,12 @@ function resolveUrgencyDotSpec(
 ): { color: string; label: string } | null {
   if (expanded) return null;
   const urgency = resolveSectionUrgency(items);
+  if (urgency === "waiting_permission") {
+    return {
+      color: theme.colors.statusWarning,
+      label: t("sidebarView.urgencyWaitingPermission"),
+    };
+  }
   if (urgency === "needs_input") {
     return { color: theme.colors.statusWarning, label: t("sidebarView.urgencyNeedsInput") };
   }

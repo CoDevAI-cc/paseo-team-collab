@@ -160,9 +160,24 @@ function resolveLiveEdgeStyle(
 }
 
 function resolveBotStatusBadgeColors(
-  kind: "blocked" | "pending" | "running" | "idle",
+  kind:
+    | "waiting_permission"
+    | "blocked"
+    | "pending"
+    | "downstream"
+    | "upstream"
+    | "unread"
+    | "running"
+    | "idle",
   theme: PluginHostProps["theme"],
 ): { bg: string; fg: string; border: string } {
+  if (kind === "waiting_permission") {
+    return {
+      bg: theme.colors.statusWarning,
+      fg: theme.colors.surface0,
+      border: theme.colors.statusWarning,
+    };
+  }
   if (kind === "blocked") {
     return {
       bg: theme.colors.statusDanger,
@@ -172,9 +187,23 @@ function resolveBotStatusBadgeColors(
   }
   if (kind === "pending") {
     return {
-      bg: theme.colors.statusWarning,
-      fg: theme.colors.surface0,
-      border: theme.colors.statusWarning,
+      bg: withColorAlpha(theme.colors.statusWarning, 0.14),
+      fg: theme.colors.statusWarning,
+      border: withColorAlpha(theme.colors.statusWarning, 0.55),
+    };
+  }
+  if (kind === "downstream") {
+    return {
+      bg: withColorAlpha(theme.colors.statusWarning, 0.14),
+      fg: theme.colors.statusWarning,
+      border: withColorAlpha(theme.colors.statusWarning, 0.45),
+    };
+  }
+  if (kind === "unread") {
+    return {
+      bg: withColorAlpha(theme.colors.accent, 0.14),
+      fg: theme.colors.accent,
+      border: withColorAlpha(theme.colors.accent, 0.4),
     };
   }
   if (kind === "running") {
@@ -1262,21 +1291,42 @@ export function BotGraphLiveView({
                 });
                 const statusColors = resolveBotStatusBadgeColors(corners.status.kind, theme);
                 const isWarnBorder =
-                  corners.status.kind === "pending" || corners.status.kind === "blocked";
+                  corners.status.kind === "waiting_permission" ||
+                  corners.status.kind === "pending" ||
+                  corners.status.kind === "blocked";
                 const inChain = isNodeInChain(bot.nodeKey);
                 const dimmed = isNodeDimmed(bot.nodeKey);
                 let botBorderColor = theme.colors.border;
                 if (isSelected || inChain) {
                   botBorderColor = theme.colors.accent;
+                } else if (corners.status.kind === "blocked") {
+                  botBorderColor = withColorAlpha(theme.colors.statusDanger, 0.55);
                 } else if (isWarnBorder) {
                   botBorderColor = withColorAlpha(theme.colors.statusWarning, 0.45);
                 }
 
                 let statusText = t("botGraph.liveStatusIdle");
-                if (corners.status.kind === "blocked") {
+                if (corners.status.kind === "waiting_permission") {
+                  statusText = t(
+                    corners.status.count === 1
+                      ? "botGraph.officeBadgeApprovalShortOne"
+                      : "botGraph.officeBadgeApprovalShort",
+                    { count: corners.status.count },
+                  );
+                } else if (corners.status.kind === "blocked") {
                   statusText = t("botGraph.liveStatusStuck");
                 } else if (corners.status.kind === "pending") {
                   statusText = t("botGraph.liveStatusWaitingReply", {
+                    count: corners.status.count,
+                  });
+                } else if (corners.status.kind === "downstream") {
+                  statusText = t("botGraph.blockedByCalleeCount", {
+                    count: corners.status.count,
+                  });
+                } else if (corners.status.kind === "upstream") {
+                  statusText = t("botGraph.runtimeStatusDelegationWaiting");
+                } else if (corners.status.kind === "unread") {
+                  statusText = t("botGraph.liveStatusUnread", {
                     count: corners.status.count,
                   });
                 } else if (corners.status.kind === "running") {

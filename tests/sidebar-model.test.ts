@@ -1467,12 +1467,29 @@ describe("sidebar contracts & pure domain model", () => {
     });
     const err = makeItem({ workspaceId: "err", agentStatus: "error" });
     const input = makeItem({ workspaceId: "input", agentStatus: "needs_input" });
+    const perm = makeItem({ workspaceId: "perm", agentStatus: "waiting_permission" });
 
     expect(resolveSectionUrgency([idle, readAsksUser])).toBeNull();
     expect(resolveSectionUrgency([idle, running])).toBe("running");
     expect(resolveSectionUrgency([running, unread])).toBe("unread");
     expect(resolveSectionUrgency([unread, err])).toBe("error");
     expect(resolveSectionUrgency([running, unread, err, input])).toBe("needs_input");
+    expect(resolveSectionUrgency([running, unread, err, input, perm])).toBe("waiting_permission");
+
+    const groupedByStatus = groupSidebarItems({
+      items: [idle, running, unread, err, input, perm],
+      groupBy: "status",
+      sortBy: "recent",
+      actingMemberId: null,
+    });
+    expect(groupedByStatus.map((sec) => sec.id)).toEqual([
+      "status:waiting_permission",
+      "status:needs_input",
+      "status:error",
+      "status:unread",
+      "status:running",
+      "status:idle",
+    ]);
   });
 
   it("inverts collapsed section set semantics when collapsedByDefault is enabled", () => {

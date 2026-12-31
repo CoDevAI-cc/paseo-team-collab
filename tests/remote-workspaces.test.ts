@@ -3061,4 +3061,86 @@ describe("remote-workspaces pagination, provider/consumer lifecycle, guard parit
       reg.dispose();
     }
   });
+
+  it("splits waiting_permission from needs_input in aggregateWorkspaceAgents and legacy projected snapshots", () => {
+    const baseAgent = {
+      id: "ag-1",
+      parentAgentId: null,
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      thinkingOptionId: null,
+      status: "idle" as const,
+      attentionReason: null,
+      lastActivityAt: "2026-12-01T10:00:00.000Z",
+      updatedAt: "2026-12-01T10:00:00.000Z",
+      createdAt: "2026-12-01T09:00:00.000Z",
+      owner: null,
+    };
+    expect(
+      aggregateWorkspaceAgents([{ ...baseAgent, attentionReason: "permission" }]).agentStatus,
+    ).toBe("waiting_permission");
+    for (const reason of ["question", "asks_user", "input"] as const) {
+      expect(
+        aggregateWorkspaceAgents([{ ...baseAgent, attentionReason: reason as never }]).agentStatus,
+      ).toBe("needs_input");
+    }
+
+    const baseProjected = {
+      id: "ws-legacy",
+      hostId: "h1",
+      title: "Legacy WS",
+      name: "legacy",
+      defaultName: "legacy",
+      projectId: "proj-1",
+      projectName: "acme/app",
+      projectKind: "git" as const,
+      kind: "worktree" as const,
+      branch: "main",
+      directory: "/tmp/legacy",
+      indicator: "needs_input" as const,
+      labels: [],
+      createdAt: "2026-12-01T09:00:00.000Z",
+      lastPromptAt: "2026-12-01T10:00:00.000Z",
+      statusEnteredAt: "2026-12-01T10:00:00.000Z",
+    };
+    const common = {
+      hostId: "h1",
+      workspaceId: "ws-legacy",
+      hostName: "Host 1",
+      teamCollabEnabledOnHost: true,
+      projected: baseProjected,
+      liveRemote: null,
+      agentInfo: null,
+      usage: null,
+      hostPolicies: null,
+      baseGuard: null,
+      wsHandoff: null,
+      wsBudget: null,
+      pinned: false,
+    };
+    expect(
+      buildSidebarWorkspaceItem({
+        ...common,
+        baseTriage: {
+          permissionCount: 1,
+          questionCount: 0,
+          errorCount: 0,
+          liveIssueCount: 0,
+          unreadCount: 0,
+          delegatedRunningCount: 0,
+          totalActionableCount: 1,
+          topUrgencyBadge: { kind: "permission", tone: "warning", count: 1 },
+          cacheWarmth: null,
+          handoff: null,
+          budgetStatus: null,
+        },
+      }).agentStatus,
+    ).toBe("waiting_permission");
+    expect(
+      buildSidebarWorkspaceItem({
+        ...common,
+        baseTriage: null,
+      }).agentStatus,
+    ).toBe("needs_input");
+  });
 });

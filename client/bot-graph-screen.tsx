@@ -14,6 +14,7 @@ import {
   aggregateFoldedTopologyEdges,
   buildPluginSurfaceWebUrl,
   computeTopologyNeedsReplySummary,
+  computeTopologyWaitingPermissionSummary,
   getActiveTopologyTruncationKeys,
   isBotTaskActiveStatus,
   shouldShowOpenInBrowserButton,
@@ -1064,6 +1065,10 @@ export function BotGraphScreen({
     () => (topology ? computeTopologyNeedsReplySummary(topology) : null),
     [topology],
   );
+  const waitingPermissionSummary = useMemo(
+    () => (topology ? computeTopologyWaitingPermissionSummary(topology) : null),
+    [topology],
+  );
   const liveWorkspacesResult = useMemo(
     () =>
       topology ? filterLiveWorkspaces(topology.workspaceGroups) : { visible: [], omittedCount: 0 },
@@ -1496,6 +1501,57 @@ export function BotGraphScreen({
           },
         )
       : null;
+
+  const waitingPermissionLabel =
+    waitingPermissionSummary && waitingPermissionSummary.permissionCount > 0
+      ? t(
+          waitingPermissionSummary.botCount === 1
+            ? "botGraph.waitingPermissionSummaryOneBot"
+            : "botGraph.waitingPermissionSummary",
+          {
+            bots: waitingPermissionSummary.botCount,
+            count: waitingPermissionSummary.permissionCount,
+          },
+        )
+      : null;
+
+  const renderWaitingPermissionPill = () =>
+    waitingPermissionLabel ? (
+      <Pressable
+        testID="bot-graph-waiting-permission-summary"
+        accessibilityRole="button"
+        onPress={() => {
+          setViewMode("topology");
+          const permItem = liveP0Items.find((item) => item.kind === "permission");
+          const targetBot =
+            permItem?.bot ??
+            topology?.bots.find(
+              (b) => b.waitingPermissionCount > 0 || b.status === "waiting_permission",
+            );
+          if (targetBot) {
+            setSelection({ kind: "bot", bot: targetBot });
+          }
+        }}
+        style={[
+          styles.summaryPill,
+          {
+            backgroundColor: theme.colors.statusWarning,
+            borderColor: theme.colors.statusWarning,
+          },
+        ]}
+      >
+        <View style={[styles.summaryDot, { backgroundColor: theme.colors.surface0 }]} />
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.summaryPillText,
+            { color: pickReadableForeground(theme.colors.statusWarning) },
+          ]}
+        >
+          {waitingPermissionLabel}
+        </Text>
+      </Pressable>
+    ) : null;
 
   const renderNeedsReplyPill = () =>
     needsReplyLabel ? (
@@ -2234,6 +2290,7 @@ export function BotGraphScreen({
               <View style={styles.desktopRightCluster}>
                 {viewMode === "topology" ? (
                   <>
+                    {renderWaitingPermissionPill()}
                     {renderNeedsReplyPill()}
                     {renderRunningPill()}
                     {renderTruncatedPill(false)}
@@ -2396,6 +2453,7 @@ export function BotGraphScreen({
                       style={styles.narrowFilterStrip}
                       contentContainerStyle={styles.narrowFilterStripContent}
                     >
+                      {renderWaitingPermissionPill()}
                       {renderNeedsReplyPill()}
                       {renderRunningPill()}
                     </ScrollView>

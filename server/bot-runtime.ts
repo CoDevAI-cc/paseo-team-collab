@@ -207,6 +207,7 @@ import {
   type AgentRoutingMetadata,
   type BotAvatar,
   type BotDefinition,
+  type BotDelegationRecord,
   type BotEventSubscription,
   type BotEvolutionConflictDetail,
   type BotEvolutionHistoryItem,
@@ -294,6 +295,11 @@ import {
   type TeamCollabMcpRegistryUpsertInput,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
+import {
+  aggregateBotRuntimeStatus,
+  deriveBotThreadRuntimeStatus,
+  resolveBotReaderKey,
+} from "../shared/bot-status.js";
 import {
   assertKnowledgeRpcScopeAccess,
   listAccessibleKnowledgeForBot,
@@ -713,34 +719,6 @@ export function isLiveAgentBusy(
   const normalizedStatus =
     typeof state.status === "string" ? state.status.trim().toLowerCase() : "";
   return normalizedStatus === "running" || waitingOnCount > 0;
-}
-
-function resolveBotReaderKey(
-  bot: Pick<BotDefinition, "scope" | "ownerMemberId">,
-  actorMemberId: string | null | undefined,
-): string {
-  const actor = typeof actorMemberId === "string" ? actorMemberId.trim().toLowerCase() : "";
-  if (actor) {
-    return actor;
-  }
-  if (bot.scope === "personal") {
-    return bot.ownerMemberId.trim().toLowerCase();
-  }
-  return "__guest__";
-}
-
-function isIsoAfter(
-  candidate: string | null | undefined,
-  watermark: string | null | undefined,
-): boolean {
-  if (!candidate) return false;
-  if (!watermark) return true;
-  const candMs = Date.parse(candidate);
-  const markMs = Date.parse(watermark);
-  if (Number.isFinite(candMs) && Number.isFinite(markMs)) {
-    return candMs > markMs;
-  }
-  return candidate > watermark;
 }
 
 const AUTOMATED_SEND_MARKER_TTL_MS = 30_000;
@@ -1988,17 +1966,66 @@ export class BotRuntime {
     return recordedAt !== undefined && nowMs - recordedAt <= AUTOMATED_SEND_MARKER_TTL_MS;
   }
 
+  private countBlockedOutboundDelegations(
+    botId: string,
+    liveStates?: Map<string, LiveAgentState>,
+    activeDelegations?: readonly BotDelegationRecord[],
+  ): number {
+    const delegations =
+      activeDelegations ??
+      (typeof this.memoryStore.listAllActiveDelegations === "function"
+        ? this.memoryStore.listAllActiveDelegations(500)
+        : []);
+    if (delegations.length === 0) return 0;
+    const blockedIds = new Set<string>();
+    for (const del of delegations) {
+      if (del.callerBotId !== botId || del.botId === botId) continue;
+      if (del.status === "waiting_permission" || del.status === "needs_input") {
+        blockedIds.add(del.delegationId);
+        continue;
+      }
+      if (del.status === "running" && liveStates && del.botAgentId) {
+        const st = liveStates.get(del.botAgentId);
+        const calleeThread = del.botThreadId ? this.memoryStore.getThread(del.botThreadId) : null;
+        if (st || calleeThread) {
+          const derived = deriveBotThreadRuntimeStatus({
+            threadKind: "delegation",
+            pendingPermissions: st?.pendingPermissions ?? 0,
+            requiresAttention: st?.requiresAttention,
+            attentionReason: st?.attentionReason,
+            isLiveRunning: isLiveAgentBusy(st),
+            isLiveError: Boolean(st?.error),
+            lastTurnCompletedAt: calleeThread?.lastTurnCompletedAt,
+            lastTurnStopKind: calleeThread?.lastTurnStopKind,
+            lastTurnAsksUser: calleeThread?.lastTurnAsksUser,
+            lastReadAt: null,
+          });
+          if (
+            derived.runtimeStatus === "waiting_permission" ||
+            derived.runtimeStatus === "delegation_waiting"
+          ) {
+            blockedIds.add(del.delegationId);
+          }
+        }
+      }
+    }
+    return blockedIds.size;
+  }
+
   private evaluateThreadsAndRuntimeStatus(
     bot: BotDefinition,
     actorMemberId: string | null | undefined,
     rawThreads: readonly BotThreadSummary[],
     liveStates?: Map<string, LiveAgentState>,
+    activeDelegations?: readonly BotDelegationRecord[],
   ): {
     status: BotRuntimeStatus;
     unreadCount: number;
     delegatedRunningCount: number;
     pendingEvolutionCount: number;
     needsInputCount: number;
+    delegationWaitingCount: number;
+    blockedByCalleeCount: number;
     unreadThreadCount: number;
     threads: BotThreadSummary[];
   } {
@@ -2039,10 +2066,12 @@ export class BotRuntime {
     let delegatedRunningCount = 0;
     let unreadThreadCount = 0;
     let needsInputCount = 0;
+    let delegationWaitingCount = 0;
     let hasPermission = false;
     let hasNeedsInput = false;
     let hasError = false;
     let hasRunning = false;
+    let hasDelegationWaiting = false;
     let hasUnread = false;
 
     const enrichedThreads: BotThreadSummary[] = rawThreads.map((thread) => {
@@ -2057,42 +2086,24 @@ export class BotRuntime {
       );
       const isLiveRunning = isLiveAgentBusy(st);
       const isLiveError = Boolean(st?.error);
-      const isCompletedUnread = isIsoAfter(
-        thread.lastTurnCompletedAt ?? null,
-        readMap.get(thread.threadId) ?? null,
-      );
-      const isAsksUser = Boolean(
-        thread.lastTurnAsksUser || thread.lastTurnStopKind === "asks_user",
-      );
-      const isFailedStop =
-        thread.lastTurnStopKind === "failed" || thread.lastTurnStopKind === "quota";
       const isAttentionPermission = Boolean(
         st?.requiresAttention && st.attentionReason === "permission",
       );
-      const isAttentionNeedsInput = Boolean(
-        st?.requiresAttention &&
-        (st.attentionReason === "question" ||
-          st.attentionReason === "asks_user" ||
-          st.attentionReason === "input"),
-      );
 
-      let liveStatus: BotRuntimeStatus = "idle";
-      if (pendingPermissions > 0 || isAttentionPermission) {
-        liveStatus = "waiting_permission";
-      } else if (isLiveRunning) {
-        liveStatus = "running";
-      } else if ((isCompletedUnread && isAsksUser) || isAttentionNeedsInput) {
-        liveStatus = "needs_input";
-      } else if (isLiveError || (isCompletedUnread && isFailedStop)) {
-        liveStatus = "error";
-      } else if (isCompletedUnread && isHumanThread) {
-        liveStatus = "unread";
-      }
-
-      const countsAsUnread =
-        liveStatus === "unread" ||
-        liveStatus === "needs_input" ||
-        (liveStatus === "error" && isCompletedUnread);
+      const derived = deriveBotThreadRuntimeStatus({
+        threadKind,
+        pendingPermissions,
+        requiresAttention: st?.requiresAttention,
+        attentionReason: st?.attentionReason,
+        isLiveRunning,
+        isLiveError,
+        lastTurnCompletedAt: thread.lastTurnCompletedAt,
+        lastTurnStopKind: thread.lastTurnStopKind,
+        lastTurnAsksUser: thread.lastTurnAsksUser,
+        lastReadAt: readMap.get(thread.threadId) ?? null,
+      });
+      const liveStatus = derived.runtimeStatus;
+      const countsAsUnread = derived.countsAsUnread;
 
       if (pendingPermissions > 0) {
         pendingPermissionTotal += pendingPermissions;
@@ -2105,6 +2116,8 @@ export class BotRuntime {
       }
       if (liveStatus === "needs_input") {
         needsInputCount += 1;
+      } else if (liveStatus === "delegation_waiting") {
+        delegationWaitingCount += 1;
       }
 
       if (liveStatus === "waiting_permission") {
@@ -2115,6 +2128,8 @@ export class BotRuntime {
         hasError = true;
       } else if (liveStatus === "running") {
         hasRunning = true;
+      } else if (liveStatus === "delegation_waiting") {
+        hasDelegationWaiting = true;
       } else if (liveStatus === "unread") {
         hasUnread = true;
       }
@@ -2195,20 +2210,21 @@ export class BotRuntime {
       };
     });
 
-    let status: BotRuntimeStatus = "idle";
-    if (hasPermission) {
-      status = "waiting_permission";
-    } else if (hasNeedsInput) {
-      status = "needs_input";
-    } else if (hasError) {
-      status = "error";
-    } else if (hasRunning) {
-      status = "running";
-    } else if (hasUnread || pendingEvolutionCount > 0) {
-      status = "unread";
-    } else if (bot.guardrails.pausedByGuardrail) {
-      status = "paused";
-    }
+    const status = aggregateBotRuntimeStatus({
+      hasPermission,
+      hasRunning,
+      hasNeedsInput,
+      hasError,
+      hasDelegationWaiting,
+      hasUnread,
+      pendingEvolutionCount,
+      pausedByGuardrail: bot.guardrails.pausedByGuardrail,
+    });
+    const blockedByCalleeCount = this.countBlockedOutboundDelegations(
+      bot.id,
+      liveStates,
+      activeDelegations,
+    );
 
     const unreadCount = pendingPermissionTotal + unreadThreadCount + pendingEvolutionCount;
     return {
@@ -2217,6 +2233,8 @@ export class BotRuntime {
       delegatedRunningCount,
       pendingEvolutionCount,
       needsInputCount,
+      delegationWaitingCount,
+      blockedByCalleeCount,
       unreadThreadCount,
       threads: enrichedThreads,
     };
@@ -2233,6 +2251,7 @@ export class BotRuntime {
       pendingConfirmTaskCount?: number;
       waitingPermissionTaskCount?: number;
     },
+    activeDelegations?: readonly BotDelegationRecord[],
   ): Promise<BotRuntimeSummary> {
     const rawThreads = this.memoryStore.listThreads(bot.id);
     const alignedBot = this.alignBotPrimaryAgentId(bot, rawThreads);
@@ -2249,6 +2268,7 @@ export class BotRuntime {
       actorMemberId,
       rawThreads,
       liveStates,
+      activeDelegations,
     );
 
     const taskCounts =
@@ -2267,6 +2287,8 @@ export class BotRuntime {
       delegatedRunningCount: evaluated.delegatedRunningCount,
       pendingEvolutionCount: evaluated.pendingEvolutionCount,
       needsInputCount: evaluated.needsInputCount,
+      delegationWaitingCount: evaluated.delegationWaitingCount,
+      blockedByCalleeCount: evaluated.blockedByCalleeCount,
       unreadThreadCount: evaluated.unreadThreadCount,
       ...(taskCounts
         ? {
@@ -2329,9 +2351,20 @@ export class BotRuntime {
             paseo,
           )
         : null;
+    const activeDelegations =
+      visible.length > 0 && typeof this.memoryStore.listAllActiveDelegations === "function"
+        ? this.memoryStore.listAllActiveDelegations(500)
+        : [];
     const summaries = await Promise.all(
       visible.map((bot) =>
-        this.buildSummary(bot, actorMemberId, paseo, liveMap, taskCountsMap?.get(bot.id)),
+        this.buildSummary(
+          bot,
+          actorMemberId,
+          paseo,
+          liveMap,
+          taskCountsMap?.get(bot.id),
+          activeDelegations,
+        ),
       ),
     );
     return {
@@ -2373,6 +2406,7 @@ export class BotRuntime {
         actorMemberId,
         rawThreads,
         liveStates,
+        [],
       );
       activeThreadsByBot.set(bot.id, evaluated.threads);
       activeThreadIdSetByBot.set(bot.id, new Set(evaluated.threads.map((thr) => thr.threadId)));

@@ -64,7 +64,15 @@ export interface LiveP0Item {
 }
 
 export interface LiveBotStatusBadgeInfo {
-  readonly kind: "blocked" | "pending" | "running" | "idle";
+  readonly kind:
+    | "waiting_permission"
+    | "blocked"
+    | "pending"
+    | "downstream"
+    | "upstream"
+    | "unread"
+    | "running"
+    | "idle";
   readonly count: number;
 }
 
@@ -536,6 +544,7 @@ function getEarliestWaitingMs(bot: BotGraphTopologyBotNode, referenceIso?: strin
   let maxWait: number | null = null;
   const allThreads = [...(bot.threadSummaries ?? []), ...(bot.extraThreads ?? [])];
   allThreads.forEach((thr) => {
+    if (thr.kind === "delegation") return;
     if (!thr.needsReply && thr.runtimeStatus !== "needs_input") return;
     const ms = resolveThreadWaitingDurationMs(thr, referenceIso);
     if (ms !== null && (maxWait === null || ms > maxWait)) {
@@ -555,7 +564,10 @@ export function extractLiveP0Items(topology: BotGraphTopologyPayload): LiveP0Ite
     );
     const allThreads = [...(bot.threadSummaries ?? []), ...(bot.extraThreads ?? [])];
     const targetThread =
-      allThreads.find((t) => t.needsReply || t.runtimeStatus === "waiting_permission") ?? null;
+      allThreads.find(
+        (t) =>
+          (t.needsReply && t.kind !== "delegation") || t.runtimeStatus === "waiting_permission",
+      ) ?? null;
     const targetThreadId = targetThread?.threadId ?? bot.primaryThreadId ?? null;
     const waitingDurationMs = getEarliestWaitingMs(bot, topology.generatedAt);
     const botLabel = getBotDisplayShortLabel(bot);
@@ -658,6 +670,9 @@ export function isSilentIdleBot(
   if (bot.status !== "idle") return false;
   if ((bot.needsReplyThreadCount ?? 0) > 0) return false;
   if (bot.waitingPermissionCount > 0) return false;
+  if ((bot.blockedByCalleeCount ?? 0) > 0) return false;
+  if ((bot.delegationWaitingCount ?? 0) > 0) return false;
+  if ((bot.unreadThreadCount ?? 0) > 0) return false;
   if (bot.activeTaskCount > 0) return false;
   if (bot.driftAlertTaskCount > 0) return false;
   return !visibleWorkspaces.some((ws) => ws.activeAgents.some((ag) => ag.ownerBotId === bot.botId));
@@ -796,15 +811,15 @@ export function computeLiveBotCornerBadges(params: {
     : null;
 
   let status: LiveBotStatusBadgeInfo;
-  if (
-    bot.waitingPermissionCount > 0 ||
-    bot.status === "waiting_permission" ||
-    bot.status === "error" ||
-    bot.driftAlertTaskCount > 0
-  ) {
+  if (bot.waitingPermissionCount > 0 || bot.status === "waiting_permission") {
+    status = {
+      kind: "waiting_permission",
+      count: Math.max(1, bot.waitingPermissionCount),
+    };
+  } else if (bot.status === "error" || bot.driftAlertTaskCount > 0) {
     status = {
       kind: "blocked",
-      count: Math.max(1, bot.waitingPermissionCount || bot.driftAlertTaskCount),
+      count: Math.max(1, bot.driftAlertTaskCount),
     };
   } else if ((bot.needsReplyThreadCount ?? 0) > 0 || bot.status === "needs_input") {
     status = {
@@ -813,6 +828,21 @@ export function computeLiveBotCornerBadges(params: {
     };
   } else if (bot.status === "running") {
     status = { kind: "running", count: 1 };
+  } else if ((bot.blockedByCalleeCount ?? 0) > 0) {
+    status = {
+      kind: "downstream",
+      count: Math.max(1, bot.blockedByCalleeCount ?? 0),
+    };
+  } else if ((bot.delegationWaitingCount ?? 0) > 0 || bot.status === "delegation_waiting") {
+    status = {
+      kind: "upstream",
+      count: Math.max(1, bot.delegationWaitingCount ?? 0),
+    };
+  } else if ((bot.unreadThreadCount ?? 0) > 0 || bot.status === "unread") {
+    status = {
+      kind: "unread",
+      count: Math.max(1, bot.unreadThreadCount ?? 0),
+    };
   } else {
     status = { kind: "idle", count: 0 };
   }

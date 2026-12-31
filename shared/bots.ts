@@ -826,6 +826,7 @@ export const BotRuntimeStatusSchema = z.enum([
   "running",
   "waiting_permission",
   "needs_input",
+  "delegation_waiting",
   "unread",
   "error",
   "paused",
@@ -1436,6 +1437,8 @@ export const BotRuntimeSummarySchema = z.object({
   delegatedRunningCount: z.number().int().nonnegative().optional(),
   pendingEvolutionCount: z.number().int().nonnegative().optional(),
   needsInputCount: z.number().int().nonnegative().optional(),
+  delegationWaitingCount: z.number().int().nonnegative().catch(0).optional(),
+  blockedByCalleeCount: z.number().int().nonnegative().catch(0).optional(),
   unreadThreadCount: z.number().int().nonnegative().optional(),
   activeTaskCount: z.number().int().nonnegative().catch(0).optional(),
   driftAlertTaskCount: z.number().int().nonnegative().catch(0).optional(),
@@ -3017,7 +3020,9 @@ export function computeBotDockAlertSummary(
       const pureUnreadThreads = activeThreads.filter(
         (thr) =>
           thr.liveStatus === "unread" ||
-          (thr.unread === true && !isInterventionStatus(thr.liveStatus)),
+          (thr.unread === true &&
+            !isInterventionStatus(thr.liveStatus) &&
+            thr.liveStatus !== "delegation_waiting"),
       ).length;
       interventionCount += botInterventions;
       unreadMessageCount += pureUnreadThreads;
@@ -3063,8 +3068,9 @@ function botUrgencyRank(item: BotRuntimeSummary): number {
     return 3;
   }
   if (item.status === "running") return 4;
-  if (item.status === "paused") return 5;
-  return 6;
+  if (item.status === "delegation_waiting") return 5;
+  if (item.status === "paused") return 6;
+  return 7;
 }
 
 /**
@@ -3093,10 +3099,15 @@ function threadQuickJumpRank(thr: BotThreadSummary): number {
   if (thr.liveStatus === "waiting_permission") return 0;
   if (thr.liveStatus === "needs_input") return 1;
   if (thr.liveStatus === "error") return 2;
-  if (thr.liveStatus === "unread" || thr.unread === true) return 3;
+  if (
+    thr.liveStatus === "unread" ||
+    (thr.unread === true && thr.liveStatus !== "delegation_waiting")
+  )
+    return 3;
   if (thr.liveStatus === "running") return 4;
-  if (thr.isPrimary) return 5;
-  return 6;
+  if (thr.liveStatus === "delegation_waiting") return 5;
+  if (thr.isPrimary) return 6;
+  return 7;
 }
 
 /**
@@ -3521,6 +3532,7 @@ export function isBotThreadEligibleForSettledArchive(thread: BotThreadSummary): 
   if (
     thread.liveStatus === "waiting_permission" ||
     thread.liveStatus === "needs_input" ||
+    thread.liveStatus === "delegation_waiting" ||
     thread.liveStatus === "running"
   ) {
     return false;
@@ -3549,8 +3561,9 @@ function threadNonHumanRank(thr: BotThreadSummary): number {
   if (thr.liveStatus === "waiting_permission") return 0;
   if (thr.liveStatus === "needs_input") return 1;
   if (thr.liveStatus === "error") return 2;
-  if (thr.liveStatus === "running") return 3;
-  return 4;
+  if (thr.liveStatus === "delegation_waiting") return 3;
+  if (thr.liveStatus === "running") return 4;
+  return 5;
 }
 
 function comparePinnedTimestampsDesc(a: BotThreadSummary, b: BotThreadSummary): number {
@@ -3588,6 +3601,7 @@ export function groupAndSortBotThreads(
         hasPending ||
         thr.liveStatus === "waiting_permission" ||
         thr.liveStatus === "needs_input" ||
+        thr.liveStatus === "delegation_waiting" ||
         thr.liveStatus === "error" ||
         thr.liveStatus === "running"
       ) {

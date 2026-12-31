@@ -1558,6 +1558,7 @@ export const WorkspaceGuardStateSchema = z.object({
 export type WorkspaceGuardState = z.infer<typeof WorkspaceGuardStateSchema>;
 
 export const SidebarStatusFacetSchema = z.enum([
+  "waiting_permission",
   "needs_input",
   "error",
   "unread",

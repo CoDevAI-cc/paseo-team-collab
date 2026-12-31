@@ -286,6 +286,7 @@ export function selectIdleOverDaysKeys(
       continue;
     }
     if (
+      item.agentStatus === "waiting_permission" ||
       item.agentStatus === "needs_input" ||
       (item.triage?.permissionCount ?? 0) > 0 ||
       (item.triage?.questionCount ?? 0) > 0 ||

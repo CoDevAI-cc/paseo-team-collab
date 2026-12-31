@@ -3088,7 +3088,7 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     expect(qSched.unread).toBe(false);
     expect(quietCheck.summary!.unreadThreadCount).toBe(1);
 
-    // Delegation asking user surfaces needs_input + unread=true
+    // Delegation asking caller splits into delegation_waiting without polluting user needsInput/unread
     memoryStore.recordThreadTurnCompletion(delThread.threadId, {
       stopKind: "asks_user",
       asksUser: true,
@@ -3096,9 +3096,10 @@ describe("BotRuntime visibility, threads, secrets, and agent.open.before injecti
     });
     const asksCheck = await runtime.getBot(bot.id, "jerry", mockPaseo);
     const qDelAsks = asksCheck.summary!.threads.find((t) => t.threadId === delThread.threadId)!;
-    expect(qDelAsks.liveStatus).toBe("needs_input");
-    expect(qDelAsks.unread).toBe(true);
-    expect(asksCheck.summary!.needsInputCount).toBe(1);
+    expect(qDelAsks.liveStatus).toBe("delegation_waiting");
+    expect(qDelAsks.unread).toBe(false);
+    expect(asksCheck.summary!.needsInputCount).toBe(0);
+    expect(asksCheck.summary!.delegationWaitingCount).toBe(1);
 
     // Group/sort helper check
     const grouped = groupAndSortBotThreads(asksCheck.summary!.threads);

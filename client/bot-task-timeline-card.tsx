@@ -36,6 +36,7 @@ const BOT_RUNTIME_STATUS_KEYS = {
   running: "botGraph.runtimeStatusRunning",
   waiting_permission: "botGraph.runtimeStatusWaitingPermission",
   needs_input: "botGraph.runtimeStatusNeedsInput",
+  delegation_waiting: "botGraph.runtimeStatusDelegationWaiting",
   unread: "botGraph.runtimeStatusUnread",
   error: "botGraph.runtimeStatusError",
   paused: "botGraph.runtimeStatusPaused",

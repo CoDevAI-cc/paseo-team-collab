@@ -499,11 +499,17 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
     // 2. BotAvatar renders ?, !, unread count, and running live dot cleanly on iOS
     let avatarRenderer!: TestRenderer.ReactTestRenderer;
     for (const testCase of [
-      { status: "needs_input" as const, unreadCount: 1, expectedText: "?" },
-      { status: "waiting_permission" as const, unreadCount: 1, expectedText: "!" },
-      { status: "error" as const, unreadCount: 0, expectedText: "!" },
-      { status: "unread" as const, unreadCount: 12, expectedText: "9+" },
-      { status: "running" as const, unreadCount: 0, expectedText: "" },
+      { status: "needs_input" as const, unreadCount: 1, needsInputCount: 0, expectedText: "?" },
+      { status: "running" as const, unreadCount: 1, needsInputCount: 1, expectedText: "?" },
+      {
+        status: "waiting_permission" as const,
+        unreadCount: 1,
+        needsInputCount: 0,
+        expectedText: "!",
+      },
+      { status: "error" as const, unreadCount: 0, needsInputCount: 0, expectedText: "!" },
+      { status: "unread" as const, unreadCount: 12, needsInputCount: 0, expectedText: "9+" },
+      { status: "running" as const, unreadCount: 0, needsInputCount: 0, expectedText: "" },
     ]) {
       await act(async () => {
         avatarRenderer = TestRenderer.create(
@@ -511,6 +517,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
             avatar: SAMPLE_BOT_SUMMARY.bot.avatar,
             status: testCase.status,
             unreadCount: testCase.unreadCount,
+            needsInputCount: testCase.needsInputCount,
             scope: "team",
             hostId: "m4",
             theme: TEST_THEME,
@@ -520,6 +527,11 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       expect(collectNativeViolations(avatarRenderer.root)).toEqual([]);
       if (testCase.expectedText) {
         expect(collectText(avatarRenderer.root)).toContain(testCase.expectedText);
+      }
+      if (testCase.status === "running" && testCase.needsInputCount > 0) {
+        expect(
+          avatarRenderer.root.findAll((n) => n.props?.testID === "bot-avatar-running-dot"),
+        ).toHaveLength(0);
       }
       await act(async () => avatarRenderer.unmount());
     }
@@ -1569,7 +1581,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       expect(avatarText).not.toContain("Me");
       expect(avatarText).not.toContain("T");
 
-      // I1: 5 tiles inside bot-dock-tiles-row (4 bots + +2 ghost tile), uniform height 80 / width 46, no ScrollView
+      // I1: Adaptive 4-col wrapping grid inside bot-dock-tiles-row (6 bots + inline New tile, width 61 at 280px, height 80, no ScrollView)
       const getHeightTiles = (targetHeight: number) => {
         const row = renderer!.root.findAll((n) => n.props?.testID === "bot-dock-tiles-row")[0]!;
         expect(row.findAll((n) => n.type === RNScrollView)).toEqual([]);
@@ -1582,26 +1594,24 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
         });
       };
       const tileBoxesNarrow = getHeightTiles(80);
-      expect(tileBoxesNarrow).toHaveLength(5);
+      expect(tileBoxesNarrow).toHaveLength(7);
       for (const box of tileBoxesNarrow) {
         const flatTile = StyleSheet.flatten(box.props.style) as { width?: number; height?: number };
-        expect(flatTile.width).toBe(46);
+        expect(flatTile.width).toBe(61);
         expect(flatTile.height).toBe(80);
       }
-      expect(collectLocalText(renderer!.root)).toContain("bots.inboxOverflowMore");
-      expect(collectLocalText(renderer!.root)).toContain("bots.inboxOverflowSubLabel");
 
-      // Wide sidebar (>= 300px) bumps tile width to 50px while keeping 80px height
+      // Wide sidebar (>= 320px) bumps tile width to 64px while keeping 80px height
       await act(async () => {
         dockRootWithLayout!.props.onLayout({
           nativeEvent: { layout: { width: 320, height: 112 } },
         });
       });
       const tileBoxesWide = getHeightTiles(80);
-      expect(tileBoxesWide).toHaveLength(5);
+      expect(tileBoxesWide).toHaveLength(7);
       for (const box of tileBoxesWide) {
         const flatTile = StyleSheet.flatten(box.props.style) as { width?: number; height?: number };
-        expect(flatTile.width).toBe(50);
+        expect(flatTile.width).toBe(64);
         expect(flatTile.height).toBe(80);
       }
       await act(async () => {
@@ -1672,7 +1682,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
           n.props?.accessibilityLabel === "bots.tileActionsA11y" &&
           n.parent?.props?.accessibilityLabel !== "bots.tileActionsA11y",
       );
-      expect(menuBtns.length).toBe(4);
+      expect(menuBtns.length).toBe(6);
       await act(async () => {
         menuBtns[1]!.props.onPress();
       });
@@ -3364,6 +3374,138 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
           threadId: "thr_uncached_or_archived",
         }),
       ]);
+    } finally {
+      if (renderer) {
+        await act(async () => renderer!.unmount());
+      }
+      resetSidebarPreferencesForTests();
+      reg.dispose();
+    }
+  });
+
+  it("propagates needsInputCount and suppresses blockedByCalleeCount for running/paused in expanded BotDock", async () => {
+    setPlatformOs("ios");
+    const runningNeedsInput: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "bot-running-input",
+        name: "Running Input Bot",
+        shortName: "RunIn",
+      },
+      status: "running",
+      needsInputCount: 1,
+      blockedByCalleeCount: 2,
+      unreadCount: 0,
+      unreadThreadCount: 0,
+      threads: [],
+    };
+    const pausedBlocked: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "bot-paused-blocked",
+        name: "Paused Blocked Bot",
+        shortName: "PauseBlk",
+      },
+      status: "paused",
+      needsInputCount: 0,
+      blockedByCalleeCount: 3,
+      unreadCount: 0,
+      unreadThreadCount: 0,
+      threads: [],
+    };
+    const idleBlocked: BotRuntimeSummary = {
+      ...SAMPLE_BOT_SUMMARY,
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "bot-idle-blocked",
+        name: "Idle Blocked Bot",
+        shortName: "IdleBlk",
+      },
+      status: "idle",
+      needsInputCount: 0,
+      blockedByCalleeCount: 2,
+      unreadCount: 0,
+      unreadThreadCount: 0,
+      threads: [],
+    };
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async () => ({
+        workspaceId: "ws_1",
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => ({
+        hostId: "m4",
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      listBots: async () => ({
+        hostId: "m4",
+        bots: [runningNeedsInput, pausedBlocked, idleBlocked],
+      }),
+      getBotInbox: async () => ({
+        hostId: "m4",
+        needsInput: [],
+        pendingEvolution: [],
+        activities: [],
+      }),
+    });
+    let renderer: TestRenderer.ReactTestRenderer | null = null;
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <BotDock
+            theme={TEST_THEME}
+            actorMemberId="jerry"
+            isCompactOrTouch={false}
+            onOpenBot={() => {}}
+          />,
+        );
+      });
+      await act(async () => {
+        updateSidebarPreferences({
+          botDockCollapsed: false,
+          botDockDismissed: false,
+          botDockScopeFilter: "all",
+        });
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      const findTile = (label: string) =>
+        renderer!.root.findAll(
+          (n) =>
+            n.props?.accessibilityLabel === label && n.parent?.props?.accessibilityLabel !== label,
+        )[0]!;
+
+      const runningTile = findTile("Running Input Bot");
+      const pausedTile = findTile("Paused Blocked Bot");
+      const idleTile = findTile("Idle Blocked Bot");
+
+      expect(collectTextContent(runningTile).join(" ")).toContain("?");
+      expect(collectTextContent(runningTile).join(" ")).not.toContain("2");
+      expect(runningTile.findAll((n) => n.props?.testID === "bot-avatar-running-dot")).toHaveLength(
+        0,
+      );
+
+      expect(collectTextContent(pausedTile).join(" ")).not.toContain("3");
+      expect(collectTextContent(pausedTile).join(" ")).toContain("bots.statusPaused");
+
+      expect(collectTextContent(idleTile).join(" ")).toContain("2");
     } finally {
       if (renderer) {
         await act(async () => renderer!.unmount());

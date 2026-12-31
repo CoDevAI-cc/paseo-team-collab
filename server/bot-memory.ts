@@ -2523,6 +2523,36 @@ export class BotMemoryStore {
     return result;
   }
 
+  getThreadReadMapForThreads(
+    threadIds: readonly string[],
+    memberId: string | null | undefined,
+  ): Map<string, string> {
+    const result = new Map<string, string>();
+    if (this.closed || threadIds.length === 0) return result;
+    const normalizedMember = typeof memberId === "string" ? memberId.trim().toLowerCase() : "";
+    if (!normalizedMember) return result;
+
+    const unique = Array.from(new Set(threadIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return result;
+
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
+      const chunk = unique.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT thread_id, last_read_at
+           FROM bot_thread_reads
+           WHERE member_id = ? AND thread_id IN (${placeholders})`,
+        )
+        .all(normalizedMember, ...chunk) as Array<{ thread_id: string; last_read_at: string }>;
+      for (const row of rows) {
+        result.set(row.thread_id, row.last_read_at);
+      }
+    }
+    return result;
+  }
+
   getThread(threadId: string): BotThreadSummary | null {
     if (this.closed) return null;
     const row = this.db

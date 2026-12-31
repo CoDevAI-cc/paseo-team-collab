@@ -680,20 +680,23 @@ describe("shared/bot-graph-model", () => {
       { status: "needs_input" },
       { status: "waiting_permission" },
       { status: "error" },
+      { status: "delegation_waiting" },
       { status: "paused" },
       { status: "idle" },
       { status: "unread" },
     ]);
     expect(summary).toEqual({
-      totalBots: 7,
+      totalBots: 8,
       runningBots: 1,
       needsReplyBots: 1,
       needsReplyBotCount: 1,
       needsReplyThreadCount: 0,
       waitingPermissionBots: 1,
       errorBots: 1,
+      unreadBots: 1,
+      delegationWaitingBots: 1,
       pausedBots: 1,
-      idleBots: 2,
+      idleBots: 1,
     });
   });
 
@@ -850,6 +853,8 @@ describe("shared/bot-graph-model", () => {
       needsReplyThreadCount: 0,
       waitingPermissionBots: 0,
       errorBots: 0,
+      unreadBots: 0,
+      delegationWaitingBots: 0,
       pausedBots: 0,
       idleBots: 0,
     };

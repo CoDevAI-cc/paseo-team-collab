@@ -738,4 +738,80 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
       expect(zhCN.botGraph[key], `Missing zh-CN.botGraph.${key}`).toBeTruthy();
     }
   });
+
+  it("locks the 5 unified bilingual status label families and preserves non-runtime pending-confirm copy", () => {
+    // 1. waiting_permission -> 待审批 / Needs approval (short: Approval)
+    expect(zhCN.bots.statusWaitingPermission).toBe("待审批");
+    expect(en.bots.statusWaitingPermission).toBe("Needs approval");
+    expect(zhCN.bots.dockStatusWaitingPermission).toBe("待审批");
+    expect(en.bots.dockStatusWaitingPermission).toBe("Approval");
+    expect(zhCN.botGraph.runtimeStatusWaitingPermission).toBe("待审批");
+    expect(en.botGraph.runtimeStatusWaitingPermission).toBe("Needs approval");
+    expect(zhCN.sidebarView.statusWaitingPermission).toBe("待审批");
+    expect(en.sidebarView.statusWaitingPermission).toBe("Needs approval");
+    expect(zhCN.filterSheet.statusWaitingPermission).toBe("待审批");
+    expect(en.filterSheet.statusWaitingPermission).toBe("Needs approval");
+    expect(zhCN.sidebarRow.detailAgentWaitingPermission).toBe("待审批");
+    expect(en.sidebarRow.detailAgentWaitingPermission).toBe("Waiting for approval");
+    expect(zhCN.botGraph.officeStatusWaitingPermission).toBe("待审批");
+    expect(en.botGraph.officeStatusWaitingPermission).toBe("Approval");
+
+    // 2. user-facing needs_input -> 待你回复 / Needs your reply
+    expect(zhCN.bots.statusNeedsInput).toBe("待你回复");
+    expect(en.bots.statusNeedsInput).toBe("Needs your reply");
+    expect(zhCN.bots.dockStatusNeedsInput).toBe("待你回复");
+    expect(en.bots.dockStatusNeedsInput).toBe("Needs reply");
+    expect(zhCN.botGraph.runtimeStatusNeedsInput).toBe("待你回复");
+    expect(en.botGraph.runtimeStatusNeedsInput).toBe("Needs your reply");
+    expect(zhCN.sidebarView.statusNeedsInput).toBe("待你回复");
+    expect(en.sidebarView.statusNeedsInput).toBe("Needs your reply");
+    expect(zhCN.filterSheet.statusNeedsInput).toBe("待你回复");
+    expect(en.filterSheet.statusNeedsInput).toBe("Needs your reply");
+    expect(zhCN.sidebarRow.detailAgentNeedsInput).toBe("待你回复");
+    expect(en.sidebarRow.detailAgentNeedsInput).toBe("Waiting for your reply");
+    expect(zhCN.botGraph.officeStatusPending).toBe("待你回复");
+    expect(zhCN.botGraph.officeLegendPending).toBe("待你回复");
+    expect(zhCN.botGraph.officeRoomPrivatePendingReply).toBe("待你回复");
+
+    // 3. unread -> 待查看 / Unread
+    expect(zhCN.bots.statusUnread).toBe("待查看");
+    expect(en.bots.statusUnread).toBe("Unread");
+    expect(zhCN.bots.statusUnreadCount).toBe("待查看 {{count}}");
+    expect(en.bots.statusUnreadCount).toBe("{{count}} unread");
+    expect(zhCN.botGraph.runtimeStatusUnread).toBe("待查看");
+    expect(en.botGraph.runtimeStatusUnread).toBe("Unread");
+    expect(zhCN.sidebarView.statusUnread).toBe("待查看");
+    expect(zhCN.sidebarView.urgencyUnread).toBe("待查看");
+    expect(zhCN.filterSheet.statusUnread).toBe("待查看");
+    expect(zhCN.sidebarRow.urgencyUnread).toBe("待查看");
+    expect(zhCN.botGraph.liveStatusUnread).toBe("{{count}} 待查看");
+    expect(zhCN.botGraph.officeStatusUnread).toBe("待查看");
+
+    // 4. delegation_waiting -> caller 下游待处理 / Downstream pending; callee 等上游确认 / Awaiting upstream
+    expect(zhCN.bots.delegationStatusNeedsInput).toBe("下游待处理");
+    expect(en.bots.delegationStatusNeedsInput).toBe("Downstream pending");
+    expect(zhCN.delegationCard.statusWaitingInput).toBe("下游待处理");
+    expect(en.delegationCard.statusWaitingInput).toBe("Downstream pending");
+    expect(zhCN.bots.statusBlockedByCallee).toBe("下游待处理");
+    expect(en.bots.statusBlockedByCallee).toBe("Downstream pending");
+    expect(zhCN.botGraph.blockedByCalleeCount).toBe("{{count}} 下游待处理");
+    expect(en.botGraph.blockedByCalleeCount).toBe("{{count}} downstream");
+    expect(zhCN.bots.statusDelegationWaiting).toBe("等上游确认");
+    expect(en.bots.statusDelegationWaiting).toBe("Awaiting upstream");
+    expect(zhCN.bots.dockStatusDelegationWaiting).toBe("等上游确认");
+    expect(en.bots.dockStatusDelegationWaiting).toBe("Upstream");
+    expect(zhCN.botGraph.runtimeStatusDelegationWaiting).toBe("等上游确认");
+    expect(en.botGraph.runtimeStatusDelegationWaiting).toBe("Awaiting upstream");
+    expect(zhCN.botGraph.officeStatusDelegationWaiting).toBe("等上游确认");
+    expect(en.botGraph.officeStatusDelegationWaiting).toBe("Upstream");
+
+    // 5. bot_tasks.waiting -> 等待中 / Waiting
+    expect(zhCN.bots.tasksStatusWaiting).toBe("等待中");
+    expect(en.bots.tasksStatusWaiting).toBe("Waiting");
+
+    // Unrelated business confirmation labels must remain intact
+    expect(zhCN.botGraph.pendingConfirmBadge).toBe("待确认");
+    expect(zhCN.bots.tasksPendingConfirmTitle).toBe("关联执行已结束，待确认收口");
+    expect(zhCN.bots.evolutionSectionTitle).toBe("待确认的演进提案 ({{count}})");
+  });
 });

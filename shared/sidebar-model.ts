@@ -77,8 +77,19 @@ export interface SidebarWorkspaceBotAttribution {
 export type SidebarSortBy = "recent" | "name" | "newest";
 export type SidebarSortDirection = "asc" | "desc";
 export type SidebarQuickFilter = "all" | "mine" | "unclaimed" | "attention" | "bot";
-export type SidebarAgentStatus = "running" | "needs_input" | "error" | "idle";
-export type SidebarStatusBucket = "needs_input" | "error" | "unread" | "running" | "idle";
+export type SidebarAgentStatus =
+  | "running"
+  | "waiting_permission"
+  | "needs_input"
+  | "error"
+  | "idle";
+export type SidebarStatusBucket =
+  | "waiting_permission"
+  | "needs_input"
+  | "error"
+  | "unread"
+  | "running"
+  | "idle";
 
 export type SidebarUrgencyBadgeKind =
   | "permission"
@@ -295,17 +306,21 @@ export function isWorkspaceRunning(item: SidebarWorkspaceItem): boolean {
 
 /**
  * 统一解析工作区在状态分组与筛选中的唯一主状态桶：
- * 1. 待确认 (`needs_input`)：权限审批、Agent 提问、待输入或初始化阻塞；
- * 2. 运行时故障 (`error`)：实时卡死/死循环、错误停止或初始化失败；
- * 3. 运行中 (`running`)：主/子代理活跃执行中或工作区初始化中（运行修复优先于静态交接打回及未读）；
- * 4. 空闲态协作打回 (`error`)：交接被退回或存在待处理批注；
- * 5. 待查阅 (`unread`)：本轮已完成且尚未查阅；
- * 6. 空闲 (`idle`)：其余默认状态。
+ * 1. 待审批 (`waiting_permission`)：存在权限审批请求；
+ * 2. 待你回复 (`needs_input`)：Agent 提问、待输入或初始化阻塞；
+ * 3. 运行时故障 (`error`)：实时卡死/死循环、错误停止或初始化失败；
+ * 4. 运行中 (`running`)：主/子代理活跃执行中或工作区初始化中（运行修复优先于静态交接打回及未读）；
+ * 5. 空闲态协作打回 (`error`)：交接被退回或存在待处理批注；
+ * 6. 待查看 (`unread`)：本轮已完成且尚未查看；
+ * 7. 空闲 (`idle`)：其余默认状态。
  */
 export function resolveWorkspaceStatusBucket(item: SidebarWorkspaceItem): SidebarStatusBucket {
   const triage = item.triage;
+  if ((triage?.permissionCount ?? 0) > 0 || item.agentStatus === "waiting_permission") {
+    return "waiting_permission";
+  }
+
   if (
-    (triage?.permissionCount ?? 0) > 0 ||
     (triage?.questionCount ?? 0) > 0 ||
     item.agentStatus === "needs_input" ||
     item.setupStatus === "blocked"
@@ -992,6 +1007,7 @@ export function matchesQuickFilter(
     case "attention": {
       const handoffSignal = resolveWorkspaceHandoffSignal(item);
       return (
+        item.agentStatus === "waiting_permission" ||
         item.agentStatus === "needs_input" ||
         item.agentStatus === "error" ||
         isActionableCommitBlock(item.guard) ||
@@ -1518,6 +1534,7 @@ function sumSectionTriageCounts(items: readonly SidebarWorkspaceItem[]): {
 }
 
 const STATUS_GROUP_ORDER: ReadonlyArray<{ status: SidebarStatusBucket; title: string }> = [
+  { status: "waiting_permission", title: "Needs Approval" },
   { status: "needs_input", title: "Needs Input" },
   { status: "error", title: "Error" },
   { status: "unread", title: "Unread" },
@@ -2194,25 +2211,33 @@ export function groupSidebarItems(params: GroupSidebarItemsParams): SidebarGroup
   return finalizeSections(sections);
 }
 
-export type SidebarSectionUrgency = "needs_input" | "error" | "unread" | "running";
+export type SidebarSectionUrgency =
+  | "waiting_permission"
+  | "needs_input"
+  | "error"
+  | "unread"
+  | "running";
 
 /**
  * Resolves the highest-priority urgency state across a section's items for collapsed
- * section dot indicators (`needs_input` > `error` > `unread` > `running`, or `null` when all idle).
+ * section dot indicators (`waiting_permission` > `needs_input` > `error` > `unread` > `running`, or `null` when all idle).
  */
 export function resolveSectionUrgency(
   items: readonly SidebarWorkspaceItem[],
 ): SidebarSectionUrgency | null {
+  let hasNeedsInput = false;
   let hasError = false;
   let hasUnread = false;
   let hasRunning = false;
 
   for (const item of items) {
     const bucket = resolveWorkspaceStatusBucket(item);
-    if (bucket === "needs_input") {
-      return "needs_input";
+    if (bucket === "waiting_permission") {
+      return "waiting_permission";
     }
-    if (bucket === "error") {
+    if (bucket === "needs_input") {
+      hasNeedsInput = true;
+    } else if (bucket === "error") {
       hasError = true;
     } else if (bucket === "unread") {
       hasUnread = true;
@@ -2221,6 +2246,7 @@ export function resolveSectionUrgency(
     }
   }
 
+  if (hasNeedsInput) return "needs_input";
   if (hasError) return "error";
   if (hasUnread) return "unread";
   if (hasRunning) return "running";
