@@ -9,6 +9,7 @@ import {
   formatRoutingDecisionSummary,
   formatRoutingRelayHeadline,
   isInternalBotAgentRecord,
+  isInternalBotWorkspaceRecord,
   isManagedBotDirectory,
   isManagedBotMetadata,
   isProjectAllowedByGuardrails,
@@ -100,6 +101,7 @@ export interface ExecuteRemoteDispatchSendInput {
   readonly originTeamSlug?: string | null;
   readonly originSharedGroupId?: number | null;
   readonly agentId?: string;
+  readonly workspaceId?: string;
   readonly prompt: string;
   readonly title?: string;
   readonly taskId?: string | null;
@@ -192,6 +194,7 @@ export interface DispatchWatchAttemptState {
 
 export interface ExecuteDispatchSendInput {
   readonly agentId?: string;
+  readonly workspaceId?: string;
   readonly prompt: string;
   readonly title?: string;
   readonly taskId?: string | null;
@@ -1635,7 +1638,20 @@ export class DispatchExecutor {
       };
     }
     try {
-      const hostDir = await paseo.hosts.list();
+      const hostDir = await withSettlementTimeout(
+        Promise.resolve().then(() => paseo.hosts.list!()),
+        5_000,
+      );
+      if (!hostDir) {
+        return {
+          ok: false,
+          error: {
+            text: `Refused: timed out verifying online status of remote host '${serverId}'.`,
+            isError: true,
+            structuredContent: { ok: false, errorCode: "remote_host_offline", serverId },
+          },
+        };
+      }
       const target = hostDir?.hosts?.find((h) => h?.serverId === serverId);
       if (!target || target.status !== "online") {
         return {
@@ -1876,6 +1892,7 @@ export class DispatchExecutor {
         liveBot,
         action: "send",
         agentId: input.agentId,
+        workspaceId: input.workspaceId,
         originServerId: input.originServerId,
         originMemberId: input.originMemberId,
         originTeamSlug: input.originTeamSlug,
@@ -1895,7 +1912,15 @@ export class DispatchExecutor {
           },
         };
       }
-      const refreshed = await ref.refresh?.().catch(() => null);
+      const refreshed =
+        typeof ref.refresh === "function"
+          ? await withSettlementTimeout(
+              Promise.resolve()
+                .then(() => ref.refresh!())
+                .catch(() => null),
+              5_000,
+            )
+          : null;
       const unwrapped =
         refreshed && typeof refreshed === "object"
           ? ((refreshed as { agent?: unknown }).agent ?? refreshed)
@@ -1939,6 +1964,38 @@ export class DispatchExecutor {
         };
       }
 
+      const agLabels =
+        ag.labels && typeof ag.labels === "object" ? (ag.labels as Record<string, unknown>) : null;
+      const agMeta =
+        ag.metadata && typeof ag.metadata === "object"
+          ? (ag.metadata as Record<string, unknown>)
+          : null;
+      const isTargetAgentReadonly =
+        agLabels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true" ||
+        agMeta?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true";
+      const isConfirmedMatch = input.confirmed === true && input.confirmServerId === input.serverId;
+
+      const workspaceId =
+        (typeof ag.workspaceId === "string" && ag.workspaceId.trim()) ||
+        probeRes.probe.workspaceId ||
+        null;
+
+      // H2: Remote action="send" requires explicit confirmation unless target agent itself is marked readonly.
+      if (!isConfirmedMatch && !isTargetAgentReadonly) {
+        return {
+          text: `Confirmation required: remote send dispatch to non-readonly agent '${input.agentId}' on '${input.serverId}' requires confirmed=true and confirmServerId='${input.serverId}'.`,
+          structuredContent: {
+            confirmationRequired: true,
+            targetServerId: input.serverId,
+            requiredConfirmServerId: input.serverId,
+            action: "send",
+            agentId: input.agentId,
+            workspaceId,
+            readonly: false,
+          },
+        };
+      }
+
       const rawActiveTurn = ag.activeTurn as { turnId?: unknown; id?: unknown } | null | undefined;
       let preexistingTurnId: string | null = null;
       if (typeof rawActiveTurn?.turnId === "string" && rawActiveTurn.turnId.trim()) {
@@ -1946,10 +2003,6 @@ export class DispatchExecutor {
       } else if (typeof rawActiveTurn?.id === "string" && rawActiveTurn.id.trim()) {
         preexistingTurnId = rawActiveTurn.id.trim();
       }
-      const workspaceId =
-        (typeof ag.workspaceId === "string" && ag.workspaceId.trim()) ||
-        probeRes.probe.workspaceId ||
-        null;
 
       const dispatch = memoryStore?.createBotDispatch({
         sourceBotId: liveBot.id,
@@ -2001,7 +2054,7 @@ export class DispatchExecutor {
       recordDispatchAudit(usageLedger, liveBot, {
         category: "workspace_lifecycle",
         action: "bot.dispatch_agent.remote_send",
-        riskLevel: input.readonly === true ? "medium" : "high",
+        riskLevel: input.readonly === true && isTargetAgentReadonly ? "medium" : "high",
         workspaceId,
         agentId: input.agentId,
         summary: `Bot '${liveBot.id}' sent remote task to agent ${input.agentId} on '${input.serverId}'`,
@@ -2017,17 +2070,24 @@ export class DispatchExecutor {
         }),
       });
 
-      const taskRes =
-        botTaskService && dispatch
-          ? await botTaskService.ensureTaskForDispatch({
-              bot: liveBot,
-              dispatchId: dispatch.dispatchId,
-              promptPreview: input.prompt,
-              requestedTitle: input.taskTitle ?? input.title ?? null,
-              targetHostId: input.serverId,
-              paseo: input.paseo as never,
-            })
-          : null;
+      let taskRes: { taskId: string; autoCreated: boolean } | null = null;
+      if (botTaskService && dispatch) {
+        try {
+          taskRes = await botTaskService.ensureTaskForDispatch({
+            bot: liveBot,
+            dispatchId: dispatch.dispatchId,
+            promptPreview: input.prompt,
+            requestedTitle: input.taskTitle ?? input.title ?? null,
+            targetHostId: input.serverId,
+            paseo: input.paseo as never,
+          });
+        } catch (taskErr) {
+          console.warn(
+            `[TeamCollab] ensureTaskForDispatch failed after remote send '${dispatch.dispatchId}':`,
+            redactSecrets(taskErr instanceof Error ? taskErr.message : String(taskErr)),
+          );
+        }
+      }
 
       if (dispatch) {
         this.deps.onRemoteDispatchCreated?.(dispatch.dispatchId);
@@ -2106,12 +2166,25 @@ export class DispatchExecutor {
           },
         };
       }
-      const wsSnap = (await wsRef.refresh?.().catch(() => null)) ?? wsRef.current?.() ?? null;
-      if (wsSnap && typeof wsSnap === "object") {
-        const wsObj = wsSnap as WorkspaceLikeSnapshot;
+      const wsRefreshed =
+        typeof wsRef.refresh === "function"
+          ? await withSettlementTimeout(
+              Promise.resolve()
+                .then(() => wsRef.refresh!())
+                .catch(() => null),
+              5_000,
+            )
+          : null;
+      const wsRaw =
+        wsRefreshed && typeof wsRefreshed === "object"
+          ? ((wsRefreshed as { workspace?: unknown }).workspace ?? wsRefreshed)
+          : (wsRef.current?.() ?? null);
+      if (wsRaw && typeof wsRaw === "object") {
+        const wsObj = wsRaw as WorkspaceLikeSnapshot;
         if (
           isManagedBotMetadata(wsObj.metadata) ||
-          isManagedBotDirectory(getWorkspaceDirPath(wsObj))
+          isManagedBotDirectory(getWorkspaceDirPath(wsObj)) ||
+          isInternalBotWorkspaceRecord(wsObj as Parameters<typeof isInternalBotWorkspaceRecord>[0])
         ) {
           return {
             text: "Refused: cannot operate on a remote managed Team Bot workspace.",
@@ -2125,14 +2198,19 @@ export class DispatchExecutor {
         }
       }
 
-      const providerSpec = await resolveDefaultDispatchProvider(
-        input.provider,
-        liveBot,
-        remoteClient as unknown as PaseoApi,
-      );
-      const providerCaps = await this.providerModeCapsReader.get(
-        remoteClient as never,
-        providerSpec,
+      const providerSpec =
+        (await withSettlementTimeout(
+          resolveDefaultDispatchProvider(input.provider, liveBot, client as unknown as PaseoApi),
+          5_000,
+        )) ??
+        input.provider?.trim() ??
+        liveBot.provider?.trim() ??
+        "claude";
+      // Use an isolated per-request capabilities reader so remote capabilities never pollute local cache.
+      const remoteModeCapsReader = createProviderModeCapabilitiesReader();
+      const providerCaps = await withSettlementTimeout(
+        remoteModeCapsReader.get(client as never, providerSpec),
+        5_000,
       );
       const guardEval = evaluateUnattendedChildModeGuard({
         writePolicy: liveBot.guardrails.writePolicy,
@@ -2242,17 +2320,24 @@ export class DispatchExecutor {
         }),
       });
 
-      const taskRes =
-        botTaskService && dispatch
-          ? await botTaskService.ensureTaskForDispatch({
-              bot: liveBot,
-              dispatchId: dispatch.dispatchId,
-              promptPreview: input.prompt,
-              requestedTitle: input.taskTitle ?? input.title ?? null,
-              targetHostId: input.serverId,
-              paseo: input.paseo as never,
-            })
-          : null;
+      let taskRes: { taskId: string; autoCreated: boolean } | null = null;
+      if (botTaskService && dispatch) {
+        try {
+          taskRes = await botTaskService.ensureTaskForDispatch({
+            bot: liveBot,
+            dispatchId: dispatch.dispatchId,
+            promptPreview: input.prompt,
+            requestedTitle: input.taskTitle ?? input.title ?? null,
+            targetHostId: input.serverId,
+            paseo: input.paseo as never,
+          });
+        } catch (taskErr) {
+          console.warn(
+            `[TeamCollab] ensureTaskForDispatch failed after remote create '${dispatch.dispatchId}':`,
+            redactSecrets(taskErr instanceof Error ? taskErr.message : String(taskErr)),
+          );
+        }
+      }
 
       if (dispatch) {
         this.deps.onRemoteDispatchCreated?.(dispatch.dispatchId);

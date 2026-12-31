@@ -110,7 +110,7 @@ export const REMOTE_FORBIDDEN_ENV_KEYS: readonly string[] = [
 const REMOTE_FORBIDDEN_ENV_RE = new RegExp(`\\b(?:${REMOTE_FORBIDDEN_ENV_KEYS.join("|")})\\b`, "i");
 
 const REMOTE_LOCAL_CRED_SOCK_RE =
-  /(?:team-collab[-_][^\s"'`]*\.sock\b|\/tmp\/team-collab-[^\s"'`]*\.sock\b|cred[^\s"'`]*\.sock\b)/i;
+  /(?:team-collab[-_][^\s"'`]*\.sock\b|cred[^\s"'`]*\.sock\b|(?:^|[\s"'`=])(?:~\/|\/)[^\s"'`]*\.sock\b)/i;
 
 const REMOTE_SECRET_TOKEN_PATTERNS: ReadonlyArray<{ reason: string; pattern: RegExp }> = [
   {
@@ -119,7 +119,7 @@ const REMOTE_SECRET_TOKEN_PATTERNS: ReadonlyArray<{ reason: string; pattern: Reg
   },
   {
     reason: "bearer_token",
-    pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]+/i,
+    pattern: /\bBearer\s+(?![A-Za-z]+(?:\s|$))[A-Za-z0-9._~+/=-]{8,}/i,
   },
   {
     reason: "jwt_token",
@@ -162,6 +162,13 @@ function detectSecretReason(text: string): string | null {
   return null;
 }
 
+function sanitizeLabelKeyForError(rawKey: string): string {
+  if (detectSecretReason(rawKey) !== null) {
+    return "<redacted_key>";
+  }
+  return /^[a-zA-Z0-9._-]{1,24}$/.test(rawKey) ? rawKey : "<redacted_key>";
+}
+
 export type RemoteSecretScanResult =
   | { ok: true }
   | { ok: false; errorCode: "remote_secret_blocked"; field: string; reason: string };
@@ -174,12 +181,18 @@ export function scanRemoteDispatchPayloadForSecrets(payload: {
   prompt?: string | null;
   systemPrompt?: string | null;
   title?: string | null;
+  provider?: string | null;
+  modeId?: string | null;
+  thinkingOptionId?: string | null;
   labels?: Readonly<Record<string, string>> | null;
 }): RemoteSecretScanResult {
   const checks: Array<[string, string | null | undefined]> = [
     ["prompt", payload.prompt],
     ["systemPrompt", payload.systemPrompt],
     ["title", payload.title],
+    ["provider", payload.provider],
+    ["modeId", payload.modeId],
+    ["thinkingOptionId", payload.thinkingOptionId],
   ];
   for (const [field, value] of checks) {
     if (typeof value === "string" && value.length > 0) {
@@ -196,7 +209,7 @@ export function scanRemoteDispatchPayloadForSecrets(payload: {
         return {
           ok: false,
           errorCode: "remote_secret_blocked",
-          field: `labels.${rawKey.slice(0, 32)}`,
+          field: "labels.<redacted_key>",
           reason: keyReason,
         };
       }
@@ -206,7 +219,7 @@ export function scanRemoteDispatchPayloadForSecrets(payload: {
           return {
             ok: false,
             errorCode: "remote_secret_blocked",
-            field: `labels.${rawKey.slice(0, 32)}`,
+            field: `labels.${sanitizeLabelKeyForError(rawKey)}`,
             reason: valReason,
           };
         }

@@ -8273,6 +8273,7 @@ export class BotRuntime {
       "[Dispatched Agent Result]",
       `Dispatch ID: ${dispatch.dispatchId}`,
       ...(dispatch.taskId ? [`Task ID: ${dispatch.taskId}`] : []),
+      ...(dispatch.targetServerId ? [`Host: ${dispatch.targetServerId}`] : []),
       `Agent ID: ${dispatch.targetAgentId}`,
       ...(workspaceId ? [`Workspace ID: ${workspaceId}`] : []),
       `Status: ${nextStatus}`,
@@ -8814,6 +8815,14 @@ export class BotRuntime {
     timelinePage: unknown,
     lastActivityAt: string | null,
   ) {
+    const dispatchTurnId = dispatch.turnId?.trim() || null;
+    const artifacts = extractTurnArtifacts(timelinePage, dispatchTurnId, null);
+    if (artifacts.turnMatched && artifacts.errorMessage) {
+      return {
+        kind: "failed" as const,
+        errorMessage: redactSecrets(artifacts.errorMessage).slice(0, 1500),
+      };
+    }
     return this.evaluateTimelineForDispatch(dispatch, timelinePage, lastActivityAt);
   }
 

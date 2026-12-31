@@ -8,6 +8,7 @@ import {
   normalizeTeamSlug,
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
+  SYSTEM_BOT_MEMBER_ID,
   type RemoteDispatchAuthzSource,
   type TeamCollabDispatchRemoteAuthzProbeInput,
   type TeamCollabDispatchRemoteAuthzProbeOutput,
@@ -119,13 +120,17 @@ export async function handleRemoteDispatchAuthzProbe(
   deps: RemoteDispatchAuthzProbeDeps,
 ): Promise<TeamCollabDispatchRemoteAuthzProbeOutput> {
   const originMemberId = input.originMemberId?.trim() ?? "";
-  if (!originMemberId) {
+  if (
+    !originMemberId ||
+    originMemberId.toLowerCase() === "unknown" ||
+    originMemberId === SYSTEM_BOT_MEMBER_ID
+  ) {
     return {
       ok: false,
       authorized: false,
       authzSource: null,
       errorCode: "remote_authz_denied",
-      message: "originMemberId is required for remote dispatch authorization.",
+      message: "Valid non-system originMemberId is required for remote dispatch authorization.",
       workspaceId: input.workspaceId ?? null,
       projectCandidates: [],
       isManagedBot: false,
@@ -134,7 +139,8 @@ export async function handleRemoteDispatchAuthzProbe(
     };
   }
 
-  let resolvedWorkspaceId: string | null = input.workspaceId?.trim() || null;
+  const requestedWorkspaceId = input.workspaceId?.trim() || null;
+  let resolvedWorkspaceId: string | null = requestedWorkspaceId;
 
   if (input.action === "send") {
     const agentId = input.agentId?.trim();
@@ -203,9 +209,39 @@ export async function handleRemoteDispatchAuthzProbe(
         remoteSharedGroupId: null,
       };
     }
-    if (!resolvedWorkspaceId && typeof agentSnap.workspaceId === "string") {
-      resolvedWorkspaceId = agentSnap.workspaceId.trim() || null;
+    const agentWorkspaceId =
+      typeof agentSnap.workspaceId === "string" && agentSnap.workspaceId.trim()
+        ? agentSnap.workspaceId.trim()
+        : null;
+    if (!agentWorkspaceId) {
+      return {
+        ok: false,
+        authorized: false,
+        authzSource: null,
+        errorCode: "remote_authz_denied",
+        message: `Remote agent '${agentId}' has no verifiable workspaceId.`,
+        workspaceId: null,
+        projectCandidates: [],
+        isManagedBot: false,
+        workspaceOwnerId: null,
+        remoteSharedGroupId: null,
+      };
     }
+    if (requestedWorkspaceId && requestedWorkspaceId !== agentWorkspaceId) {
+      return {
+        ok: false,
+        authorized: false,
+        authzSource: null,
+        errorCode: "remote_authz_denied",
+        message: `Refused: requested workspaceId '${requestedWorkspaceId}' does not match agent '${agentId}' workspaceId.`,
+        workspaceId: agentWorkspaceId,
+        projectCandidates: [],
+        isManagedBot: false,
+        workspaceOwnerId: null,
+        remoteSharedGroupId: null,
+      };
+    }
+    resolvedWorkspaceId = agentWorkspaceId;
   }
 
   if (!resolvedWorkspaceId) {
@@ -304,9 +340,7 @@ export async function handleRemoteDispatchAuthzProbe(
       const memberTeams = readTeamList(matchedMember);
       const teamAllowed =
         memberTeams.has(workspaceTeamSlug) &&
-        (!originTeamSlug ||
-          originTeamSlug === workspaceTeamSlug ||
-          memberTeams.has(originTeamSlug));
+        (!originTeamSlug || originTeamSlug === workspaceTeamSlug);
       if (teamAllowed) {
         authzSource = "roster_team";
       } else {

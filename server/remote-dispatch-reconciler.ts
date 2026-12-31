@@ -27,6 +27,7 @@ export type RemoteTimelineEvaluation =
       changedFiles: readonly string[];
       latestTimestampMs: number | null;
     }
+  | { kind: "failed"; errorMessage: string }
   | { kind: "asks_user" }
   | { kind: "none" };
 
@@ -239,9 +240,15 @@ export class RemoteDispatchReconciler {
   }
 
   private applyScoreLineIfPresent(dsp: BotDispatchRecord, summary: string | null): void {
-    if (!dsp.taskId || !summary || !summary.includes("SCORE:")) return;
+    if (!summary || !summary.includes("SCORE:")) return;
     try {
-      this.deps.memoryStore.applyScoreLineToTaskDispatches(dsp.taskId, summary);
+      const exactRes = this.deps.memoryStore.applyScoreLineToDispatch(dsp.dispatchId, summary);
+      if (exactRes.ok) {
+        return;
+      }
+      if (dsp.taskId && exactRes.errorCode === "dispatch_not_found") {
+        this.deps.memoryStore.applyScoreLineToTaskDispatches(dsp.taskId, summary);
+      }
     } catch {
       // Ignore SCORE parse/apply errors during settlement
     }
@@ -329,196 +336,222 @@ export class RemoteDispatchReconciler {
 
           for (const dsp of hostDispatches) {
             if (this.disposed) break;
-            const ref = remoteClient.agents?.ref?.(dsp.targetAgentId);
-            if (!ref || typeof ref.refresh !== "function") {
-              const res = await this.handleTransientFailure(dsp, nowMs, paseo);
-              if (res === "exhausted") stats.failed += 1;
-              else stats.backoff += 1;
-              continue;
-            }
+            try {
+              const ref = remoteClient.agents?.ref?.(dsp.targetAgentId);
+              if (!ref || typeof ref.refresh !== "function") {
+                const res = await this.handleTransientFailure(dsp, nowMs, paseo);
+                if (res === "exhausted") stats.failed += 1;
+                else stats.backoff += 1;
+                continue;
+              }
 
-            let refreshErr: unknown = null;
-            let timedOut = false;
-            const refreshRaw = await withSettlementTimeout(
-              Promise.resolve()
-                .then(() => ref.refresh!())
-                .catch((err) => {
-                  refreshErr = err;
-                  return null;
-                }),
-              this.probeTimeoutMs,
-            );
-            if (refreshRaw === null && refreshErr === null) {
-              timedOut = true;
-            }
+              let refreshErr: unknown = null;
+              let timedOut = false;
+              const refreshRaw = await withSettlementTimeout(
+                Promise.resolve()
+                  .then(() => ref.refresh!())
+                  .catch((err) => {
+                    refreshErr = err;
+                    return null;
+                  }),
+                this.probeTimeoutMs,
+              );
+              if (refreshRaw === null && refreshErr === null) {
+                timedOut = true;
+              }
 
-            if (refreshErr && isConfirmedNotFoundError(refreshErr)) {
-              this.failuresByDispatch.delete(dsp.dispatchId);
-              this.deps.clearDispatchPaused(dsp.dispatchId);
-              await this.deps.onVerifiedTerminal({
-                dispatch: dsp,
-                status: "closed",
-                resultSummary: `${REMOTE_AGENT_CLOSED_PREFIX} Remote agent '${dsp.targetAgentId}' archived or removed on ${targetServerId}.`,
-                nowMs,
-                paseo,
-              });
-              stats.closed += 1;
-              continue;
-            }
+              if (refreshErr && isConfirmedNotFoundError(refreshErr)) {
+                this.failuresByDispatch.delete(dsp.dispatchId);
+                this.deps.clearDispatchPaused(dsp.dispatchId);
+                await this.deps.onVerifiedTerminal({
+                  dispatch: dsp,
+                  status: "closed",
+                  resultSummary: `${REMOTE_AGENT_CLOSED_PREFIX} Remote agent '${dsp.targetAgentId}' archived or removed on ${targetServerId}.`,
+                  nowMs,
+                  paseo,
+                });
+                stats.closed += 1;
+                continue;
+              }
 
-            if (timedOut || refreshErr) {
-              const res = await this.handleTransientFailure(dsp, nowMs, paseo);
-              if (res === "exhausted") stats.failed += 1;
-              else stats.backoff += 1;
-              continue;
-            }
+              if (timedOut || refreshErr) {
+                const res = await this.handleTransientFailure(dsp, nowMs, paseo);
+                if (res === "exhausted") stats.failed += 1;
+                else stats.backoff += 1;
+                continue;
+              }
 
-            const snap = unwrapAgentSnapshot(refreshRaw);
-            const status =
-              typeof snap?.status === "string" && snap.status.trim()
-                ? snap.status.trim().toLowerCase()
-                : null;
-            const archivedAt =
-              typeof snap?.archivedAt === "string" && snap.archivedAt.trim()
-                ? snap.archivedAt.trim()
-                : null;
-            const lastActivityAt =
-              typeof snap?.lastActivityAt === "string" && snap.lastActivityAt.trim()
-                ? snap.lastActivityAt.trim()
-                : null;
-            const hasActiveTurn = snap?.activeTurn != null;
+              const snap = unwrapAgentSnapshot(refreshRaw);
+              const status =
+                typeof snap?.status === "string" && snap.status.trim()
+                  ? snap.status.trim().toLowerCase()
+                  : null;
+              const archivedAt =
+                typeof snap?.archivedAt === "string" && snap.archivedAt.trim()
+                  ? snap.archivedAt.trim()
+                  : null;
+              const lastActivityAt =
+                typeof snap?.lastActivityAt === "string" && snap.lastActivityAt.trim()
+                  ? snap.lastActivityAt.trim()
+                  : null;
+              const hasActiveTurn = snap?.activeTurn != null;
 
-            // Unknown/null status: NEVER call timeline.refetch; treat as transient failure.
-            if (!snap || status === null) {
-              const res = await this.handleTransientFailure(dsp, nowMs, paseo);
-              if (res === "exhausted") stats.failed += 1;
-              else stats.backoff += 1;
-              continue;
-            }
+              // Unknown/null status: NEVER call timeline.refetch; treat as transient failure.
+              if (!snap || status === null) {
+                const res = await this.handleTransientFailure(dsp, nowMs, paseo);
+                if (res === "exhausted") stats.failed += 1;
+                else stats.backoff += 1;
+                continue;
+              }
 
-            // Archived remote agent: NEVER call timeline.refetch.
-            if (archivedAt) {
-              this.failuresByDispatch.delete(dsp.dispatchId);
-              this.deps.clearDispatchPaused(dsp.dispatchId);
-              await this.deps.onVerifiedTerminal({
-                dispatch: dsp,
-                status: "closed",
-                resultSummary: `${REMOTE_AGENT_CLOSED_PREFIX} Remote agent '${dsp.targetAgentId}' archived or removed on ${targetServerId}.`,
-                nowMs,
-                paseo,
-              });
-              stats.closed += 1;
-              continue;
-            }
+              // Archived remote agent: NEVER call timeline.refetch.
+              if (archivedAt) {
+                this.failuresByDispatch.delete(dsp.dispatchId);
+                this.deps.clearDispatchPaused(dsp.dispatchId);
+                await this.deps.onVerifiedTerminal({
+                  dispatch: dsp,
+                  status: "closed",
+                  resultSummary: `${REMOTE_AGENT_CLOSED_PREFIX} Remote agent '${dsp.targetAgentId}' archived or removed on ${targetServerId}.`,
+                  nowMs,
+                  paseo,
+                });
+                stats.closed += 1;
+                continue;
+              }
 
-            // Closed remote agent: NEVER call timeline.refetch; honor closed grace period.
-            if (status === "closed") {
-              if (this.deps.isWithinClosedGrace(dsp, lastActivityAt, nowMs)) {
+              // Closed remote agent: NEVER call timeline.refetch; honor closed grace period.
+              if (status === "closed") {
+                if (this.deps.isWithinClosedGrace(dsp, lastActivityAt, nowMs)) {
+                  this.failuresByDispatch.delete(dsp.dispatchId);
+                  stats.running += 1;
+                  continue;
+                }
+                this.failuresByDispatch.delete(dsp.dispatchId);
+                this.deps.clearDispatchPaused(dsp.dispatchId);
+                await this.deps.onVerifiedTerminal({
+                  dispatch: dsp,
+                  status: "closed",
+                  resultSummary: `${REMOTE_AGENT_CLOSED_PREFIX} Remote agent '${dsp.targetAgentId}' closed on ${targetServerId}.`,
+                  nowMs,
+                  paseo,
+                });
+                stats.closed += 1;
+                continue;
+              }
+
+              // Still running or active turn present.
+              if (status === "running" || hasActiveTurn) {
                 this.failuresByDispatch.delete(dsp.dispatchId);
                 stats.running += 1;
                 continue;
               }
-              this.failuresByDispatch.delete(dsp.dispatchId);
-              this.deps.clearDispatchPaused(dsp.dispatchId);
-              await this.deps.onVerifiedTerminal({
-                dispatch: dsp,
-                status: "closed",
-                resultSummary: `${REMOTE_AGENT_CLOSED_PREFIX} Remote agent '${dsp.targetAgentId}' closed on ${targetServerId}.`,
-                nowMs,
-                paseo,
-              });
-              stats.closed += 1;
-              continue;
-            }
 
-            // Still running or active turn present.
-            if (status === "running" || hasActiveTurn) {
-              this.failuresByDispatch.delete(dsp.dispatchId);
-              stats.running += 1;
-              continue;
-            }
-
-            // Paused awaiting user / permissions.
-            const { attentionReason, pendingPermissions } = extractAgentPauseSignals(snap);
-            if (isAttentionReasonAwaitingUser(attentionReason) || pendingPermissions > 0) {
-              this.failuresByDispatch.delete(dsp.dispatchId);
-              this.deps.markDispatchPaused(dsp.dispatchId);
-              stats.paused += 1;
-              continue;
-            }
-
-            // Explicit error status.
-            if (status === "error") {
-              this.failuresByDispatch.delete(dsp.dispatchId);
-              this.deps.clearDispatchPaused(dsp.dispatchId);
-              const errText = extractErrorText(snap);
-              await this.deps.onVerifiedTerminal({
-                dispatch: dsp,
-                status: "failed",
-                resultSummary:
-                  errText ??
-                  `Remote agent '${dsp.targetAgentId}' entered error state on ${targetServerId}.`,
-                nowMs,
-                paseo,
-              });
-              stats.failed += 1;
-              continue;
-            }
-
-            // Idle (unarchived, no active turn): verify tail timeline before completing.
-            if (status === "idle") {
-              this.failuresByDispatch.delete(dsp.dispatchId);
-              if (typeof ref.timeline?.refetch !== "function") {
-                stats.running += 1;
-                continue;
-              }
-              const timelinePage = await withSettlementTimeout(
-                Promise.resolve()
-                  .then(() =>
-                    ref.timeline!.refetch!({
-                      direction: "tail",
-                      limit: 12,
-                      wholeTurns: true,
-                    }),
-                  )
-                  .catch(() => null),
-                this.probeTimeoutMs,
-              );
-              if (!timelinePage) {
-                stats.running += 1;
-                continue;
-              }
-              const evalRes = this.deps.evaluateTimelineForDispatch(
-                dsp,
-                timelinePage,
-                lastActivityAt,
-              );
-              if (evalRes.kind === "asks_user") {
+              // Paused awaiting user / permissions.
+              const { attentionReason, pendingPermissions } = extractAgentPauseSignals(snap);
+              if (isAttentionReasonAwaitingUser(attentionReason) || pendingPermissions > 0) {
+                this.failuresByDispatch.delete(dsp.dispatchId);
                 this.deps.markDispatchPaused(dsp.dispatchId);
                 stats.paused += 1;
                 continue;
               }
-              if (evalRes.kind === "completed") {
+
+              // Explicit error status.
+              if (status === "error") {
+                this.failuresByDispatch.delete(dsp.dispatchId);
                 this.deps.clearDispatchPaused(dsp.dispatchId);
-                await this.deps.onVerifiedCompleted({
+                const errText = extractErrorText(snap);
+                await this.deps.onVerifiedTerminal({
                   dispatch: dsp,
-                  turnId: evalRes.turnId,
-                  resultSummary: evalRes.resultSummary,
-                  prUrl: evalRes.prUrl,
-                  changedFiles: evalRes.changedFiles,
+                  status: "failed",
+                  resultSummary:
+                    errText ??
+                    `Remote agent '${dsp.targetAgentId}' entered error state on ${targetServerId}.`,
                   nowMs,
                   paseo,
                 });
-                this.applyScoreLineIfPresent(dsp, evalRes.resultSummary);
-                stats.completed += 1;
+                stats.failed += 1;
                 continue;
               }
-              stats.running += 1;
-              continue;
-            }
 
-            // Any other unrecognized status: keep running without calling timeline.refetch.
-            stats.running += 1;
+              // Idle (unarchived, no active turn): verify tail timeline before completing.
+              if (status === "idle") {
+                if (typeof ref.timeline?.refetch !== "function") {
+                  const res = await this.handleTransientFailure(dsp, nowMs, paseo);
+                  if (res === "exhausted") stats.failed += 1;
+                  else stats.backoff += 1;
+                  continue;
+                }
+                let timelineErr: unknown = null;
+                const timelinePage = await withSettlementTimeout(
+                  Promise.resolve()
+                    .then(() =>
+                      ref.timeline!.refetch!({
+                        direction: "tail",
+                        limit: 12,
+                        wholeTurns: true,
+                      }),
+                    )
+                    .catch((err) => {
+                      timelineErr = err;
+                      return null;
+                    }),
+                  this.probeTimeoutMs,
+                );
+                if (!timelinePage || timelineErr) {
+                  const res = await this.handleTransientFailure(dsp, nowMs, paseo);
+                  if (res === "exhausted") stats.failed += 1;
+                  else stats.backoff += 1;
+                  continue;
+                }
+                this.failuresByDispatch.delete(dsp.dispatchId);
+                const evalRes = this.deps.evaluateTimelineForDispatch(
+                  dsp,
+                  timelinePage,
+                  lastActivityAt,
+                );
+                if (evalRes.kind === "asks_user") {
+                  this.deps.markDispatchPaused(dsp.dispatchId);
+                  stats.paused += 1;
+                  continue;
+                }
+                if (evalRes.kind === "failed") {
+                  this.deps.clearDispatchPaused(dsp.dispatchId);
+                  await this.deps.onVerifiedTerminal({
+                    dispatch: dsp,
+                    status: "failed",
+                    resultSummary: evalRes.errorMessage,
+                    nowMs,
+                    paseo,
+                  });
+                  stats.failed += 1;
+                  continue;
+                }
+                if (evalRes.kind === "completed") {
+                  this.deps.clearDispatchPaused(dsp.dispatchId);
+                  await this.deps.onVerifiedCompleted({
+                    dispatch: dsp,
+                    turnId: evalRes.turnId,
+                    resultSummary: evalRes.resultSummary,
+                    prUrl: evalRes.prUrl,
+                    changedFiles: evalRes.changedFiles,
+                    nowMs,
+                    paseo,
+                  });
+                  this.applyScoreLineIfPresent(dsp, evalRes.resultSummary);
+                  stats.completed += 1;
+                  continue;
+                }
+                stats.running += 1;
+                continue;
+              }
+
+              // Any other unrecognized status: keep running without calling timeline.refetch.
+              stats.running += 1;
+            } catch {
+              const res = await this.handleTransientFailure(dsp, nowMs, paseo);
+              if (res === "exhausted") stats.failed += 1;
+              else stats.backoff += 1;
+            }
           }
         } catch {
           for (const dsp of hostDispatches) {

@@ -1336,36 +1336,38 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       title: "Dispatch Task to Workspace or Agent",
       description:
         "Send a prompt to an existing agent ('send') or start a new agent inside an allowed workspace ('create'), optionally targeting an allowlisted remote Paseo host via serverId. Respects guardrails writePolicy, allowedProjectKeys, and allowedRemoteProjectKeys.",
-      input: z.object({
-        action: z.enum(["send", "create"]),
-        serverId: z.string().trim().min(1).max(128).optional(),
-        confirmServerId: z.string().trim().min(1).max(128).optional(),
-        agentId: z.string().trim().min(1).optional(),
-        workspaceId: z.string().trim().min(1).optional(),
-        prompt: z.string().trim().min(1).max(16384),
-        title: z.string().trim().min(1).max(120).optional(),
-        provider: z.string().trim().min(1).max(120).optional(),
-        modeId: z.string().trim().min(1).max(64).optional(),
-        thinkingOptionId: z.string().trim().min(1).max(120).optional(),
-        systemPrompt: z.string().trim().min(1).max(16384).optional(),
-        labels: z.record(z.string().trim().min(1).max(120), z.string().max(500)).optional(),
-        recipe: z.string().trim().min(1).max(160).optional(),
-        allowInteractiveMode: z.boolean().optional(),
-        profile: z.string().trim().min(1).max(64).optional(),
-        risk: RoutingRiskLevelSchema.optional(),
-        targetPaths: z.array(z.string().trim().min(1).max(400)).max(64).optional(),
-        producerProvider: z.string().trim().min(1).max(160).optional(),
-        producerFamily: z.string().trim().min(1).max(64).optional(),
-        readonly: z.boolean().optional(),
-        leaf: z.boolean().optional(),
-        lazyToolConfig: z.string().max(256).optional(),
-        requiredCaps: z.array(RoutingCapabilityRequirementSchema).max(8).optional(),
-        reviewMode: ReviewModeSchema.optional(),
-        taskId: BotTaskIdSchema.optional(),
-        taskTitle: z.string().trim().min(1).max(160).optional(),
-        notifyOnComplete: z.boolean().default(true),
-        confirmed: z.boolean().default(false),
-      }),
+      input: z
+        .object({
+          action: z.enum(["send", "create"]),
+          serverId: z.string().trim().min(1).max(128).optional(),
+          confirmServerId: z.string().trim().min(1).max(128).optional(),
+          agentId: z.string().trim().min(1).optional(),
+          workspaceId: z.string().trim().min(1).optional(),
+          prompt: z.string().trim().min(1).max(16384),
+          title: z.string().trim().min(1).max(120).optional(),
+          provider: z.string().trim().min(1).max(120).optional(),
+          modeId: z.string().trim().min(1).max(64).optional(),
+          thinkingOptionId: z.string().trim().min(1).max(120).optional(),
+          systemPrompt: z.string().trim().min(1).max(16384).optional(),
+          labels: z.record(z.string().trim().min(1).max(120), z.string().max(500)).optional(),
+          recipe: z.string().trim().min(1).max(160).optional(),
+          allowInteractiveMode: z.boolean().optional(),
+          profile: z.string().trim().min(1).max(64).optional(),
+          risk: RoutingRiskLevelSchema.optional(),
+          targetPaths: z.array(z.string().trim().min(1).max(400)).max(64).optional(),
+          producerProvider: z.string().trim().min(1).max(160).optional(),
+          producerFamily: z.string().trim().min(1).max(64).optional(),
+          readonly: z.boolean().optional(),
+          leaf: z.boolean().optional(),
+          lazyToolConfig: z.string().max(256).optional(),
+          requiredCaps: z.array(RoutingCapabilityRequirementSchema).max(8).optional(),
+          reviewMode: ReviewModeSchema.optional(),
+          taskId: BotTaskIdSchema.optional(),
+          taskTitle: z.string().trim().min(1).max(160).optional(),
+          notifyOnComplete: z.boolean().default(true),
+          confirmed: z.boolean().default(false),
+        })
+        .passthrough(),
       execute: async (input, context) => {
         const liveBot = getLiveBot();
         const callerId =
@@ -1422,8 +1424,10 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         const isRemoteDispatch = Boolean(
           requestedServerId && requestedServerId !== effectiveOriginHostId,
         );
+        let remoteSanitizedLabels: Record<string, string> | undefined;
 
         if (isRemoteDispatch) {
+          const hasExplicitEnv = "env" in input && (input as { env?: unknown }).env !== undefined;
           const paramCheck = validateRemoteDispatchParams({
             lazyToolConfig: input.lazyToolConfig,
             profile: input.profile,
@@ -1435,7 +1439,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             reviewMode: input.reviewMode,
             leaf: input.leaf,
             labels: input.labels,
-            env: (input as { env?: unknown }).env,
+            env: hasExplicitEnv ? (input as { env?: unknown }).env : undefined,
           });
           if (!paramCheck.ok) {
             recordBotAudit(usageLedger, liveBot, {
@@ -1456,12 +1460,16 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
               },
             };
           }
+          remoteSanitizedLabels = paramCheck.sanitizedLabels;
 
           const secretScan = scanRemoteDispatchPayloadForSecrets({
             prompt: input.prompt,
             systemPrompt: input.systemPrompt,
             title: input.title,
-            labels: input.labels,
+            provider: input.provider,
+            modeId: input.modeId,
+            thinkingOptionId: input.thinkingOptionId,
+            labels: remoteSanitizedLabels,
           });
           if (!secretScan.ok) {
             recordBotAudit(usageLedger, liveBot, {
@@ -1493,7 +1501,12 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
 
           const currentWritePolicy =
             botStore?.getBot(liveBot.id)?.guardrails.writePolicy ?? liveBot.guardrails.writePolicy;
-          const requiresRemoteConfirm = input.readonly !== true || currentWritePolicy === "confirm";
+          // Remote action="send" cannot skip confirmation purely via caller-supplied readonly=true;
+          // executeRemoteSend additionally verifies real target agent metadata/labels before allowing unconfirmed readonly send.
+          const requiresRemoteConfirm =
+            input.action === "send"
+              ? currentWritePolicy === "confirm" || input.readonly !== true
+              : input.readonly !== true || currentWritePolicy === "confirm";
           if (
             requiresRemoteConfirm &&
             (input.confirmed !== true || input.confirmServerId !== requestedServerId)
@@ -1678,9 +1691,13 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         if (isRemoteDispatch && requestedServerId) {
           const originMemberId =
             options.triggeredByMemberId?.trim() || liveBot.ownerMemberId?.trim() || "";
-          if (!originMemberId) {
+          if (
+            !originMemberId ||
+            originMemberId.toLowerCase() === "unknown" ||
+            originMemberId === SYSTEM_BOT_MEMBER_ID
+          ) {
             return {
-              text: "Refused: cannot verify originMemberId for cross-host dispatch.",
+              text: "Refused: cannot verify valid non-system originMemberId for cross-host dispatch.",
               isError: true,
               structuredContent: {
                 ok: false,
@@ -1690,6 +1707,13 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             };
           }
           const originSharedGroupId = getOriginSharedGroupId?.(liveBot.teamSlug ?? null) ?? null;
+          const finalRemoteLabels =
+            remoteSanitizedLabels && effectiveLabels?.[RECIPE_REF_LABEL_KEY]
+              ? {
+                  ...remoteSanitizedLabels,
+                  [RECIPE_REF_LABEL_KEY]: effectiveLabels[RECIPE_REF_LABEL_KEY]!,
+                }
+              : remoteSanitizedLabels;
           outcome =
             input.action === "send"
               ? await dispatchExecutor.executeRemoteSend({
@@ -1699,6 +1723,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                   originTeamSlug: liveBot.teamSlug ?? null,
                   originSharedGroupId,
                   agentId: input.agentId,
+                  workspaceId: input.workspaceId,
                   prompt: input.prompt,
                   title: input.title,
                   taskId: input.taskId ?? null,
@@ -1723,7 +1748,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
                   modeId: input.modeId,
                   thinkingOptionId: input.thinkingOptionId,
                   systemPrompt: input.systemPrompt,
-                  labels: effectiveLabels,
+                  labels: finalRemoteLabels,
                   allowInteractiveMode: input.allowInteractiveMode,
                   readonly: input.readonly,
                   taskId: input.taskId ?? null,
