@@ -507,6 +507,60 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     expect(nonClickOutgoing.props.style?.pointerEvents).toBe("none");
     act(() => hubTree.unmount());
 
+    // subagent waiting_permission fallback renders approval badge with statusWarning
+    const subagentApprovalTopology: typeof hub = {
+      ...hub,
+      workspaceGroups: [
+        {
+          nodeKey: "ws:ws-approval",
+          workspaceId: "ws-approval",
+          name: "Approval Workspace",
+          projectName: "Acme",
+          displayLabel: "Approval Workspace",
+          branch: "main",
+          ownerId: null,
+          ownerName: null,
+          activeAgents: [
+            {
+              nodeKey: "agent:ag-approval-sub",
+              agentId: "ag-approval-sub",
+              title: "Approval Subagent",
+              ownerBotId: null,
+              workspaceId: "ws-approval",
+              runtimeStatus: "waiting_permission",
+              isArchived: false,
+              pendingPermissions: [],
+              relatedTaskIds: [],
+              lastActivityAt: null,
+            },
+          ],
+          archivedAgents: [],
+          archivedCount: 0,
+        },
+      ],
+    };
+    let subTree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      subTree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={subagentApprovalTopology}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={TEST_THEME}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    const subStatus = subTree.root.findAll(
+      (n) => n.props?.["data-testid"] === "office-badge-status-ag-approval-sub",
+    )[0]!;
+    expect(collectTextContent(subStatus).join(" ")).toContain(
+      "botGraph.officeBadgeApprovalShortOne",
+    );
+    const subRect = subStatus.findAll((n) => n.type === "rect")[0]!;
+    expect(subRect.props.fill).toBe(TEST_THEME.colors.statusWarning);
+    act(() => subTree.unmount());
+
     // overflow removes duplicate interior duty_lounge capsule
     const overflow = buildShowcaseOfficeScenario("mac-studio-01", "overflow");
     let ovTree!: TestRenderer.ReactTestRenderer;

@@ -1472,6 +1472,9 @@ function OfficeIsometricSvg({
     } else if (badges?.status.kind === "unread") {
       statusBadgeText = t("botGraph.officeStatusUnread");
       statusBadgeColor = theme.colors.accent;
+    } else if (tone === "waiting_permission") {
+      statusBadgeText = t("botGraph.officeBadgeApprovalShortOne", { count: 1 });
+      statusBadgeColor = theme.colors.statusWarning;
     } else if (tone === "blocked") {
       statusBadgeText = "!";
       statusBadgeColor = theme.colors.statusDanger;

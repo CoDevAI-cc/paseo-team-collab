@@ -35,6 +35,7 @@ export interface BotAvatarProps {
   showHostDot?: boolean;
   unreadCount?: number;
   unreadMessageCount?: number;
+  needsInputCount?: number;
   blockedByCalleeCount?: number;
   evolutionCount?: number;
   pinned?: boolean;
@@ -53,6 +54,7 @@ export const BotAvatar = memo(function BotAvatar({
   showHostDot = false,
   unreadCount = 0,
   unreadMessageCount,
+  needsInputCount = 0,
   blockedByCalleeCount = 0,
   evolutionCount = 0,
   pinned = false,
@@ -130,7 +132,7 @@ export const BotAvatar = memo(function BotAvatar({
     statusPillText = "!";
     statusPillBg = theme.colors.statusWarning;
     statusPillTextColor = pickReadableForeground(statusPillBg);
-  } else if (status === "needs_input") {
+  } else if (status === "needs_input" || (status === "running" && needsInputCount > 0)) {
     statusPillText = "?";
     statusPillBg = theme.colors.surface1;
     statusPillBorder = theme.colors.statusWarning;

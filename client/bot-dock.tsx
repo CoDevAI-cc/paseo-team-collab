@@ -433,7 +433,10 @@ function BotDockTile({
           showHostDot={isMultiHost}
           unreadCount={item.unreadCount}
           unreadMessageCount={itemAlerts.unreadMessageCount}
-          blockedByCalleeCount={item.status === "running" ? 0 : item.blockedByCalleeCount}
+          needsInputCount={item.needsInputCount}
+          blockedByCalleeCount={
+            item.status === "running" || item.status === "paused" ? 0 : item.blockedByCalleeCount
+          }
           evolutionCount={itemAlerts.evolutionCount}
           pinned={isPinned}
           theme={theme}
