@@ -27,6 +27,14 @@ import {
   type BotGraphTopologyPayload,
   type BotGraphTruncationKey,
 } from "../shared/contracts.js";
+import { BotCommandCenterDelegateModal } from "./bot-command-center-delegate-modal.js";
+import {
+  buildCommandCenterCssVars,
+  buildCommandCenterPalette,
+  buildCommandCenterThemeOverride,
+  resolveCommandCenterIsDark,
+  type CommandCenterThemeMode,
+} from "./bot-command-center-theme.js";
 import { BotDigitalOfficeView } from "./bot-digital-office-view.js";
 import {
   reconcileBlockedPendingRetries,
@@ -60,9 +68,11 @@ import { TEAM_BOT_GRAPH_SCREEN_ID, useTeamCollabTranslation } from "./messages.j
 import { BoundNavHistoryControls } from "./nav-history-controls.js";
 import { ActionButton, SegmentedTabs } from "./ui-primitives.js";
 import {
+  applyCommandCenterCssVars,
   getSidebarPreferences,
   isWebDocumentHidden,
   subscribeWebEscapeKey,
+  subscribeWebKeyShortcut,
   subscribeWebVisibilityChange,
   updateSidebarPreferences,
   useDefaultMemberId,
@@ -201,6 +211,9 @@ function getSelectionKey(selection: BotGraphSelection | null): string | null {
   if (selection.kind === "workspace" || selection.kind === "archived_agents") {
     return selection.workspace.nodeKey;
   }
+  if (selection.kind === "empty_workspaces") {
+    return "empty_workspaces";
+  }
   if (selection.kind === "member") return selection.member.nodeKey;
   if (selection.kind === "trigger") return selection.trigger.nodeKey;
   if (selection.kind === "bot") return selection.bot.nodeKey;
@@ -214,7 +227,7 @@ function getSelectionKey(selection: BotGraphSelection | null): string | null {
 }
 
 export function BotGraphScreen({
-  theme,
+  theme: hostTheme,
   host,
   layout,
   params,
@@ -225,6 +238,59 @@ export function BotGraphScreen({
 }) {
   const effectiveOpenScreen = onOpenScreen;
   const { t } = useTeamCollabTranslation();
+  const [themeMode, setThemeMode] = useState<CommandCenterThemeMode>("auto");
+  const effectiveIsDark = useMemo(
+    () => resolveCommandCenterIsDark(hostTheme, themeMode),
+    [hostTheme, themeMode],
+  );
+  const ccPalette = useMemo(() => buildCommandCenterPalette(effectiveIsDark), [effectiveIsDark]);
+  const ccCssVars = useMemo(() => buildCommandCenterCssVars(ccPalette), [ccPalette]);
+  const theme = useMemo(
+    () => buildCommandCenterThemeOverride(hostTheme, ccPalette),
+    [hostTheme, ccPalette],
+  );
+  const [delegateModalOpen, setDelegateModalOpen] = useState(false);
+  const [toastState, setToastState] = useState<{
+    tone: "ok" | "warn" | "bad";
+    message: string;
+  } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const screenRootRef = useRef<unknown>(null);
+
+  const showCommandCenterToast = useCallback(
+    (next: { tone: "ok" | "warn" | "bad"; message: string }) => {
+      if (toastTimerRef.current !== null) {
+        clearTimeout(toastTimerRef.current);
+      }
+      setToastState(next);
+      toastTimerRef.current = setTimeout(() => {
+        toastTimerRef.current = null;
+        if (mountedRef.current) {
+          setToastState(null);
+        }
+      }, 4200);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    applyCommandCenterCssVars(screenRootRef.current, ccCssVars, effectiveIsDark);
+  }, [ccCssVars, effectiveIsDark]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    return subscribeWebKeyShortcut("n", () => setDelegateModalOpen(true), {
+      disabled: delegateModalOpen,
+    });
+  }, [delegateModalOpen]);
   const hosts = useTeamCollabHosts();
   const paseoHosts = useHosts();
   const hostSettingsState = useSettings(teamCollabSettings);
@@ -1094,23 +1160,16 @@ export function BotGraphScreen({
     () => getActiveTopologyTruncationKeys(topology?.truncated),
     [topology?.truncated],
   );
+  const droppedCounts = topology?.droppedCounts;
+  const droppedActiveCount = topology?.droppedActiveCount ?? 0;
 
   const viewOptions = useMemo(() => {
     const pendingBadge = needsReplySummary?.threadCount ?? 0;
     const flowBadge = topology?.rootTaskChoices.length ?? 0;
-    const triggersBadge =
-      triggersTopology?.triggers.length ??
-      (topology
-        ? Math.max(topology.hiddenSummary?.omittedTriggers ?? 0, topology.triggers.length)
-        : 0);
-    const historyBadge =
-      archivedTopology?.workspaceGroups.length ??
-      (topology
-        ? Math.max(
-            topology.hiddenSummary?.omittedEmptyWorkspaces ?? 0,
-            liveWorkspacesResult.omittedCount,
-          )
-        : 0);
+    const triggerPool = triggersTopology?.triggers ?? topology?.triggers ?? [];
+    const triggersBadge = triggerPool.filter((tr) => tr.sourceKind !== "task_reconcile").length;
+    // Do NOT borrow omittedEmptyWorkspaces before archivedTopology is loaded.
+    const historyBadge = archivedTopology ? archivedTopology.workspaceGroups.length : 0;
     return [
       {
         value: "topology" as const,
@@ -1134,14 +1193,7 @@ export function BotGraphScreen({
         badge: historyBadge > 0 ? historyBadge : undefined,
       },
     ];
-  }, [
-    t,
-    needsReplySummary?.threadCount,
-    topology,
-    triggersTopology?.triggers.length,
-    archivedTopology?.workspaceGroups.length,
-    liveWorkspacesResult.omittedCount,
-  ]);
+  }, [t, needsReplySummary?.threadCount, topology, triggersTopology?.triggers, archivedTopology]);
 
   const handleJumpFromTruncation = useCallback(
     (key: BotGraphTruncationKey) => {
@@ -1351,6 +1403,11 @@ export function BotGraphScreen({
       );
       return fresh ? { kind: selection.kind, workspace: fresh } : null;
     }
+    if (selection.kind === "empty_workspaces") {
+      const pool = topology?.workspaceGroups ?? activeDrawerTopology.workspaceGroups;
+      const freshEmpty = pool.filter((wg) => wg.activeAgents.length === 0);
+      return { kind: "empty_workspaces", workspaces: freshEmpty };
+    }
     const edgePool =
       viewMode === "topology" && show30dOverlay && historyOverlayEdges?.length
         ? [...activeDrawerTopology.edges, ...historyOverlayEdges]
@@ -1397,7 +1454,15 @@ export function BotGraphScreen({
       };
     }
     return fresh ? { kind: "edge", edge: fresh } : null;
-  }, [selection, activeDrawerTopology, flow, viewMode, show30dOverlay, historyOverlayEdges]);
+  }, [
+    selection,
+    activeDrawerTopology,
+    topology,
+    flow,
+    viewMode,
+    show30dOverlay,
+    historyOverlayEdges,
+  ]);
 
   const hiddenActorPendingRetries = useMemo(() => {
     if (activeActorPendingRetries.length === 0) return [];
@@ -1787,22 +1852,63 @@ export function BotGraphScreen({
     </View>
   );
 
+  const blockedTaskCount = useMemo(
+    () => (topology?.tasks ?? []).filter((tk) => tk.status === "blocked").length,
+    [topology?.tasks],
+  );
+  const needsReplyThreadCount = useMemo(
+    () =>
+      (topology?.threads ?? []).filter(
+        (thr) => thr.needsReply || thr.runtimeStatus === "needs_input",
+      ).length,
+    [topology?.threads],
+  );
+  const alertPrimaryActionLabel =
+    blockedTaskCount > 0
+      ? t("botGraph.alertHandleBlockedAction")
+      : t("botGraph.alertHandlePendingReplyAction");
+  const handleOpenAlertDrawer = useCallback(() => {
+    if (!topology || topology.bots.length === 0) return;
+    const blockedSubtask = (topology.tasks ?? []).find((tk) => tk.status === "blocked");
+    const replyThread = (topology.threads ?? []).find(
+      (thr) => thr.needsReply || thr.runtimeStatus === "needs_input",
+    );
+    const targetBot =
+      (blockedSubtask
+        ? topology.bots.find((b) => b.botId === blockedSubtask.ownerBotId)
+        : undefined) ??
+      (replyThread ? topology.bots.find((b) => b.botId === replyThread.botId) : undefined) ??
+      liveP0Items[0]?.bot ??
+      topology.bots[0];
+    if (targetBot) {
+      setSelection({
+        kind: "bot_blocked",
+        bot: targetBot,
+        ...(blockedSubtask ? { focusRootTaskId: blockedSubtask.rootTaskId } : {}),
+      });
+    }
+  }, [topology, liveP0Items]);
+
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const renderP0ActionStrip = (compact: boolean) => {
-    if (liveP0Items.length === 0) {
+    if (liveP0Items.length === 0 && blockedTaskCount === 0 && needsReplyThreadCount === 0) {
       return (
         <View testID="bot-graph-p0-strip" style={styles.p0StripRow}>
-          <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusSuccess }]} />
+          <View style={[styles.summaryDot, { backgroundColor: ccPalette.ok }]} />
           <Text
             testID="bot-graph-p0-empty"
             numberOfLines={1}
-            style={{ fontSize: 12, fontWeight: "500", color: theme.colors.statusSuccess }}
+            style={{ fontSize: 12, fontWeight: "500", color: ccPalette.ok }}
           >
             {t("botGraph.p0Empty")}
           </Text>
         </View>
       );
     }
+
+    const alertAccentColor = blockedTaskCount > 0 ? ccPalette.bad : ccPalette.warn;
+    const alertAccentSoft = blockedTaskCount > 0 ? ccPalette.badSoft : ccPalette.warnSoft;
+    const alertAccentBorder = blockedTaskCount > 0 ? ccPalette.badBorder : ccPalette.warnBorder;
 
     const chips = liveP0Items.map((item) => {
       let summary = t("botGraph.p0ErrorSummary");
@@ -1881,9 +1987,16 @@ export function BotGraphScreen({
     return (
       <View testID="bot-graph-p0-strip" style={styles.p0StripRow}>
         <View style={styles.p0LabelWrap}>
-          <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusWarning }]} />
-          <Text style={[styles.p0LabelText, { color: theme.colors.statusWarning }]}>
-            {t("botGraph.liveP0LabelClean")}
+          <View style={[styles.summaryDot, { backgroundColor: alertAccentColor }]} />
+          <Text style={[styles.p0LabelText, { color: alertAccentColor }]}>
+            {blockedTaskCount > 0
+              ? t("botGraph.alertSummaryBlockedAndReply", {
+                  blocked: blockedTaskCount,
+                  replies: needsReplyThreadCount,
+                })
+              : t("botGraph.alertSummaryReplyOnly", {
+                  replies: needsReplyThreadCount,
+                })}
           </Text>
         </View>
         <ScrollView
@@ -1894,6 +2007,23 @@ export function BotGraphScreen({
         >
           {chips}
         </ScrollView>
+        <Pressable
+          testID="cc-alert-primary-action-btn"
+          accessibilityRole="button"
+          accessibilityLabel={alertPrimaryActionLabel}
+          onPress={handleOpenAlertDrawer}
+          style={[
+            styles.alertPrimaryBtn,
+            {
+              backgroundColor: alertAccentSoft,
+              borderColor: alertAccentBorder,
+            },
+          ]}
+        >
+          <Text style={[styles.alertPrimaryBtnText, { color: alertAccentColor }]}>
+            {alertPrimaryActionLabel}
+          </Text>
+        </Pressable>
       </View>
     );
   };
@@ -1996,46 +2126,66 @@ export function BotGraphScreen({
           </Pressable>
         </View>
         <View style={styles.truncatedList}>
-          {activeTruncationKeys.map((key) => (
+          {droppedActiveCount > 0 ? (
             <View
-              key={key}
-              testID={`bot-graph-truncated-item-${key}`}
+              testID="bot-graph-truncated-active-warning"
               style={[
                 styles.truncatedItemRow,
-                {
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: theme.colors.border,
-                },
+                { backgroundColor: ccPalette.badSoft, borderColor: ccPalette.badBorder },
               ]}
             >
-              <Text
-                numberOfLines={2}
-                style={{
-                  fontSize: 12,
-                  fontWeight: "500",
-                  color: theme.colors.statusWarning,
-                  flex: 1,
-                  flexShrink: 1,
-                }}
-              >
-                {t(TRUNCATION_LABEL_KEYS[key])}
+              <Text style={{ fontSize: 12, fontWeight: "600", color: ccPalette.bad, flex: 1 }}>
+                {t("botGraph.truncatedActiveDroppedWarning", { count: droppedActiveCount })}
               </Text>
-              <Pressable
-                testID={`bot-graph-truncated-jump-${key}`}
-                accessibilityRole="button"
-                onPress={() => handleJumpFromTruncation(key)}
+            </View>
+          ) : null}
+          {activeTruncationKeys.map((key) => {
+            const droppedCount = droppedCounts?.[key];
+            return (
+              <View
+                key={key}
+                testID={`bot-graph-truncated-item-${key}`}
                 style={[
-                  styles.truncatedJumpBtn,
-                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                  styles.truncatedItemRow,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                  },
                 ]}
               >
-                <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.accent }}>
-                  {t("botGraph.truncatedViewDetailAction")}
+                <Text
+                  numberOfLines={2}
+                  style={{
+                    fontSize: 12,
+                    fontWeight: "500",
+                    color: ccPalette.warn,
+                    flex: 1,
+                    flexShrink: 1,
+                  }}
+                >
+                  {typeof droppedCount === "number" && droppedCount > 0
+                    ? `${t(TRUNCATION_LABEL_KEYS[key])} · ${t("botGraph.truncatedDroppedCount", {
+                        count: droppedCount,
+                      })}`
+                    : t(TRUNCATION_LABEL_KEYS[key])}
                 </Text>
-                <Icon name="ArrowRight" size={11} color={theme.colors.accent} />
-              </Pressable>
-            </View>
-          ))}
+                <Pressable
+                  testID={`bot-graph-truncated-jump-${key}`}
+                  accessibilityRole="button"
+                  onPress={() => handleJumpFromTruncation(key)}
+                  style={[
+                    styles.truncatedJumpBtn,
+                    { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                  ]}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.accent }}>
+                    {t("botGraph.truncatedViewDetailAction")}
+                  </Text>
+                  <Icon name="ArrowRight" size={11} color={theme.colors.accent} />
+                </Pressable>
+              </View>
+            );
+          })}
         </View>
       </View>
     ) : null;
@@ -2140,6 +2290,10 @@ export function BotGraphScreen({
 
   return (
     <View
+      ref={(node) => {
+        screenRootRef.current = node;
+        applyCommandCenterCssVars(node, ccCssVars, effectiveIsDark);
+      }}
       testID="bot-graph-screen"
       onLayout={handleCanvasLayout}
       style={[styles.screen, { backgroundColor: theme.colors.surface0 }]}
@@ -2203,6 +2357,34 @@ export function BotGraphScreen({
                   compactLayout
                   style={styles.compactRefreshBtn}
                   onPress={refreshActiveTab}
+                />
+                <ActionButton
+                  testID="cc-theme-toggle-btn"
+                  accessibilityLabel={
+                    effectiveIsDark
+                      ? t("botGraph.themeSwitchToLight")
+                      : t("botGraph.themeSwitchToDark")
+                  }
+                  icon={effectiveIsDark ? "Sun" : "Moon"}
+                  variant="outline"
+                  compactSize
+                  hitSlop={layout.compact ? 5 : undefined}
+                  theme={theme}
+                  compactLayout
+                  style={styles.compactRefreshBtn}
+                  onPress={() => setThemeMode(effectiveIsDark ? "light" : "dark")}
+                />
+                <ActionButton
+                  testID="cc-delegate-open-btn"
+                  accessibilityLabel={t("botGraph.delegateOpenButton")}
+                  icon="Plus"
+                  variant="primary"
+                  compactSize
+                  hitSlop={layout.compact ? 5 : undefined}
+                  theme={theme}
+                  compactLayout
+                  style={styles.compactRefreshBtn}
+                  onPress={() => setDelegateModalOpen(true)}
                 />
               </View>
             </View>
@@ -2319,6 +2501,48 @@ export function BotGraphScreen({
                   compactLayout={false}
                   onPress={refreshActiveTab}
                 />
+                <Pressable
+                  testID="cc-theme-toggle-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    effectiveIsDark
+                      ? t("botGraph.themeSwitchToLight")
+                      : t("botGraph.themeSwitchToDark")
+                  }
+                  onPress={() => setThemeMode(effectiveIsDark ? "light" : "dark")}
+                  style={[
+                    styles.headerToolBtn,
+                    { backgroundColor: ccPalette.surface2, borderColor: ccPalette.border },
+                  ]}
+                >
+                  <Icon name={effectiveIsDark ? "Sun" : "Moon"} size={13} color={ccPalette.text} />
+                  <Text style={[styles.headerToolBtnText, { color: ccPalette.text }]}>
+                    {effectiveIsDark ? t("botGraph.themeLightLabel") : t("botGraph.themeDarkLabel")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  testID="cc-delegate-open-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel={t("botGraph.delegateOpenButton")}
+                  onPress={() => setDelegateModalOpen(true)}
+                  style={[
+                    styles.delegatePrimaryBtn,
+                    { backgroundColor: ccPalette.text, borderColor: ccPalette.text },
+                  ]}
+                >
+                  <Icon name="Plus" size={13} color={ccPalette.bg} />
+                  <Text style={[styles.delegatePrimaryBtnText, { color: ccPalette.bg }]}>
+                    {t("botGraph.delegateOpenButton")}
+                  </Text>
+                  <View
+                    style={[
+                      styles.keycapBadge,
+                      { borderColor: withColorAlpha(ccPalette.bg, 0.35) },
+                    ]}
+                  >
+                    <Text style={[styles.keycapText, { color: ccPalette.bg }]}>N</Text>
+                  </View>
+                </Pressable>
               </View>
             </View>
 
@@ -2569,6 +2793,9 @@ export function BotGraphScreen({
                           : containerWidth - 24
                       }
                       theme={theme}
+                      hostId={resolvedHostId}
+                      actorMemberId={effectiveActorMemberId}
+                      palette={ccPalette}
                       onToggle30dOverlay={handleToggle30dOverlay}
                       onToggleIdleBots={() => setShowIdleBots((prev) => !prev)}
                       onClearSelection={() => setSelection(null)}
@@ -2603,6 +2830,14 @@ export function BotGraphScreen({
                         setViewMode("history");
                         setSelection(null);
                       }}
+                      onOpenEmptyWorkspaces={() => {
+                        const emptyWs = topology.workspaceGroups.filter(
+                          (wg) => wg.activeAgents.length === 0,
+                        );
+                        setSelection({ kind: "empty_workspaces", workspaces: emptyWs });
+                      }}
+                      onTaskMutated={refreshActiveTab}
+                      onToast={showCommandCenterToast}
                     />
                   </View>
                 ) : null}
@@ -2715,6 +2950,62 @@ export function BotGraphScreen({
           onPermissionCompleted={refreshActiveTab}
         />
       </View>
+
+      <BotCommandCenterDelegateModal
+        open={delegateModalOpen}
+        hostId={resolvedHostId}
+        actorMemberId={effectiveActorMemberId}
+        bots={topology?.bots ?? []}
+        workspaces={topology?.workspaceGroups ?? []}
+        palette={ccPalette}
+        theme={theme}
+        onClose={() => setDelegateModalOpen(false)}
+        onDelegated={(_result, meta) => {
+          refreshActiveTab();
+          showCommandCenterToast({
+            tone: "ok",
+            message: t("botGraph.delegateSuccessToast", { name: meta.targetBotName }),
+          });
+        }}
+      />
+
+      {toastState
+        ? (() => {
+            let toastBorder = ccPalette.okBorder;
+            let toastDot = ccPalette.ok;
+            if (toastState.tone === "bad") {
+              toastBorder = ccPalette.badBorder;
+              toastDot = ccPalette.bad;
+            } else if (toastState.tone === "warn") {
+              toastBorder = ccPalette.warnBorder;
+              toastDot = ccPalette.warn;
+            }
+            return (
+              <View
+                testID="cc-toast-banner"
+                style={[
+                  styles.toastBottomLeft,
+                  {
+                    backgroundColor: ccPalette.surfaceElevated,
+                    borderColor: toastBorder,
+                  },
+                ]}
+              >
+                <View style={[styles.toastDot, { backgroundColor: toastDot }]} />
+                <Text style={[styles.toastText, { color: ccPalette.text }]}>
+                  {toastState.message}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("botGraph.closeDrawerA11y")}
+                  onPress={() => setToastState(null)}
+                >
+                  <Icon name="X" size={12} color={ccPalette.textMuted} />
+                </Pressable>
+              </View>
+            );
+          })()
+        : null}
     </View>
   );
 }
@@ -3160,5 +3451,77 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
+  },
+  headerToolBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+  },
+  headerToolBtnText: {
+    fontSize: 11,
+    fontWeight: "500",
+  },
+  delegatePrimaryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  delegatePrimaryBtnText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  keycapBadge: {
+    borderWidth: 1,
+    borderRadius: 4,
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+  },
+  keycapText: {
+    fontSize: 10,
+    fontWeight: "600",
+  },
+  alertPrimaryBtn: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    flexShrink: 0,
+  },
+  alertPrimaryBtnText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  toastBottomLeft: {
+    position: "absolute",
+    left: 16,
+    bottom: 16,
+    zIndex: 120,
+    maxWidth: 360,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  toastDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    flexShrink: 0,
+  },
+  toastText: {
+    fontSize: 12,
+    fontWeight: "500",
+    flexShrink: 1,
   },
 });

@@ -87,6 +87,7 @@ export type BotGraphSelection =
   | { kind: "topology_task"; task: BotGraphTopologyTaskNode }
   | { kind: "handoff_target"; target: BotGraphTopologyHandoffTargetNode }
   | { kind: "workspace"; workspace: BotGraphTopologyWorkspaceGroup }
+  | { kind: "empty_workspaces"; workspaces: readonly BotGraphTopologyWorkspaceGroup[] }
   | { kind: "agent"; agent: BotGraphTopologyAgentSummary }
   | { kind: "archived_agents"; workspace: BotGraphTopologyWorkspaceGroup }
   | { kind: "edge"; edge: BotGraphTopologyEdge; sourceEdges?: readonly BotGraphTopologyEdge[] }
@@ -372,6 +373,10 @@ export function BotGraphDetailDrawer({
     headerTitle = formatTriggerDisplayTitle(selection.trigger, t);
   } else if (selection.kind === "workspace") {
     headerTitle = formatWorkspaceLabel(selection.workspace);
+  } else if (selection.kind === "empty_workspaces") {
+    headerTitle = t("botGraph.emptyWorkspacesDrawerTitle", {
+      count: selection.workspaces.length,
+    });
   } else if (selection.kind === "agent") {
     headerTitle = selection.agent.title;
   } else if (selection.kind === "archived_agents") {
@@ -1759,6 +1764,83 @@ export function BotGraphDetailDrawer({
           </View>
 
           {renderPermissionList(ag.agentId, ag.workspaceId, ownerMeta, ag.pendingPermissions)}
+        </View>
+      );
+    }
+
+    if (selection.kind === "empty_workspaces") {
+      return (
+        <View testID="bot-graph-empty-workspaces-drawer" style={styles.bodyStack}>
+          {selection.workspaces.length === 0 ? (
+            <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+              {t("botGraph.emptyWorkspacesDrawerEmpty")}
+            </Text>
+          ) : (
+            selection.workspaces.map((wg) => (
+              <View
+                key={wg.nodeKey}
+                testID={`cc-empty-ws-item-${wg.workspaceId ?? wg.nodeKey}`}
+                style={[
+                  styles.itemCard,
+                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                ]}
+              >
+                <View style={styles.rowBetween}>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 12,
+                      fontWeight: "600",
+                      color: theme.colors.foreground,
+                      flex: 1,
+                    }}
+                  >
+                    {formatWorkspaceLabel(wg)}
+                  </Text>
+                  <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                    {t("botGraph.emptyWorkspacesArchivedCount", {
+                      count: wg.archivedCount,
+                    })}
+                  </Text>
+                </View>
+                <View style={styles.rowBetween}>
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontSize: 11, color: theme.colors.foregroundMuted, flex: 1 }}
+                  >
+                    {wg.ownerName
+                      ? t("botGraph.liveWsOwnerPrefix", { owner: wg.ownerName })
+                      : wg.branch || "—"}
+                  </Text>
+                  {wg.workspaceId && navigation?.openWorkspace ? (
+                    <Pressable
+                      testID={`cc-empty-ws-open-${wg.workspaceId}`}
+                      accessibilityRole="button"
+                      onPress={() =>
+                        openWorkspaceWithHistory(navigation, {
+                          workspaceId: wg.workspaceId!,
+                          serverId: hostId,
+                          ...(wg.name?.trim() ? { label: wg.name.trim() } : {}),
+                        })
+                      }
+                      style={[
+                        styles.smallBtn,
+                        {
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                        },
+                      ]}
+                    >
+                      <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
+                      <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+                        {t("botGraph.openWorkspaceAction")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+            ))
+          )}
         </View>
       );
     }

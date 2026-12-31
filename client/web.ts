@@ -5478,3 +5478,77 @@ export function subscribeEvolutionCenterShortcuts(options: {
     win.removeEventListener("keydown", onKeyDown, false);
   };
 }
+
+/**
+ * Apply CSS custom properties onto a Web DOM element without using `filter: invert()`.
+ * Safe no-op on native platforms and test stubs.
+ */
+export function applyCommandCenterCssVars(
+  element: unknown,
+  vars: Readonly<Record<string, string>>,
+  isDark?: boolean,
+): void {
+  if (Platform.OS !== "web" || !element || typeof element !== "object") {
+    return;
+  }
+  const el = element as {
+    style?: { setProperty?: (name: string, value: string) => void };
+    setAttribute?: (name: string, value: string) => void;
+  };
+  if (typeof isDark === "boolean" && typeof el.setAttribute === "function") {
+    try {
+      el.setAttribute("data-cc-theme", isDark ? "dark" : "light");
+    } catch {
+      // Ignore host stub failures
+    }
+  }
+  if (!el.style || typeof el.style.setProperty !== "function") {
+    return;
+  }
+  Object.entries(vars).forEach(([key, value]) => {
+    try {
+      el.style!.setProperty!(key, value);
+    } catch {
+      // Ignore unsupported property writes in lightweight DOM shims
+    }
+  });
+}
+
+/**
+ * Subscribe to a single-key global Web shortcut (e.g. "n").
+ * Strictly ignores IME composition (`isComposing` / `keyCode === 229`), modifier chords,
+ * and editable inputs (`input`, `textarea`, `select`, `contentEditable`, `textbox`).
+ */
+export function subscribeWebKeyShortcut(
+  key: string,
+  handler: () => void,
+  options?: { disabled?: boolean },
+): () => void {
+  if (Platform.OS !== "web") {
+    return () => {};
+  }
+  const win = (globalThis as { window?: MinimalWindow }).window;
+  if (!win || typeof win.addEventListener !== "function") {
+    return () => {};
+  }
+  const expectedLower = key.toLowerCase();
+
+  const onKeyDown = (event: MinimalKeyboardOrMouseEvent & { keyCode?: number }) => {
+    if (options?.disabled) return;
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const pressed = typeof event.key === "string" ? event.key.toLowerCase() : "";
+    if (pressed !== expectedLower) return;
+    const doc = (globalThis as { document?: { activeElement?: unknown } }).document;
+    if (isEditableEventTarget(event.target) || isEditableEventTarget(doc?.activeElement)) {
+      return;
+    }
+    event.preventDefault();
+    handler();
+  };
+
+  win.addEventListener("keydown", onKeyDown, false);
+  return () => {
+    win.removeEventListener("keydown", onKeyDown, false);
+  };
+}
