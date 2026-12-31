@@ -1013,6 +1013,7 @@ export class BotDelegationCoordinator {
       updatedAt: nowIso,
     });
     this.clearTurnOwnershipForDelegation(parentDel.botAgentId, parentDel.delegationId);
+    this.botTaskService?.notifyDelegationUpdated({ ...parentDel, status: "failed" }, nowIso);
     this.markThreadSettledIfIdle(parentDel.botThreadId, parentDel.botAgentId, nowIso);
     this.resumeAncestorsIfUnblocked(parentDel, nowIso);
 
@@ -1126,6 +1127,7 @@ export class BotDelegationCoordinator {
         ...(note ? { resultSummary: note } : {}),
         updatedAt: nowIso,
       });
+      this.botTaskService?.notifyDelegationUpdated({ ...parent, status: pauseStatus }, nowIso);
       const waiter = this.consumeSyncWaiterForPaused(parent.delegationId);
       if (waiter) {
         waiter.resolve({
@@ -1159,6 +1161,7 @@ export class BotDelegationCoordinator {
           status: "running",
           updatedAt: nowIso,
         });
+        this.botTaskService?.notifyDelegationUpdated({ ...parent, status: "running" }, nowIso);
         resumedIds.push(parent.delegationId);
       }
       current = parent;
@@ -2026,6 +2029,17 @@ export class BotDelegationCoordinator {
               updatedAt: failedAt,
             });
             this.memoryStore.deliveryGate.claimDelegationDelivery(delegationId, failedAt);
+            this.botTaskService?.notifyDelegationUpdated(
+              {
+                delegationId,
+                botId: bot.id,
+                callerBotId,
+                botAgentId: thread.agentId,
+                taskId,
+                status: "failed",
+              },
+              failedAt,
+            );
             this.markThreadSettledIfIdle(thread.threadId, thread.agentId, failedAt);
             const isUnreachableFreshThread =
               createdActualThreadId !== null &&
@@ -2194,6 +2208,17 @@ export class BotDelegationCoordinator {
             updatedAt: failedAt,
           });
           this.memoryStore.deliveryGate.claimDelegationDelivery(delegationId, failedAt);
+          this.botTaskService?.notifyDelegationUpdated(
+            {
+              delegationId,
+              botId: bot.id,
+              callerBotId,
+              botAgentId: thread.agentId,
+              taskId,
+              status: "failed",
+            },
+            failedAt,
+          );
           this.markThreadSettledIfIdle(thread.threadId, thread.agentId, failedAt);
           this.recordTriggerAudit({
             botId: bot.id,
@@ -3065,6 +3090,7 @@ export class BotDelegationCoordinator {
       resultSummary: settledNote || del.resultSummary,
       updatedAt: nowIso,
     });
+    this.botTaskService?.notifyDelegationUpdated({ ...del, status: "needs_input" }, nowIso);
     void this.botNotifier
       ?.sendInAppNotification({
         hostId: this.getHostId(),
@@ -3375,6 +3401,7 @@ export class BotDelegationCoordinator {
       status: "running",
       updatedAt: nowIso,
     });
+    this.botTaskService?.notifyDelegationUpdated({ ...fresh, status: "running" }, nowIso);
     const resumedAncestors = this.resumeAncestorsIfUnblocked(fresh, nowIso);
     return [fresh.delegationId, ...resumedAncestors];
   }
@@ -3854,6 +3881,10 @@ export class BotDelegationCoordinator {
       status: "waiting_permission",
       updatedAt: nowIso,
     });
+    this.botTaskService?.notifyDelegationUpdated(
+      { ...active, status: "waiting_permission" },
+      nowIso,
+    );
     const bot = this.botStore.getBot(active.botId);
     void this.botNotifier
       ?.sendInAppNotification({
@@ -3888,6 +3919,7 @@ export class BotDelegationCoordinator {
       status: "running",
       updatedAt: nowIso,
     });
+    this.botTaskService?.notifyDelegationUpdated({ ...active, status: "running" }, nowIso);
     this.resumeAncestorsIfUnblocked(active, nowIso);
   }
 
@@ -4377,6 +4409,7 @@ export class BotDelegationCoordinator {
         resultSummary: note || del.resultSummary,
         updatedAt: nowIso,
       });
+      this.botTaskService?.notifyDelegationUpdated({ ...del, status: "needs_input" }, nowIso);
       void this.botNotifier
         ?.sendInAppNotification({
           hostId: this.getHostId(),
@@ -4436,6 +4469,7 @@ export class BotDelegationCoordinator {
           resultSummary: partialSummary,
           updatedAt: nowIso,
         });
+        this.botTaskService?.notifyDelegationUpdated({ ...del, status: nextPendingStatus }, nowIso);
         if (
           !pausedChild &&
           !nativeChildren.hasWaitingPermissionChild &&

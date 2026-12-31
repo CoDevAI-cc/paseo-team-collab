@@ -52,7 +52,9 @@ import { BoundNavHistoryControls } from "./nav-history-controls.js";
 import { ActionButton, SegmentedTabs } from "./ui-primitives.js";
 import {
   getSidebarPreferences,
+  isWebDocumentHidden,
   subscribeWebEscapeKey,
+  subscribeWebVisibilityChange,
   updateSidebarPreferences,
   useDefaultMemberId,
   useSidebarPreferences,
@@ -60,7 +62,9 @@ import {
 
 const COMPACT_HOST_PILL_HIT_SLOP = { top: 10, bottom: 10, left: 4, right: 4 } as const;
 const COMPACT_TOGGLE_CHIP_HIT_SLOP = { top: 9, bottom: 9, left: 4, right: 4 } as const;
-const BOT_GRAPH_REFRESH_DEBOUNCE_MS = 400;
+export const BOT_GRAPH_REFRESH_DEBOUNCE_MS = 400;
+export const BOT_GRAPH_FALLBACK_POLL_MS = 20_000;
+export const BOT_GRAPH_FALLBACK_POLL_JITTER_MS = 2_000;
 
 const TRUNCATION_LABEL_KEYS: Readonly<
   Record<
@@ -301,8 +305,13 @@ export function BotGraphScreen({
   const tabSeqRef = useRef(0);
   const flowSeqRef = useRef(0);
   const cacheEpochRef = useRef(0);
+  const identityEpochRef = useRef(0);
+  const inFlightRefreshCountRef = useRef(0);
   const tabCacheRef = useRef<Map<string, BotGraphTopologyPayload>>(new Map());
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resetFallbackTimerRef = useRef<() => void>(() => {});
+  const clearFallbackTimerRef = useRef<() => void>(() => {});
   const rootFocusTickRef = useRef(100);
   const rootFocusTickByIdRef = useRef<Map<string, number>>(new Map());
   const userTouchedRootsRef = useRef(paramRootTaskIds.length > 0);
@@ -360,6 +369,7 @@ export function BotGraphScreen({
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
       }
+      clearFallbackTimerRef.current();
     };
   }, []);
 
@@ -397,6 +407,13 @@ export function BotGraphScreen({
     prevIdentityKeyRef.current = identityKey;
     prevHostIdRef.current = resolvedHostId;
     prevActorMemberIdRef.current = effectiveActorMemberId;
+    identityEpochRef.current += 1;
+    inFlightRefreshCountRef.current = 0;
+    if (refreshTimerRef.current !== null) {
+      clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = null;
+    }
+    clearFallbackTimerRef.current();
     topoSeqRef.current += 1;
     tabSeqRef.current += 1;
     flowSeqRef.current += 1;
@@ -566,6 +583,8 @@ export function BotGraphScreen({
       const hostAtStart = resolvedHostId;
       const actorAtStart = effectiveActorMemberId;
       const epochAtStart = cacheEpochRef.current;
+      const identityEpochAtStart = identityEpochRef.current;
+      inFlightRefreshCountRef.current += 1;
       setLoadingTopo(true);
       setErrorMsg(null);
       try {
@@ -609,6 +628,12 @@ export function BotGraphScreen({
         if (!mountedRef.current || seq !== topoSeqRef.current) return;
         setErrorMsg(err instanceof Error ? err.message : String(err));
       } finally {
+        if (identityEpochAtStart === identityEpochRef.current) {
+          inFlightRefreshCountRef.current = Math.max(0, inFlightRefreshCountRef.current - 1);
+          if (inFlightRefreshCountRef.current === 0 && mountedRef.current) {
+            resetFallbackTimerRef.current();
+          }
+        }
         if (mountedRef.current && seq === topoSeqRef.current) {
           setLoadingTopo(false);
         }
@@ -676,6 +701,8 @@ export function BotGraphScreen({
       const hostAtStart = resolvedHostId;
       const actorAtStart = effectiveActorMemberId;
       const epochAtStart = cacheEpochRef.current;
+      const identityEpochAtStart = identityEpochRef.current;
+      inFlightRefreshCountRef.current += 1;
       setLoadingTab(true);
       setTabErrorMsg(null);
       try {
@@ -702,6 +729,12 @@ export function BotGraphScreen({
         }
         setTabErrorMsg(err instanceof Error ? err.message : String(err));
       } finally {
+        if (identityEpochAtStart === identityEpochRef.current) {
+          inFlightRefreshCountRef.current = Math.max(0, inFlightRefreshCountRef.current - 1);
+          if (inFlightRefreshCountRef.current === 0 && mountedRef.current) {
+            resetFallbackTimerRef.current();
+          }
+        }
         if (mountedRef.current && seq === tabSeqRef.current) {
           setLoadingTab(false);
         }
@@ -719,6 +752,8 @@ export function BotGraphScreen({
         setLoadingFlow(false);
         return;
       }
+      const identityEpochAtStart = identityEpochRef.current;
+      inFlightRefreshCountRef.current += 1;
       setLoadingFlow(true);
       setErrorMsg(null);
       try {
@@ -733,6 +768,12 @@ export function BotGraphScreen({
         if (!mountedRef.current || seq !== flowSeqRef.current) return;
         setErrorMsg(err instanceof Error ? err.message : String(err));
       } finally {
+        if (identityEpochAtStart === identityEpochRef.current) {
+          inFlightRefreshCountRef.current = Math.max(0, inFlightRefreshCountRef.current - 1);
+          if (inFlightRefreshCountRef.current === 0 && mountedRef.current) {
+            resetFallbackTimerRef.current();
+          }
+        }
         if (mountedRef.current && seq === flowSeqRef.current) {
           setLoadingFlow(false);
         }
@@ -764,6 +805,11 @@ export function BotGraphScreen({
   }, [viewMode, selectedRootTaskIdsKey, loadTaskFlow]);
 
   const refreshActiveTab = useCallback(() => {
+    if (refreshTimerRef.current !== null) {
+      clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = null;
+    }
+    clearFallbackTimerRef.current();
     tabCacheRef.current.clear();
     cacheEpochRef.current += 1;
     if (viewMode === "triggers") {
@@ -785,6 +831,8 @@ export function BotGraphScreen({
     }
   }, [viewMode, historySubTab, show30dOverlay, loadTabTopology, loadTopology, loadTaskFlow]);
 
+  const hasTopologyApi = Boolean(activeHostEntry?.getBotTopology);
+
   useEffect(() => {
     if (viewMode !== "task_flow" || !pendingHighlightTaskId || !flow) {
       return;
@@ -797,27 +845,81 @@ export function BotGraphScreen({
   }, [viewMode, pendingHighlightTaskId, flow]);
 
   useEffect(() => {
+    const clearFallbackTimer = () => {
+      if (fallbackTimerRef.current !== null) {
+        clearTimeout(fallbackTimerRef.current);
+        fallbackTimerRef.current = null;
+      }
+    };
+    const scheduleFallbackTimer = () => {
+      clearFallbackTimer();
+      if (!mountedRef.current || !hasTopologyApi || isWebDocumentHidden()) {
+        return;
+      }
+      const jitterMs = Math.floor(Math.random() * (BOT_GRAPH_FALLBACK_POLL_JITTER_MS + 1));
+      fallbackTimerRef.current = setTimeout(() => {
+        fallbackTimerRef.current = null;
+        if (!mountedRef.current || !hasTopologyApi || isWebDocumentHidden()) {
+          return;
+        }
+        if (inFlightRefreshCountRef.current > 0) {
+          scheduleFallbackTimer();
+          return;
+        }
+        refreshActiveTab();
+      }, BOT_GRAPH_FALLBACK_POLL_MS + jitterMs);
+    };
+    clearFallbackTimerRef.current = clearFallbackTimer;
+    resetFallbackTimerRef.current = scheduleFallbackTimer;
+
+    scheduleFallbackTimer();
+
     const scheduleRefresh = () => {
+      if (!mountedRef.current || !hasTopologyApi || isWebDocumentHidden()) {
+        return;
+      }
       if (refreshTimerRef.current !== null) {
         clearTimeout(refreshTimerRef.current);
       }
       refreshTimerRef.current = setTimeout(() => {
         refreshTimerRef.current = null;
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || !hasTopologyApi || isWebDocumentHidden()) return;
         refreshActiveTab();
       }, BOT_GRAPH_REFRESH_DEBOUNCE_MS);
     };
     const unsubscribeTasks = subscribeBotTasksChanged(scheduleRefresh);
     const unsubscribeBots = subscribeTeamBotsChanged(scheduleRefresh);
+    const unsubscribeVisibility = subscribeWebVisibilityChange(
+      () => {
+        if (!mountedRef.current || !hasTopologyApi) return;
+        if (refreshTimerRef.current !== null) {
+          clearTimeout(refreshTimerRef.current);
+          refreshTimerRef.current = null;
+        }
+        if (inFlightRefreshCountRef.current === 0) {
+          refreshActiveTab();
+        }
+        scheduleFallbackTimer();
+      },
+      () => {
+        clearFallbackTimer();
+        if (refreshTimerRef.current !== null) {
+          clearTimeout(refreshTimerRef.current);
+          refreshTimerRef.current = null;
+        }
+      },
+    );
     return () => {
       unsubscribeTasks();
       unsubscribeBots();
+      unsubscribeVisibility();
+      clearFallbackTimer();
       if (refreshTimerRef.current !== null) {
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
       }
     };
-  }, [refreshActiveTab]);
+  }, [hasTopologyApi, identityKey, refreshActiveTab]);
 
   const handleToggleRootTask = useCallback(
     (rootTaskId: string) => {
