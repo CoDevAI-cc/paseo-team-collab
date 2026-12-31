@@ -815,7 +815,7 @@ export function computeEcosystemGalaxyLayout(params: {
 
   const orbitCenterX = isProjectMode ? Math.round(width * 0.5) : 196;
   const orbitCenterY = isProjectMode ? Math.round(height * 0.5) : Math.round(height * 0.45);
-  const orbitRadius = isProjectMode ? 102 : 112;
+  const orbitRadius = isProjectMode ? 116 : 128;
 
   const primaryMember = topology.members[0] ?? null;
   const ownerNode: EcoOwnerNode | null = primaryMember
@@ -823,7 +823,7 @@ export function computeEcosystemGalaxyLayout(params: {
         member: primaryMember,
         cx: orbitCenterX,
         cy: orbitCenterY,
-        r: 34,
+        r: 42,
         label: sanitizeLiveText(primaryMember.name) || primaryMember.memberId,
       }
     : null;
@@ -839,7 +839,9 @@ export function computeEcosystemGalaxyLayout(params: {
     .filter((bot) => bot.hidden !== true)
     .map((bot, idx, arr) => {
       const total = Math.max(1, arr.length);
-      const angle = -Math.PI / 2 + (idx / total) * Math.PI * 2;
+      // With 4 bots, diagonal placement (-45/+45/+135/+225°) eliminates vertical CTO/OPS caption collisions.
+      const startAngle = total === 4 ? -Math.PI / 4 : -Math.PI / 2;
+      const angle = startAngle + (idx / total) * Math.PI * 2;
       return {
         bot,
         cx: Math.round(orbitCenterX + Math.cos(angle) * orbitRadius),
@@ -872,8 +874,8 @@ export function computeEcosystemGalaxyLayout(params: {
       bucket: sub.dominantBucket,
     });
     const n = sub.workspaces.length;
-    const orbR = n >= 3 ? 21 : 23;
-    const orbCenterY = Math.round(scy + 2);
+    const orbR = 26;
+    const orbCenterY = Math.round(scy - 6);
     if (n === 1) {
       workspaceNodes.push(
         createEcoWorkspaceNode(sub.workspaces[0]!, Math.round(scx), orbCenterY, orbR, palette),
@@ -889,9 +891,33 @@ export function computeEcosystemGalaxyLayout(params: {
       const row = Math.floor(wIdx / cols);
       const rowItems = row === rows - 1 ? n - row * cols : cols;
       const wx = Math.round(scx + (col - (rowItems - 1) / 2) * pairGap);
-      const wy = Math.round(orbCenterY + (rows > 1 ? (row - (rows - 1) / 2) * 86 : 0));
+      const wy = Math.round(orbCenterY + (rows > 1 ? (row - (rows - 1) / 2) * 90 : 0));
       workspaceNodes.push(createEcoWorkspaceNode(entry, wx, wy, orbR, palette));
     });
+  };
+
+  const packStatusSubRows = (subs: readonly CommandCenterProjectSubgroup[]) => {
+    const sortedSubs = [...subs].sort((a, b) => b.workspaces.length - a.workspaces.length);
+    const rowBuckets: CommandCenterProjectSubgroup[][] = [];
+    let currentRow: CommandCenterProjectSubgroup[] = [];
+    let currentWeight = 0;
+    const maxRowWeight = 4;
+
+    sortedSubs.forEach((sub) => {
+      const weight = sub.workspaces.length >= 2 ? 2 : 1;
+      if (currentRow.length > 0 && currentWeight + weight > maxRowWeight) {
+        rowBuckets.push(currentRow);
+        currentRow = [sub];
+        currentWeight = weight;
+      } else {
+        currentRow.push(sub);
+        currentWeight += weight;
+      }
+    });
+    if (currentRow.length > 0) {
+      rowBuckets.push(currentRow);
+    }
+    return rowBuckets;
   };
 
   const placeStatusCluster = (
@@ -906,7 +932,7 @@ export function computeEcosystemGalaxyLayout(params: {
 
     if (subs.length <= 1) {
       const wsCount = group.workspaces.length;
-      const orbR = wsCount >= 4 ? 23 : 26;
+      const orbR = 26;
       const pairGap = Math.max(162, Math.min(198, (rx * 1.48) / Math.max(1, wsCount)));
       const rowCount = Math.ceil(wsCount / 3);
       group.workspaces.forEach((entry, wIdx) => {
@@ -915,37 +941,16 @@ export function computeEcosystemGalaxyLayout(params: {
         const row = Math.floor(wIdx / cols);
         const rowItems = row === rowCount - 1 ? wsCount - row * cols : cols;
         const wx = Math.round(cx + (col - (rowItems - 1) / 2) * pairGap);
-        const wy = Math.round(cy + 4 + (rowCount > 1 ? (row - (rowCount - 1) / 2) * 88 : 0));
+        const wy = Math.round(cy - 6 + (rowCount > 1 ? (row - (rowCount - 1) / 2) * 90 : 0));
         workspaceNodes.push(createEcoWorkspaceNode(entry, wx, wy, orbR, palette));
       });
     } else {
-      // Pack paired-workspace projects on top sub-row and single-workspace projects on bottom sub-row
-      const sortedSubs = [...subs].sort((a, b) => b.workspaces.length - a.workspaces.length);
-      const rowBuckets: CommandCenterProjectSubgroup[][] = [];
-      let currentRow: CommandCenterProjectSubgroup[] = [];
-      let currentWeight = 0;
-      const maxRowWeight = 4;
-
-      sortedSubs.forEach((sub) => {
-        const weight = sub.workspaces.length >= 2 ? 2 : 1;
-        if (currentRow.length > 0 && currentWeight + weight > maxRowWeight) {
-          rowBuckets.push(currentRow);
-          currentRow = [sub];
-          currentWeight = weight;
-        } else {
-          currentRow.push(sub);
-          currentWeight += weight;
-        }
-      });
-      if (currentRow.length > 0) {
-        rowBuckets.push(currentRow);
-      }
-
+      const rowBuckets = packStatusSubRows(subs);
       const numRows = rowBuckets.length;
       const subRowGap = numRows > 1 ? 26 : 0;
-      const innerTop = cy - ry + 38;
-      const innerBottom = cy + ry - 14;
-      const innerH = Math.max(124, innerBottom - innerTop - subRowGap * Math.max(0, numRows - 1));
+      const innerTop = cy - ry + 32;
+      const innerBottom = cy + ry - 12;
+      const innerH = Math.max(120, innerBottom - innerTop - subRowGap * Math.max(0, numRows - 1));
       const rowH = innerH / numRows;
       const innerLeft = cx - rx + 18;
       const innerW = Math.max(240, (rx - 18) * 2);
@@ -956,7 +961,7 @@ export function computeEcosystemGalaxyLayout(params: {
           0,
         );
         const scy = innerTop + rIdx * (rowH + subRowGap) + rowH * 0.5;
-        const sry = Math.min(58, Math.max(48, rowH * 0.44));
+        const sry = Math.min(62, Math.max(50, rowH * 0.45));
         let cursorX = innerLeft;
         rowItems.forEach((sub) => {
           const w = sub.workspaces.length >= 2 ? 2 : 1;
@@ -1011,7 +1016,7 @@ export function computeEcosystemGalaxyLayout(params: {
       }
       const cy = Math.max(ry + 32, Math.min(height - ry - 26, rawCy));
       const wsCount = group.workspaces.length;
-      const orbR = wsCount >= 3 ? 22 : 25;
+      const orbR = 26;
       const cols = wsCount <= 1 ? 1 : 2;
       const rows = Math.ceil(wsCount / cols);
       const spacingX = cols > 1 ? 152 : 0;
@@ -1041,37 +1046,46 @@ export function computeEcosystemGalaxyLayout(params: {
       });
     });
   } else {
-    // ALL status clusters live strictly inside the right hemisphere (x >= 398),
-    // with generous bottom breathing room so bottom "已停稳" pills never touch the edge.
+    // ALL status clusters live strictly inside the right hemisphere (x >= 398).
+    // Size each cluster from its actual row count and advance `cursorY` by real `2 * ry + gap`
+    // so bottom workspace badges never overlap the next cluster's header pill and fit inside `height`.
     const rightLeft = 398;
     const rightRight = width - 22;
     const rightCenterX = Math.round((rightLeft + rightRight) / 2);
     const rightRx = Math.round((rightRight - rightLeft) / 2);
 
-    const rowWeight = (g: CommandCenterGroupEntry): number => {
-      if (g.projectSubgroups.length <= 1) return 1.0;
-      const hasMulti = g.projectSubgroups.some((s) => s.workspaces.length >= 2);
-      if (g.projectSubgroups.length >= 4 || (hasMulti && g.projectSubgroups.length >= 3)) {
-        return 3.05;
+    const desiredRy = groups.map((g) => {
+      if (g.projectSubgroups.length <= 1) {
+        const rowCount = Math.ceil(Math.max(1, g.workspaces.length) / 3);
+        return rowCount >= 2 ? 104 : 62;
       }
-      return 1.35;
-    };
+      const numRows = packStatusSubRows(g.projectSubgroups).length;
+      if (numRows >= 3) return 196;
+      if (numRows === 2) return 162;
+      return 84;
+    });
 
-    const weights = groups.map((g) => rowWeight(g));
-    const totalWeight = Math.max(
-      1,
-      weights.reduce((s, w) => s + w, 0),
-    );
-    const gap = 38;
-    const usableH = Math.max(360, height - 80 - gap * Math.max(0, groups.length - 1));
-    let cursorY = 24;
+    const topMargin = 20;
+    const bottomMargin = 22;
+    const gapCount = Math.max(0, groups.length - 1);
+    const idealGap = 32;
+    const minGap = 24;
+    const rawTotalH = desiredRy.reduce((sum, r) => sum + r * 2, 0);
+    const maxUsableH = Math.max(360, height - topMargin - bottomMargin);
+    let gap = idealGap;
+    let scale = 1;
+    if (rawTotalH + gapCount * idealGap > maxUsableH) {
+      gap = Math.max(minGap, Math.floor((maxUsableH - rawTotalH) / Math.max(1, gapCount)));
+      const targetClustersH = Math.max(240, maxUsableH - gapCount * gap);
+      scale = Math.min(1, targetClustersH / Math.max(1, rawTotalH));
+    }
 
+    let cursorY = topMargin;
     groups.forEach((group, idx) => {
-      const bandH = (weights[idx]! / totalWeight) * usableH;
-      const ry = Math.max(66, Math.round(bandH / 2 - 4));
-      const cy = Math.round(cursorY + bandH / 2);
+      const ry = Math.max(54, Math.floor(desiredRy[idx]! * scale));
+      const cy = Math.round(cursorY + ry);
       placeStatusCluster(group, rightCenterX, cy, rightRx, ry);
-      cursorY += bandH + gap;
+      cursorY += ry * 2 + gap;
     });
   }
 
@@ -1189,8 +1203,8 @@ export function computeEcosystemGalaxyLayout(params: {
   const exclusionBoxes: ExclusionBox[] = [];
   if (ownerNode) {
     exclusionBoxes.push({
-      minX: ownerNode.cx - 46,
-      maxX: ownerNode.cx + 46,
+      minX: ownerNode.cx - ownerNode.r - 12,
+      maxX: ownerNode.cx + ownerNode.r + 12,
       minY: ownerNode.cy - ownerNode.r - 12,
       maxY: ownerNode.cy + ownerNode.r + 14,
     });
