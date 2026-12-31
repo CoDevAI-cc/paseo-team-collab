@@ -468,7 +468,7 @@ export class CommandCenterWritesService {
             });
             this.notifyMutated({
               botIds: [sourceBot.id, targetBot.id],
-              taskId,
+              taskId: null,
               eventKind: "sync",
             });
             throw err;
@@ -484,7 +484,6 @@ export class CommandCenterWritesService {
               hostId: this.getHostId(),
               targetBotId: targetBot.id,
               targetBotName: targetBot.name,
-              actorId: actor,
               updatedAt: sentAt,
             });
           } catch (linkErr) {
@@ -732,7 +731,7 @@ export class CommandCenterWritesService {
             });
             this.notifyMutated({
               botIds: [targetBot.id],
-              taskId,
+              taskId: null,
               eventKind: "sync",
             });
             throw err;
@@ -748,7 +747,6 @@ export class CommandCenterWritesService {
               hostId: this.getHostId(),
               targetBotId: targetBot.id,
               targetBotName: targetBot.name,
-              actorId: actor,
               updatedAt: new Date(this.nowMs()).toISOString(),
             });
           } catch (linkErr) {

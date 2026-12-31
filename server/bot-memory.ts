@@ -9646,6 +9646,7 @@ export class BotMemoryStore {
                delegation_settled_at = ?,
                last_activity_at = ?
            WHERE thread_id = ?
+             AND archived_at IS NULL
              AND delegation_settled_at = ?
              AND last_activity_at = ?`,
         )
@@ -9748,7 +9749,6 @@ export class BotMemoryStore {
     hostId: string;
     targetBotId: string;
     targetBotName: string;
-    actorId: string;
     updatedAt: string;
   }): void {
     if (this.closed) return;
