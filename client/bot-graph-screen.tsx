@@ -11,7 +11,7 @@ import {
   BOT_GRAPH_TASK_FLOW_DEFAULT_ROOTS,
   BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
   BotGraphFutureViewModeSchema,
-  aggregateFoldedTopologyEdges,
+  dedupeCrossKindEdgeItems,
   buildPluginSurfaceWebUrl,
   computeTopologyNeedsReplySummary,
   computeTopologyWaitingPermissionSummary,
@@ -49,6 +49,7 @@ import {
   filterLiveWorkspaces,
   isSilentIdleBot,
 } from "./bot-graph-live-model.js";
+import { computeMergedEdgeCount } from "./bot-command-center-model.js";
 import { BotGraphLiveView } from "./bot-graph-live-view.js";
 import {
   BotHistoryTabView,
@@ -1435,30 +1436,36 @@ export function BotGraphScreen({
           sourceEdges: freshSources,
         };
       }
-      const recomputed = aggregateFoldedTopologyEdges(freshSources, (nodeKey) => {
-        if (
-          selection.sourceEdges?.some((se) => se.fromNodeKey === nodeKey) &&
-          selection.edge.fromNodeKey !== nodeKey
-        ) {
-          return selection.edge.fromNodeKey;
+      const deduped = dedupeCrossKindEdgeItems(freshSources);
+      const sevRank = (sev: "normal" | "warning" | "danger") => {
+        if (sev === "danger") return 2;
+        if (sev === "warning") return 1;
+        return 0;
+      };
+      let severity: "normal" | "warning" | "danger" = freshSources[0]!.severity;
+      freshSources.forEach((src) => {
+        if (sevRank(src.severity) > sevRank(severity)) {
+          severity = src.severity;
         }
-        if (
-          selection.sourceEdges?.some((se) => se.toNodeKey === nodeKey) &&
-          selection.edge.toNodeKey !== nodeKey
-        ) {
-          return selection.edge.toNodeKey;
-        }
-        return nodeKey;
       });
-      const merged = recomputed[0];
-      if (!merged) return null;
+      const mergedRootIds = Array.from(
+        new Set([...freshSources.flatMap((src) => src.rootTaskIds), ...deduped.dedupedTaskIds]),
+      );
+      const resolvedCount = computeMergedEdgeCount(freshSources, deduped.dedupedCount);
+      const firstSource = freshSources[0]!;
       return {
         kind: "edge",
         edge: {
-          ...merged,
+          ...firstSource,
           edgeKey: selection.edge.edgeKey,
           fromNodeKey: selection.edge.fromNodeKey,
           toNodeKey: selection.edge.toNodeKey,
+          count: resolvedCount,
+          dedupedTaskCount: deduped.dedupedTaskCount,
+          dedupedCount: deduped.dedupedCount,
+          severity,
+          rootTaskIds: mergedRootIds,
+          items: [...deduped.items],
         },
         sourceEdges: freshSources,
       };

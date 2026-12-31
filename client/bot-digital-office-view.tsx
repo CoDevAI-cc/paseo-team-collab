@@ -2645,11 +2645,13 @@ export function BotDigitalOfficeView({
       needsReplyThreadCount: bot.needsReplyThreadCount,
     }));
 
+    const resolveNodeToBotKey = buildTopologyNodeToBotResolver(topology);
     return computeOfficeLayout({
       bots: botInputs,
       edges: topology.edges,
       threads: topology.threads,
       tasks: topology.tasks,
+      resolveNodeToBotKey,
       subagents,
       roomPresence: topology.roomPresence,
       groupBy,

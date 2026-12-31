@@ -1,15 +1,15 @@
-import type {
-  BotGraphTopologyAgentSummary,
-  BotGraphTopologyBotNode,
-  BotGraphTopologyEdge,
-  BotGraphTopologyMemberNode,
-  BotGraphTopologyPayload,
-  BotGraphTopologyWorkspaceGroup,
+import {
+  dedupeCrossKindEdgeItems,
+  type BotGraphTopologyAgentSummary,
+  type BotGraphTopologyBotNode,
+  type BotGraphTopologyEdge,
+  type BotGraphTopologyMemberNode,
+  type BotGraphTopologyPayload,
+  type BotGraphTopologyWorkspaceGroup,
 } from "../shared/contracts.js";
 import type { CommandCenterPalette } from "./bot-command-center-theme.js";
 import {
   buildTopologyNodeToBotResolver,
-  computeLiveWorkspaceStatus,
   getBotDisplayShortLabel,
   sanitizeLiveText,
 } from "./bot-graph-live-model.js";
@@ -424,8 +424,6 @@ function buildWorkspaceEntry(
     sanitizeLiveText(wg.ownerName) || (ownerBot ? getBotDisplayShortLabel(ownerBot) : null);
 
   const blockedHint = Math.max(0, wg.outgoingSummary?.blockedCount ?? 0);
-  const wsStatus = computeLiveWorkspaceStatus(wg);
-  const ownerBotBucket = ownerBotIdRaw ? botStatusBucketById.get(ownerBotIdRaw) : undefined;
 
   const byBucket: Record<CommandCenterStatusBucket, CommandCenterAgentEntry[]> = {
     bad: [],
@@ -441,17 +439,11 @@ function buildWorkspaceEntry(
 
   wg.activeAgents.forEach((ag, idx) => {
     let bucket = classifyAgentStatusBucket(ag);
-    // Align workspace agent coloring with known blocked/waiting signals when agents themselves report idle
+    // Reflect explicit workspace-level blocked hint on the first idle agent so
+    // ring/bar progress color matches the blocked cluster without overriding
+    // unrelated settled workspaces from Bot-level `warn` status.
     if (bucket === "ok" && idx === 0 && blockedHint > 0) {
       bucket = "bad";
-    } else if (
-      bucket === "ok" &&
-      idx === 0 &&
-      blockedHint === 0 &&
-      wsStatus.state === "idle" &&
-      ownerBotBucket === "warn"
-    ) {
-      bucket = "warn";
     }
     const entry: CommandCenterAgentEntry = {
       agent: ag,
@@ -486,7 +478,7 @@ function buildWorkspaceEntry(
     counts,
     agents: sortedAgents,
     agentsByBucket: byBucket,
-    blockedCount: blockedHint + byBucket.bad.length,
+    blockedCount: Math.max(blockedHint, byBucket.bad.length),
   };
 }
 
@@ -632,6 +624,7 @@ function buildQuadraticCurve(
   ex: number,
   ey: number,
   bend = 0.14,
+  labelT = 0.32,
 ): { d: string; midX: number; midY: number } {
   const dx = ex - sx;
   const dy = ey - sy;
@@ -641,17 +634,32 @@ function buildQuadraticCurve(
   const ny = dx * bend;
   const cx = mx + nx;
   const cy = my + ny;
+  const u = 1 - labelT;
   return {
     d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
-    midX: 0.25 * sx + 0.5 * cx + 0.25 * ex,
-    midY: 0.25 * sy + 0.5 * cy + 0.25 * ey,
+    midX: u * u * sx + 2 * u * labelT * cx + labelT * labelT * ex,
+    midY: u * u * sy + 2 * u * labelT * cy + labelT * labelT * ey,
   };
 }
 
+export function computeMergedEdgeCount(
+  sourceEdges: ReadonlyArray<Pick<BotGraphTopologyEdge, "count" | "items">>,
+  dedupedCount: number,
+): number {
+  const rawTotal = sourceEdges.reduce((acc, se) => acc + Math.max(1, se.count), 0);
+  const rawItems = sourceEdges.reduce((acc, se) => acc + se.items.length, 0);
+  const duplicatesRemoved = Math.max(0, rawItems - dedupedCount);
+  return Math.max(dedupedCount, rawTotal - duplicatesRemoved);
+}
+
 /**
- * Compute organic Galaxy / Ecosystem coordinates fitting Owner, all active Bots,
- * nebula cluster pods, circular workspace nodes with segmented progress arcs,
- * and 4-quadrant satellite agent dots inside a single responsive SVG viewBox.
+ * Compute organic Galaxy / Ecosystem coordinates on a unified logical pixel grid
+ * so the SVG backdrop (rings/satellites/links) and HTML nodes share exact 1:1 coordinates.
+ *
+ * - `status` mode strictly separates the left Command Orbit (`x <= 360`) from all right-hand
+ *   Status nebula clusters (`x >= 398`), mathematically preventing cluster/Bot overlap.
+ * - `project` mode arranges Project nebula pods around the centered Command Orbit with wide
+ *   clearance for paired workspaces and outer viewport margins.
  */
 export function computeEcosystemGalaxyLayout(params: {
   topology: BotGraphTopologyPayload;
@@ -664,23 +672,18 @@ export function computeEcosystemGalaxyLayout(params: {
   height?: number;
 }): EcoGalaxyLayout {
   const { topology, extraEdges, visibleBots, groups, show30dOverlay, palette } = params;
-  const width = Math.max(960, Math.round(params.width ?? 1080));
-  const baseHeight = Math.max(600, Math.round(params.height ?? 650));
-
-  const groupCount = Math.max(1, groups.length);
-  let height = baseHeight;
-  if (groupCount >= 6) {
-    height = Math.max(baseHeight, 710);
-  } else if (groupCount >= 4) {
-    height = Math.max(baseHeight, 660);
-  }
-
   const isProjectMode = groups[0]?.groupKind === "project";
-  const orbitCenterX = isProjectMode ? Math.round(width * 0.48) : Math.round(width * 0.21);
-  const orbitCenterY = isProjectMode ? Math.round(height * 0.5) : Math.round(height * 0.46);
-  const orbitRadius = isProjectMode
-    ? Math.min(118, Math.round(Math.min(width, height) * 0.175))
-    : Math.min(126, Math.round(Math.min(width, height) * 0.2));
+  const width = Math.max(1220, Math.round(params.width ?? 1260));
+  const baseHeight = Math.max(700, Math.round(params.height ?? 720));
+
+  const maxStatusSubCount = isProjectMode
+    ? 0
+    : groups.reduce((m, g) => Math.max(m, g.projectSubgroups.length), 0);
+  const height = !isProjectMode && maxStatusSubCount >= 5 ? Math.max(baseHeight, 756) : baseHeight;
+
+  const orbitCenterX = isProjectMode ? Math.round(width * 0.5) : 196;
+  const orbitCenterY = isProjectMode ? Math.round(height * 0.5) : Math.round(height * 0.45);
+  const orbitRadius = isProjectMode ? 102 : 112;
 
   const primaryMember = topology.members[0] ?? null;
   const ownerNode: EcoOwnerNode | null = primaryMember
@@ -688,14 +691,14 @@ export function computeEcosystemGalaxyLayout(params: {
         member: primaryMember,
         cx: orbitCenterX,
         cy: orbitCenterY,
-        r: 36,
+        r: 34,
         label: sanitizeLiveText(primaryMember.name) || primaryMember.memberId,
       }
     : null;
   const extraOwners: EcoOwnerNode[] = topology.members.slice(1).map((m, idx) => ({
     member: m,
-    cx: orbitCenterX - 78 - idx * 54,
-    cy: orbitCenterY + 124,
+    cx: orbitCenterX - 68 - idx * 52,
+    cy: orbitCenterY + 132,
     r: 22,
     label: sanitizeLiveText(m.name) || m.memberId,
   }));
@@ -707,7 +710,7 @@ export function computeEcosystemGalaxyLayout(params: {
       bot,
       cx: Math.round(orbitCenterX + Math.cos(angle) * orbitRadius),
       cy: Math.round(orbitCenterY + Math.sin(angle) * orbitRadius),
-      r: 27,
+      r: 26,
       bucket: classifyBotStatusBucket(bot),
       shortLabel: getBotDisplayShortLabel(bot),
     };
@@ -716,7 +719,48 @@ export function computeEcosystemGalaxyLayout(params: {
   const clusters: EcoClusterCircle[] = [];
   const workspaceNodes: EcoWorkspaceNode[] = [];
 
-  const placeWorkspaceCluster = (
+  const placeSubRowWorkspaces = (
+    sub: CommandCenterProjectSubgroup,
+    scx: number,
+    scy: number,
+    srx: number,
+    sry: number,
+    groupKey: string,
+    subClusters: EcoSubClusterCircle[],
+  ) => {
+    subClusters.push({
+      subKey: `${groupKey}:${sub.projectKey}`,
+      label: sub.projectLabel,
+      cx: Math.round(scx),
+      cy: Math.round(scy),
+      rx: Math.round(srx),
+      ry: Math.round(sry),
+      bucket: sub.dominantBucket,
+    });
+    const n = sub.workspaces.length;
+    const orbR = n >= 3 ? 22 : 24;
+    const orbCenterY = Math.round(scy + 8);
+    if (n === 1) {
+      workspaceNodes.push(
+        createEcoWorkspaceNode(sub.workspaces[0]!, Math.round(scx), orbCenterY, orbR, palette),
+      );
+      return;
+    }
+    const cols = Math.min(3, n);
+    const rows = Math.ceil(n / cols);
+    const pairGap =
+      cols === 2 ? Math.min(168, Math.max(150, srx * 0.92)) : Math.min(144, (srx * 1.6) / cols);
+    sub.workspaces.forEach((entry, wIdx) => {
+      const col = wIdx % cols;
+      const row = Math.floor(wIdx / cols);
+      const rowItems = row === rows - 1 ? n - row * cols : cols;
+      const wx = Math.round(scx + (col - (rowItems - 1) / 2) * pairGap);
+      const wy = Math.round(orbCenterY + (rows > 1 ? (row - (rows - 1) / 2) * 86 : 0));
+      workspaceNodes.push(createEcoWorkspaceNode(entry, wx, wy, orbR, palette));
+    });
+  };
+
+  const placeStatusCluster = (
     group: CommandCenterGroupEntry,
     cx: number,
     cy: number,
@@ -724,77 +768,69 @@ export function computeEcosystemGalaxyLayout(params: {
     ry: number,
   ) => {
     const subClusters: EcoSubClusterCircle[] = [];
-    const wsCount = group.workspaces.length;
-    let wsRadius = 30;
-    if (wsCount >= 6) {
-      wsRadius = 25;
-    } else if (wsCount >= 4) {
-      wsRadius = 27;
-    }
+    const subs = group.projectSubgroups;
 
-    if (group.groupKind === "status" && group.projectSubgroups.length > 1) {
-      const subCols = group.projectSubgroups.length <= 2 ? group.projectSubgroups.length : 2;
-      const subRows = Math.ceil(group.projectSubgroups.length / subCols);
-      const cellW = (rx * 1.62) / subCols;
-      const cellH = (ry * 1.48) / subRows;
-
-      group.projectSubgroups.forEach((sub, sIdx) => {
-        const col = sIdx % subCols;
-        const row = Math.floor(sIdx / subCols);
-        const scx = cx - rx * 0.81 + cellW * (col + 0.5);
-        const scy = cy - ry * 0.72 + cellH * (row + 0.5) + 12;
-        const srx = Math.max(46, Math.round(cellW * 0.44));
-        const sry = Math.max(44, Math.round(cellH * 0.42));
-        subClusters.push({
-          subKey: `${group.groupKey}:${sub.projectKey}`,
-          label: sub.projectLabel,
-          cx: Math.round(scx),
-          cy: Math.round(scy),
-          rx: srx,
-          ry: sry,
-          bucket: sub.dominantBucket,
-        });
-
-        const n = sub.workspaces.length;
-        sub.workspaces.forEach((entry, wIdx) => {
-          const cols = Math.min(2, n);
-          const rows = Math.ceil(n / cols);
-          const wc = wIdx % cols;
-          const wr = Math.floor(wIdx / cols);
-          const spacingX = cols > 1 ? Math.min(72, (srx * 1.55) / cols) : 0;
-          const spacingY = rows > 1 ? Math.min(68, (sry * 1.38) / rows) : 0;
-          const wx = Math.round(scx + (cols > 1 ? (wc - (cols - 1) / 2) * spacingX : 0));
-          const wy = Math.round(scy + (rows > 1 ? (wr - (rows - 1) / 2) * spacingY : 4));
-          const r = n >= 3 ? Math.max(22, wsRadius - 4) : Math.max(24, wsRadius - 2);
-          workspaceNodes.push(createEcoWorkspaceNode(entry, wx, wy, r, palette));
-        });
+    if (subs.length <= 1) {
+      const wsCount = group.workspaces.length;
+      const orbR = wsCount >= 4 ? 23 : 26;
+      const pairGap = Math.max(162, Math.min(198, (rx * 1.48) / Math.max(1, wsCount)));
+      const rowCount = Math.ceil(wsCount / 3);
+      group.workspaces.forEach((entry, wIdx) => {
+        const cols = Math.min(3, wsCount);
+        const col = wIdx % cols;
+        const row = Math.floor(wIdx / cols);
+        const rowItems = row === rowCount - 1 ? wsCount - row * cols : cols;
+        const wx = Math.round(cx + (col - (rowItems - 1) / 2) * pairGap);
+        const wy = Math.round(cy + 4 + (rowCount > 1 ? (row - (rowCount - 1) / 2) * 88 : 0));
+        workspaceNodes.push(createEcoWorkspaceNode(entry, wx, wy, orbR, palette));
       });
     } else {
-      let cols = 3;
-      if (wsCount <= 1) {
-        cols = 1;
-      } else if (wsCount <= 4) {
-        cols = 2;
-      }
-      const rows = Math.ceil(wsCount / cols);
-      const spacingX = cols > 1 ? Math.min(104, (rx * 1.48) / Math.max(1, cols - 0.15)) : 0;
-      const spacingY = rows > 1 ? Math.min(92, (ry * 1.32) / Math.max(1, rows - 0.1)) : 0;
+      // Pack paired-workspace projects on top sub-row and single-workspace projects on bottom sub-row
+      const sortedSubs = [...subs].sort((a, b) => b.workspaces.length - a.workspaces.length);
+      const rowBuckets: CommandCenterProjectSubgroup[][] = [];
+      let currentRow: CommandCenterProjectSubgroup[] = [];
+      let currentWeight = 0;
+      const maxRowWeight = 4;
 
-      group.workspaces.forEach((entry, wIdx) => {
-        const wc = wIdx % cols;
-        const wr = Math.floor(wIdx / cols);
-        const rowItemCount = wr === rows - 1 ? wsCount - wr * cols : cols;
-        const offsetX = rowItemCount > 1 ? (wc - (rowItemCount - 1) / 2) * spacingX : 0;
-        const offsetY = rows > 1 ? (wr - (rows - 1) / 2) * spacingY + 6 : 6;
-        workspaceNodes.push(
-          createEcoWorkspaceNode(
-            entry,
-            Math.round(cx + offsetX),
-            Math.round(cy + offsetY),
-            wsRadius,
-            palette,
-          ),
+      sortedSubs.forEach((sub) => {
+        const weight = sub.workspaces.length >= 2 ? 2 : 1;
+        if (currentRow.length > 0 && currentWeight + weight > maxRowWeight) {
+          rowBuckets.push(currentRow);
+          currentRow = [sub];
+          currentWeight = weight;
+        } else {
+          currentRow.push(sub);
+          currentWeight += weight;
+        }
+      });
+      if (currentRow.length > 0) {
+        rowBuckets.push(currentRow);
+      }
+
+      const numRows = rowBuckets.length;
+      const innerTop = cy - ry + 32;
+      const innerBottom = cy + ry - 14;
+      const innerH = Math.max(120, innerBottom - innerTop);
+      const rowH = innerH / numRows;
+      const innerLeft = cx - rx + 18;
+      const innerW = Math.max(240, (rx - 18) * 2);
+
+      rowBuckets.forEach((rowItems, rIdx) => {
+        const totalWeight = rowItems.reduce(
+          (sum, s) => sum + (s.workspaces.length >= 2 ? 2 : 1),
+          0,
         );
+        const scy = innerTop + rowH * (rIdx + 0.5);
+        const sry = Math.min(72, Math.max(58, rowH * 0.44));
+        let cursorX = innerLeft;
+        rowItems.forEach((sub) => {
+          const w = sub.workspaces.length >= 2 ? 2 : 1;
+          const cellW = (w / totalWeight) * innerW;
+          const scx = cursorX + cellW / 2;
+          const srx = Math.max(92, cellW * 0.465);
+          placeSubRowWorkspaces(sub, scx, scy, srx, sry, group.groupKey, subClusters);
+          cursorX += cellW;
+        });
       });
     }
 
@@ -814,56 +850,88 @@ export function computeEcosystemGalaxyLayout(params: {
   };
 
   if (isProjectMode) {
-    // Organic elliptical ring of project nebula pods surrounding the centered command orbit
-    const ringRx = Math.round(width * 0.365);
-    const ringRy = Math.round(height * 0.34);
-    const total = Math.max(1, groups.length);
+    // Wide perimeter ellipse surrounding the centered command orbit (zero CMO/design-kit touch, zero bottom crop)
+    const count = Math.max(1, groups.length);
+    const ringRx = 456;
+    const ringRy = 224;
     groups.forEach((group, idx) => {
-      const startAngle = -Math.PI * 0.72;
-      const angle = startAngle + (idx / total) * Math.PI * 2;
-      const cx = orbitCenterX + Math.cos(angle) * ringRx;
-      const cy = orbitCenterY + Math.sin(angle) * ringRy;
-      let rx = 92;
-      let ry = 82;
+      const startAngle = -Math.PI * 0.82;
+      const angle = startAngle + (idx / count) * Math.PI * 2;
+      const rawCx = orbitCenterX + Math.cos(angle) * ringRx;
+      const rawCy = orbitCenterY + Math.sin(angle) * ringRy;
+      let rx = 104;
+      let ry = 88;
       if (group.workspaceCount >= 3) {
-        rx = 132;
-        ry = 110;
+        rx = 188;
+        ry = 112;
       } else if (group.workspaceCount === 2) {
-        rx = 116;
-        ry = 96;
+        rx = 166;
+        ry = 94;
       }
-      placeWorkspaceCluster(
-        group,
-        Math.max(rx + 18, Math.min(width - rx - 18, cx)),
-        Math.max(ry + 28, Math.min(height - ry - 18, cy)),
-        rx,
-        ry,
-      );
+      const cx = Math.max(rx + 18, Math.min(width - rx - 18, rawCx));
+      const cy = Math.max(ry + 32, Math.min(height - ry - 26, rawCy));
+      const wsCount = group.workspaces.length;
+      const orbR = wsCount >= 3 ? 22 : 25;
+      const cols = wsCount <= 1 ? 1 : 2;
+      const rows = Math.ceil(wsCount / cols);
+      const spacingX = cols > 1 ? 152 : 0;
+      const spacingY = rows > 1 ? 82 : 0;
+
+      group.workspaces.forEach((entry, wIdx) => {
+        const wc = wIdx % cols;
+        const wr = Math.floor(wIdx / cols);
+        const rowItems = wr === rows - 1 ? wsCount - wr * cols : cols;
+        const wx = Math.round(cx + (rowItems > 1 ? (wc - (rowItems - 1) / 2) * spacingX : 0));
+        const wy = Math.round(cy + 4 + (rows > 1 ? (wr - (rows - 1) / 2) * spacingY : 0));
+        workspaceNodes.push(createEcoWorkspaceNode(entry, wx, wy, orbR, palette));
+      });
+
+      clusters.push({
+        clusterKey: group.groupKey,
+        label: group.label,
+        groupKind: group.groupKind,
+        bucket: group.dominantBucket,
+        cx: Math.round(cx),
+        cy: Math.round(cy),
+        rx: Math.round(rx),
+        ry: Math.round(ry),
+        counts: group.counts,
+        workspaceCount: group.workspaceCount,
+        subClusters: [],
+      });
     });
   } else {
-    // Status nebula pods: active/blocked on the right hemisphere, settled bottom-left
-    const rightAreaX = Math.round(width * 0.66);
-    const settledGroup = groups.find((g) => g.statusBucket === "ok");
-    const activeGroups = groups.filter((g) => g.statusBucket !== "ok");
+    // ALL status clusters live strictly inside the right hemisphere (x >= 398),
+    // cleanly separated from the left command orbit (x <= 357).
+    const rightLeft = 398;
+    const rightRight = width - 22;
+    const rightCenterX = Math.round((rightLeft + rightRight) / 2);
+    const rightRx = Math.round((rightRight - rightLeft) / 2);
 
-    if (settledGroup) {
-      const scx = Math.round(width * 0.19);
-      const scy = Math.round(height * 0.8);
-      const srx = Math.min(182, Math.round(width * 0.165));
-      const sry = Math.min(92, Math.round(height * 0.145));
-      placeWorkspaceCluster(settledGroup, scx, scy, srx, sry);
-    }
+    const rowWeight = (g: CommandCenterGroupEntry): number => {
+      if (g.projectSubgroups.length <= 1) return 1.05;
+      const hasMulti = g.projectSubgroups.some((s) => s.workspaces.length >= 2);
+      if (g.projectSubgroups.length >= 4 || (hasMulti && g.projectSubgroups.length >= 3)) {
+        return 2.55;
+      }
+      return 1.35;
+    };
 
-    const activeCount = Math.max(1, activeGroups.length);
-    const bandTop = 58;
-    const bandBottom = height - 42;
-    const usableH = Math.max(240, bandBottom - bandTop);
-    const slotH = usableH / activeCount;
-    activeGroups.forEach((group, idx) => {
-      const cy = Math.round(bandTop + slotH * (idx + 0.5));
-      const rx = Math.min(288, Math.round(width * 0.275));
-      const ry = Math.min(Math.round(slotH * 0.44), group.projectSubgroups.length > 2 ? 124 : 108);
-      placeWorkspaceCluster(group, rightAreaX, cy, rx, Math.max(76, ry));
+    const weights = groups.map((g) => rowWeight(g));
+    const totalWeight = Math.max(
+      1,
+      weights.reduce((s, w) => s + w, 0),
+    );
+    const gap = 22;
+    const usableH = Math.max(360, height - 48 - gap * Math.max(0, groups.length - 1));
+    let cursorY = 30;
+
+    groups.forEach((group, idx) => {
+      const bandH = (weights[idx]! / totalWeight) * usableH;
+      const ry = Math.max(66, Math.round(bandH / 2 - 4));
+      const cy = Math.round(cursorY + bandH / 2);
+      placeStatusCluster(group, rightCenterX, cy, rightRx, ry);
+      cursorY += bandH + gap;
     });
   }
 
@@ -878,10 +946,9 @@ export function computeEcosystemGalaxyLayout(params: {
   const edgeSpecs: EcoEdgeSpec[] = [];
   const seenEdgeKeys = new Set<string>();
 
-  // Structural spokes from Owner to every visible Bot
   if (ownerNode) {
     botNodes.forEach((bn) => {
-      const curve = buildQuadraticCurve(ownerNode.cx, ownerNode.cy, bn.cx, bn.cy, 0.08);
+      const curve = buildQuadraticCurve(ownerNode.cx, ownerNode.cy, bn.cx, bn.cy, 0.06, 0.5);
       const isBlocked = bn.bucket === "bad";
       edgeSpecs.push({
         edgeKey: `owner:${ownerNode.member.memberId}->${bn.bot.botId}`,
@@ -901,13 +968,11 @@ export function computeEcosystemGalaxyLayout(params: {
     });
   }
 
-  // Bot-to-bot collaboration edges & bot-to-workspace edges (zero triggers, zero empty workspaces)
   const bucketedEdges = new Map<
     string,
     {
       fromKey: string;
       toKey: string;
-      count: number;
       isHistory: boolean;
       isBlocked: boolean;
       sourceEdges: BotGraphTopologyEdge[];
@@ -949,14 +1014,12 @@ export function computeEcosystemGalaxyLayout(params: {
         (edge.severity === "danger" && edge.items.length === 0));
     const prev = bucketedEdges.get(pairKey);
     if (prev) {
-      prev.count += Math.max(1, edge.count);
       prev.isBlocked = prev.isBlocked || blocked;
       prev.sourceEdges.push(edge);
     } else {
       bucketedEdges.set(pairKey, {
         fromKey,
         toKey,
-        count: Math.max(1, edge.count),
         isHistory,
         isBlocked: blocked,
         sourceEdges: [edge],
@@ -964,7 +1027,6 @@ export function computeEcosystemGalaxyLayout(params: {
     }
   });
 
-  // Also ensure every workspace node has a gentle link from its owner bot if no direct edge existed
   workspaceNodes.forEach((wn) => {
     const ownerBotId = wn.entry.ownerBotId;
     if (!ownerBotId) return;
@@ -975,7 +1037,6 @@ export function computeEcosystemGalaxyLayout(params: {
       bucketedEdges.set(pairKey, {
         fromKey,
         toKey,
-        count: Math.max(1, wn.entry.workspace.activeAgents.length),
         isHistory: false,
         isBlocked: wn.entry.dominantBucket === "bad",
         sourceEdges: [],
@@ -990,15 +1051,26 @@ export function computeEcosystemGalaxyLayout(params: {
     const toWs = wsCoordByKey.get(be.toKey);
     const tx = toBot ? toBot.cx : toWs!.cx;
     const ty = toBot ? toBot.cy : toWs!.cy;
-    const bend = idx % 2 === 0 ? 0.12 : -0.1;
+    const bend = idx % 2 === 0 ? 0.1 : -0.09;
     idx += 1;
-    const curve = buildQuadraticCurve(fromBot.cx, fromBot.cy, tx, ty, bend);
+    // Place edge capsules in the open moat near the command orbit so they never cover workspace labels
+    const labelT = toBot ? 0.48 : 0.3;
+    const curve = buildQuadraticCurve(fromBot.cx, fromBot.cy, tx, ty, bend, labelT);
     let targetBucket: CommandCenterStatusBucket = toBot ? toBot.bucket : "ok";
     if (be.isBlocked) {
       targetBucket = "bad";
     } else if (toWs) {
       targetBucket = toWs.entry.dominantBucket;
     }
+
+    let edgeCount = 0;
+    if (be.sourceEdges.length > 0) {
+      const deduped = dedupeCrossKindEdgeItems(be.sourceEdges);
+      edgeCount = computeMergedEdgeCount(be.sourceEdges, deduped.dedupedCount);
+    } else if (toWs) {
+      edgeCount = Math.max(1, toWs.entry.workspace.activeAgents.length);
+    }
+
     edgeSpecs.push({
       edgeKey: pairKey,
       fromNodeKey: be.fromKey,
@@ -1009,7 +1081,7 @@ export function computeEcosystemGalaxyLayout(params: {
       bucket: be.isHistory ? "ok" : targetBucket,
       isHistory: be.isHistory,
       isBlocked: be.isBlocked,
-      count: be.count,
+      count: edgeCount,
       sourceEdges: be.sourceEdges,
       animated:
         !be.isHistory &&

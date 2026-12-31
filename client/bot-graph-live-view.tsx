@@ -118,7 +118,7 @@ export function BotGraphLiveView({
     return subscribePrefersReducedMotionWeb((reduced) => {
       setSystemReducedMotion(reduced);
       if (reduced) {
-        setUserMotionOverride(false);
+        setUserMotionOverride(null);
       }
     });
   }, []);
@@ -527,11 +527,11 @@ export function BotGraphLiveView({
 
       {/* Main diagram canvas: Ecosystem (default) vs Hierarchy Matrix */}
       <View style={styles.stageScrollWrap}>
-        <ScrollView
-          style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
-          contentContainerStyle={styles.stageScrollVContent}
-        >
-          {diagramMode === "flow" ? (
+        {diagramMode === "flow" ? (
+          <ScrollView
+            style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
+            contentContainerStyle={styles.stageScrollVContent}
+          >
             <BotCommandCenterFlowView
               topology={topology}
               visibleBots={visibleBots}
@@ -544,27 +544,39 @@ export function BotGraphLiveView({
               onSelect={onSelect}
               onOpenBotBlockedTasks={onOpenBotBlockedTasks}
             />
-          ) : (
-            <BotCommandCenterEcoView
-              topology={topology}
-              extraEdges={show30dOverlay ? historyOverlayEdges : undefined}
-              visibleBots={visibleBots}
-              groups={groupedData.groups}
-              groupBy={groupBy}
-              show30dOverlay={show30dOverlay}
-              motionEnabled={motionEnabled}
-              selectedKey={selectedKey}
-              containerWidth={graphPanelWidth}
-              palette={activePalette}
-              theme={theme}
-              onSelect={onSelect}
-              onOpenBotSchedules={onOpenBotSchedules}
-              onOpenBotBlockedTasks={onOpenBotBlockedTasks}
-            />
-          )}
-        </ScrollView>
+          </ScrollView>
+        ) : (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator
+            style={[styles.stageScrollH, { backgroundColor: activePalette.bg }]}
+            contentContainerStyle={styles.stageScrollHContent}
+          >
+            <ScrollView
+              style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
+              contentContainerStyle={styles.stageScrollVContent}
+            >
+              <BotCommandCenterEcoView
+                topology={topology}
+                extraEdges={show30dOverlay ? historyOverlayEdges : undefined}
+                visibleBots={visibleBots}
+                groups={groupedData.groups}
+                groupBy={groupBy}
+                show30dOverlay={show30dOverlay}
+                motionEnabled={motionEnabled}
+                selectedKey={selectedKey}
+                containerWidth={graphPanelWidth}
+                palette={activePalette}
+                theme={theme}
+                onSelect={onSelect}
+                onOpenBotSchedules={onOpenBotSchedules}
+                onOpenBotBlockedTasks={onOpenBotBlockedTasks}
+              />
+            </ScrollView>
+          </ScrollView>
+        )}
 
-        {graphPanelWidth < 960 && diagramMode === "eco" ? (
+        {graphPanelWidth < 920 && diagramMode === "eco" ? (
           <View
             testID="bot-live-canvas-scroll-fade"
             pointerEvents="none"
@@ -856,6 +868,13 @@ const styles = StyleSheet.create({
     position: "relative",
     minHeight: 0,
     minWidth: 0,
+  },
+  stageScrollH: {
+    flex: 1,
+    minHeight: 0,
+  },
+  stageScrollHContent: {
+    flexGrow: 1,
   },
   stageScrollV: {
     flex: 1,

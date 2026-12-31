@@ -2817,24 +2817,53 @@ export function subscribeSidebarKeyboardShortcuts(options: {
   };
 }
 
+function callWindowMatchMedia(query: string): {
+  matches: boolean;
+  addEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
+  removeEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
+  addListener?: (cb: (ev: { matches: boolean }) => void) => void;
+  removeListener?: (cb: (ev: { matches: boolean }) => void) => void;
+} | null {
+  if (Platform.OS !== "web") {
+    return null;
+  }
+  const host = globalThis as {
+    window?: {
+      matchMedia?: (q: string) => {
+        matches: boolean;
+        addEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
+        removeEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
+        addListener?: (cb: (ev: { matches: boolean }) => void) => void;
+        removeListener?: (cb: (ev: { matches: boolean }) => void) => void;
+      };
+    };
+    matchMedia?: (q: string) => {
+      matches: boolean;
+      addEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
+      removeEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
+      addListener?: (cb: (ev: { matches: boolean }) => void) => void;
+      removeListener?: (cb: (ev: { matches: boolean }) => void) => void;
+    };
+  };
+  try {
+    if (host.window && typeof host.window.matchMedia === "function") {
+      // Must keep `this === window` so native browser `Window.prototype.matchMedia` never throws Illegal invocation
+      return host.window.matchMedia(query) ?? null;
+    }
+    if (typeof host.matchMedia === "function") {
+      return host.matchMedia.call(globalThis, query) ?? null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function prefersReducedMotionWeb(): boolean {
   if (Platform.OS !== "web") {
     return false;
   }
-  const win = (
-    globalThis as {
-      window?: { matchMedia?: (query: string) => { matches: boolean } };
-      matchMedia?: (query: string) => { matches: boolean };
-    }
-  ).window;
-  const matchMediaFn =
-    win?.matchMedia ??
-    (globalThis as { matchMedia?: (query: string) => { matches: boolean } }).matchMedia;
-  try {
-    return Boolean(matchMediaFn?.("(prefers-reduced-motion: reduce)").matches);
-  } catch {
-    return false;
-  }
+  return Boolean(callWindowMatchMedia("(prefers-reduced-motion: reduce)")?.matches);
 }
 
 /**
@@ -2845,38 +2874,7 @@ export function subscribePrefersReducedMotionWeb(onChange: (reduced: boolean) =>
   if (Platform.OS !== "web") {
     return () => {};
   }
-  const win = (
-    globalThis as {
-      window?: {
-        matchMedia?: (query: string) => {
-          matches: boolean;
-          addEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
-          removeEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
-          addListener?: (cb: (ev: { matches: boolean }) => void) => void;
-          removeListener?: (cb: (ev: { matches: boolean }) => void) => void;
-        };
-      };
-      matchMedia?: (query: string) => {
-        matches: boolean;
-        addEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
-        removeEventListener?: (type: string, cb: (ev: { matches: boolean }) => void) => void;
-        addListener?: (cb: (ev: { matches: boolean }) => void) => void;
-        removeListener?: (cb: (ev: { matches: boolean }) => void) => void;
-      };
-    }
-  ).window;
-  const matchMediaFn =
-    win?.matchMedia ??
-    (globalThis as { matchMedia?: NonNullable<typeof win>["matchMedia"] }).matchMedia;
-  if (typeof matchMediaFn !== "function") {
-    return () => {};
-  }
-  let mql: ReturnType<NonNullable<typeof matchMediaFn>> | null = null;
-  try {
-    mql = matchMediaFn("(prefers-reduced-motion: reduce)");
-  } catch {
-    return () => {};
-  }
+  const mql = callWindowMatchMedia("(prefers-reduced-motion: reduce)");
   if (!mql) {
     return () => {};
   }
@@ -2886,13 +2884,13 @@ export function subscribePrefersReducedMotionWeb(onChange: (reduced: boolean) =>
   if (typeof mql.addEventListener === "function") {
     mql.addEventListener("change", listener);
     return () => {
-      mql?.removeEventListener?.("change", listener);
+      mql.removeEventListener?.("change", listener);
     };
   }
   if (typeof mql.addListener === "function") {
     mql.addListener(listener);
     return () => {
-      mql?.removeListener?.(listener);
+      mql.removeListener?.(listener);
     };
   }
   return () => {};

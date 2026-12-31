@@ -1,17 +1,19 @@
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import type {
-  BotGraphTopologyBotNode,
-  BotGraphTopologyEdge,
-  BotGraphTopologyMemberNode,
-  BotGraphTopologyPayload,
+import {
+  dedupeCrossKindEdgeItems,
+  type BotGraphTopologyBotNode,
+  type BotGraphTopologyEdge,
+  type BotGraphTopologyMemberNode,
+  type BotGraphTopologyPayload,
 } from "../shared/contracts.js";
 import { withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import {
   computeEcosystemGalaxyLayout,
+  computeMergedEdgeCount,
   resolveBucketBorderColor,
   resolveBucketColor,
   resolveBucketSoftColor,
@@ -65,18 +67,23 @@ function synthesizeEdge(ep: EcoEdgeSpec): BotGraphTopologyEdge {
   if (ep.sourceEdges.length === 1) {
     return ep.sourceEdges[0]!;
   }
-  const mergedItems = ep.sourceEdges.flatMap((se) => se.items);
-  const mergedRoots = Array.from(new Set(ep.sourceEdges.flatMap((se) => se.rootTaskIds)));
+  const deduped = dedupeCrossKindEdgeItems(ep.sourceEdges);
+  const mergedRoots = Array.from(
+    new Set([...ep.sourceEdges.flatMap((se) => se.rootTaskIds), ...deduped.dedupedTaskIds]),
+  );
+  const count = computeMergedEdgeCount(ep.sourceEdges, deduped.dedupedCount);
   return {
     edgeKey: ep.edgeKey,
     kind: ep.sourceEdges[0]?.kind ?? "delegation",
     layer: ep.isHistory ? "history_30d" : "active",
     fromNodeKey: ep.fromNodeKey,
     toNodeKey: ep.toNodeKey,
-    count: ep.count,
+    count,
+    dedupedTaskCount: deduped.dedupedTaskCount,
+    dedupedCount: deduped.dedupedCount,
     severity: ep.isBlocked ? "danger" : "normal",
     rootTaskIds: mergedRoots,
-    items: mergedItems,
+    items: [...deduped.items],
   };
 }
 
@@ -85,6 +92,41 @@ function buildStatusLabel(bucket: CommandCenterStatusBucket, t: TeamCollabTransl
   if (bucket === "warn") return t("botGraph.ccBucketPending");
   if (bucket === "run") return t("botGraph.ccBucketRunning");
   return t("botGraph.ccBucketSettled");
+}
+
+function resolveBotBadgeLabel(bot: BotGraphTopologyBotNode, t: TeamCollabTranslateFn): string {
+  const blockedCount = Math.max(0, bot.outgoingSummary?.blockedCount ?? 0);
+  const needsReply = Math.max(bot.needsReplyThreadCount ?? 0, bot.status === "needs_input" ? 1 : 0);
+  const waitingPerm = Math.max(
+    bot.waitingPermissionCount,
+    bot.status === "waiting_permission" ? 1 : 0,
+  );
+  const blockedByCallee = Math.max(0, bot.blockedByCalleeCount ?? 0);
+  const delegationWaiting = Math.max(
+    bot.delegationWaitingCount ?? 0,
+    bot.status === "delegation_waiting" ? 1 : 0,
+  );
+
+  if (blockedCount > 0 || bot.status === "error" || bot.driftAlertTaskCount > 0) {
+    const count = Math.max(1, blockedCount || bot.driftAlertTaskCount);
+    return t("botGraph.ccBotBlockedCount", { count });
+  }
+  if (waitingPerm > 0) {
+    return t("botGraph.ccBotApprovalCount", { count: waitingPerm });
+  }
+  if (needsReply > 0) {
+    return t("botGraph.ccBotReplyCount", { count: needsReply });
+  }
+  if (blockedByCallee > 0) {
+    return t("botGraph.blockedByCalleeCount", { count: blockedByCallee });
+  }
+  if (delegationWaiting > 0) {
+    return t("botGraph.runtimeStatusDelegationWaiting");
+  }
+  if (bot.status === "running") {
+    return t("botGraph.ccBotRunning");
+  }
+  return t("botGraph.ccBotIdle");
 }
 
 function webButtonProps(ariaLabel: string, onPress: () => void): Record<string, unknown> {
@@ -105,12 +147,11 @@ function webButtonProps(ariaLabel: string, onPress: () => void): Record<string, 
 
 /**
  * Organic Galaxy / Ecosystem view for Command Center v3.
- * - Zero rectangular outer boxes; uses dashed nebula cluster ellipses & project sub-rings.
- * - `@jerry` (or sanitized Owner) sits at visual center with reinforced primary ring tokens.
- * - Active Bots orbit with authentic `BotAvatar` icons/colors & non-overlapping status/blocked badges.
- * - Workspaces carry circular segmented 4-color progress rings + 4-quadrant satellite Agent dots.
- * - Breathing/flowing motion strictly gated by `motionEnabled` (default off on `prefers-reduced-motion`).
- * - Full keyboard/ARIA reachability on every interactive node and satellite hotspot.
+ * - Single logical pixel coordinate frame (`ecoLayout.width × ecoLayout.height`) shared 1:1
+ *   between SVG backdrop (rings/satellites/links) and HTML orbs, scaled uniformly together so
+ *   rings and nodes never drift on narrow, desktop, or ultrawide viewports.
+ * - Strictly separates left Command Orbit from right Status clusters (zero CMO/OPS overlap).
+ * - Zero rectangular outer boxes, zero trigger nodes, zero empty workspaces.
  */
 export function BotCommandCenterEcoView({
   topology,
@@ -132,7 +173,9 @@ export function BotCommandCenterEcoView({
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
   const [hoveredEdgeKey, setHoveredEdgeKey] = useState<string | null>(null);
 
-  const stageWidth = Math.max(960, Math.min(1260, Math.round(containerWidth)));
+  const logicalWidth = 1260;
+  const logicalHeight = groupBy === "project" ? 720 : 756;
+
   const ecoLayout = useMemo(
     () =>
       computeEcosystemGalaxyLayout({
@@ -142,11 +185,23 @@ export function BotCommandCenterEcoView({
         groups,
         show30dOverlay,
         palette,
-        width: stageWidth,
-        height: groupBy === "project" ? 680 : 640,
+        width: logicalWidth,
+        height: logicalHeight,
       }),
-    [topology, extraEdges, visibleBots, groups, show30dOverlay, palette, stageWidth, groupBy],
+    [topology, extraEdges, visibleBots, groups, show30dOverlay, palette, logicalHeight],
   );
+
+  // Uniform fit-to-view scale shared by SVG + HTML inside one parent frame
+  const fitScale = useMemo(() => {
+    const safeContainerW = Math.max(320, containerWidth - 6);
+    if (safeContainerW >= ecoLayout.width) {
+      return 1;
+    }
+    return Math.max(0.72, Math.min(1, safeContainerW / ecoLayout.width));
+  }, [containerWidth, ecoLayout.width]);
+
+  const scaledW = Math.round(ecoLayout.width * fitScale);
+  const scaledH = Math.round(ecoLayout.height * fitScale);
 
   const ownerRing = useMemo(() => resolveOwnerCenterRingTokens(palette), [palette]);
 
@@ -159,6 +214,7 @@ export function BotCommandCenterEcoView({
     () => new Map<string, BotGraphTopologyBotNode>(topology.bots.map((b) => [b.nodeKey, b])),
     [topology.bots],
   );
+
   const outgoingFormatters = useMemo(
     () => ({
       wsAgents: (ws: number, agents: number) =>
@@ -207,40 +263,43 @@ export function BotCommandCenterEcoView({
     [ecoLayout.clusters, palette],
   );
 
-  const handleEdgePress = (ep: EcoEdgeSpec) => {
-    if (ep.isBlocked && onOpenBotBlockedTasks) {
-      const fromBot = botByKey.get(ep.fromNodeKey);
-      const toBot = botByKey.get(ep.toNodeKey);
-      const botHasBlocked = (bot: BotGraphTopologyBotNode | undefined): boolean => {
-        if (!bot) return false;
-        const hasTask = (topology.tasks ?? []).some(
-          (tk) => tk.ownerBotId === bot.botId && tk.status === "blocked",
-        );
-        return hasTask || (bot.outgoingSummary?.blockedCount ?? 0) > 0;
-      };
-      const fromBlocked = botHasBlocked(fromBot);
-      const toBlocked = botHasBlocked(toBot);
-      let target: BotGraphTopologyBotNode | undefined;
-      if (fromBlocked && !toBlocked) {
-        target = fromBot;
-      } else if (toBlocked && !fromBlocked) {
-        target = toBot;
-      } else {
-        target = toBot ?? fromBot;
+  const handleEdgePress = useCallback(
+    (ep: EcoEdgeSpec) => {
+      if (ep.isBlocked && onOpenBotBlockedTasks) {
+        const fromBot = botByKey.get(ep.fromNodeKey);
+        const toBot = botByKey.get(ep.toNodeKey);
+        const botHasBlocked = (bot: BotGraphTopologyBotNode | undefined): boolean => {
+          if (!bot) return false;
+          const hasTask = (topology.tasks ?? []).some(
+            (tk) => tk.ownerBotId === bot.botId && tk.status === "blocked",
+          );
+          return hasTask || (bot.outgoingSummary?.blockedCount ?? 0) > 0;
+        };
+        const fromBlocked = botHasBlocked(fromBot);
+        const toBlocked = botHasBlocked(toBot);
+        let target: BotGraphTopologyBotNode | undefined;
+        if (fromBlocked && !toBlocked) {
+          target = fromBot;
+        } else if (toBlocked && !fromBlocked) {
+          target = toBot;
+        } else {
+          target = toBot ?? fromBot;
+        }
+        if (target) {
+          onOpenBotBlockedTasks(target);
+          return;
+        }
       }
-      if (target) {
-        onOpenBotBlockedTasks(target);
-        return;
+      if (ep.sourceEdges.length > 0) {
+        onSelect({
+          kind: "edge",
+          edge: synthesizeEdge(ep),
+          ...(ep.sourceEdges.length > 1 ? { sourceEdges: ep.sourceEdges } : {}),
+        });
       }
-    }
-    if (ep.sourceEdges.length > 0) {
-      onSelect({
-        kind: "edge",
-        edge: synthesizeEdge(ep),
-        ...(ep.sourceEdges.length > 1 ? { sourceEdges: ep.sourceEdges } : {}),
-      });
-    }
-  };
+    },
+    [botByKey, onOpenBotBlockedTasks, onSelect, topology.tasks],
+  );
 
   const svgEdges: CommandCenterEcoSvgEdgeSpec[] = useMemo(
     () =>
@@ -288,8 +347,7 @@ export function BotCommandCenterEcoView({
           onHoverOut: () => setHoveredEdgeKey((cur) => (cur === ep.edgeKey ? null : cur)),
         };
       }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ecoLayout.edges, hoveredEdgeKey, selectedKey, palette, t],
+    [ecoLayout.edges, handleEdgePress, hoveredEdgeKey, selectedKey, palette, t],
   );
 
   const svgRings: CommandCenterEcoSvgRingSpec[] = useMemo(
@@ -339,9 +397,6 @@ export function BotCommandCenterEcoView({
     [groups],
   );
 
-  const pctScaleX = (px: number) => `${((px / ecoLayout.width) * 100).toFixed(2)}%`;
-  const pctScaleY = (py: number) => `${((py / ecoLayout.height) * 100).toFixed(2)}%`;
-
   const renderOwnerButton = (owner: {
     member: BotGraphTopologyMemberNode;
     cx: number;
@@ -359,15 +414,21 @@ export function BotCommandCenterEcoView({
       total: totalAgentsCount,
     });
     const onPress = () => onSelect({ kind: "member", member: owner.member });
+    let borderWidth = 1.5;
+    if (isSelected || isFocused) {
+      borderWidth = 3;
+    } else if (isPrimary) {
+      borderWidth = 2.5;
+    }
     return (
       <View
         key={owner.member.nodeKey}
         style={[
           styles.absoluteAnchor,
           {
-            left: pctScaleX(owner.cx) as unknown as number,
-            top: pctScaleY(owner.cy) as unknown as number,
-            transform: [{ translateX: -owner.r }, { translateY: -owner.r }],
+            left: owner.cx - owner.r,
+            top: owner.cy - owner.r,
+            zIndex: 4,
           },
         ]}
       >
@@ -387,11 +448,7 @@ export function BotCommandCenterEcoView({
               borderRadius: owner.r,
               backgroundColor: ownerRing.innerBackgroundColor,
               borderColor: isSelected || isFocused ? palette.accent : ownerRing.outerBorderColor,
-              borderWidth: (() => {
-                if (isSelected || isFocused) return 3;
-                if (isPrimary) return 2.5;
-                return 1.5;
-              })(),
+              borderWidth,
             },
           ]}
         >
@@ -414,483 +471,507 @@ export function BotCommandCenterEcoView({
     );
   };
 
+  const scaleTransformStyle =
+    fitScale < 1 && Platform.OS === "web"
+      ? ({
+          transform: `scale(${fitScale.toFixed(4)})`,
+          transformOrigin: "top left",
+        } as object)
+      : undefined;
+
   return (
     <View
       testID="bot-live-canvas"
       style={[
-        styles.canvasShell,
+        styles.outerFrame,
         {
-          width: "100%",
-          minHeight: Math.min(620, ecoLayout.height),
-          aspectRatio: ecoLayout.width / ecoLayout.height,
+          width: scaledW,
+          height: scaledH,
           backgroundColor: palette.bg,
         },
       ]}
     >
-      {/* Web-only SVG backdrop: organic nebula clusters, orbit rings, animated links, rings, satellites */}
-      <CommandCenterEcoSvgLayer
-        width={ecoLayout.width}
-        height={ecoLayout.height}
-        orbitCenterX={ecoLayout.orbitCenterX}
-        orbitCenterY={ecoLayout.orbitCenterY}
-        orbitRadius={ecoLayout.orbitRadius}
-        orbitStroke={withColorAlpha(palette.accent, palette.isDark ? 0.3 : 0.25)}
-        accentColor={palette.accent}
-        clusters={svgClusters}
-        edges={svgEdges}
-        rings={svgRings}
-        satellites={svgSatellites}
-        motionEnabled={motionEnabled}
-        isDark={palette.isDark}
-      />
+      <View
+        style={[
+          styles.canvasShell,
+          {
+            width: ecoLayout.width,
+            height: ecoLayout.height,
+            backgroundColor: palette.bg,
+          },
+          scaleTransformStyle,
+        ]}
+      >
+        {/* Web-only SVG backdrop sharing exact 1:1 logical pixel coordinates with HTML nodes */}
+        <CommandCenterEcoSvgLayer
+          width={ecoLayout.width}
+          height={ecoLayout.height}
+          orbitCenterX={ecoLayout.orbitCenterX}
+          orbitCenterY={ecoLayout.orbitCenterY}
+          orbitRadius={ecoLayout.orbitRadius}
+          orbitStroke={withColorAlpha(palette.accent, palette.isDark ? 0.3 : 0.25)}
+          accentColor={palette.accent}
+          clusters={svgClusters}
+          edges={svgEdges}
+          rings={svgRings}
+          satellites={svgSatellites}
+          motionEnabled={motionEnabled}
+          isDark={palette.isDark}
+        />
 
-      {/* Cluster pill headers (strictly organic floating labels, zero outer rectangles) */}
-      {ecoLayout.clusters.map((c) => {
-        const accentColor = resolveBucketColor(c.bucket, palette);
-        const softBg = resolveBucketSoftColor(c.bucket, palette);
-        const borderCol = resolveBucketBorderColor(c.bucket, palette);
-        const headerY = Math.max(16, c.cy - c.ry - 10);
-        return (
-          <React.Fragment key={`clabel:${c.clusterKey}`}>
-            <View
-              testID={`cc-eco-cluster-${c.clusterKey}`}
-              pointerEvents="none"
-              style={[
-                styles.clusterLabelAnchor,
-                {
-                  left: pctScaleX(c.cx) as unknown as number,
-                  top: pctScaleY(headerY) as unknown as number,
-                },
-              ]}
-            >
+        {/* Cluster pill headers + sub-cluster project captions */}
+        {ecoLayout.clusters.map((c) => {
+          const accentColor = resolveBucketColor(c.bucket, palette);
+          const borderCol = resolveBucketBorderColor(c.bucket, palette);
+          const headerY = Math.max(8, c.cy - c.ry - 11);
+          return (
+            <React.Fragment key={`clabel:${c.clusterKey}`}>
               <View
+                testID={`cc-eco-cluster-${c.clusterKey}`}
+                pointerEvents="none"
                 style={[
-                  styles.clusterPill,
+                  styles.clusterLabelAnchor,
                   {
-                    backgroundColor: palette.surface1,
-                    borderColor: borderCol,
+                    left: c.cx - 125,
+                    top: headerY,
+                    width: 250,
                   },
                 ]}
               >
-                <View style={[styles.statusDot, { backgroundColor: accentColor }]} />
-                <Text numberOfLines={1} style={[styles.clusterPillText, { color: palette.text }]}>
-                  {c.groupKind === "status"
-                    ? t("botGraph.ccClusterStatusSummary", {
-                        label: c.label,
-                        ws: c.workspaceCount,
-                        done: c.counts.ok,
-                        total: c.counts.total,
-                        pct: c.counts.okPct,
-                      })
-                    : t("botGraph.ccClusterProjectSummary", {
-                        label: c.label,
-                        done: c.counts.ok,
-                        total: c.counts.total,
-                        pct: c.counts.okPct,
-                      })}
-                </Text>
+                <View
+                  style={[
+                    styles.clusterPill,
+                    {
+                      backgroundColor: palette.surface1,
+                      borderColor: borderCol,
+                    },
+                  ]}
+                >
+                  <View style={[styles.statusDot, { backgroundColor: accentColor }]} />
+                  <Text numberOfLines={1} style={[styles.clusterPillText, { color: palette.text }]}>
+                    {c.groupKind === "status"
+                      ? t("botGraph.ccClusterStatusSummary", {
+                          label: c.label,
+                          ws: c.workspaceCount,
+                          done: c.counts.ok,
+                          total: c.counts.total,
+                          pct: c.counts.okPct,
+                        })
+                      : t("botGraph.ccClusterProjectSummary", {
+                          label: c.label,
+                          done: c.counts.ok,
+                          total: c.counts.total,
+                          pct: c.counts.okPct,
+                        })}
+                  </Text>
+                </View>
               </View>
-            </View>
 
-            {/* Sub-cluster project captions inside `按状态` nebula pods */}
-            {c.subClusters.map((sc) => (
-              <View
-                key={`sclabel:${sc.subKey}`}
-                pointerEvents="none"
+              {c.subClusters.map((sc) => (
+                <View
+                  key={`sclabel:${sc.subKey}`}
+                  pointerEvents="none"
+                  style={[
+                    styles.subClusterLabelAnchor,
+                    {
+                      left: sc.cx - 72,
+                      top: Math.max(20, sc.cy - sc.ry - 8),
+                      width: 144,
+                    },
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.subClusterLabelText,
+                      {
+                        color: palette.textSecondary,
+                        backgroundColor: palette.surface1,
+                        borderColor: withColorAlpha(palette.textMuted, 0.35),
+                        borderWidth: 1,
+                      },
+                    ]}
+                  >
+                    {sc.label}
+                  </Text>
+                </View>
+              ))}
+            </React.Fragment>
+          );
+        })}
+
+        {/* Clickable edge count capsules for real collaboration & 30d history edges */}
+        {ecoLayout.edges
+          .filter((ep) => ep.sourceEdges.length > 0)
+          .map((ep) => {
+            let stroke = resolveBucketColor(ep.bucket, palette);
+            if (ep.isHistory) {
+              stroke = palette.textMuted;
+            } else if (ep.isBlocked) {
+              stroke = palette.bad;
+            }
+            const edgeAria = t("botGraph.ccEdgeAriaLabel", { count: ep.count });
+            const onEdgePress = () => handleEdgePress(ep);
+            return (
+              <Pressable
+                key={`cap:${ep.edgeKey}`}
+                testID={`bot-live-edge-cap-${ep.edgeKey}`}
+                accessibilityRole="button"
+                accessibilityLabel={edgeAria}
+                onPress={onEdgePress}
+                onHoverIn={() => setHoveredEdgeKey(ep.edgeKey)}
+                onHoverOut={() => setHoveredEdgeKey((cur) => (cur === ep.edgeKey ? null : cur))}
+                {...webButtonProps(edgeAria, onEdgePress)}
                 style={[
-                  styles.subClusterLabelAnchor,
+                  styles.edgeCap,
                   {
-                    left: pctScaleX(sc.cx) as unknown as number,
-                    top: pctScaleY(Math.max(24, sc.cy - sc.ry + 2)) as unknown as number,
+                    left: ep.midX - 11,
+                    top: ep.midY - 9,
+                    backgroundColor: palette.surface1,
+                    borderColor: stroke,
+                  },
+                ]}
+              >
+                <Text style={[styles.edgeCapText, { color: stroke }]}>{ep.count}</Text>
+              </Pressable>
+            );
+          })}
+
+        {/* Center Owner node + extra owners */}
+        {ecoLayout.owner ? renderOwnerButton(ecoLayout.owner) : null}
+        {ecoLayout.extraOwners.map((eo) => renderOwnerButton(eo))}
+
+        {/* Orbiting Active Bots with authentic `BotAvatar` icons & colors */}
+        {ecoLayout.bots.map((bn) => {
+          const { bot } = bn;
+          const avatarAccent = resolveBotAvatarThemeAccent(bot, palette.isDark, palette.surface1);
+          const bucketColor = resolveBucketColor(bn.bucket, palette);
+          const isSelected = selectedKey === bot.nodeKey;
+          const isFocused = focusedKey === bot.nodeKey;
+          const blockedCount = Math.max(0, bot.outgoingSummary?.blockedCount ?? 0);
+          const corners = computeLiveBotCornerBadges({
+            bot,
+            historyCount: historyCountsByBot.get(bot.botId) ?? 0,
+            referenceIso: topology.generatedAt,
+          });
+          let scheduleBadgeText: string | null = null;
+          if (corners.firstScheduleTime) {
+            scheduleBadgeText =
+              corners.extraScheduleCount > 0
+                ? `${corners.firstScheduleTime} (${t("botGraph.liveScheduleMoreCount", { count: corners.extraScheduleCount })})`
+                : corners.firstScheduleTime;
+          }
+          const badgeLabel = resolveBotBadgeLabel(bot, t);
+          const ariaLabel = t("botGraph.ccBotAriaLabel", {
+            name: bn.shortLabel,
+            status: badgeLabel,
+          });
+          const onBotPress = () => onSelect({ kind: "bot", bot });
+          const orbSize = bn.r * 2;
+          let botBorderColor = avatarAccent.ringBorder;
+          if (isSelected || isFocused) {
+            botBorderColor = palette.accent;
+          } else if (bn.bucket === "bad") {
+            botBorderColor = palette.bad;
+          } else if (bn.bucket === "warn") {
+            botBorderColor = palette.warn;
+          }
+
+          return (
+            <View
+              key={bot.nodeKey}
+              style={[
+                styles.absoluteAnchor,
+                {
+                  left: bn.cx - bn.r,
+                  top: bn.cy - bn.r,
+                  zIndex: 5,
+                },
+              ]}
+            >
+              <Pressable
+                testID={`graph-node-${bot.nodeKey}`}
+                accessibilityRole="button"
+                accessibilityLabel={ariaLabel}
+                onPress={onBotPress}
+                onFocus={() => setFocusedKey(bot.nodeKey)}
+                onBlur={() => setFocusedKey((cur) => (cur === bot.nodeKey ? null : cur))}
+                {...webButtonProps(ariaLabel, onBotPress)}
+                style={[
+                  styles.botOrb,
+                  {
+                    width: orbSize,
+                    height: orbSize,
+                    borderRadius: bn.r,
+                    backgroundColor: palette.surface1,
+                    borderColor: botBorderColor,
+                    borderWidth: isSelected || isFocused ? 3 : 2,
+                  },
+                ]}
+              >
+                <BotAvatar
+                  avatar={bot.avatar}
+                  avatarDataUri={bot.avatarDataUri}
+                  size={28}
+                  status={bot.status}
+                  showBadges={false}
+                  theme={theme}
+                />
+              </Pressable>
+
+              {/* Non-overlapping bot label + status badge underneath orb */}
+              <View style={[styles.botCaptionWrap, { top: orbSize + 2, left: bn.r - 56 }]}>
+                <Text numberOfLines={1} style={[styles.botShortLabel, { color: palette.text }]}>
+                  {bn.shortLabel}
+                </Text>
+                <Pressable
+                  testID={`bot-badge-status-${bot.botId}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={ariaLabel}
+                  onPress={() => {
+                    if (
+                      (blockedCount > 0 || bot.driftAlertTaskCount > 0) &&
+                      onOpenBotBlockedTasks
+                    ) {
+                      onOpenBotBlockedTasks(bot);
+                    } else {
+                      onBotPress();
+                    }
+                  }}
+                  style={[
+                    styles.botStatusPill,
+                    {
+                      backgroundColor: resolveBucketSoftColor(bn.bucket, palette),
+                      borderColor: resolveBucketBorderColor(bn.bucket, palette),
+                    },
+                  ]}
+                >
+                  <Text numberOfLines={1} style={[styles.botStatusText, { color: bucketColor }]}>
+                    {badgeLabel}
+                  </Text>
+                </Pressable>
+              </View>
+
+              {/* Compact corner schedule pill outside the orb */}
+              {scheduleBadgeText ? (
+                <Pressable
+                  testID={`bot-badge-in-${bot.botId}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={t("botGraph.liveScheduleBadgeTooltip", {
+                    time: scheduleBadgeText,
+                  })}
+                  onPress={() => onOpenBotSchedules(bot)}
+                  style={[
+                    styles.botScheduleDot,
+                    {
+                      backgroundColor: palette.surface1,
+                      borderColor: palette.accent,
+                    },
+                  ]}
+                >
+                  <Icon name="Clock" size={10} color={palette.accent} />
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.botScheduleText, { color: palette.accent }]}
+                  >
+                    {scheduleBadgeText}
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {/* Optional 30d history count pill when overlay is active */}
+              {show30dOverlay ? (
+                <View
+                  testID={`bot-badge-hist-${bot.botId}`}
+                  style={[
+                    styles.botHistPill,
+                    {
+                      backgroundColor: palette.surface2,
+                      borderColor: palette.borderStrong,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.botHistText, { color: palette.textSecondary }]}>
+                    {t("botGraph.liveHistoryBadge", { count: corners.historyCount })}
+                  </Text>
+                </View>
+              ) : null}
+
+              {/* Outgoing blocked/summary count hotspot */}
+              {blockedCount > 0 ? (
+                <Pressable
+                  testID={`bot-badge-out-${bot.botId}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={t("botGraph.liveOpenBotBlockedA11y", {
+                    name: bn.shortLabel,
+                    count: blockedCount,
+                  })}
+                  onPress={() =>
+                    onOpenBotBlockedTasks ? onOpenBotBlockedTasks(bot) : onBotPress()
+                  }
+                  style={[
+                    styles.botBlockedCorner,
+                    {
+                      backgroundColor: palette.bad,
+                      borderColor: palette.surface1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.botBlockedCornerText, { color: palette.badFg }]}>
+                    {blockedCount}
+                  </Text>
+                </Pressable>
+              ) : (
+                (() => {
+                  const outLabel = formatOutgoingSummaryLabel(
+                    bot.outgoingSummary,
+                    outgoingFormatters,
+                  );
+                  if (!outLabel) return null;
+                  return (
+                    <Pressable
+                      testID={`bot-badge-out-${bot.botId}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={outLabel}
+                      onPress={onBotPress}
+                      style={[
+                        styles.botOutSummaryPill,
+                        {
+                          backgroundColor: palette.surface2,
+                          borderColor: palette.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.botOutSummaryText, { color: palette.textSecondary }]}
+                      >
+                        {outLabel}
+                      </Text>
+                    </Pressable>
+                  );
+                })()
+              )}
+            </View>
+          );
+        })}
+
+        {/* Circular Workspace Nodes aligned 1:1 with SVG segmented progress rings */}
+        {ecoLayout.workspaceNodes.map((wn) => {
+          const wg = wn.entry.workspace;
+          const isSelected = selectedKey === wg.nodeKey;
+          const isFocused = focusedKey === wg.nodeKey;
+          const size = wn.r * 2;
+          const bucketColor = resolveBucketColor(wn.entry.dominantBucket, palette);
+          const ariaLabel = t("botGraph.ccWorkspaceAriaLabel", {
+            name: wn.entry.workspaceLabel,
+            done: wn.entry.counts.ok,
+            total: wn.entry.counts.total,
+          });
+          const onWsPress = () => onSelect({ kind: "workspace", workspace: wg });
+
+          return (
+            <View
+              key={wg.nodeKey}
+              style={[
+                styles.absoluteAnchor,
+                {
+                  left: wn.cx - wn.r,
+                  top: wn.cy - wn.r,
+                  zIndex: 3,
+                },
+              ]}
+            >
+              <Pressable
+                testID={`graph-node-${wg.nodeKey}`}
+                accessibilityRole="button"
+                accessibilityLabel={ariaLabel}
+                onPress={onWsPress}
+                onFocus={() => setFocusedKey(wg.nodeKey)}
+                onBlur={() => setFocusedKey((cur) => (cur === wg.nodeKey ? null : cur))}
+                {...webButtonProps(ariaLabel, onWsPress)}
+                style={[
+                  styles.wsOrb,
+                  {
+                    width: size,
+                    height: size,
+                    borderRadius: wn.r,
+                    backgroundColor: palette.surface1,
+                    borderColor:
+                      isSelected || isFocused ? palette.accent : withColorAlpha(bucketColor, 0.45),
+                    borderWidth: isSelected || isFocused ? 2.5 : 1,
                   },
                 ]}
               >
                 <Text
+                  testID={`cc-eco-ws-ratio-${wg.workspaceId ?? wg.nodeKey}`}
+                  numberOfLines={1}
+                  style={[styles.wsRatioText, { color: palette.text }]}
+                >
+                  {`${wn.entry.counts.ok}/${wn.entry.counts.total}`}
+                </Text>
+                <Text numberOfLines={1} style={[styles.wsAgentsSub, { color: palette.textMuted }]}>
+                  {t("botGraph.ccWsAgentsShort", { count: wn.entry.counts.total })}
+                </Text>
+              </Pressable>
+
+              <View
+                pointerEvents="none"
+                style={[styles.wsLabelWrap, { top: size + 8, left: wn.r - 72 }]}
+              >
+                <Text
+                  testID={`cc-eco-ws-label-${wg.workspaceId ?? wg.nodeKey}`}
                   numberOfLines={1}
                   style={[
-                    styles.subClusterLabelText,
-                    { color: palette.textSecondary, backgroundColor: softBg },
+                    styles.wsLabelText,
+                    {
+                      color: palette.textSecondary,
+                      backgroundColor: withColorAlpha(palette.bg, 0.88),
+                    },
                   ]}
                 >
-                  {sc.label}
+                  {wn.label}
                 </Text>
+                <View
+                  testID={`ws-badge-status-${wg.workspaceId ?? wg.nodeKey}`}
+                  style={[
+                    styles.wsStatusBadge,
+                    {
+                      backgroundColor: resolveBucketSoftColor(wn.entry.dominantBucket, palette),
+                      borderColor: resolveBucketBorderColor(wn.entry.dominantBucket, palette),
+                    },
+                  ]}
+                >
+                  <Text style={[styles.wsStatusBadgeText, { color: bucketColor }]}>
+                    {buildStatusLabel(wn.entry.dominantBucket, t)}
+                  </Text>
+                </View>
               </View>
-            ))}
-          </React.Fragment>
-        );
-      })}
-
-      {/* Clickable edge count capsules for real collaboration & 30d history edges */}
-      {ecoLayout.edges
-        .filter((ep) => ep.sourceEdges.length > 0)
-        .map((ep) => {
-          let stroke = resolveBucketColor(ep.bucket, palette);
-          if (ep.isHistory) {
-            stroke = palette.textMuted;
-          } else if (ep.isBlocked) {
-            stroke = palette.bad;
-          }
-          const edgeAria = t("botGraph.ccEdgeAriaLabel", { count: ep.count });
-          const onEdgePress = () => handleEdgePress(ep);
-          return (
-            <Pressable
-              key={`cap:${ep.edgeKey}`}
-              testID={`bot-live-edge-cap-${ep.edgeKey}`}
-              accessibilityRole="button"
-              accessibilityLabel={edgeAria}
-              onPress={onEdgePress}
-              onHoverIn={() => setHoveredEdgeKey(ep.edgeKey)}
-              onHoverOut={() => setHoveredEdgeKey((cur) => (cur === ep.edgeKey ? null : cur))}
-              {...webButtonProps(edgeAria, onEdgePress)}
-              style={[
-                styles.edgeCap,
-                {
-                  left: pctScaleX(ep.midX) as unknown as number,
-                  top: pctScaleY(ep.midY) as unknown as number,
-                  backgroundColor: palette.surface1,
-                  borderColor: stroke,
-                },
-              ]}
-            >
-              <Text style={[styles.edgeCapText, { color: stroke }]}>{ep.count}</Text>
-            </Pressable>
+            </View>
           );
         })}
-
-      {/* Center Owner node + extra owners */}
-      {ecoLayout.owner ? renderOwnerButton(ecoLayout.owner) : null}
-      {ecoLayout.extraOwners.map((eo) => renderOwnerButton(eo))}
-
-      {/* Orbiting Active Bots with authentic `BotAvatar` icons & colors */}
-      {ecoLayout.bots.map((bn) => {
-        const { bot } = bn;
-        const avatarAccent = resolveBotAvatarThemeAccent(bot, palette.isDark, palette.surface1);
-        const bucketColor = resolveBucketColor(bn.bucket, palette);
-        const isSelected = selectedKey === bot.nodeKey;
-        const isFocused = focusedKey === bot.nodeKey;
-        const needsReply = Math.max(
-          bot.needsReplyThreadCount ?? 0,
-          bot.status === "needs_input" ? 1 : 0,
-        );
-        const blockedCount = Math.max(0, bot.outgoingSummary?.blockedCount ?? 0);
-        const corners = computeLiveBotCornerBadges({
-          bot,
-          historyCount: historyCountsByBot.get(bot.botId) ?? 0,
-          referenceIso: topology.generatedAt,
-        });
-        let scheduleBadgeText: string | null = null;
-        if (corners.firstScheduleTime) {
-          scheduleBadgeText =
-            corners.extraScheduleCount > 0
-              ? `${corners.firstScheduleTime} (${t("botGraph.liveScheduleMoreCount", { count: corners.extraScheduleCount })})`
-              : corners.firstScheduleTime;
-        }
-
-        let badgeLabel = t("botGraph.ccBotIdle");
-        if (blockedCount > 0 || bot.status === "error") {
-          badgeLabel = t("botGraph.ccBotBlockedCount", { count: Math.max(1, blockedCount) });
-        } else if (needsReply > 0) {
-          badgeLabel = t("botGraph.ccBotReplyCount", { count: needsReply });
-        } else if (bot.status === "running") {
-          badgeLabel = t("botGraph.ccBotRunning");
-        } else if (bot.waitingPermissionCount > 0) {
-          badgeLabel = t("botGraph.ccBotApprovalCount", { count: bot.waitingPermissionCount });
-        }
-
-        const ariaLabel = t("botGraph.ccBotAriaLabel", {
-          name: bn.shortLabel,
-          status: badgeLabel,
-        });
-        const onBotPress = () => onSelect({ kind: "bot", bot });
-        const orbSize = bn.r * 2;
-
-        return (
-          <View
-            key={bot.nodeKey}
-            style={[
-              styles.absoluteAnchor,
-              {
-                left: pctScaleX(bn.cx) as unknown as number,
-                top: pctScaleY(bn.cy) as unknown as number,
-                transform: [{ translateX: -bn.r }, { translateY: -bn.r }],
-                zIndex: 4,
-              },
-            ]}
-          >
-            <Pressable
-              testID={`graph-node-${bot.nodeKey}`}
-              accessibilityRole="button"
-              accessibilityLabel={ariaLabel}
-              onPress={onBotPress}
-              onFocus={() => setFocusedKey(bot.nodeKey)}
-              onBlur={() => setFocusedKey((cur) => (cur === bot.nodeKey ? null : cur))}
-              {...webButtonProps(ariaLabel, onBotPress)}
-              style={[
-                styles.botOrb,
-                {
-                  width: orbSize,
-                  height: orbSize,
-                  borderRadius: bn.r,
-                  backgroundColor: palette.surface1,
-                  borderColor: (() => {
-                    if (isSelected || isFocused) return palette.accent;
-                    if (bn.bucket === "bad") return palette.bad;
-                    if (bn.bucket === "warn") return palette.warn;
-                    return avatarAccent.ringBorder;
-                  })(),
-                  borderWidth: isSelected || isFocused ? 3 : 2,
-                },
-              ]}
-            >
-              <BotAvatar
-                avatar={bot.avatar}
-                avatarDataUri={bot.avatarDataUri}
-                size={30}
-                status={bot.status}
-                showBadges={false}
-                theme={theme}
-              />
-            </Pressable>
-
-            {/* Non-overlapping bot label + status badge underneath orb */}
-            <View style={styles.botCaptionWrap}>
-              <Text numberOfLines={1} style={[styles.botShortLabel, { color: palette.text }]}>
-                {bn.shortLabel}
-              </Text>
-              <Pressable
-                testID={`bot-badge-status-${bot.botId}`}
-                accessibilityRole="button"
-                accessibilityLabel={ariaLabel}
-                onPress={() => {
-                  if ((blockedCount > 0 || bot.driftAlertTaskCount > 0) && onOpenBotBlockedTasks) {
-                    onOpenBotBlockedTasks(bot);
-                  } else {
-                    onBotPress();
-                  }
-                }}
-                style={[
-                  styles.botStatusPill,
-                  {
-                    backgroundColor: resolveBucketSoftColor(bn.bucket, palette),
-                    borderColor: resolveBucketBorderColor(bn.bucket, palette),
-                  },
-                ]}
-              >
-                <Text numberOfLines={1} style={[styles.botStatusText, { color: bucketColor }]}>
-                  {badgeLabel}
-                </Text>
-              </Pressable>
-            </View>
-
-            {/* Compact corner schedule pill outside the orb (never covers avatar) */}
-            {scheduleBadgeText ? (
-              <Pressable
-                testID={`bot-badge-in-${bot.botId}`}
-                accessibilityRole="button"
-                accessibilityLabel={t("botGraph.liveScheduleBadgeTooltip", {
-                  time: scheduleBadgeText,
-                })}
-                onPress={() => onOpenBotSchedules(bot)}
-                style={[
-                  styles.botScheduleDot,
-                  {
-                    backgroundColor: palette.surface1,
-                    borderColor: palette.accent,
-                  },
-                ]}
-              >
-                <Icon name="Clock" size={10} color={palette.accent} />
-                <Text numberOfLines={1} style={[styles.botScheduleText, { color: palette.accent }]}>
-                  {scheduleBadgeText}
-                </Text>
-              </Pressable>
-            ) : null}
-
-            {/* Optional 30d history count pill when overlay is active */}
-            {show30dOverlay ? (
-              <View
-                testID={`bot-badge-hist-${bot.botId}`}
-                style={[
-                  styles.botHistPill,
-                  {
-                    backgroundColor: palette.surface2,
-                    borderColor: palette.borderStrong,
-                  },
-                ]}
-              >
-                <Text style={[styles.botHistText, { color: palette.textSecondary }]}>
-                  {t("botGraph.liveHistoryBadge", { count: corners.historyCount })}
-                </Text>
-              </View>
-            ) : null}
-
-            {/* Outgoing blocked/summary count hotspot */}
-            {blockedCount > 0 ? (
-              <Pressable
-                testID={`bot-badge-out-${bot.botId}`}
-                accessibilityRole="button"
-                accessibilityLabel={t("botGraph.liveOpenBotBlockedA11y", {
-                  name: bn.shortLabel,
-                  count: blockedCount,
-                })}
-                onPress={() => (onOpenBotBlockedTasks ? onOpenBotBlockedTasks(bot) : onBotPress())}
-                style={[
-                  styles.botBlockedCorner,
-                  {
-                    backgroundColor: palette.bad,
-                    borderColor: palette.surface1,
-                  },
-                ]}
-              >
-                <Text style={[styles.botBlockedCornerText, { color: palette.badFg }]}>
-                  {blockedCount}
-                </Text>
-              </Pressable>
-            ) : (
-              (() => {
-                const outLabel = formatOutgoingSummaryLabel(
-                  bot.outgoingSummary,
-                  outgoingFormatters,
-                );
-                if (!outLabel) return null;
-                return (
-                  <Pressable
-                    testID={`bot-badge-out-${bot.botId}`}
-                    accessibilityRole="button"
-                    accessibilityLabel={outLabel}
-                    onPress={onBotPress}
-                    style={[
-                      styles.botOutSummaryPill,
-                      {
-                        backgroundColor: palette.surface2,
-                        borderColor: palette.border,
-                      },
-                    ]}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.botOutSummaryText, { color: palette.textSecondary }]}
-                    >
-                      {outLabel}
-                    </Text>
-                  </Pressable>
-                );
-              })()
-            )}
-          </View>
-        );
-      })}
-
-      {/* Circular Workspace Nodes with generous labels & segmented SVG progress ring alignment */}
-      {ecoLayout.workspaceNodes.map((wn) => {
-        const wg = wn.entry.workspace;
-        const isSelected = selectedKey === wg.nodeKey;
-        const isFocused = focusedKey === wg.nodeKey;
-        const size = wn.r * 2;
-        const bucketColor = resolveBucketColor(wn.entry.dominantBucket, palette);
-        const ariaLabel = t("botGraph.ccWorkspaceAriaLabel", {
-          name: wn.entry.workspaceLabel,
-          done: wn.entry.counts.ok,
-          total: wn.entry.counts.total,
-        });
-        const onWsPress = () => onSelect({ kind: "workspace", workspace: wg });
-
-        return (
-          <View
-            key={wg.nodeKey}
-            style={[
-              styles.absoluteAnchor,
-              {
-                left: pctScaleX(wn.cx) as unknown as number,
-                top: pctScaleY(wn.cy) as unknown as number,
-                transform: [{ translateX: -wn.r }, { translateY: -wn.r }],
-                zIndex: 3,
-              },
-            ]}
-          >
-            <Pressable
-              testID={`graph-node-${wg.nodeKey}`}
-              accessibilityRole="button"
-              accessibilityLabel={ariaLabel}
-              onPress={onWsPress}
-              onFocus={() => setFocusedKey(wg.nodeKey)}
-              onBlur={() => setFocusedKey((cur) => (cur === wg.nodeKey ? null : cur))}
-              {...webButtonProps(ariaLabel, onWsPress)}
-              style={[
-                styles.wsOrb,
-                {
-                  width: size,
-                  height: size,
-                  borderRadius: wn.r,
-                  backgroundColor: palette.surface1,
-                  borderColor:
-                    isSelected || isFocused ? palette.accent : withColorAlpha(bucketColor, 0.45),
-                  borderWidth: isSelected || isFocused ? 2.5 : 1,
-                },
-              ]}
-            >
-              <Text
-                testID={`cc-eco-ws-ratio-${wg.workspaceId ?? wg.nodeKey}`}
-                numberOfLines={1}
-                style={[styles.wsRatioText, { color: palette.text }]}
-              >
-                {`${wn.entry.counts.ok}/${wn.entry.counts.total}`}
-              </Text>
-              <Text numberOfLines={1} style={[styles.wsAgentsSub, { color: palette.textMuted }]}>
-                {t("botGraph.ccWsAgentsShort", { count: wn.entry.counts.total })}
-              </Text>
-            </Pressable>
-
-            <View pointerEvents="none" style={styles.wsLabelWrap}>
-              <Text
-                testID={`cc-eco-ws-label-${wg.workspaceId ?? wg.nodeKey}`}
-                numberOfLines={1}
-                style={[
-                  styles.wsLabelText,
-                  {
-                    color: palette.textSecondary,
-                    backgroundColor: withColorAlpha(palette.bg, 0.85),
-                  },
-                ]}
-              >
-                {wn.label}
-              </Text>
-              <View
-                testID={`ws-badge-status-${wg.workspaceId ?? wg.nodeKey}`}
-                style={[
-                  styles.wsStatusBadge,
-                  {
-                    backgroundColor: resolveBucketSoftColor(wn.entry.dominantBucket, palette),
-                    borderColor: resolveBucketBorderColor(wn.entry.dominantBucket, palette),
-                  },
-                ]}
-              >
-                <Text style={[styles.wsStatusBadgeText, { color: bucketColor }]}>
-                  {buildStatusLabel(wn.entry.dominantBucket, t)}
-                </Text>
-              </View>
-            </View>
-          </View>
-        );
-      })}
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  canvasShell: {
+  outerFrame: {
     position: "relative",
     overflow: "hidden",
     borderRadius: 12,
+  },
+  canvasShell: {
+    position: "relative",
+    overflow: "visible",
   },
   absoluteAnchor: {
     position: "absolute",
   },
   clusterLabelAnchor: {
     position: "absolute",
-    transform: [{ translateX: -96 }],
-    zIndex: 5,
-    maxWidth: 260,
+    alignItems: "center",
+    zIndex: 6,
   },
   clusterPill: {
     flexDirection: "row",
@@ -899,7 +980,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 10,
-    paddingVertical: 3,
+    paddingVertical: 2,
   },
   clusterPillText: {
     fontSize: 10,
@@ -907,15 +988,15 @@ const styles = StyleSheet.create({
   },
   subClusterLabelAnchor: {
     position: "absolute",
-    transform: [{ translateX: -40 }],
-    zIndex: 2,
+    alignItems: "center",
+    zIndex: 4,
   },
   subClusterLabelText: {
     fontSize: 10,
     fontWeight: "600",
-    paddingHorizontal: 5,
+    paddingHorizontal: 6,
     paddingVertical: 1,
-    borderRadius: 4,
+    borderRadius: 999,
   },
   statusDot: {
     width: 6,
@@ -946,9 +1027,7 @@ const styles = StyleSheet.create({
   },
   botCaptionWrap: {
     position: "absolute",
-    top: 56,
-    left: -28,
-    width: 110,
+    width: 112,
     alignItems: "center",
     gap: 2,
   },
@@ -970,7 +1049,7 @@ const styles = StyleSheet.create({
   botScheduleDot: {
     position: "absolute",
     top: -12,
-    left: -14,
+    left: -18,
     flexDirection: "row",
     alignItems: "center",
     gap: 3,
@@ -986,7 +1065,6 @@ const styles = StyleSheet.create({
   },
   edgeCap: {
     position: "absolute",
-    transform: [{ translateX: -11 }, { translateY: -9 }],
     minWidth: 20,
     height: 18,
     paddingHorizontal: 4,
@@ -994,20 +1072,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
-    zIndex: 4,
+    zIndex: 6,
   },
   edgeCapText: {
-    fontSize: 10,
-    fontWeight: "600",
-  },
-  wsStatusBadge: {
-    marginTop: 2,
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 5,
-    paddingVertical: 0.5,
-  },
-  wsStatusBadgeText: {
     fontSize: 10,
     fontWeight: "600",
   },
@@ -1029,8 +1096,8 @@ const styles = StyleSheet.create({
   },
   botOutSummaryPill: {
     position: "absolute",
-    top: -10,
-    right: -18,
+    top: -12,
+    right: -22,
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 5,
@@ -1067,10 +1134,7 @@ const styles = StyleSheet.create({
   },
   wsLabelWrap: {
     position: "absolute",
-    top: "100%",
-    marginTop: 10,
-    left: -52,
-    width: 156,
+    width: 144,
     alignItems: "center",
   },
   wsLabelText: {
@@ -1079,5 +1143,16 @@ const styles = StyleSheet.create({
     textAlign: "center",
     paddingHorizontal: 4,
     borderRadius: 4,
+  },
+  wsStatusBadge: {
+    marginTop: 2,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 5,
+    paddingVertical: 0.5,
+  },
+  wsStatusBadgeText: {
+    fontSize: 10,
+    fontWeight: "600",
   },
 });

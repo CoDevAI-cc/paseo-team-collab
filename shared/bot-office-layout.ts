@@ -12,6 +12,7 @@ import {
   type BotGraphArchetypeBotInput,
   type BotGraphArchetypeEdgeInput,
   type BotGraphArchetypeInferenceResult,
+  type BotGraphArchetypeNodeResolver,
   type BotGraphArchetypeTaskOwnerInput,
   type BotGraphArchetypeThreadOwnerInput,
   type BotGraphOrgArchetype,
@@ -136,6 +137,7 @@ export interface OfficeLayoutInput {
   readonly edges?: readonly BotGraphArchetypeEdgeInput[];
   readonly threads?: readonly BotGraphArchetypeThreadOwnerInput[];
   readonly tasks?: readonly BotGraphArchetypeTaskOwnerInput[];
+  readonly resolveNodeToBotKey?: BotGraphArchetypeNodeResolver;
   readonly subagents?: readonly OfficeSubagentInput[];
   readonly workspaceGroups?: readonly OfficeWorkspaceGroupInput[];
   readonly roomPresence?: readonly OfficePresenceInput[];
@@ -705,6 +707,7 @@ export function computeOfficeLayout(input: OfficeLayoutInput): OfficeLayoutResul
     edges: input.edges ?? [],
     ...(input.threads ? { threads: input.threads } : {}),
     ...(input.tasks ? { tasks: input.tasks } : {}),
+    ...(input.resolveNodeToBotKey ? { resolveNodeToBotKey: input.resolveNodeToBotKey } : {}),
   });
   const archetype = archetypeResult.archetype;
   const hubBotKeySet = new Set(archetypeResult.hubBotNodeKeys);

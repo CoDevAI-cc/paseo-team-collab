@@ -382,47 +382,69 @@ export function BotCommandCenterFlowView({
           {t("botGraph.ccFlowLedgerTitle", { count: visibleBots.length })}
         </Text>
 
-        {primaryMember ? (
-          <Pressable
-            testID={`graph-node-${primaryMember.nodeKey}`}
-            accessibilityRole="button"
-            accessibilityLabel={sanitizeLiveText(primaryMember.name) || primaryMember.memberId}
-            onPress={() => onSelect({ kind: "member", member: primaryMember })}
-            style={[
-              styles.ownerLedgerCard,
-              {
-                backgroundColor: ownerRing.innerBackgroundColor,
-                borderColor: ownerRing.outerBorderColor,
-              },
-            ]}
-          >
-            <View style={styles.ownerLedgerTop}>
-              <View style={styles.ownerLedgerNameRow}>
-                <Icon name="User" size={14} color={ownerRing.innerBorderColor} />
-                <Text numberOfLines={1} style={[styles.ownerLedgerName, { color: palette.text }]}>
-                  {sanitizeLiveText(primaryMember.name) || primaryMember.memberId}
-                </Text>
-              </View>
-              <Text style={[styles.ratioMono, { color: palette.text }]}>
-                {`${totalCounts.ok}/${totalCounts.total}`}
-              </Text>
-            </View>
-            <StackedProgressBar
-              counts={totalCounts}
-              palette={palette}
-              height={6}
-              testID="cc-flow-total-bar"
-            />
-            <Text style={[styles.ledgerSummaryText, { color: palette.textMuted }]}>
-              {t("botGraph.ccFlowLedgerSummary", {
-                ok: totalCounts.ok,
-                run: totalCounts.run,
-                warn: totalCounts.warn,
-                bad: totalCounts.bad,
-              })}
-            </Text>
-          </Pressable>
-        ) : null}
+        {primaryMember
+          ? (() => {
+              const ownerLabel = sanitizeLiveText(primaryMember.name) || primaryMember.memberId;
+              const ownerAria = t("botGraph.ccOwnerAriaLabel", {
+                name: ownerLabel,
+                done: totalCounts.ok,
+                total: totalCounts.total,
+              });
+              const onOwnerPress = () => onSelect({ kind: "member", member: primaryMember });
+              const isOwnerActive =
+                selectedKey === primaryMember.nodeKey || focusedKey === primaryMember.nodeKey;
+              return (
+                <Pressable
+                  testID={`graph-node-${primaryMember.nodeKey}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={ownerAria}
+                  onPress={onOwnerPress}
+                  onFocus={() => setFocusedKey(primaryMember.nodeKey)}
+                  onBlur={() =>
+                    setFocusedKey((cur) => (cur === primaryMember.nodeKey ? null : cur))
+                  }
+                  {...webButtonProps(ownerAria, onOwnerPress)}
+                  style={[
+                    styles.ownerLedgerCard,
+                    {
+                      backgroundColor: ownerRing.innerBackgroundColor,
+                      borderColor: isOwnerActive ? palette.accent : ownerRing.outerBorderColor,
+                      borderWidth: isOwnerActive ? 2.5 : 1.5,
+                    },
+                  ]}
+                >
+                  <View style={styles.ownerLedgerTop}>
+                    <View style={styles.ownerLedgerNameRow}>
+                      <Icon name="User" size={14} color={ownerRing.innerBorderColor} />
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.ownerLedgerName, { color: palette.text }]}
+                      >
+                        {ownerLabel}
+                      </Text>
+                    </View>
+                    <Text style={[styles.ratioMono, { color: palette.text }]}>
+                      {`${totalCounts.ok}/${totalCounts.total}`}
+                    </Text>
+                  </View>
+                  <StackedProgressBar
+                    counts={totalCounts}
+                    palette={palette}
+                    height={6}
+                    testID="cc-flow-total-bar"
+                  />
+                  <Text style={[styles.ledgerSummaryText, { color: palette.textMuted }]}>
+                    {t("botGraph.ccFlowLedgerSummary", {
+                      ok: totalCounts.ok,
+                      run: totalCounts.run,
+                      warn: totalCounts.warn,
+                      bad: totalCounts.bad,
+                    })}
+                  </Text>
+                </Pressable>
+              );
+            })()
+          : null}
 
         {visibleBots.map((bot) => {
           const shortLabel = getBotDisplayShortLabel(bot);
@@ -478,7 +500,7 @@ export function BotCommandCenterFlowView({
                       {shortLabel}
                     </Text>
                     <Text
-                      numberOfLines={1}
+                      numberOfLines={2}
                       style={[styles.botLedgerRole, { color: palette.textMuted }]}
                     >
                       {sanitizeLiveText(bot.name) || shortLabel}
@@ -638,7 +660,7 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   ledgerCol: {
-    width: 248,
+    width: 268,
     borderWidth: 1,
     borderRadius: 12,
     padding: 12,

@@ -30,7 +30,9 @@ import {
 } from "../client/bot-graph-live-model.js";
 import { BotGraphLiveView } from "../client/bot-graph-live-view.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
+import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
+import { prefersReducedMotionWeb, subscribePrefersReducedMotionWeb } from "../client/web.js";
 import { buildShowcaseBotTopology } from "../preview/showcase.js";
 import { setPlatformOs } from "./helpers/rnw-test-utils.js";
 
@@ -631,5 +633,295 @@ describe("Command Center v3 — PR-4 Ecosystem Galaxy & Hierarchy Matrix", () =>
     } finally {
       reg.dispose();
     }
+  });
+
+  it("binds `this === window` when invoking matchMedia (prevents Illegal invocation)", () => {
+    const winObj: Record<string, unknown> = {};
+    const removeSpy = vi.fn();
+    winObj.matchMedia = function (this: unknown, query: string) {
+      if (this !== winObj) {
+        throw new TypeError("Illegal invocation");
+      }
+      return {
+        matches: query.includes("prefers-reduced-motion"),
+        addEventListener: () => {},
+        removeEventListener: removeSpy,
+      };
+    };
+    (globalThis as { window?: unknown }).window = winObj;
+
+    expect(prefersReducedMotionWeb()).toBe(true);
+    const unsub = subscribePrefersReducedMotionWeb(() => {});
+    unsub();
+    expect(removeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not overwrite unrelated settled workspaces from warn bots and avoids double-counting blockedCount", () => {
+    const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const warnBot = {
+      ...base.bots[0]!,
+      status: "needs_input" as const,
+      needsReplyThreadCount: 2,
+      outgoingSummary: { label: "2 replies", workspaceCount: 1, agentCount: 3, blockedCount: 0 },
+    };
+    const settledWs = {
+      ...base.workspaceGroups[0]!,
+      ownerId: `bot:${warnBot.botId}`,
+      activeAgents: base.workspaceGroups[0]!.activeAgents.map((ag) => ({
+        ...ag,
+        runtimeStatus: "idle" as const,
+        pendingPermissions: [],
+      })),
+      outgoingSummary: { label: "3 agents", agentCount: 3, blockedCount: 0 },
+    };
+    const blockedWs = {
+      ...base.workspaceGroups[1]!,
+      ownerId: `bot:${warnBot.botId}`,
+      activeAgents: base.workspaceGroups[1]!.activeAgents.map((ag) => ({
+        ...ag,
+        runtimeStatus: "idle" as const,
+        pendingPermissions: [],
+      })),
+      outgoingSummary: { label: "1 blocked", agentCount: 3, blockedCount: 1 },
+    };
+
+    const grouped = buildCommandCenterGroups({
+      topology: { ...base, bots: [warnBot], workspaceGroups: [settledWs, blockedWs] },
+      visibleBots: [warnBot],
+      visibleWorkspaces: [settledWs, blockedWs],
+      groupBy: "status",
+    });
+
+    const settledEntry = grouped.allWorkspaces.find(
+      (w) => w.workspace.workspaceId === settledWs.workspaceId,
+    )!;
+    expect(settledEntry.dominantBucket).toBe("ok");
+    expect(settledEntry.counts.warn).toBe(0);
+    expect(settledEntry.counts.ok).toBe(settledWs.activeAgents.length);
+
+    const blockedEntry = grouped.allWorkspaces.find(
+      (w) => w.workspace.workspaceId === blockedWs.workspaceId,
+    )!;
+    expect(blockedEntry.dominantBucket).toBe("bad");
+    // Must NOT double-count blockedHint + flipped agent
+    expect(blockedEntry.blockedCount).toBe(1);
+    expect(blockedEntry.counts.bad).toBe(1);
+  });
+
+  it("dedupes cross-kind merged edges in Galaxy layout and preserves all kinds in BotGraphScreen drawer", async () => {
+    const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const botA = base.bots[0]!;
+    const botB = base.bots[1]!;
+    const sharedRoot = "tsk_shared_01";
+    const delegationEdge = {
+      edgeKey: "e-del-1",
+      kind: "delegation" as const,
+      layer: "active" as const,
+      fromNodeKey: botA.nodeKey,
+      toNodeKey: botB.nodeKey,
+      count: 1,
+      severity: "normal" as const,
+      rootTaskIds: [sharedRoot],
+      items: [
+        {
+          id: "del_1",
+          kind: "delegation" as const,
+          title: "Delegated task item",
+          status: "running",
+          rootTaskId: sharedRoot,
+          createdAt: "2026-12-31T08:00:00.000Z",
+        },
+      ],
+    };
+    const crossTaskEdge = {
+      edgeKey: "e-task-1",
+      kind: "cross_bot_task" as const,
+      layer: "active" as const,
+      fromNodeKey: botA.nodeKey,
+      toNodeKey: botB.nodeKey,
+      count: 1,
+      severity: "warning" as const,
+      rootTaskIds: [sharedRoot],
+      items: [
+        {
+          id: sharedRoot,
+          kind: "task" as const,
+          title: "Cross-bot task item",
+          status: "in_progress",
+          rootTaskId: sharedRoot,
+          createdAt: "2026-12-31T08:05:00.000Z",
+        },
+      ],
+    };
+    const topo: BotGraphTopologyPayload = {
+      ...base,
+      edges: [delegationEdge, crossTaskEdge],
+    };
+    const palette = buildCommandCenterPalette(true);
+    const visibleWs = filterLiveWorkspaces(topo.workspaceGroups).visible;
+    const grouped = buildCommandCenterGroups({
+      topology: topo,
+      visibleBots: topo.bots,
+      visibleWorkspaces: visibleWs,
+      groupBy: "status",
+    });
+    const eco = computeEcosystemGalaxyLayout({
+      topology: topo,
+      visibleBots: topo.bots,
+      groups: grouped.groups,
+      show30dOverlay: false,
+      palette,
+    });
+    const mergedEcoEdge = eco.edges.find(
+      (e) => e.fromNodeKey === botA.nodeKey && e.toNodeKey === botB.nodeKey && !e.isHistory,
+    )!;
+    expect(mergedEcoEdge.sourceEdges).toHaveLength(2);
+    // Deduped by task/rootTaskId => 1, NOT summed 2
+    expect(mergedEcoEdge.count).toBe(1);
+
+    const reg = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => topo,
+    });
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={DARK_THEME}
+            host={{ id: "mac-studio-01", label: "Acme Studio" } as never}
+            layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+            params={{ hostId: "mac-studio-01", actorMemberId: "acme-owner" }}
+          />,
+        );
+        await flush();
+      });
+
+      const edgeCap = findByTestId(tree.root, `bot-live-edge-cap-${mergedEcoEdge.edgeKey}`);
+      await act(async () => {
+        edgeCap.props.onPress();
+        await flush();
+      });
+      const drawer = findByTestId(tree.root, "bot-graph-detail-drawer");
+      expect(drawer.props.role).toBe("dialog");
+      expect(drawer.props["aria-modal"]).toBe(true);
+      const drawerText = collectText(drawer).join(" ");
+      expect(drawerText).toContain("Delegated task item");
+      expect(drawerText).toContain("Cross-bot task item");
+
+      await act(async () => tree.unmount());
+    } finally {
+      reg.dispose();
+    }
+  });
+
+  it("keeps Eco bot status pill labels consistent with red/amber buckets and restores motion when OS disables reduced-motion", async () => {
+    const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const driftBot = {
+      ...base.bots[0]!,
+      botId: "drift-bot",
+      nodeKey: "bot:drift-bot",
+      shortName: "Drift",
+      status: "idle" as const,
+      driftAlertTaskCount: 2,
+      waitingPermissionCount: 0,
+      needsReplyThreadCount: 0,
+      outgoingSummary: { label: "0", workspaceCount: 0, agentCount: 0, blockedCount: 0 },
+    };
+    const delegateWaitBot = {
+      ...base.bots[1]!,
+      botId: "wait-bot",
+      nodeKey: "bot:wait-bot",
+      shortName: "Waiter",
+      status: "delegation_waiting" as const,
+      driftAlertTaskCount: 0,
+      waitingPermissionCount: 0,
+      needsReplyThreadCount: 0,
+      delegationWaitingCount: 1,
+      outgoingSummary: { label: "0", workspaceCount: 0, agentCount: 0, blockedCount: 0 },
+    };
+    const listeners: Array<(ev: { matches: boolean }) => void> = [];
+    (globalThis as { window?: unknown }).window = {
+      matchMedia: () => ({
+        matches: true,
+        addEventListener: (_t: string, cb: (ev: { matches: boolean }) => void) => {
+          listeners.push(cb);
+        },
+        removeEventListener: () => {},
+      }),
+    };
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGraphLiveView
+          topology={{ ...base, bots: [driftBot, delegateWaitBot] }}
+          show30dOverlay={false}
+          showIdleBots={false}
+          selectedKey={null}
+          containerWidth={1440}
+          theme={DARK_THEME}
+          palette={buildCommandCenterPalette(true)}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    expect(collectText(findByTestId(tree.root, "bot-badge-status-drift-bot")).join(" ")).not.toBe(
+      "空闲待命",
+    );
+    expect(collectText(findByTestId(tree.root, "bot-badge-status-wait-bot")).join(" ")).not.toBe(
+      "空闲待命",
+    );
+
+    // When OS turns prefers-reduced-motion OFF, animation resumes automatically
+    expect(
+      tree.root.find((n) => n.props?.["data-testid"] === "cc-eco-svg-layer").props["data-motion"],
+    ).toBe("off");
+    await act(async () => {
+      listeners.forEach((cb) => cb({ matches: false }));
+      await flush();
+    });
+    expect(
+      tree.root.find((n) => n.props?.["data-testid"] === "cc-eco-svg-layer").props["data-motion"],
+    ).toBe("on");
+
+    // Also verify standalone BotGraphDetailDrawer exposes role="dialog"
+    let drawerTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      drawerTree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: driftBot }}
+          topology={{ ...base, bots: [driftBot, delegateWaitBot] }}
+          flow={null}
+          hostId="mac-studio-01"
+          actorMemberId="acme-owner"
+          wideDesktop
+          theme={DARK_THEME}
+          layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const dialogNode = findByTestId(drawerTree.root, "bot-graph-detail-drawer");
+    expect(dialogNode.props.role).toBe("dialog");
+    expect(dialogNode.props["aria-modal"]).toBe(true);
+    await act(async () => drawerTree.unmount());
+    await act(async () => tree.unmount());
   });
 });
