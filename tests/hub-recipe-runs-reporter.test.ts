@@ -148,12 +148,12 @@ function makeSampleItem(index: number, missTags: string[] | null = null): Recipe
 describe("hub-recipe-runs-reporter (P3-3a)", () => {
   it("keeps SQLite schema version at v18 with no migrations", () => {
     const { memoryStore, usageLedger, botStore } = setupStores();
-    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(19);
+    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(20);
     const db = new DatabaseSync(path.join(botStore.botsRootDir, "bots.sqlite"), { readOnly: true });
     try {
       const ver = (db.prepare("PRAGMA user_version").get() as { user_version: number })
         .user_version;
-      expect(ver).toBe(19);
+      expect(ver).toBe(20);
     } finally {
       db.close();
     }
@@ -229,6 +229,8 @@ describe("hub-recipe-runs-reporter (P3-3a)", () => {
         FAKE_CREDENTIAL,
       ],
       hubReportedAt: null,
+      targetServerId: null,
+      originServerId: null,
       createdAt: "2026-12-30T00:00:00.000Z",
       updatedAt: "2026-12-30T00:02:00.000Z",
       completedAt: "2026-12-30T00:01:30.000Z",

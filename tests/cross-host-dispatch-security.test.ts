@@ -1,0 +1,502 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotStore } from "../server/bot-store.js";
+import { BotTaskService } from "../server/bot-task-service.js";
+import { createBotBuiltinTools } from "../server/bot-tools.js";
+import { handleRemoteDispatchAuthzProbe } from "../server/remote-dispatch-authz.js";
+import { UsageLedger } from "../server/usage-ledger.js";
+import {
+  isRemoteProjectAllowedByGuardrails,
+  parseRemoteProjectAllowlistEntry,
+  REMOTE_DISPATCH_AUTHZ_PROBE_RPC,
+  scanRemoteDispatchPayloadForSecrets,
+  TEAM_COLLAB_BOT_ID_META_KEY,
+  TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
+  TEAM_COLLAB_OWNER_META_KEY,
+  TEAM_COLLAB_PENDING_TEAM_META_KEY,
+  validateRemoteDispatchParams,
+  type TeamMemberProfile,
+} from "../shared/contracts.js";
+import { makeBotDefinition } from "./helpers/bot-fixtures.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("composite remote project allowlist and param/secret guards", () => {
+  it("fails closed on empty allowlist, local-only allowlist, wildcards, and host mismatches", () => {
+    expect(parseRemoteProjectAllowlistEntry("ez-dev1:*")).toBeNull();
+    expect(parseRemoteProjectAllowlistEntry("*:repo")).toBeNull();
+    expect(parseRemoteProjectAllowlistEntry("repo-no-colon")).toBeNull();
+    expect(parseRemoteProjectAllowlistEntry("ez-dev1:core-api")).toEqual({
+      serverId: "ez-dev1",
+      projectKey: "core-api",
+    });
+
+    expect(
+      isRemoteProjectAllowedByGuardrails({ allowedRemoteProjectKeys: [] }, "ez-dev1", [
+        "/srv/repos/core-api",
+        "core-api",
+      ]),
+    ).toBe(false);
+    expect(
+      isRemoteProjectAllowedByGuardrails(
+        { allowedRemoteProjectKeys: ["ez-dev1:*", "*:core-api"] },
+        "ez-dev1",
+        ["core-api"],
+      ),
+    ).toBe(false);
+    expect(
+      isRemoteProjectAllowedByGuardrails(
+        { allowedRemoteProjectKeys: ["ez-dev2:core-api"] },
+        "ez-dev1",
+        ["core-api"],
+      ),
+    ).toBe(false);
+    expect(
+      isRemoteProjectAllowedByGuardrails(
+        { allowedRemoteProjectKeys: ["ez-dev1:core-api"] },
+        "ez-dev1",
+        ["/srv/repos/core-api"],
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects forbidden local-only params, leaf=false, and privileged labels", () => {
+    expect(validateRemoteDispatchParams({ lazyToolConfig: "/tmp/lazy.json" })).toMatchObject({
+      ok: false,
+      errorCode: "remote_param_forbidden",
+    });
+    expect(validateRemoteDispatchParams({ profile: "review" })).toMatchObject({
+      ok: false,
+      errorCode: "remote_routing_unsupported",
+    });
+    expect(validateRemoteDispatchParams({ risk: "high" })).toMatchObject({
+      ok: false,
+      errorCode: "remote_routing_unsupported",
+    });
+    expect(validateRemoteDispatchParams({ leaf: false })).toMatchObject({
+      ok: false,
+      errorCode: "remote_leaf_required",
+    });
+    expect(
+      validateRemoteDispatchParams({ labels: { "paseo.parent-agent-id": "ag_local" } }),
+    ).toMatchObject({ ok: false, errorCode: "remote_label_forbidden" });
+    expect(
+      validateRemoteDispatchParams({ labels: { "team-collab.owner": "alice" } }),
+    ).toMatchObject({ ok: false, errorCode: "remote_label_forbidden" });
+    expect(
+      validateRemoteDispatchParams({
+        labels: { recipe: "code-review@v2", ticket: "PR-123" },
+      }),
+    ).toMatchObject({ ok: true });
+  });
+
+  it("blocks TEAM_COLLAB_CRED_SOCK, credential env names, sockets, and tokens without echoing secret values", () => {
+    const cases = [
+      { prompt: "export TEAM_COLLAB_CRED_SOCK=/tmp/cred.sock" },
+      { systemPrompt: "use TEAM_COLLAB_CRED_IPC_TOKEN=abc123" },
+      { title: "sock /tmp/team-collab-abc.sock" },
+      { labels: { note: "Bearer super_secret_token_999" } },
+      { prompt: "key sk-1234567890abcdef1234" },
+      { prompt: "ghp_1234567890abcdef1234" },
+      { prompt: "glpat_1234567890abcdef1234" },
+      { prompt: "-----BEGIN RSA PRIVATE KEY-----\nabc" },
+    ];
+    for (const payload of cases) {
+      const res = scanRemoteDispatchPayloadForSecrets(payload);
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.errorCode).toBe("remote_secret_blocked");
+        expect(res.reason).not.toContain("super_secret_token_999");
+        expect(res.reason).not.toContain("sk-1234567890abcdef1234");
+      }
+    }
+    expect(
+      scanRemoteDispatchPayloadForSecrets({
+        prompt: "Run targeted unit tests in core-api.",
+        title: "Targeted test run",
+        labels: { recipe: "qa@v1" },
+      }),
+    ).toEqual({ ok: true });
+  });
+});
+
+describe("remote authz probe RPC isolation", () => {
+  const roster: TeamMemberProfile[] = [
+    {
+      id: "alice",
+      name: "Alice",
+      email: "alice@example.com",
+      teams: ["platform"],
+      enabled: true,
+    },
+  ];
+
+  function makeRemotePaseo(wsMeta: Record<string, unknown>, dir = "/srv/repos/core-api") {
+    return {
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({
+            id: "ws_remote",
+            projectName: "core-api",
+            workspaceDirectory: dir,
+            metadata: wsMeta,
+          }),
+          current: () => null,
+        }),
+      },
+      agents: {
+        ref: () => ({
+          refresh: async () => null,
+          current: () => null,
+        }),
+      },
+    } as never;
+  }
+
+  it("denies managed bot workspaces and unmapped callers without borrowing workspaceOwnerId", async () => {
+    const managedRes = await handleRemoteDispatchAuthzProbe(
+      {
+        action: "create",
+        workspaceId: "ws_remote",
+        originServerId: "m4",
+        originMemberId: "alice",
+      },
+      makeRemotePaseo({ [TEAM_COLLAB_BOT_ID_META_KEY]: "bot-remote" }),
+      {
+        getRosterMembers: () => roster,
+        getTrustedRemoteSharedGroupId: () => 42,
+      },
+    );
+    expect(managedRes.authorized).toBe(false);
+    expect(managedRes.isManagedBot).toBe(true);
+    expect(managedRes.errorCode).toBe("remote_managed_bot_forbidden");
+
+    const privateOwnerRes = await handleRemoteDispatchAuthzProbe(
+      {
+        action: "create",
+        workspaceId: "ws_remote",
+        originServerId: "m4",
+        originMemberId: "bob",
+        originSharedGroupId: 42,
+      },
+      makeRemotePaseo({
+        [TEAM_COLLAB_OWNER_META_KEY]: {
+          id: "carol",
+          name: "Carol",
+          email: "carol@example.com",
+          kind: "member",
+          assignedAt: "2026-12-30T00:00:00.000Z",
+        },
+      }),
+      {
+        getRosterMembers: () => roster,
+        getTrustedRemoteSharedGroupId: () => 42,
+      },
+    );
+    expect(privateOwnerRes.authorized).toBe(false);
+    expect(privateOwnerRes.errorCode).toBe("remote_owner_mismatch");
+  });
+
+  it("authorizes via roster_member, roster_team, or trusted remote hub_shared_group (ignoring forged request group)", async () => {
+    const memberRes = await handleRemoteDispatchAuthzProbe(
+      {
+        action: "create",
+        workspaceId: "ws_remote",
+        originServerId: "m4",
+        originMemberId: "alice",
+      },
+      makeRemotePaseo({}),
+      {
+        getRosterMembers: () => roster,
+        getTrustedRemoteSharedGroupId: () => null,
+      },
+    );
+    expect(memberRes).toMatchObject({ ok: true, authorized: true, authzSource: "roster_member" });
+
+    const teamRes = await handleRemoteDispatchAuthzProbe(
+      {
+        action: "create",
+        workspaceId: "ws_remote",
+        originServerId: "m4",
+        originMemberId: "alice",
+      },
+      makeRemotePaseo({
+        [TEAM_COLLAB_OWNER_META_KEY]: {
+          id: "carol",
+          name: "Carol",
+          email: "carol@example.com",
+          kind: "member",
+          assignedAt: "2026-12-30T00:00:00.000Z",
+        },
+        [TEAM_COLLAB_PENDING_TEAM_META_KEY]: {
+          teamId: "platform",
+          handoffId: "h_1",
+          status: "handed_off",
+          fromOwnerId: "carol",
+          fromOwnerName: "Carol",
+          fromTeamId: null,
+          assignedAt: "2026-12-30T00:00:00.000Z",
+        },
+      }),
+      {
+        getRosterMembers: () => roster,
+        getTrustedRemoteSharedGroupId: () => null,
+      },
+    );
+    expect(teamRes).toMatchObject({ ok: true, authorized: true, authzSource: "roster_team" });
+
+    // Forged remoteSharedGroupId in request payload must NEVER authorize when remote state is null
+    const forgedRes = await handleRemoteDispatchAuthzProbe(
+      {
+        action: "create",
+        workspaceId: "ws_remote",
+        originServerId: "m4",
+        originMemberId: "dave",
+        originSharedGroupId: 99,
+        ...({ remoteSharedGroupId: 99 } as Record<string, unknown>),
+      },
+      makeRemotePaseo({}),
+      {
+        getRosterMembers: () => roster,
+        getTrustedRemoteSharedGroupId: () => null,
+      },
+    );
+    expect(forgedRes.authorized).toBe(false);
+    expect(forgedRes.errorCode).toBe("remote_authz_denied");
+
+    const groupRes = await handleRemoteDispatchAuthzProbe(
+      {
+        action: "create",
+        workspaceId: "ws_remote",
+        originServerId: "m4",
+        originMemberId: "dave",
+        originSharedGroupId: 99,
+      },
+      makeRemotePaseo({}),
+      {
+        getRosterMembers: () => roster,
+        getTrustedRemoteSharedGroupId: () => 99,
+      },
+    );
+    expect(groupRes).toMatchObject({
+      ok: true,
+      authorized: true,
+      authzSource: "hub_shared_group",
+    });
+  });
+});
+
+describe("bot_dispatch_agent cross-host gates and guaranteed dispose", () => {
+  function setupTool(overrides?: {
+    allowedRemoteProjectKeys?: string[];
+    writePolicy?: "safe-auto" | "confirm";
+  }) {
+    const dataDir = makeTempDir("team-collab-xhost-tool-");
+    const botStore = new BotStore({ dataDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    const usageLedger = new UsageLedger({ dataDir });
+    const botTaskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "m4",
+      getRosterMembers: () => [],
+    });
+    const bot = makeBotDefinition({
+      id: "bot-cto",
+      ownerMemberId: "alice",
+      teamSlug: "platform",
+      guardrails: {
+        dailyBudgetUsd: 5,
+        maxAutoRunsPerHour: 12,
+        eventCooldownSec: 120,
+        writePolicy: overrides?.writePolicy ?? "safe-auto",
+        allowedProjectKeys: ["core-api"],
+        allowedRemoteProjectKeys: overrides?.allowedRemoteProjectKeys ?? ["ez-dev1:core-api"],
+        pausedByGuardrail: false,
+        taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "coerce",
+      },
+    });
+    botStore.upsertBot(bot);
+
+    const tools = createBotBuiltinTools({
+      bot,
+      hostId: "m4",
+      botStore,
+      memoryStore,
+      usageLedger,
+      botTaskService,
+      triggeredByMemberId: "alice",
+      getOriginSharedGroupId: () => 7,
+    });
+    const dispatchTool = tools.find((t) => t.name === "bot_dispatch_agent")!;
+    return { dataDir, botStore, memoryStore, usageLedger, botTaskService, dispatchTool };
+  }
+
+  it("enforces confirmed+confirmServerId, blocks secrets pre-flight, preserves local path, and disposes remote client", async () => {
+    const { memoryStore, usageLedger, dispatchTool } = setupTool();
+    const hostsClient = vi.fn();
+    const localCreate = vi.fn(async () => ({ id: "ag_local_created", current: () => null }));
+
+    const localPaseo = {
+      hosts: {
+        list: async () => ({
+          self: { serverId: "m4" },
+          hosts: [{ serverId: "ez-dev1", status: "online" }],
+        }),
+        client: hostsClient,
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({
+            id: "ws_local",
+            projectName: "core-api",
+            workspaceDirectory: "/repos/core-api",
+            metadata: {},
+          }),
+          current: () => null,
+          agents: { create: localCreate },
+        }),
+      },
+      providers: {
+        snapshot: async () => ({ entries: [] }),
+      },
+    } as never;
+
+    // 1. Omitted serverId -> local path untouched, hosts.client never called
+    const localRes = await dispatchTool.execute(
+      { action: "create", workspaceId: "ws_local", prompt: "Local check", notifyOnComplete: true },
+      { paseo: localPaseo } as never,
+    );
+    expect(localRes.isError).toBeUndefined();
+    expect(hostsClient).not.toHaveBeenCalled();
+    expect(localCreate).toHaveBeenCalledTimes(1);
+    const localDspId = (localRes.structuredContent as { dispatchId: string }).dispatchId;
+    expect(memoryStore.getBotDispatch(localDspId)?.targetServerId).toBeNull();
+
+    // 2. Remote write without confirmServerId -> confirmation challenge
+    const challengeRes = await dispatchTool.execute(
+      {
+        action: "create",
+        serverId: "ez-dev1",
+        workspaceId: "ws_remote",
+        prompt: "Edit files on remote",
+        confirmed: true,
+        confirmServerId: "wrong-host",
+        notifyOnComplete: true,
+      },
+      { paseo: localPaseo } as never,
+    );
+    expect(challengeRes.structuredContent).toMatchObject({
+      confirmationRequired: true,
+      targetServerId: "ez-dev1",
+      requiredConfirmServerId: "ez-dev1",
+    });
+    expect(hostsClient).not.toHaveBeenCalled();
+
+    // 3. Secret in prompt -> blocked before hosts.client
+    const secretRes = await dispatchTool.execute(
+      {
+        action: "create",
+        serverId: "ez-dev1",
+        workspaceId: "ws_remote",
+        prompt: "leak TEAM_COLLAB_CRED_SOCK=/tmp/team-collab-cred.sock",
+        confirmed: true,
+        confirmServerId: "ez-dev1",
+        notifyOnComplete: true,
+      },
+      { paseo: localPaseo } as never,
+    );
+    expect(secretRes.isError).toBe(true);
+    expect(secretRes.structuredContent).toMatchObject({ errorCode: "remote_secret_blocked" });
+    expect(hostsClient).not.toHaveBeenCalled();
+
+    // 4. Confirmed remote create -> probe, leaf enforced, dispose in finally, links stamped
+    const remoteDispose = vi.fn(async () => {});
+    const remoteCreate = vi.fn(async () => ({ id: "ag_remote_99", current: () => null }));
+    const remoteInvoke = vi.fn(async (_pluginId: string, method: string) => {
+      expect(method).toBe(REMOTE_DISPATCH_AUTHZ_PROBE_RPC);
+      return {
+        ok: true,
+        authorized: true,
+        authzSource: "roster_member",
+        workspaceId: "ws_remote",
+        projectCandidates: ["ws_remote", "core-api", "/srv/repos/core-api"],
+        isManagedBot: false,
+      };
+    });
+    hostsClient.mockResolvedValue({
+      plugins: { invoke: remoteInvoke },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({
+            id: "ws_remote",
+            projectName: "core-api",
+            workspaceDirectory: "/srv/repos/core-api",
+            metadata: {},
+          }),
+          current: () => null,
+          agents: { create: remoteCreate },
+        }),
+      },
+      providers: { snapshot: async () => ({ entries: [] }) },
+      dispose: remoteDispose,
+    });
+
+    const remoteRes = await dispatchTool.execute(
+      {
+        action: "create",
+        serverId: "ez-dev1",
+        workspaceId: "ws_remote",
+        prompt: "Run checks on remote",
+        provider: "codex/gpt-5",
+        confirmed: true,
+        confirmServerId: "ez-dev1",
+        notifyOnComplete: true,
+      },
+      { paseo: localPaseo } as never,
+    );
+    expect(remoteRes.isError).toBeUndefined();
+    expect(remoteDispose).toHaveBeenCalledTimes(1);
+    const remoteCreateReq = (remoteCreate.mock.calls[0] as unknown[])[0] as {
+      labels: Record<string, string>;
+      config: { systemPrompt?: string };
+      prompt: string;
+    };
+    expect(remoteCreateReq.labels[TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY]).toBe("true");
+    expect(remoteCreateReq.config.systemPrompt).toContain("[Leaf Dispatch Guard]");
+    expect(remoteCreateReq.prompt).toContain("[dispatched by bot:bot-cto@m4]");
+
+    const sc = remoteRes.structuredContent as { dispatchId: string; taskId: string };
+    const stored = memoryStore.getBotDispatch(sc.dispatchId);
+    expect(stored?.targetServerId).toBe("ez-dev1");
+    expect(stored?.originServerId).toBe("m4");
+
+    const links = memoryStore.listTaskLinks(sc.taskId);
+    expect(links.find((l) => l.kind === "agent")?.hostId).toBe("ez-dev1");
+    expect(links.find((l) => l.kind === "workspace")?.hostId).toBe("ez-dev1");
+    expect(links.find((l) => l.kind === "dispatch")?.hostId).toBe("m4");
+
+    const audits = usageLedger.queryAuditEvents({ limit: 50 }).events;
+    expect(audits.some((e) => e.action === "bot.dispatch_agent.remote_create")).toBe(true);
+    expect(audits.some((e) => e.action === "bot.dispatch_agent.remote_secret_blocked")).toBe(true);
+
+    memoryStore.close();
+    usageLedger.close();
+  });
+});

@@ -189,7 +189,7 @@ describe("BotMemoryStore PR-3 partial indexes and batched lookups", () => {
   });
 
   it("creates partial indexes idempotently on user_version = 16 with zero schema changes and usable query plans", () => {
-    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(19);
+    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(20);
     const dbPath = memoryStore.dbPath;
     memoryStore.close();
 
@@ -231,7 +231,7 @@ describe("BotMemoryStore PR-3 partial indexes and batched lookups", () => {
         (rawPost.prepare(`PRAGMA user_version`).get() as { user_version?: number }).user_version ??
           0,
       );
-      expect(version).toBe(19);
+      expect(version).toBe(20);
 
       const indexes = rawPost
         .prepare(

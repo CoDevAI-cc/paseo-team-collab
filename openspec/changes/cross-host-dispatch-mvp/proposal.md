@@ -3,6 +3,7 @@
 ## Why
 
 当前 `bot_dispatch_agent`（`server/bot-tools.ts:1328`、`server/dispatch-executor.ts`）仅支持本机守护进程内的工作区与 Agent，且 `docs/host-runtime-deltas.md` 已确认 `paseo.agents.ref(agentId)` 只能寻址本机进程。当 Bot 需要调度远端已连接 Paseo Host（如算力节点 `ez-dev1`、`ez-dev2`）上的工作区执行任务时，只能退回原生 `create_agent(serverId)`，导致：
+
 1. 绕过 `team-collab` 的项目白名单、无人值守模式护栏、叶子防套娃护栏与凭证隔离；
 2. 无法在本机 `bot_dispatches` / `bot_tasks` / `bot_task_links` / `usage.sqlite` 审计链中持续追踪远端派发，也无法接入 `SCORE:` 专家配方回写与 Hub 上报；
 3. 远端 Agent 不会触发本机 `agent.turn.after` / `agent.close.after` 钩子，若直接依赖本机 `sweepOrphanRunningDispatches` 会误把远端 Agent 当作本机失踪并提前关闭，或因 `subscribe_agent` 快照缺失误判 `settled`。
