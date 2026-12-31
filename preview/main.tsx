@@ -117,6 +117,10 @@ else if (livePaneRaw === "eco" || livePaneRaw === "views") livePaneParam = "eco"
 else if (livePaneRaw === "flow" || livePaneRaw === "hierarchy") livePaneParam = "flow";
 else if (livePaneRaw === "office") livePaneParam = "office";
 const mobileMenuParam = search.get("mobileMenu") === "1";
+const show30dParam = search.get("show30d") === "1";
+if (show30dParam) {
+  updateSidebarPreferences({ botGraphShowHistory30d: true });
+}
 const graphRootTaskParam = search.get("rootTaskId")?.trim() || null;
 const graphRootTaskIdsRaw = search.get("rootTaskIds")?.trim() || "";
 const graphRootTaskIdsParam = graphRootTaskIdsRaw

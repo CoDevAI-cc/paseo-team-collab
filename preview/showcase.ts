@@ -7433,6 +7433,8 @@ export type ShowcaseOfficeScenario =
   | "overflow"
   | "presence";
 
+export type ShowcaseGraphScale = "sparse" | "normal" | "dense";
+
 export function buildShowcaseBotTopology(
   hostId: string = "mac-studio-01",
   options: {
@@ -7444,10 +7446,14 @@ export function buildShowcaseBotTopology(
     density?: "default" | "prod" | "cc_v3";
     archetype?: BotGraphOrgArchetype;
     officeScenario?: ShowcaseOfficeScenario;
+    graphScale?: ShowcaseGraphScale;
   } = {},
 ): BotGraphTopologyPayload {
   if (options.officeScenario) {
     return buildShowcaseOfficeScenario(hostId, options.officeScenario, options);
+  }
+  if (options.graphScale) {
+    return buildShowcaseBotTopologyGraphScale(hostId, options.graphScale, options);
   }
   if (options.archetype && options.archetype !== "hub_spoke") {
     return buildShowcaseBotTopologyArchetype(hostId, options.archetype, options);
@@ -10820,6 +10826,736 @@ function buildShowcaseBotTopologyCommandCenterV3(
         hasPendingReply: false,
       },
     ],
+  };
+}
+
+function buildShowcaseBotTopologyGraphScale(
+  hostId: string,
+  scale: ShowcaseGraphScale,
+  options: {
+    mode?: "live" | "full" | "triggers" | "archived" | "history_30d";
+    includeHidden?: boolean;
+    includeHistory30d?: boolean;
+  } = {},
+): BotGraphTopologyPayload {
+  const effectiveHostId = hostId === "linux-runner-eu" ? "linux-runner-eu" : "mac-studio-01";
+  const effectiveMode = options.mode ?? "live";
+  const includeHistory30d = options.includeHistory30d === true || effectiveMode === "history_30d";
+
+  if (scale === "sparse") {
+    const generatedAt = "2026-12-31T08:00:00.000Z";
+    const baseMs = Date.parse(generatedAt);
+    const pastIso = (minutesAgo: number) => new Date(baseMs - minutesAgo * 60_000).toISOString();
+    const futureIso = (minutesAhead: number) =>
+      new Date(baseMs + minutesAhead * 60_000).toISOString();
+
+    const wsId = "ws-sparse-01";
+    const wsNodeKey = `ws:${wsId}`;
+    const opsSchedules = Array.from({ length: 9 }, (_, i) => ({
+      id: `sch_sparse_ops_${i + 1}`,
+      label: `Health check #${i + 1}`,
+      nextRunAt: futureIso(52 + i * 20),
+      scheduleSummary: "*/20 * * * *",
+    }));
+    const cooSchedules = [
+      {
+        id: "sch_sparse_coo_1",
+        label: "Operations digest",
+        nextRunAt: futureIso(75),
+        scheduleSummary: "0 9 * * 1-5",
+      },
+      {
+        id: "sch_sparse_coo_2",
+        label: "Follow-up reminder",
+        nextRunAt: futureIso(180),
+        scheduleSummary: "0 11 * * 1-5",
+      },
+    ];
+    const cmoSchedules = [
+      {
+        id: "sch_sparse_cmo_1",
+        label: "Launch tracker",
+        nextRunAt: futureIso(60),
+        scheduleSummary: "0 * * * *",
+      },
+      {
+        id: "sch_sparse_cmo_2",
+        label: "Release notes sweep",
+        nextRunAt: futureIso(120),
+        scheduleSummary: "0 10 * * 1-5",
+      },
+      {
+        id: "sch_sparse_cmo_3",
+        label: "Docs delta check",
+        nextRunAt: futureIso(240),
+        scheduleSummary: "0 14 * * 1-5",
+      },
+    ];
+
+    const bots: BotGraphTopologyBotNode[] = [
+      {
+        nodeKey: "bot:acme-ops",
+        botId: "acme-ops",
+        name: "Acme Release Ops",
+        shortName: "OPS",
+        scope: "team",
+        hidden: false,
+        teamSlug: "acme-ops",
+        avatar: { kind: "preset", presetId: "ops", color: "orange" },
+        avatarDataUri: null,
+        status: "delegation_waiting",
+        activeTaskCount: 1,
+        driftAlertTaskCount: 0,
+        pendingConfirmTaskCount: 0,
+        waitingPermissionCount: 0,
+        delegationWaitingCount: 1,
+        activeThreadCount: 1,
+        needsReplyThreadCount: 0,
+        threadSummaries: [],
+        extraThreads: [],
+        primaryThreadId: "thr-sparse-ops",
+        primaryAgentId: "ag-sparse-ops-main",
+        pendingPermissions: [],
+        pendingPermissionEntries: [],
+        relatedTaskIds: ["tsk_sparse_01"],
+        ownerMemberId: "acme-owner",
+        isPrimaryPersonalBot: false,
+        allowedDelegateBotIds: ["acme-cto"],
+        hostName: "Acme Studio",
+        roomKey: "team:acme-ops",
+        upcomingSchedules: opsSchedules,
+        outgoingSummary: {
+          label: "1 workspace",
+          workspaceCount: 1,
+          agentCount: 3,
+          blockedCount: 0,
+        },
+      },
+      {
+        nodeKey: "bot:acme-cto",
+        botId: "acme-cto",
+        name: "Acme Engineering Lead",
+        shortName: "CTO",
+        scope: "team",
+        hidden: false,
+        teamSlug: "acme-eng",
+        avatar: { kind: "lucide", iconName: "Cpu", color: "sky" },
+        avatarDataUri: null,
+        status: "idle",
+        activeTaskCount: 1,
+        driftAlertTaskCount: 0,
+        pendingConfirmTaskCount: 0,
+        waitingPermissionCount: 0,
+        activeThreadCount: 1,
+        needsReplyThreadCount: 0,
+        threadSummaries: [],
+        extraThreads: [],
+        primaryThreadId: "thr-sparse-cto",
+        primaryAgentId: "ag-sparse-cto-main",
+        pendingPermissions: [],
+        pendingPermissionEntries: [],
+        relatedTaskIds: ["tsk_sparse_02"],
+        ownerMemberId: "acme-owner",
+        isPrimaryPersonalBot: false,
+        allowedDelegateBotIds: ["acme-coo", "acme-ops"],
+        hostName: "Acme Studio",
+        roomKey: "team:acme-eng",
+        upcomingSchedules: [],
+        outgoingSummary: {
+          label: "1 workspace",
+          workspaceCount: 1,
+          agentCount: 3,
+          blockedCount: 0,
+        },
+      },
+      {
+        nodeKey: "bot:acme-coo",
+        botId: "acme-coo",
+        name: "Acme Operations Lead",
+        shortName: "COO",
+        scope: "team",
+        hidden: false,
+        teamSlug: "acme-exec",
+        avatar: { kind: "preset", presetId: "conductor", color: "indigo" },
+        avatarDataUri: null,
+        status: "idle",
+        activeTaskCount: 4,
+        driftAlertTaskCount: 0,
+        pendingConfirmTaskCount: 0,
+        waitingPermissionCount: 0,
+        activeThreadCount: 1,
+        needsReplyThreadCount: 0,
+        threadSummaries: [],
+        extraThreads: [],
+        primaryThreadId: "thr-sparse-coo",
+        primaryAgentId: "ag-sparse-coo-main",
+        pendingPermissions: [],
+        pendingPermissionEntries: [],
+        relatedTaskIds: ["tsk_sparse_03"],
+        ownerMemberId: "acme-owner",
+        isPrimaryPersonalBot: false,
+        allowedDelegateBotIds: ["acme-cto", "acme-cmo"],
+        hostName: "Acme Studio",
+        roomKey: "team:acme-exec",
+        upcomingSchedules: cooSchedules,
+        outgoingSummary: {
+          label: "4 active tasks",
+          activeTaskCount: 4,
+          blockedCount: 0,
+        },
+      },
+      {
+        nodeKey: "bot:acme-cmo",
+        botId: "acme-cmo",
+        name: "Acme Content & Growth",
+        shortName: "CMO",
+        scope: "team",
+        hidden: false,
+        teamSlug: "acme-growth",
+        avatar: { kind: "lucide", iconName: "Sparkles", color: "violet" },
+        avatarDataUri: null,
+        status: "idle",
+        activeTaskCount: 1,
+        driftAlertTaskCount: 0,
+        pendingConfirmTaskCount: 0,
+        waitingPermissionCount: 0,
+        activeThreadCount: 1,
+        needsReplyThreadCount: 0,
+        threadSummaries: [],
+        extraThreads: [],
+        primaryThreadId: "thr-sparse-cmo",
+        primaryAgentId: "ag-sparse-cmo-main",
+        pendingPermissions: [],
+        pendingPermissionEntries: [],
+        relatedTaskIds: ["tsk_sparse_04"],
+        ownerMemberId: "acme-owner",
+        isPrimaryPersonalBot: false,
+        allowedDelegateBotIds: [],
+        hostName: "Acme Studio",
+        roomKey: "team:acme-growth",
+        upcomingSchedules: cmoSchedules,
+        outgoingSummary: {
+          label: "1 active task",
+          activeTaskCount: 1,
+          blockedCount: 0,
+        },
+      },
+      {
+        nodeKey: "bot:acme-curator",
+        botId: "acme-curator",
+        name: "Acme Docs Curator",
+        shortName: "Curator",
+        scope: "team",
+        hidden: false,
+        teamSlug: "acme-docs",
+        avatar: { kind: "lucide", iconName: "FileText", color: "emerald" },
+        avatarDataUri: null,
+        status: "idle",
+        activeTaskCount: 0,
+        driftAlertTaskCount: 0,
+        pendingConfirmTaskCount: 0,
+        waitingPermissionCount: 0,
+        activeThreadCount: 0,
+        needsReplyThreadCount: 0,
+        threadSummaries: [],
+        extraThreads: [],
+        primaryThreadId: null,
+        primaryAgentId: null,
+        pendingPermissions: [],
+        pendingPermissionEntries: [],
+        relatedTaskIds: [],
+        ownerMemberId: "acme-owner",
+        isPrimaryPersonalBot: false,
+        allowedDelegateBotIds: [],
+        hostName: "Acme Studio",
+        roomKey: "team:acme-docs",
+        upcomingSchedules: [],
+      },
+    ];
+
+    const workspaceGroups: BotGraphTopologyPayload["workspaceGroups"] = [
+      {
+        nodeKey: wsNodeKey,
+        workspaceId: wsId,
+        name: "acme-collab",
+        projectName: "acme-collab",
+        branch: "fix/mobile-p0-topbar-and-eco",
+        displayLabel: "acme-collab / fix/mobile-p0-topbar-and-eco",
+        ownerId: "bot:acme-cto",
+        ownerName: "CTO",
+        archivedCount: 0,
+        outgoingSummary: {
+          label: "3 agents",
+          agentCount: 3,
+          blockedCount: 0,
+        },
+        activeAgents: [
+          {
+            nodeKey: "agent:ag-sparse-01",
+            agentId: "ag-sparse-01",
+            title: "Layout audit worker",
+            workspaceId: wsId,
+            ownerBotId: "acme-cto",
+            runtimeStatus: "running",
+            isArchived: false,
+            pendingPermissions: [],
+            relatedTaskIds: ["tsk_sparse_02"],
+            lastActivityAt: pastIso(2),
+          },
+          {
+            nodeKey: "agent:ag-sparse-02",
+            agentId: "ag-sparse-02",
+            title: "SVG ring check",
+            workspaceId: wsId,
+            ownerBotId: "acme-cto",
+            runtimeStatus: "idle",
+            isArchived: false,
+            pendingPermissions: [],
+            relatedTaskIds: [],
+            lastActivityAt: pastIso(11),
+          },
+          {
+            nodeKey: "agent:ag-sparse-03",
+            agentId: "ag-sparse-03",
+            title: "Preview fixture verify",
+            workspaceId: wsId,
+            ownerBotId: "acme-cto",
+            runtimeStatus: "idle",
+            isArchived: false,
+            pendingPermissions: [],
+            relatedTaskIds: [],
+            lastActivityAt: pastIso(19),
+          },
+        ],
+        archivedAgents: [],
+      },
+    ];
+
+    const histEdge: BotGraphTopologyEdge = {
+      edgeKey: "eh:cto->coo:30d",
+      kind: "bot_bot_history_30d",
+      layer: "history_30d",
+      fromNodeKey: "bot:acme-cto",
+      toNodeKey: "bot:acme-coo",
+      count: 10,
+      dedupedTaskCount: 10,
+      dedupedCount: 10,
+      severity: "normal",
+      rootTaskIds: ["tsk_sparse_02", "tsk_sparse_03"],
+      items: Array.from({ length: 10 }, (_, idx) => ({
+        id: `hist_sparse_${idx + 1}`,
+        kind: "delegation" as const,
+        title: `Historical sync #${idx + 1}`,
+        status: "done",
+        rootTaskId: idx < 5 ? "tsk_sparse_02" : "tsk_sparse_03",
+        createdAt: pastIso(60 * (idx + 2)),
+      })),
+    };
+
+    const activeEdges: BotGraphTopologyEdge[] = [
+      {
+        edgeKey: `e:cto->${wsNodeKey}`,
+        kind: "bot_workspace",
+        layer: "active",
+        fromNodeKey: "bot:acme-cto",
+        toNodeKey: wsNodeKey,
+        count: 3,
+        severity: "normal",
+        rootTaskIds: ["tsk_sparse_02"],
+        items: [],
+      },
+    ];
+
+    const allEdges = includeHistory30d ? [...activeEdges, histEdge] : activeEdges;
+
+    return {
+      hostId: effectiveHostId,
+      mode: effectiveMode,
+      generatedAt,
+      truncated: {
+        tasks: false,
+        dispatches: false,
+        delegations: false,
+        triggerRuns: false,
+        taskEvents: false,
+      },
+      commandCenterSummary: {
+        rootThreads: { total: 4, settled: 2, active: 2, needsReply: 1 },
+        rootTasks: {
+          total: 4,
+          done: 1,
+          inProgress: 1,
+          pendingConfirm: 2,
+          blocked: 0,
+          cancelled: 0,
+        },
+        subtasks: { total: 4, done: 2, inProgress: 1, pendingConfirm: 1, blocked: 0, cancelled: 0 },
+        crossBotOwnership: [],
+      },
+      members: [
+        {
+          nodeKey: "member:acme-owner",
+          memberId: "acme-owner",
+          name: "Maya Lin",
+          activeBotCount: 5,
+          lifecycleSummary: {
+            totalBots: 5,
+            runningBots: 0,
+            needsReplyBots: 0,
+            needsReplyBotCount: 0,
+            needsReplyThreadCount: 0,
+            waitingPermissionBots: 0,
+            errorBots: 0,
+            pausedBots: 0,
+            idleBots: 4,
+          },
+        },
+      ],
+      triggers: [],
+      bots,
+      workspaceGroups,
+      edges: allEdges,
+      rootTaskChoices: [
+        {
+          rootTaskId: "tsk_sparse_01",
+          title: "Coordinate release staging window",
+          status: "waiting",
+          priority: "normal",
+          ownerBotId: "acme-ops",
+          ownerBotName: "OPS",
+          totalTasks: 1,
+          activeTasks: 1,
+          blockedTasks: 0,
+          driftAlertTasks: 0,
+          pendingConfirmTasks: 1,
+          subtreePendingRollupTasks: 1,
+          updatedAt: pastIso(5),
+          progress: {
+            self: { acceptanceTotal: 1, acceptanceDone: 0, lastNote: null },
+            subtree: {
+              total: 1,
+              pending: 0,
+              inProgress: 0,
+              waiting: 1,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              failed: 0,
+              effectiveTotal: 1,
+              blockedReasons: [],
+              settled: false,
+              stuck: false,
+            },
+            execution: {
+              agentActive: 1,
+              agentTerminal: 0,
+              agentFailed: 0,
+              delegationActive: 1,
+              delegationSettled: 0,
+              delegationFailed: 0,
+              handoffActive: 0,
+              handoffSettled: 0,
+              pendingPermissions: 0,
+            },
+          },
+        },
+        {
+          rootTaskId: "tsk_sparse_02",
+          title: "Refine sparse ecosystem layout",
+          status: "in_progress",
+          priority: "high",
+          ownerBotId: "acme-cto",
+          ownerBotName: "CTO",
+          totalTasks: 1,
+          activeTasks: 1,
+          blockedTasks: 0,
+          driftAlertTasks: 0,
+          pendingConfirmTasks: 0,
+          subtreePendingRollupTasks: 0,
+          updatedAt: pastIso(3),
+          progress: {
+            self: { acceptanceTotal: 1, acceptanceDone: 0, lastNote: null },
+            subtree: {
+              total: 1,
+              pending: 0,
+              inProgress: 1,
+              waiting: 0,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              failed: 0,
+              effectiveTotal: 1,
+              blockedReasons: [],
+              settled: false,
+              stuck: false,
+            },
+            execution: {
+              agentActive: 1,
+              agentTerminal: 0,
+              agentFailed: 0,
+              delegationActive: 0,
+              delegationSettled: 0,
+              delegationFailed: 0,
+              handoffActive: 0,
+              handoffSettled: 0,
+              pendingPermissions: 0,
+            },
+          },
+        },
+        {
+          rootTaskId: "tsk_sparse_03",
+          title: "Review quarterly capacity plan",
+          status: "waiting",
+          priority: "normal",
+          ownerBotId: "acme-coo",
+          ownerBotName: "COO",
+          totalTasks: 1,
+          activeTasks: 1,
+          blockedTasks: 0,
+          driftAlertTasks: 0,
+          pendingConfirmTasks: 1,
+          subtreePendingRollupTasks: 1,
+          updatedAt: pastIso(18),
+          progress: {
+            self: { acceptanceTotal: 1, acceptanceDone: 0, lastNote: null },
+            subtree: {
+              total: 1,
+              pending: 0,
+              inProgress: 0,
+              waiting: 1,
+              blocked: 0,
+              done: 0,
+              cancelled: 0,
+              failed: 0,
+              effectiveTotal: 1,
+              blockedReasons: [],
+              settled: false,
+              stuck: false,
+            },
+            execution: {
+              agentActive: 0,
+              agentTerminal: 0,
+              agentFailed: 0,
+              delegationActive: 0,
+              delegationSettled: 0,
+              delegationFailed: 0,
+              handoffActive: 0,
+              handoffSettled: 0,
+              pendingPermissions: 0,
+            },
+          },
+        },
+        {
+          rootTaskId: "tsk_sparse_04",
+          title: "Publish release changelog draft",
+          status: "done",
+          priority: "low",
+          ownerBotId: "acme-cmo",
+          ownerBotName: "CMO",
+          totalTasks: 1,
+          activeTasks: 0,
+          blockedTasks: 0,
+          driftAlertTasks: 0,
+          pendingConfirmTasks: 0,
+          subtreePendingRollupTasks: 0,
+          updatedAt: pastIso(40),
+          progress: {
+            self: { acceptanceTotal: 1, acceptanceDone: 1, lastNote: null },
+            subtree: {
+              total: 1,
+              pending: 0,
+              inProgress: 0,
+              waiting: 0,
+              blocked: 0,
+              done: 1,
+              cancelled: 0,
+              failed: 0,
+              effectiveTotal: 1,
+              blockedReasons: [],
+              settled: true,
+              stuck: false,
+            },
+            execution: {
+              agentActive: 0,
+              agentTerminal: 1,
+              agentFailed: 0,
+              delegationActive: 0,
+              delegationSettled: 0,
+              delegationFailed: 0,
+              handoffActive: 0,
+              handoffSettled: 0,
+              pendingPermissions: 0,
+            },
+          },
+        },
+      ],
+      threads: [],
+      tasks: [
+        {
+          nodeKey: "task:tsk_sparse_01",
+          taskId: "tsk_sparse_01",
+          rootTaskId: "tsk_sparse_01",
+          threadId: "thr-sparse-ops",
+          ownerBotId: "acme-ops",
+          title: "Coordinate release staging window",
+          status: "waiting",
+          driftState: "none",
+          executorKind: "self",
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 1,
+          reopenCount: 0,
+          blockedReason: null,
+          isExpanded: true,
+        },
+        {
+          nodeKey: "task:tsk_sparse_02",
+          taskId: "tsk_sparse_02",
+          rootTaskId: "tsk_sparse_02",
+          threadId: "thr-sparse-cto",
+          ownerBotId: "acme-cto",
+          title: "Refine sparse ecosystem layout",
+          status: "in_progress",
+          driftState: "none",
+          executorKind: "self",
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 0,
+          reopenCount: 0,
+          blockedReason: null,
+          isExpanded: true,
+        },
+      ],
+      handoffTargets: [],
+      autoFolded: false,
+      hiddenHistoryEdgeCount: includeHistory30d ? 0 : 1,
+      foldedThreadCount: 0,
+      foldedTaskCount: 0,
+      hiddenSummary: {
+        omittedTriggers: 9,
+        omittedEmptyWorkspaces: 2,
+        omittedIdleBots: 1,
+      },
+      roomPresence: [],
+    };
+  }
+
+  const base = buildShowcaseBotTopologyCommandCenterV3(effectiveHostId, options);
+  const activeWs = base.workspaceGroups.filter((w) => w.activeAgents.length > 0);
+  if (scale === "normal") {
+    const selectedWs = activeWs.slice(0, 6);
+    const keepKeys = new Set([
+      ...base.bots.map((b) => b.nodeKey),
+      ...base.members.map((m) => m.nodeKey),
+      ...selectedWs.map((w) => w.nodeKey),
+    ]);
+    const filteredEdges = base.edges.filter(
+      (e) => keepKeys.has(e.fromNodeKey) && keepKeys.has(e.toNodeKey),
+    );
+    return {
+      ...base,
+      workspaceGroups: selectedWs,
+      edges: filteredEdges,
+    };
+  }
+
+  // `dense`: expand active workspaces from 10 to 14 across multiple status clusters & projects
+  const extraSpecs = [
+    {
+      id: "ws-cc-14",
+      project: "atlas-shell",
+      branch: "fix/keyboard-focus-ring",
+      ownerBotId: "acme-cto",
+      ownerName: "CTO",
+      status: "running" as const,
+    },
+    {
+      id: "ws-cc-15",
+      project: "checkout-web",
+      branch: "feat/retry-checkout-flow",
+      ownerBotId: "acme-coo",
+      ownerName: "COO",
+      status: "waiting_permission" as const,
+    },
+    {
+      id: "ws-cc-16",
+      project: "ops-runner",
+      branch: "fix/artifact-retention-ttl",
+      ownerBotId: "acme-ops",
+      ownerName: "OPS",
+      status: "failed" as const,
+    },
+    {
+      id: "ws-cc-17",
+      project: "design-kit",
+      branch: "chore/icon-contrast-pass",
+      ownerBotId: "acme-cmo",
+      ownerName: "CMO",
+      status: "idle" as const,
+    },
+  ];
+  const extraWsGroups: BotGraphTopologyPayload["workspaceGroups"] = extraSpecs.map((spec) => ({
+    nodeKey: `ws:${spec.id}`,
+    workspaceId: spec.id,
+    name: spec.project,
+    projectName: spec.project,
+    branch: spec.branch,
+    displayLabel: `${spec.project} / ${spec.branch}`,
+    ownerId: `bot:${spec.ownerBotId}`,
+    ownerName: spec.ownerName,
+    archivedCount: 0,
+    outgoingSummary: {
+      label: "2 agents",
+      agentCount: 2,
+      blockedCount: spec.id === "ws-cc-16" ? 1 : 0,
+    },
+    activeAgents: [
+      {
+        nodeKey: `agent:ag-${spec.id}-1`,
+        agentId: `ag-${spec.id}-1`,
+        title: `${spec.project} task A`,
+        workspaceId: spec.id,
+        ownerBotId: spec.ownerBotId,
+        runtimeStatus: spec.status,
+        isArchived: false,
+        pendingPermissions: [],
+        relatedTaskIds: [],
+        lastActivityAt: base.generatedAt,
+      },
+      {
+        nodeKey: `agent:ag-${spec.id}-2`,
+        agentId: `ag-${spec.id}-2`,
+        title: `${spec.project} task B`,
+        workspaceId: spec.id,
+        ownerBotId: spec.ownerBotId,
+        runtimeStatus: "idle",
+        isArchived: false,
+        pendingPermissions: [],
+        relatedTaskIds: [],
+        lastActivityAt: base.generatedAt,
+      },
+    ],
+    archivedAgents: [],
+  }));
+  const denseWorkspaces = [...activeWs, ...extraWsGroups];
+  const denseEdges: BotGraphTopologyEdge[] = [
+    ...base.edges,
+    ...extraWsGroups.map((ws) => ({
+      edgeKey: `e:${ws.ownerId}->${ws.nodeKey}`,
+      kind: "bot_workspace" as const,
+      layer: "active" as const,
+      fromNodeKey: ws.ownerId!,
+      toNodeKey: ws.nodeKey,
+      count: ws.activeAgents.length,
+      severity: (ws.workspaceId === "ws-cc-16" ? "danger" : "normal") as "danger" | "normal",
+      rootTaskIds: [],
+      items: [],
+    })),
+  ];
+  return {
+    ...base,
+    workspaceGroups: denseWorkspaces,
+    edges: denseEdges,
   };
 }
 

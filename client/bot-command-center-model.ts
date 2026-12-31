@@ -185,9 +185,19 @@ export interface EcoEdgeSpec {
   readonly pulseDurationSec: number;
 }
 
+export interface EcoContentBounds {
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface EcoGalaxyLayout {
   readonly width: number;
   readonly height: number;
+  readonly contentBounds: EcoContentBounds;
   readonly owner: EcoOwnerNode | null;
   readonly extraOwners: readonly EcoOwnerNode[];
   readonly orbitCenterX: number;
@@ -678,6 +688,27 @@ function trimLineToNodePerimeter(
   };
 }
 
+const DEFAULT_ON_CURVE_TS: readonly number[] = [
+  0.5, 0.38, 0.62, 0.44, 0.56, 0.28, 0.72, 0.33, 0.67, 0.2, 0.8, 0.14, 0.86, 0.24, 0.76, 0.41, 0.59,
+  0.47, 0.53, 0.17, 0.83, 0.31, 0.69, 0.36, 0.64,
+];
+
+function computeBoxOverlapArea(
+  x: number,
+  y: number,
+  boxes: readonly ExclusionBox[],
+  halfW = 11,
+  halfH = 9,
+): number {
+  let area = 0;
+  for (const b of boxes) {
+    const ox = Math.max(0, Math.min(x + halfW, b.maxX) - Math.max(x - halfW, b.minX));
+    const oy = Math.max(0, Math.min(y + halfH, b.maxY) - Math.max(y - halfH, b.minY));
+    area += ox * oy;
+  }
+  return area;
+}
+
 function pickSafeEdgeCapsulePoint(params: {
   sx: number;
   sy: number;
@@ -690,62 +721,72 @@ function pickSafeEdgeCapsulePoint(params: {
   preferredTs: readonly number[];
 }): { x: number; y: number } {
   const { sx, sy, cx, cy, ex, ey, exclusionBoxes, placedCapsules, preferredTs } = params;
-  const isClearOfCaps = (x: number, y: number) =>
-    placedCapsules.every((p) => Math.hypot(x - p.x, y - p.y) >= 24);
+  const minCapsuleDistance = (x: number, y: number) =>
+    placedCapsules.reduce((min, p) => Math.min(min, Math.hypot(x - p.x, y - p.y)), 1000);
+  const isClearOfCapsPreferred = (x: number, y: number) => minCapsuleDistance(x, y) >= 24;
+  const isClearOfCapsMin = (x: number, y: number) => minCapsuleDistance(x, y) >= 22;
 
-  let fallbackPt = evalQuadraticBezier(sx, sy, cx, cy, ex, ey, preferredTs[0] ?? 0.5);
-  let bestScore = Number.POSITIVE_INFINITY;
+  const orderedTs = Array.from(new Set([...preferredTs, ...DEFAULT_ON_CURVE_TS]));
+  const candidatePts = orderedTs.map((t) => evalQuadraticBezier(sx, sy, cx, cy, ex, ey, t));
 
-  const candidatePts = preferredTs.map((t) => evalQuadraticBezier(sx, sy, cx, cy, ex, ey, t));
-  const perfect = candidatePts.find(
-    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11) && isClearOfCaps(pt.x, pt.y),
+  // 1) Pure on-curve search prioritizing both box clearance and cap-vs-cap separation.
+  const onCurveStrict = candidatePts.find(
+    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 18) && isClearOfCapsPreferred(pt.x, pt.y),
   );
-  if (perfect) {
-    return perfect;
-  }
+  if (onCurveStrict) return onCurveStrict;
 
-  candidatePts.forEach((pt) => {
-    const inside = isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11);
-    const minCapDist = placedCapsules.reduce(
-      (min, p) => Math.min(min, Math.hypot(pt.x - p.x, pt.y - p.y)),
-      100,
-    );
-    const score = (inside ? 1000 : 0) + Math.max(0, 26 - minCapDist) * 10;
+  const onCurveRelaxed = candidatePts.find(
+    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 15) && isClearOfCapsPreferred(pt.x, pt.y),
+  );
+  if (onCurveRelaxed) return onCurveRelaxed;
+
+  const onCurveTightCaps = candidatePts.find(
+    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 15) && isClearOfCapsMin(pt.x, pt.y),
+  );
+  if (onCurveTightCaps) return onCurveTightCaps;
+
+  // 2) Small perpendicular nudge capped strictly at <= 14px so badges never detach visually.
+  const dx = ex - sx;
+  const dy = ey - sy;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len;
+  const ny = dx / len;
+  const tinyOffsets = [6, -6, 10, -10, 14, -14];
+  const nudgedPts = candidatePts.flatMap((base) =>
+    tinyOffsets.map((off) => ({ x: base.x + nx * off, y: base.y + ny * off })),
+  );
+  const nudgedClear = nudgedPts.find(
+    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 15) && isClearOfCapsPreferred(pt.x, pt.y),
+  );
+  if (nudgedClear) return nudgedClear;
+
+  const nudgedTightCaps = nudgedPts.find(
+    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 15) && isClearOfCapsMin(pt.x, pt.y),
+  );
+  if (nudgedTightCaps) return nudgedTightCaps;
+
+  // 3) Box-overlap fallback still strictly honors cap-vs-cap >= 22px before allowing overlap.
+  const onCurveCapOnly = candidatePts.find((pt) => isClearOfCapsMin(pt.x, pt.y));
+  if (onCurveCapOnly) return onCurveCapOnly;
+
+  const nudgedCapOnly = nudgedPts.find((pt) => isClearOfCapsMin(pt.x, pt.y));
+  if (nudgedCapOnly) return nudgedCapOnly;
+
+  // 4) Final fallback across on-curve + <= 14px nudged points; cap-vs-cap collision has highest penalty.
+  const allPts = [...candidatePts, ...nudgedPts];
+  let bestPt = candidatePts[0] ?? evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.5);
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const pt of allPts) {
+    const minCapDist = minCapsuleDistance(pt.x, pt.y);
+    const capPenalty = minCapDist < 22 ? (22 - minCapDist) * 10000 : 0;
+    const overlapArea = computeBoxOverlapArea(pt.x, pt.y, exclusionBoxes);
+    const score = capPenalty + overlapArea * 10;
     if (score < bestScore) {
       bestScore = score;
-      fallbackPt = pt;
-    }
-  });
-
-  // If still inside an exclusion box (or colliding with another capsule), search outward along
-  // perpendicular normals and midpoint candidates until strictly outside all exclusion boxes.
-  if (isInsideAnyBox(fallbackPt.x, fallbackPt.y, exclusionBoxes, 11)) {
-    const dx = ex - sx;
-    const dy = ey - sy;
-    const len = Math.hypot(dx, dy) || 1;
-    const nx = -dy / len;
-    const ny = dx / len;
-    const offsets = [24, -24, 42, -42, 60, -60, 78, -78, 96, -96, 118, -118];
-    const baseCandidates = [
-      fallbackPt,
-      evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.5),
-      evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.32),
-      evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.68),
-    ];
-    const clearPt = baseCandidates
-      .flatMap((base) => offsets.map((off) => ({ x: base.x + nx * off, y: base.y + ny * off })))
-      .find((pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11) && isClearOfCaps(pt.x, pt.y));
-    if (clearPt) {
-      return clearPt;
-    }
-    const nonOverlappingPt = baseCandidates
-      .flatMap((base) => offsets.map((off) => ({ x: base.x + nx * off, y: base.y + ny * off })))
-      .find((pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11));
-    if (nonOverlappingPt) {
-      return nonOverlappingPt;
+      bestPt = pt;
     }
   }
-  return fallbackPt;
+  return bestPt;
 }
 
 function buildQuadraticCurve(
@@ -805,20 +846,65 @@ export function computeEcosystemGalaxyLayout(params: {
 }): EcoGalaxyLayout {
   const { topology, extraEdges, visibleBots, groups, show30dOverlay, palette } = params;
   const isProjectMode = groups[0]?.groupKind === "project";
-  const width = Math.max(1220, Math.round(params.width ?? 1260));
+  const baseWidth = Math.max(1220, Math.round(params.width ?? 1260));
   const baseHeight = Math.max(700, Math.round(params.height ?? 720));
 
   const maxStatusSubCount = isProjectMode
     ? 0
     : groups.reduce((m, g) => Math.max(m, g.projectSubgroups.length), 0);
-  const height = !isProjectMode && maxStatusSubCount >= 5 ? Math.max(baseHeight, 756) : baseHeight;
 
-  const orbitCenterX = isProjectMode ? Math.round(width * 0.5) : 196;
-  const orbitCenterY = isProjectMode ? Math.round(height * 0.5) : Math.round(height * 0.45);
-  const orbitRadius = isProjectMode ? 116 : 128;
+  const activeBotList = visibleBots.filter((bot) => bot.hidden !== true);
+  const totalBots = Math.max(1, activeBotList.length);
+  const isSparseProject = isProjectMode && groups.length <= 1;
+
+  let orbitRadius: number;
+  if (totalBots <= 4) {
+    orbitRadius = 168;
+  } else if (totalBots === 5) {
+    orbitRadius = 156;
+  } else {
+    orbitRadius = 172;
+  }
+
+  // Size project-mode canvas dynamically so 5/6-bot orbits and multi-workspace clusters
+  // always maintain >= 12px clearance without clipping.
+  const projectClusterRadii = isProjectMode
+    ? groups.map((group) => {
+        if (group.workspaceCount >= 3) return { rx: 188, ry: 112 };
+        if (group.workspaceCount === 2) return { rx: 166, ry: 94 };
+        if (groups.length === 1) return { rx: 128, ry: 94 };
+        return { rx: 122, ry: 86 };
+      })
+    : [];
+  const maxProjectClusterRx = projectClusterRadii.reduce((m, r) => Math.max(m, r.rx), 122);
+  const maxProjectClusterRy = projectClusterRadii.reduce((m, r) => Math.max(m, r.ry), 86);
+
+  let width = baseWidth;
+  let height = !isProjectMode && maxStatusSubCount >= 5 ? Math.max(baseHeight, 756) : baseHeight;
+  if (isProjectMode) {
+    if (groups.length === 1) {
+      const neededRx = Math.max(356, orbitRadius + 82 + maxProjectClusterRx + 24);
+      const minLeft = orbitRadius + 104;
+      width = Math.max(baseWidth, minLeft + neededRx + maxProjectClusterRx + 36);
+    } else if (groups.length === 2) {
+      const neededRx = Math.max(368, orbitRadius + 82 + maxProjectClusterRx + 24);
+      width = Math.max(baseWidth, 2 * (neededRx + maxProjectClusterRx + 28));
+    } else if (totalBots >= 5) {
+      width = Math.max(baseWidth, 1440);
+      height = Math.max(baseHeight, totalBots >= 6 ? 1020 : 960);
+    }
+  }
+
+  let orbitCenterX: number;
+  if (isProjectMode) {
+    orbitCenterX = isSparseProject ? Math.round(width * 0.34) : Math.round(width * 0.5);
+  } else {
+    orbitCenterX = totalBots <= 4 ? 232 : 240;
+  }
+  let orbitCenterY = isProjectMode ? Math.round(height * 0.5) : Math.round(height * 0.48);
 
   const primaryMember = topology.members[0] ?? null;
-  const ownerNode: EcoOwnerNode | null = primaryMember
+  let ownerNode: EcoOwnerNode | null = primaryMember
     ? {
         member: primaryMember,
         cx: orbitCenterX,
@@ -827,7 +913,7 @@ export function computeEcosystemGalaxyLayout(params: {
         label: sanitizeLiveText(primaryMember.name) || primaryMember.memberId,
       }
     : null;
-  const extraOwners: EcoOwnerNode[] = topology.members.slice(1).map((m, idx) => ({
+  let extraOwners: EcoOwnerNode[] = topology.members.slice(1).map((m, idx) => ({
     member: m,
     cx: orbitCenterX - 68 - idx * 52,
     cy: orbitCenterY + 132,
@@ -835,22 +921,20 @@ export function computeEcosystemGalaxyLayout(params: {
     label: sanitizeLiveText(m.name) || m.memberId,
   }));
 
-  const botNodes: EcoBotNode[] = visibleBots
-    .filter((bot) => bot.hidden !== true)
-    .map((bot, idx, arr) => {
-      const total = Math.max(1, arr.length);
-      // With 4 bots, diagonal placement (-45/+45/+135/+225°) eliminates vertical CTO/OPS caption collisions.
-      const startAngle = total === 4 ? -Math.PI / 4 : -Math.PI / 2;
-      const angle = startAngle + (idx / total) * Math.PI * 2;
-      return {
-        bot,
-        cx: Math.round(orbitCenterX + Math.cos(angle) * orbitRadius),
-        cy: Math.round(orbitCenterY + Math.sin(angle) * orbitRadius),
-        r: 26,
-        bucket: classifyBotStatusBucket(bot),
-        shortLabel: getBotDisplayShortLabel(bot),
-      };
-    });
+  let botNodes: EcoBotNode[] = activeBotList.map((bot, idx, arr) => {
+    const total = Math.max(1, arr.length);
+    // With 4 bots, diagonal placement (-45/+45/+135/+225°) eliminates vertical CTO/OPS caption collisions.
+    const startAngle = total === 4 ? -Math.PI / 4 : -Math.PI / 2;
+    const angle = startAngle + (idx / total) * Math.PI * 2;
+    return {
+      bot,
+      cx: Math.round(orbitCenterX + Math.cos(angle) * orbitRadius),
+      cy: Math.round(orbitCenterY + Math.sin(angle) * orbitRadius),
+      r: 26,
+      bucket: classifyBotStatusBucket(bot),
+      shortLabel: getBotDisplayShortLabel(bot),
+    };
+  });
 
   const clusters: EcoClusterCircle[] = [];
   const workspaceNodes: EcoWorkspaceNode[] = [];
@@ -990,31 +1074,162 @@ export function computeEcosystemGalaxyLayout(params: {
   };
 
   if (isProjectMode) {
-    // Wide perimeter ellipse surrounding the centered command orbit with extra bottom clearance
-    // so bottom cluster (e.g. docs-portal) stays cleanly clear of OPS "阻塞 1" pill.
+    // Wide perimeter ellipse surrounding the centered command orbit.
+    // Ring radii dynamically scale from orbitRadius + bot label half-width + cluster rx
+    // and follow up with deterministic cluster-vs-bot repulsion so 4/5/6-bot layouts keep >= 14px clearance.
     const count = Math.max(1, groups.length);
-    const ringRx = 458;
-    const ringRy = 250;
-    groups.forEach((group, idx) => {
-      const startAngle = -Math.PI * 0.82;
+    let ringRx = Math.max(460, Math.round(width / 2 - maxProjectClusterRx - 34));
+    let ringRy = Math.max(264, Math.round(height / 2 - maxProjectClusterRy - 42));
+    let startAngle = -Math.PI * 0.82;
+    if (count === 1) {
+      ringRx = Math.max(356, orbitRadius + 82 + maxProjectClusterRx + 24);
+      ringRy = 0;
+      startAngle = 0;
+    } else if (count === 2) {
+      ringRx = Math.max(368, orbitRadius + 82 + maxProjectClusterRx + 24);
+      ringRy = 0;
+      startAngle = 0;
+    } else if (totalBots >= 5 && count === 6) {
+      // Shift 6 clusters off the vertical ±90° poles to keep top/bottom center bots wide open.
+      startAngle = -Math.PI * (2 / 3);
+    }
+
+    const botBoxes: ExclusionBox[] = botNodes.map((bn) => {
+      const isUpper = bn.cy < orbitCenterY - 12;
+      const hasSched = (bn.bot.upcomingSchedules?.length ?? 0) > 0;
+      let topPad = 12;
+      if (isUpper) {
+        topPad = hasSched ? 56 : 32;
+      } else if (hasSched) {
+        topPad = 32;
+      }
+      if (isUpper && show30dOverlay) {
+        topPad += 24;
+      }
+      let bottomPad = isUpper ? 40 : 66;
+      if (!isUpper && show30dOverlay) {
+        bottomPad += 24;
+      }
+      return {
+        minX: bn.cx - 82,
+        maxX: bn.cx + 82,
+        minY: bn.cy - bn.r - topPad,
+        maxY: bn.cy + bn.r + bottomPad,
+      };
+    });
+
+    interface MutableProjectCluster {
+      group: CommandCenterGroupEntry;
+      cx: number;
+      cy: number;
+      rx: number;
+      ry: number;
+    }
+    const placed: MutableProjectCluster[] = groups.map((group, idx) => {
+      const dims = projectClusterRadii[idx]!;
       const angle = startAngle + (idx / count) * Math.PI * 2;
       const rawCx = orbitCenterX + Math.cos(angle) * ringRx;
       let rawCy = orbitCenterY + Math.sin(angle) * ringRy;
-      let rx = 104;
-      let ry = 88;
-      if (group.workspaceCount >= 3) {
-        rx = 188;
-        ry = 112;
-      } else if (group.workspaceCount === 2) {
-        rx = 166;
-        ry = 94;
-      }
-      const cx = Math.max(rx + 18, Math.min(width - rx - 18, rawCx));
-      // Push any cluster sitting directly underneath the command orbit further down
-      if (Math.abs(cx - orbitCenterX) < 140 && rawCy > orbitCenterY) {
+      const cx = Math.max(dims.rx + 20, Math.min(width - dims.rx - 20, rawCx));
+      if (count >= 3 && Math.abs(cx - orbitCenterX) < 160 && rawCy > orbitCenterY) {
         rawCy += 46;
       }
-      const cy = Math.max(ry + 32, Math.min(height - ry - 26, rawCy));
+      const cy = Math.max(dims.ry + 32, Math.min(height - dims.ry - 26, rawCy));
+      return { group, cx, cy, rx: dims.rx, ry: dims.ry };
+    });
+
+    const clusterOuterBox = (pc: MutableProjectCluster): ExclusionBox => ({
+      minX: Math.min(pc.cx - pc.rx, pc.cx - 128),
+      maxX: Math.max(pc.cx + pc.rx, pc.cx + 128),
+      minY: pc.cy - pc.ry - 16,
+      maxY: pc.cy + pc.ry + 6,
+    });
+
+    const minClearance = 16;
+    // Resolve any residual bot-vs-cluster or cluster-vs-cluster overlap deterministically.
+    for (let iter = 0; iter < 10; iter += 1) {
+      let moved = false;
+      for (const pc of placed) {
+        for (const bb of botBoxes) {
+          const cb = clusterOuterBox(pc);
+          const overlapX = Math.min(cb.maxX, bb.maxX) - Math.max(cb.minX, bb.minX) + minClearance;
+          const overlapY = Math.min(cb.maxY, bb.maxY) - Math.max(cb.minY, bb.minY) + minClearance;
+          if (overlapX > 0 && overlapY > 0) {
+            const dxSign = pc.cx >= (bb.minX + bb.maxX) / 2 ? 1 : -1;
+            const dySign = pc.cy >= (bb.minY + bb.maxY) / 2 ? 1 : -1;
+            if (overlapX <= overlapY) {
+              pc.cx += dxSign * overlapX;
+            } else {
+              pc.cy += dySign * overlapY;
+            }
+            moved = true;
+          }
+        }
+      }
+      for (let i = 0; i < placed.length; i += 1) {
+        for (let j = i + 1; j < placed.length; j += 1) {
+          const a = placed[i]!;
+          const b = placed[j]!;
+          const ca = clusterOuterBox(a);
+          const cb = clusterOuterBox(b);
+          const overlapX = Math.min(ca.maxX, cb.maxX) - Math.max(ca.minX, cb.minX) + 14;
+          const overlapY = Math.min(ca.maxY, cb.maxY) - Math.max(ca.minY, cb.minY) + 14;
+          if (overlapX > 0 && overlapY > 0) {
+            if (overlapX <= overlapY) {
+              const shift = Math.ceil(overlapX / 2);
+              if (a.cx <= b.cx) {
+                a.cx -= shift;
+                b.cx += shift;
+              } else {
+                a.cx += shift;
+                b.cx -= shift;
+              }
+            } else {
+              const shift = Math.ceil(overlapY / 2);
+              if (a.cy <= b.cy) {
+                a.cy -= shift;
+                b.cy += shift;
+              } else {
+                a.cy += shift;
+                b.cy -= shift;
+              }
+            }
+            moved = true;
+          }
+        }
+      }
+      if (!moved) break;
+    }
+
+    // Shift everything inward if repulsion pushed any cluster past logical canvas origin,
+    // and expand width/height so nothing clips.
+    let shiftX = 0;
+    let shiftY = 0;
+    for (const pc of placed) {
+      const cb = clusterOuterBox(pc);
+      if (cb.minX < 18) shiftX = Math.max(shiftX, 18 - cb.minX);
+      if (cb.minY < 18) shiftY = Math.max(shiftY, 18 - cb.minY);
+    }
+    if (shiftX > 0 || shiftY > 0) {
+      for (const pc of placed) {
+        pc.cx += shiftX;
+        pc.cy += shiftY;
+      }
+      orbitCenterX += shiftX;
+      orbitCenterY += shiftY;
+      if (ownerNode) {
+        ownerNode = { ...ownerNode, cx: ownerNode.cx + shiftX, cy: ownerNode.cy + shiftY };
+      }
+      extraOwners = extraOwners.map((eo) => ({ ...eo, cx: eo.cx + shiftX, cy: eo.cy + shiftY }));
+      botNodes = botNodes.map((bn) => ({ ...bn, cx: bn.cx + shiftX, cy: bn.cy + shiftY }));
+    }
+    for (const pc of placed) {
+      const cb = clusterOuterBox(pc);
+      if (cb.maxX + 18 > width) width = Math.ceil(cb.maxX + 18);
+      if (cb.maxY + 18 > height) height = Math.ceil(cb.maxY + 18);
+    }
+
+    placed.forEach(({ group, cx, cy, rx, ry }) => {
       const wsCount = group.workspaces.length;
       const orbR = 26;
       const cols = wsCount <= 1 ? 1 : 2;
@@ -1046,18 +1261,41 @@ export function computeEcosystemGalaxyLayout(params: {
       });
     });
   } else {
-    // ALL status clusters live strictly inside the right hemisphere (x >= 398).
-    // Size each cluster from its actual row count and advance `cursorY` by real `2 * ry + gap`
-    // so bottom workspace badges never overlap the next cluster's header pill and fit inside `height`.
-    const rightLeft = 398;
+    // ALL status clusters live strictly inside the right hemisphere clear of the command orbit.
+    // Size each cluster's horizontal radius (`rx`) from its actual workspace/sub-cluster count
+    // so sparse 1-workspace groups render as compact balanced bubbles rather than giant ellipses.
+    const rightLeft = totalBots <= 4 ? 454 : 472;
     const rightRight = width - 22;
     const rightCenterX = Math.round((rightLeft + rightRight) / 2);
-    const rightRx = Math.round((rightRight - rightLeft) / 2);
+    const maxRightRx = Math.round((rightRight - rightLeft) / 2);
 
+    const resolveStatusClusterRx = (g: CommandCenterGroupEntry): number => {
+      if (g.projectSubgroups.length <= 1) {
+        const wsCount = g.workspaces.length;
+        if (wsCount <= 1) return Math.min(maxRightRx, 134);
+        if (wsCount === 2) return Math.min(maxRightRx, 212);
+        if (wsCount === 3) return Math.min(maxRightRx, 294);
+        return maxRightRx;
+      }
+      const rowBuckets = packStatusSubRows(g.projectSubgroups);
+      const maxRowWeightUsed = Math.max(
+        1,
+        ...rowBuckets.map((row) =>
+          row.reduce((sum, sub) => sum + (sub.workspaces.length >= 2 ? 2 : 1), 0),
+        ),
+      );
+      if (maxRowWeightUsed <= 1) return Math.min(maxRightRx, 152);
+      if (maxRowWeightUsed === 2) return Math.min(maxRightRx, 248);
+      if (maxRowWeightUsed === 3) return Math.min(maxRightRx, 324);
+      return maxRightRx;
+    };
+
+    const desiredRx = groups.map(resolveStatusClusterRx);
     const desiredRy = groups.map((g) => {
       if (g.projectSubgroups.length <= 1) {
         const rowCount = Math.ceil(Math.max(1, g.workspaces.length) / 3);
-        return rowCount >= 2 ? 104 : 62;
+        if (rowCount >= 2) return 104;
+        return g.workspaces.length <= 1 ? 82 : 66;
       }
       const numRows = packStatusSubRows(g.projectSubgroups).length;
       if (numRows >= 3) return 196;
@@ -1080,11 +1318,25 @@ export function computeEcosystemGalaxyLayout(params: {
       scale = Math.min(1, targetClustersH / Math.max(1, rawTotalH));
     }
 
-    let cursorY = topMargin;
+    const scaledRys = desiredRy.map((r) => Math.max(54, Math.floor(r * scale)));
+    const totalClustersSpan = scaledRys.reduce((sum, r) => sum + r * 2, 0) + gapCount * gap;
+    let cursorY =
+      groups.length <= 2 && totalClustersSpan < maxUsableH * 0.85
+        ? Math.round(topMargin + (maxUsableH - totalClustersSpan) / 2)
+        : topMargin;
+
     groups.forEach((group, idx) => {
-      const ry = Math.max(54, Math.floor(desiredRy[idx]! * scale));
-      const cy = Math.round(cursorY + ry);
-      placeStatusCluster(group, rightCenterX, cy, rightRx, ry);
+      const ry = scaledRys[idx]!;
+      const clusterRx = desiredRx[idx]!;
+      const cy =
+        groups.length === 1
+          ? Math.round(Math.max(topMargin + ry, Math.min(height - bottomMargin - ry, orbitCenterY)))
+          : Math.round(cursorY + ry);
+      const cx =
+        groups.length === 1 && clusterRx < maxRightRx * 0.7
+          ? Math.round(rightLeft + Math.max(clusterRx + 28, (rightRight - rightLeft) * 0.42))
+          : rightCenterX;
+      placeStatusCluster(group, cx, cy, clusterRx, ry);
       cursorY += ry * 2 + gap;
     });
   }
@@ -1210,11 +1462,27 @@ export function computeEcosystemGalaxyLayout(params: {
     });
   }
   botNodes.forEach((bn) => {
+    const isUpper = bn.cy < orbitCenterY - 12;
+    const hasSched = (bn.bot.upcomingSchedules?.length ?? 0) > 0;
+    let topPad = 12;
+    if (isUpper) {
+      topPad = hasSched ? 58 : 34;
+    } else if (hasSched) {
+      topPad = 34;
+    }
+    if (isUpper && show30dOverlay) {
+      topPad += 24;
+    }
+    let bottomPad = isUpper ? 42 : 68;
+    if (!isUpper && show30dOverlay) {
+      bottomPad += 24;
+    }
+    // Full bot box covering orb + upper/lower pills (schedule, outLabel, caption, 30d) + clearance
     exclusionBoxes.push({
-      minX: bn.cx - 56,
-      maxX: bn.cx + 56,
-      minY: bn.cy - bn.r - 20,
-      maxY: bn.cy + bn.r + 42,
+      minX: bn.cx - 82,
+      maxX: bn.cx + 82,
+      minY: bn.cy - bn.r - topPad,
+      maxY: bn.cy + bn.r + bottomPad,
     });
   });
   workspaceNodes.forEach((wn) => {
@@ -1280,7 +1548,7 @@ export function computeEcosystemGalaxyLayout(params: {
     // Blocked links in project mode (e.g. OPS -> feat/blueprint-sync) bend wider to clear the Owner / COO gap.
     let bend = idx % 2 === 0 ? 0.14 : -0.14;
     if (toBot) {
-      bend = idx % 2 === 0 ? 0.28 : -0.28;
+      bend = idx % 2 === 0 ? 0.42 : -0.42;
     } else if (isLeftDownwardSweep) {
       bend = 0.46;
     } else if (isProjectMode && be.isBlocked && toWs) {
@@ -1290,11 +1558,47 @@ export function computeEcosystemGalaxyLayout(params: {
     }
     idx += 1;
 
-    const curve = buildQuadraticCurve(trimmed.sx, trimmed.sy, trimmed.ex, trimmed.ey, bend, 0.45);
+    let curve = buildQuadraticCurve(trimmed.sx, trimmed.sy, trimmed.ex, trimmed.ey, bend, 0.45);
     const hasCapsule = be.sourceEdges.length > 0;
     let midX = curve.midX;
     let midY = curve.midY;
     if (hasCapsule) {
+      const preferredTs = [0.5, 0.38, 0.62, 0.28, 0.72, 0.2, 0.8, 0.14, 0.86];
+      const hasOnCurveClearPoint = (cand: { cx: number; cy: number }) =>
+        preferredTs.some((t) => {
+          const pt = evalQuadraticBezier(
+            trimmed.sx,
+            trimmed.sy,
+            cand.cx,
+            cand.cy,
+            trimmed.ex,
+            trimmed.ey,
+            t,
+          );
+          return (
+            !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 15) &&
+            placedCapsules.every((p) => Math.hypot(pt.x - p.x, pt.y - p.y) >= 22)
+          );
+        });
+      // Try opposite/wider curve bends when no on-curve point clears both exclusion boxes and
+      // previously placed capsules (keeps badges tightly on-curve without detaching or colliding).
+      if (!hasOnCurveClearPoint(curve)) {
+        const altBends = [-bend, bend * 1.45, -bend * 1.45, 0.72, -0.72];
+        for (const altBend of altBends) {
+          const altCurve = buildQuadraticCurve(
+            trimmed.sx,
+            trimmed.sy,
+            trimmed.ex,
+            trimmed.ey,
+            altBend,
+            0.45,
+          );
+          if (hasOnCurveClearPoint(altCurve)) {
+            curve = altCurve;
+            break;
+          }
+        }
+      }
       const safePt = pickSafeEdgeCapsulePoint({
         sx: trimmed.sx,
         sy: trimmed.sy,
@@ -1304,9 +1608,7 @@ export function computeEcosystemGalaxyLayout(params: {
         ey: trimmed.ey,
         exclusionBoxes,
         placedCapsules,
-        preferredTs: toBot
-          ? [0.5, 0.38, 0.62, 0.28, 0.72]
-          : [0.46, 0.56, 0.38, 0.66, 0.3, 0.74, 0.24],
+        preferredTs,
       });
       midX = safePt.x;
       midY = safePt.y;
@@ -1347,13 +1649,89 @@ export function computeEcosystemGalaxyLayout(params: {
     });
   });
 
+  // Compute tight content bounding box (including labels, pills, cluster headers, and edge capsules)
+  // so sparse views can center and modestly scale up while dense views remain fully contained.
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  const expandBounds = (x0: number, y0: number, x1: number, y1: number) => {
+    if (x0 < minX) minX = x0;
+    if (y0 < minY) minY = y0;
+    if (x1 > maxX) maxX = x1;
+    if (y1 > maxY) maxY = y1;
+  };
+  if (ownerNode) {
+    expandBounds(
+      ownerNode.cx - ownerNode.r - 12,
+      ownerNode.cy - ownerNode.r - 12,
+      ownerNode.cx + ownerNode.r + 12,
+      ownerNode.cy + ownerNode.r + 12,
+    );
+  }
+  extraOwners.forEach((eo) => {
+    expandBounds(eo.cx - eo.r - 8, eo.cy - eo.r - 8, eo.cx + eo.r + 8, eo.cy + eo.r + 8);
+  });
+  botNodes.forEach((bn) => {
+    const isUpper = bn.cy < orbitCenterY - 12;
+    const hasSched = (bn.bot.upcomingSchedules?.length ?? 0) > 0;
+    let topPad = 16;
+    if (isUpper) {
+      topPad = hasSched ? 62 : 44;
+    } else if (hasSched) {
+      topPad = 36;
+    }
+    if (isUpper && show30dOverlay) {
+      topPad += 24;
+    }
+    let bottomPad = isUpper ? 42 : 66;
+    if (!isUpper && show30dOverlay) {
+      bottomPad += 24;
+    }
+    expandBounds(bn.cx - 82, bn.cy - bn.r - topPad, bn.cx + 82, bn.cy + bn.r + bottomPad);
+  });
+  clusters.forEach((c) => {
+    expandBounds(
+      Math.min(c.cx - c.rx, c.cx - 128),
+      Math.max(0, c.cy - c.ry - 20),
+      Math.max(c.cx + c.rx, c.cx + 128),
+      c.cy + c.ry + 12,
+    );
+  });
+  workspaceNodes.forEach((wn) => {
+    expandBounds(wn.cx - 104, wn.cy - wn.r - 20, wn.cx + 104, wn.cy + wn.r + 48);
+  });
+  edgeSpecs.forEach((ep) => {
+    if (ep.sourceEdges.length > 0 && ep.d.trim().length > 0) {
+      expandBounds(ep.midX - 18, ep.midY - 16, ep.midX + 18, ep.midY + 16);
+    }
+  });
+  const contentBounds: EcoContentBounds = Number.isFinite(minX)
+    ? (() => {
+        const pad = 20;
+        const bx0 = Math.max(0, Math.min(width - 120, Math.floor(minX - pad)));
+        const by0 = Math.max(0, Math.min(height - 120, Math.floor(minY - pad)));
+        const bx1 = Math.min(width, Math.max(bx0 + 120, Math.ceil(maxX + pad)));
+        const by1 = Math.min(height, Math.max(by0 + 120, Math.ceil(maxY + pad)));
+        return {
+          minX: bx0,
+          minY: by0,
+          maxX: bx1,
+          maxY: by1,
+          width: bx1 - bx0,
+          height: by1 - by0,
+        };
+      })()
+    : { minX: 0, minY: 0, maxX: width, maxY: height, width, height };
+
   return {
     width,
     height,
+    contentBounds,
     owner: ownerNode,
     extraOwners,
     orbitCenterX,
-    orbitCenterY,
+    orbitCenterY: ownerNode ? ownerNode.cy : orbitCenterY,
     orbitRadius,
     bots: botNodes,
     clusters,
@@ -1399,7 +1777,7 @@ function createEcoWorkspaceNode(
     cx,
     cy,
     r,
-    label: formatGenerousWorkspaceLabel(entry.workspaceLabel, 24),
+    label: formatGenerousWorkspaceLabel(entry.workspaceLabel, 34),
     satellites,
     arcs,
   };

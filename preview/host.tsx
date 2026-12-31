@@ -64,6 +64,7 @@ import {
   buildShowcasePendingEvolutions,
   buildShowcaseBotTaskFlow,
   buildShowcaseBotTopology,
+  type ShowcaseGraphScale,
   type ShowcaseOfficeScenario,
   buildShowcaseCrossHostProbe,
   buildShowcaseModelRoutingPoolInspect,
@@ -341,6 +342,16 @@ function resolvePreviewBotGraphDensity(): "default" | "prod" | "cc_v3" {
     return raw;
   }
   return "default";
+}
+
+function resolvePreviewGraphScale(): ShowcaseGraphScale | undefined {
+  const search = getBrowserWindow()?.location?.search;
+  if (!search) return undefined;
+  const raw = new URLSearchParams(search).get("graphScale")?.trim();
+  if (raw === "sparse" || raw === "normal" || raw === "dense") {
+    return raw;
+  }
+  return undefined;
 }
 
 function resolvePreviewBotGraphArchetype(): "single" | "flat" | "hub_spoke" | "hybrid" | undefined {
@@ -2599,6 +2610,7 @@ export function initShowcaseHostRegistry(): void {
       },
       getBotTopology: async (input) => {
         const density = resolvePreviewBotGraphDensity();
+        const graphScale = resolvePreviewGraphScale();
         const archetype = resolvePreviewBotGraphArchetype();
         const officeScenario = resolvePreviewOfficeScenario();
         const rawPayload = buildShowcaseBotTopology(hostId, {
@@ -2608,11 +2620,12 @@ export function initShowcaseHostRegistry(): void {
           focusRootTaskId: input?.focusRootTaskId,
           focusRootTaskIds: input?.focusRootTaskIds,
           density,
+          graphScale,
           archetype,
           officeScenario,
         });
         const localized =
-          !officeScenario && (density === "prod" || archetype === "hub_spoke")
+          !officeScenario && !graphScale && (density === "prod" || archetype === "hub_spoke")
             ? localizePreviewTopologyLabels(rawPayload)
             : rawPayload;
         const previewBotsById = new Map(previewBots.map((entry) => [entry.bot.id, entry.bot]));
@@ -3533,12 +3546,14 @@ function createInitialDevicePrefsValues(): Record<string, unknown> {
   const groupByParam = search.get("groupBy")?.trim();
   const resolvedGroupBy = groupByParam === "bot" || groupByParam === "status" ? groupByParam : null;
   const showHiddenBotsParam = search.get("showHiddenBots") === "1";
+  const show30dParam = search.get("show30d") === "1";
   return {
-    ...(resolvedGroupBy || showHiddenBotsParam
+    ...(resolvedGroupBy || showHiddenBotsParam || show30dParam
       ? {
           "sidebar-device-prefs": {
             ...(resolvedGroupBy ? { groupBy: resolvedGroupBy, defaultMemberId: "alice" } : {}),
             ...(showHiddenBotsParam ? { botWorkbenchUi: { showHiddenBots: true } } : {}),
+            ...(show30dParam ? { botGraphShowHistory30d: true } : {}),
           },
         }
       : {}),
