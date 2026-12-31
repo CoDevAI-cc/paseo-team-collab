@@ -8186,7 +8186,7 @@ export function buildShowcaseBotTopology(
       driftAlertTaskCount: 0,
       pendingConfirmTaskCount: 1,
       waitingPermissionCount: 0,
-      activeThreadCount: 1,
+      activeThreadCount: 3,
       needsReplyThreadCount: 1,
       blockedByCalleeCount: 1,
       threadSummaries: [

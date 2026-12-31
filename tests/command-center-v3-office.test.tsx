@@ -809,18 +809,34 @@ describe("Command Center v3 PR-5 — Cartoon 3-Floor Digital Office & CMO Copy",
     expect(base.needsReplyBotCount).toBe(beforeThreads.bots);
     expect(base.needsReplyThreadCount).toBe(beforeThreads.threads);
 
-    // Simulate settling 1 OPS thread via threadReplyAndDispatch -> counts drop together in lockstep
+    // Simulate server / preview host refreshing after settling 1 OPS thread via threadReplyAndDispatch:
+    // both `threads` AND bot/top-level authoritative counters drop in lockstep (single source of truth).
+    const afterThreadsList = (base.threads ?? []).map((thr) =>
+      thr.threadId === "thr-cc-ops-1"
+        ? { ...thr, needsReply: false, runtimeStatus: "idle" as const }
+        : thr,
+    );
+    const afterReplyCounts = new Map<string, number>();
+    afterThreadsList.forEach((thr) => {
+      if (thr.needsReply || thr.runtimeStatus === "needs_input") {
+        afterReplyCounts.set(thr.botId, (afterReplyCounts.get(thr.botId) ?? 0) + 1);
+      }
+    });
     const afterSettled: BotGraphTopologyPayload = {
       ...base,
-      threads: (base.threads ?? []).map((thr) =>
-        thr.threadId === "thr-cc-ops-1"
-          ? { ...thr, needsReply: false, runtimeStatus: "idle" as const }
-          : thr,
-      ),
+      needsReplyBotCount: afterReplyCounts.size,
+      needsReplyThreadCount: Array.from(afterReplyCounts.values()).reduce((a, b) => a + b, 0),
+      threads: afterThreadsList,
+      bots: base.bots.map((b) => ({
+        ...b,
+        needsReplyThreadCount: afterReplyCounts.get(b.botId) ?? 0,
+      })),
     };
     const afterThreads = countFromThreads(afterSettled);
     const afterItems = extractLiveP0Items(afterSettled).filter((i) => i.kind === "reply");
     expect(afterThreads).toEqual({ bots: 2, threads: 2 });
+    expect(afterSettled.needsReplyBotCount).toBe(afterThreads.bots);
+    expect(afterSettled.needsReplyThreadCount).toBe(afterThreads.threads);
     expect(afterItems.reduce((sum, i) => sum + i.count, 0)).toBe(afterThreads.threads);
   });
 });

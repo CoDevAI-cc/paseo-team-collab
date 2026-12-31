@@ -1135,32 +1135,10 @@ export function BotGraphScreen({
     }
   }, []);
 
-  const needsReplyThreads = useMemo(
-    () =>
-      (topology?.threads ?? []).filter(
-        (thr) => thr.needsReply || thr.runtimeStatus === "needs_input",
-      ),
-    [topology?.threads],
+  const needsReplySummary = useMemo(
+    () => (topology ? computeTopologyNeedsReplySummary(topology) : null),
+    [topology],
   );
-  const needsReplyThreadCountFromThreads = needsReplyThreads.length;
-  const needsReplyBotCountFromThreads = useMemo(
-    () =>
-      new Set(
-        needsReplyThreads.map((thr) => thr.botId?.trim()).filter((id): id is string => Boolean(id)),
-      ).size,
-    [needsReplyThreads],
-  );
-  const hasThreadList = Boolean(topology?.threads && topology.threads.length > 0);
-  const needsReplySummary = useMemo(() => {
-    if (!topology) return null;
-    if (hasThreadList) {
-      return {
-        botCount: needsReplyBotCountFromThreads,
-        threadCount: needsReplyThreadCountFromThreads,
-      };
-    }
-    return computeTopologyNeedsReplySummary(topology);
-  }, [topology, hasThreadList, needsReplyBotCountFromThreads, needsReplyThreadCountFromThreads]);
   const waitingPermissionSummary = useMemo(
     () => (topology ? computeTopologyWaitingPermissionSummary(topology) : null),
     [topology],
