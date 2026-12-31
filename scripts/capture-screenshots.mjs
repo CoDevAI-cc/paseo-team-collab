@@ -412,6 +412,36 @@ const VERIFY_SHOTS = [
     width: 1280,
     height: 820,
   },
+  {
+    query: "view=sidebar&width=280&groupBy=status&lang=zh-CN",
+    file: "sidebar-280-status-zh.png",
+    width: 340,
+    height: 680,
+  },
+  {
+    query: "view=bots&lang=zh-CN",
+    file: "bots-zh.png",
+    width: 1280,
+    height: 820,
+  },
+  {
+    query: "view=bot-graph&tab=topology&lang=zh-CN",
+    file: "bot-graph-topology-zh.png",
+    width: 1280,
+    height: 820,
+  },
+  {
+    query: "view=bot-graph&tab=topology&viewMode=indicator&lang=zh-CN",
+    file: "bot-graph-live-zh.png",
+    width: 1280,
+    height: 820,
+  },
+  {
+    query: "view=office&lang=zh-CN",
+    file: "office-zh.png",
+    width: 1280,
+    height: 820,
+  },
 ];
 
 async function waitForServer(url, serverState, timeoutMs = 15000) {
