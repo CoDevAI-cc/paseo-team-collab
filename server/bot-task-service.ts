@@ -1776,25 +1776,33 @@ export class BotTaskService {
     options?: {
       eventKind?: BotTaskEventKind | "sync";
       updatedAt?: string;
+      knownBotScopes?: ReadonlyMap<string, BotDefinition["scope"]>;
     },
   ): void {
     const unique = Array.from(
       new Set(botIds.map((id) => (typeof id === "string" ? id.trim() : "")).filter(Boolean)),
     );
-    const allTeam =
-      unique.length > 0 && unique.every((id) => this.botStore.getBot(id)?.scope === "team");
+    const resolveScope = (id: string): BotDefinition["scope"] | null =>
+      this.botStore.getBot(id)?.scope ?? options?.knownBotScopes?.get(id) ?? null;
+    const allTeam = unique.length > 0 && unique.every((id) => resolveScope(id) === "team");
+    // Only emit surviving team bot IDs so deleted bot IDs never leak while live team
+    // subscribers still receive targeted refreshes.
+    const liveTeamBotIds = allTeam
+      ? unique.filter((id) => this.botStore.getBot(id)?.scope === "team")
+      : [];
     this.notifyGraphSync({
-      botIds: allTeam ? unique : [],
+      botIds: liveTeamBotIds,
       taskId: null,
       eventKind: options?.eventKind ?? "sync",
       updatedAt: options?.updatedAt,
     });
   }
 
-  private handleSettledStaleDelegations(
+  handleSettledStaleDelegations(
     settled: readonly SettledStaleDelegationEntry[],
     nowIso: string = new Date().toISOString(),
     actorId: string = "delegation-terminal-settler",
+    knownBotScopes?: ReadonlyMap<string, BotDefinition["scope"]>,
   ): void {
     if (settled.length === 0) return;
     this.invalidateLiveAgentCache();
@@ -1837,6 +1845,7 @@ export class BotTaskService {
     this.notifySanitizedGraphSyncForBots(involvedBotIds, {
       eventKind: "sync",
       updatedAt: nowIso,
+      knownBotScopes,
     });
   }
 
@@ -9304,11 +9313,15 @@ export class BotTaskService {
     const nowIso = new Date(nowMs).toISOString();
     // Settle stale needs_input delegations on already-terminal tasks before liveMap gating
     // since this reconciliation depends strictly on local SQLite state.
-    this.settleStaleNeedsInputDelegationsForTerminalTasks({
-      nowIso,
-      actorKind: "system",
-      actorId: "delegation-orphan-reconciler",
-    });
+    try {
+      this.settleStaleNeedsInputDelegationsForTerminalTasks({
+        nowIso,
+        actorKind: "system",
+        actorId: "delegation-orphan-reconciler",
+      });
+    } catch (err) {
+      console.warn("[TeamCollab] Failed to settle stale needs_input delegations:", err);
+    }
     const minAgeMs = Math.max(
       0,
       params.minCompletedAgeMs ?? BOT_TASK_DELEGATION_ORPHAN_AUTO_DONE_MS,

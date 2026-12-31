@@ -789,5 +789,441 @@ describe("stale needs_input delegation settlement and graph sync broadcasts", ()
       expect(events).toHaveLength(1);
       expect(events[0]).toMatchObject({ eventKind: "sync", botIds: [teamBotA.id], taskId: null });
     });
+
+    it("M1+L2: settles dual-linked delegation when T_target completes before T_caller and marks thread delegation_settled_at only when idle", async () => {
+      const t0 = "2026-12-30T08:00:00.000Z";
+      const tCaller = memoryStore.createTask({
+        title: "Caller Task",
+        ownerBotId: teamBotA.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        status: "in_progress",
+        nowIso: t0,
+      });
+      const tTarget = memoryStore.createTask({
+        title: "Target Task",
+        ownerBotId: teamBotB.id,
+        requesterKind: "bot",
+        requesterId: `bot:${teamBotA.id}`,
+        status: "in_progress",
+        nowIso: t0,
+      });
+
+      const delThread = makeBotThreadSummary({
+        threadId: "thr_del_dual_1",
+        botId: teamBotB.id,
+        agentId: "ag_del_dual_1",
+        title: "Delegate · Dual",
+        isPrimary: false,
+        kind: "delegation",
+        createdByMemberId: "alice",
+        createdAt: t0,
+        lastActivityAt: t0,
+      });
+      memoryStore.upsertThread(delThread);
+
+      const dualDel = seedDelegation(memoryStore, {
+        delegationId: "del_dual_link",
+        botId: teamBotB.id,
+        callerBotId: teamBotA.id,
+        botThreadId: delThread.threadId,
+        botAgentId: delThread.agentId,
+        taskId: tTarget.taskId,
+        status: "needs_input",
+      });
+      memoryStore.addTaskLink({
+        taskId: tTarget.taskId,
+        kind: "delegation",
+        targetId: dualDel.delegationId,
+        targetBotId: teamBotB.id,
+        relation: "delegates",
+        nowIso: t0,
+      });
+      memoryStore.addTaskLink({
+        taskId: tCaller.taskId,
+        kind: "delegation",
+        targetId: dualDel.delegationId,
+        targetBotId: teamBotB.id,
+        relation: "delegates",
+        nowIso: t0,
+      });
+
+      // Add a sibling running delegation on the same thread first to confirm L2 guard.
+      const siblingDel = seedDelegation(memoryStore, {
+        delegationId: "del_sibling_running",
+        botId: teamBotB.id,
+        callerBotId: teamBotA.id,
+        botThreadId: delThread.threadId,
+        botAgentId: delThread.agentId,
+        taskId: null,
+        status: "running",
+      });
+
+      // Step 1: T_target finishes while T_caller is still active -> must NOT settle.
+      await taskService.updateTaskForMember({
+        actorMemberId: "alice",
+        taskId: tTarget.taskId,
+        status: "done",
+        paseo: null,
+      });
+      expect(memoryStore.getDelegation(dualDel.delegationId)?.status).toBe("needs_input");
+      expect(memoryStore.getThread(delThread.threadId)?.delegationSettledAt).toBeNull();
+
+      // Step 2: T_caller finishes -> dualDel settles immediately, but sibling is still running so thread stays unsettled.
+      events.length = 0;
+      await taskService.updateTaskForMember({
+        actorMemberId: "alice",
+        taskId: tCaller.taskId,
+        status: "done",
+        paseo: null,
+      });
+      expect(memoryStore.getDelegation(dualDel.delegationId)?.status).toBe("canceled");
+      expect(memoryStore.getThread(delThread.threadId)?.delegationSettledAt).toBeNull();
+      expect(
+        memoryStore
+          .listTaskEvents(tCaller.taskId)
+          .some((e) => e.detailJson?.includes(DELEGATION_TASK_SETTLED_TERMINAL_REASON)),
+      ).toBe(true);
+      expect(
+        usageLedger
+          .queryAuditEvents({ limit: 50 })
+          .events.filter((e) => e.action === "bot.delegation.task_settled_terminal"),
+      ).toHaveLength(1);
+      const syncEvents = events.filter((e) => e.eventKind === "sync");
+      expect(syncEvents).toHaveLength(1);
+      expect(syncEvents[0]?.botIds.sort()).toEqual([teamBotA.id, teamBotB.id].sort());
+
+      // Step 3: When no active delegation remains on the thread, settling stamps delegation_settled_at.
+      memoryStore.updateDelegationStatus(siblingDel.delegationId, {
+        status: "completed",
+        completedAt: "2026-12-30T09:00:00.000Z",
+        updatedAt: "2026-12-30T09:00:00.000Z",
+      });
+      const delAlone = seedDelegation(memoryStore, {
+        delegationId: "del_alone_needs_input",
+        botId: teamBotB.id,
+        callerBotId: teamBotA.id,
+        botThreadId: delThread.threadId,
+        botAgentId: delThread.agentId,
+        taskId: tCaller.taskId,
+        status: "needs_input",
+      });
+      const settledAlone = taskService.settleStaleNeedsInputDelegationsForTask(tCaller.taskId, {
+        nowIso: "2026-12-30T10:00:00.000Z",
+      });
+      expect(settledAlone.map((s) => s.delegationId)).toEqual([delAlone.delegationId]);
+      expect(memoryStore.getThread(delThread.threadId)?.delegationSettledAt).toBe(
+        "2026-12-30T10:00:00.000Z",
+      );
+    });
+
+    it("M2: skips BEGIN IMMEDIATE when no needs_input rows exist and keeps reconciler non-blocking on error", async () => {
+      const txSpy = vi.spyOn(
+        memoryStore as unknown as { withImmediateTx: <T>(fn: () => T) => T },
+        "withImmediateTx",
+      );
+      expect(memoryStore.settleStaleNeedsInputDelegationsForTerminalTasks()).toEqual([]);
+      expect(txSpy).not.toHaveBeenCalled();
+
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.spyOn(memoryStore, "settleStaleNeedsInputDelegationsForTerminalTasks").mockImplementation(
+        () => {
+          throw new Error("simulated sqlite busy");
+        },
+      );
+
+      await expect(
+        taskService.reconcileOrphanDelegationTasks({ paseo: null }),
+      ).resolves.toMatchObject({
+        scannedCount: 0,
+        completedTaskIds: [],
+        skippedTaskIds: [],
+      });
+      expect(warnSpy).toHaveBeenCalled();
+    });
+
+    it("M3: broadcasts sanitized sync for stale delegation, stale schedule, and task-completed human thread sweeps", async () => {
+      const nowMs = Date.parse("2026-12-31T12:00:00.000Z");
+      const oldIso = "2026-12-01T00:00:00.000Z";
+      const idlePaseo = {
+        agents: {
+          list: async () => ({
+            entries: [
+              { id: "ag_sw_del_team", status: "idle", updatedAt: oldIso },
+              { id: "ag_sw_sch_personal", status: "idle", updatedAt: oldIso },
+              { id: "ag_sw_hum_team", status: "idle", updatedAt: oldIso },
+            ],
+          }),
+          ref: () => ({
+            current: () => ({ status: "idle" }),
+            refresh: async () => ({ agent: { status: "idle" } }),
+            archive: async () => {},
+          }),
+        },
+      } as never;
+
+      const runtime = new BotRuntime({
+        botStore,
+        memoryStore,
+        secretStore,
+        botTaskService: taskService,
+        getHostId: () => "host-test",
+        getRosterMembers: () => [
+          {
+            id: "alice",
+            name: "Alice",
+            email: "alice@example.com",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+        getPolicies: () => ({
+          enforceWorktreeOnCreate: false,
+          botThreadTaskAutoArchiveHours: 1,
+        }),
+      });
+
+      // Empty sweeps -> zero broadcasts
+      events.length = 0;
+      expect(
+        (await runtime.sweepStaleDelegationThreads(idlePaseo, nowMs)).archivedThreadIds,
+      ).toEqual([]);
+      expect((await runtime.sweepStaleScheduleThreads(idlePaseo, nowMs)).archivedThreadIds).toEqual(
+        [],
+      );
+      expect(
+        (await runtime.sweepTaskCompletedHumanThreads(idlePaseo, nowMs)).archivedThreadIds,
+      ).toEqual([]);
+      expect(events).toHaveLength(0);
+
+      // 1. Stale delegation thread on team bot -> emits [teamBotA.id]
+      memoryStore.upsertThread(
+        makeBotThreadSummary({
+          threadId: "thr_sw_del_team",
+          botId: teamBotA.id,
+          agentId: "ag_sw_del_team",
+          title: "Delegate · Old",
+          isPrimary: false,
+          kind: "delegation",
+          delegationSettledAt: oldIso,
+          createdAt: oldIso,
+          lastActivityAt: oldIso,
+        }),
+      );
+      events.length = 0;
+      const delSweep = await runtime.sweepStaleDelegationThreads(idlePaseo, nowMs);
+      expect(delSweep.archivedThreadIds).toEqual(["thr_sw_del_team"]);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ eventKind: "sync", botIds: [teamBotA.id], taskId: null });
+
+      // 2. Stale schedule thread on personal bot -> emits botIds: []
+      memoryStore.upsertThread(
+        makeBotThreadSummary({
+          threadId: "thr_sw_sch_personal",
+          botId: personalBot.id,
+          agentId: "ag_sw_sch_personal",
+          title: "Auto · Old",
+          isPrimary: false,
+          kind: "schedule",
+          createdAt: oldIso,
+          lastActivityAt: oldIso,
+          lastTurnCompletedAt: oldIso,
+        }),
+      );
+      events.length = 0;
+      const schSweep = await runtime.sweepStaleScheduleThreads(idlePaseo, nowMs);
+      expect(schSweep.archivedThreadIds).toEqual(["thr_sw_sch_personal"]);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ eventKind: "sync", botIds: [], taskId: null });
+
+      // 3. Task-completed human thread on team bot -> emits [teamBotA.id]
+      memoryStore.upsertThread(
+        makeBotThreadSummary({
+          threadId: "thr_sw_hum_team",
+          botId: teamBotA.id,
+          agentId: "ag_sw_hum_team",
+          title: "Done Task Thread",
+          isPrimary: false,
+          kind: "human",
+          createdAt: oldIso,
+          lastActivityAt: oldIso,
+          lastTurnCompletedAt: oldIso,
+        }),
+      );
+      const doneTask = memoryStore.createTask({
+        title: "Old Done Task",
+        ownerBotId: teamBotA.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        sourceThreadId: "thr_sw_hum_team",
+        status: "done",
+        nowIso: oldIso,
+      });
+      memoryStore.addTaskLink({
+        taskId: doneTask.taskId,
+        kind: "thread",
+        targetId: "thr_sw_hum_team",
+        targetBotId: teamBotA.id,
+        relation: "origin",
+        nowIso: oldIso,
+      });
+      events.length = 0;
+      const humSweep = await runtime.sweepTaskCompletedHumanThreads(idlePaseo, nowMs);
+      expect(humSweep.archivedThreadIds).toEqual(["thr_sw_hum_team"]);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ eventKind: "sync", botIds: [teamBotA.id], taskId: null });
+    });
+
+    it("M4: BotRuntime.deleteBot records audit, invalidates cache, and notifies surviving team bot or sanitizes personal bot", async () => {
+      const runtime = new BotRuntime({
+        botStore,
+        memoryStore,
+        secretStore,
+        usageLedger,
+        botTaskService: taskService,
+        getHostId: () => "host-test",
+        getRosterMembers: () => [
+          {
+            id: "alice",
+            name: "Alice",
+            email: "alice@example.com",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+      });
+      const invalidateSpy = vi.spyOn(taskService, "invalidateLiveAgentCache");
+
+      // Capture bot-scoped subscriber for surviving teamBotB.
+      const teamBSubEvents: BotTaskChangeEvent[] = [];
+      const ac = new AbortController();
+      taskService.addSubscriber(
+        (ev) => {
+          teamBSubEvents.push(ev);
+        },
+        ac.signal,
+        teamBotB.id,
+      );
+
+      // Case 1: Deleting teamBotA settles cross-bot delegation on surviving teamBotB.
+      const teamTask = memoryStore.createTask({
+        title: "Team Bot Task",
+        ownerBotId: teamBotA.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        status: "in_progress",
+      });
+      seedDelegation(memoryStore, {
+        delegationId: "del_delete_team_a",
+        botId: teamBotB.id,
+        callerBotId: teamBotA.id,
+        taskId: teamTask.taskId,
+        status: "needs_input",
+      });
+
+      events.length = 0;
+      await runtime.deleteBot({ botId: teamBotA.id, actorMemberId: "alice" }, null);
+
+      expect(memoryStore.getDelegation("del_delete_team_a")?.status).toBe("canceled");
+      expect(invalidateSpy).toHaveBeenCalledTimes(1);
+      expect(
+        usageLedger
+          .queryAuditEvents({ limit: 50 })
+          .events.filter((e) => e.action === "bot.delegation.task_settled_terminal"),
+      ).toHaveLength(1);
+      // Deleted teamBotA ID must not leak; surviving teamBotB receives targeted notification.
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ eventKind: "sync", botIds: [teamBotB.id], taskId: null });
+      expect(teamBSubEvents).toHaveLength(1);
+
+      // Case 2: Deleting personalBot settles cross-bot delegation and emits strictly botIds: [].
+      const personalTask = memoryStore.createTask({
+        title: "Personal Bot Task",
+        ownerBotId: personalBot.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        status: "in_progress",
+      });
+      seedDelegation(memoryStore, {
+        delegationId: "del_delete_personal",
+        botId: teamBotB.id,
+        callerBotId: personalBot.id,
+        taskId: personalTask.taskId,
+        status: "needs_input",
+      });
+
+      events.length = 0;
+      teamBSubEvents.length = 0;
+      await runtime.deleteBot({ botId: personalBot.id, actorMemberId: "alice" }, null);
+
+      expect(memoryStore.getDelegation("del_delete_personal")?.status).toBe("canceled");
+      expect(invalidateSpy).toHaveBeenCalledTimes(2);
+      expect(
+        usageLedger
+          .queryAuditEvents({ limit: 50 })
+          .events.filter((e) => e.action === "bot.delegation.task_settled_terminal"),
+      ).toHaveLength(2);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ eventKind: "sync", botIds: [], taskId: null });
+      expect(teamBSubEvents).toHaveLength(0);
+      ac.abort();
+    });
+
+    it("L3: updateThread still broadcasts graph sync in finally when syncWritePolicyMode throws after DB commit", async () => {
+      const thr = makeBotThreadSummary({
+        threadId: "thr_l3_team",
+        botId: teamBotA.id,
+        agentId: "ag_l3_team",
+        title: "Original Title",
+        isPrimary: true,
+        kind: "human",
+        createdByMemberId: "alice",
+      });
+      memoryStore.upsertThread(thr);
+
+      const runtime = new BotRuntime({
+        botStore,
+        memoryStore,
+        secretStore,
+        botTaskService: taskService,
+        getHostId: () => "host-test",
+        getRosterMembers: () => [
+          {
+            id: "alice",
+            name: "Alice",
+            email: "alice@example.com",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+      });
+
+      const noSetModePaseo = {
+        agents: {
+          ref: () => ({
+            current: () => ({ status: "idle" }),
+            setTitle: async () => {},
+          }),
+        },
+      } as never;
+
+      events.length = 0;
+      await expect(
+        runtime.updateThread(
+          {
+            botId: teamBotA.id,
+            actorMemberId: "alice",
+            threadId: thr.threadId,
+            title: "Committed Rename",
+            syncWritePolicyMode: true,
+          },
+          noSetModePaseo,
+        ),
+      ).rejects.toThrow(/Live permission mode switching is unavailable/);
+
+      expect(memoryStore.getThread(thr.threadId)?.title).toBe("Committed Rename");
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ eventKind: "sync", botIds: [teamBotA.id], taskId: null });
+    });
   });
 });

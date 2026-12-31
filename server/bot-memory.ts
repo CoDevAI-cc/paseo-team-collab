@@ -4138,9 +4138,10 @@ export class BotMemoryStore {
       BotDefinition,
       "id" | "name" | "shortName" | "scope" | "ownerMemberId" | "teamSlug" | "maintainerMemberIds"
     > | null,
-  ): void {
-    if (this.closed) return;
+  ): { settledDelegations: SettledStaleDelegationEntry[] } {
+    if (this.closed) return { settledDelegations: [] };
     const nowIso = new Date().toISOString();
+    const settledDelegations: SettledStaleDelegationEntry[] = [];
     this.withImmediateTx(() => {
       if (snapshot) {
         this.db
@@ -4198,11 +4199,14 @@ export class BotMemoryStore {
             botId,
             nowIso,
           );
-          this.settleStaleNeedsInputDelegationsForTaskInner(row.task_id, {
+          const entries = this.settleStaleNeedsInputDelegationsForTaskInner(row.task_id, {
             actorKind: "system",
             actorId: `bot:${botId}`,
             nowIso,
           });
+          if (entries.length > 0) {
+            settledDelegations.push(...entries);
+          }
         }
       }
       this.db
@@ -4222,6 +4226,7 @@ export class BotMemoryStore {
       }
     });
     this.bumpTaskWriteGen();
+    return { settledDelegations };
   }
 
   private mapBotDispatchRow(row: Record<string, unknown>): BotDispatchRecord {
@@ -8609,21 +8614,24 @@ export class BotMemoryStore {
 
     const candidates = this.db
       .prepare(
-        `SELECT d.delegation_id, d.bot_id, d.caller_bot_id, d.bot_agent_id, d.result_summary
+        `SELECT d.delegation_id, d.bot_id, d.caller_bot_id, d.bot_thread_id, d.bot_agent_id, d.result_summary
          FROM bot_delegations d
          WHERE d.status = 'needs_input'
            AND (
              d.task_id = ?
-             OR (
-               (d.task_id IS NULL OR TRIM(d.task_id) = '')
-               AND EXISTS (
-                 SELECT 1
-                 FROM bot_task_links l
-                 WHERE l.kind = 'delegation'
-                   AND l.target_id = d.delegation_id
-                   AND l.task_id = ?
-               )
+             OR EXISTS (
+               SELECT 1
+               FROM bot_task_links l
+               WHERE l.kind = 'delegation'
+                 AND l.target_id = d.delegation_id
+                 AND l.task_id = ?
              )
+           )
+           AND NOT EXISTS (
+             SELECT 1
+             FROM bot_tasks dt
+             WHERE dt.task_id = d.task_id
+               AND dt.status IN ('pending', 'in_progress', 'waiting', 'blocked')
            )
            AND NOT EXISTS (
              SELECT 1
@@ -8639,6 +8647,7 @@ export class BotMemoryStore {
       delegation_id: string;
       bot_id: string;
       caller_bot_id: string | null;
+      bot_thread_id: string;
       bot_agent_id: string;
       result_summary: string | null;
     }>;
@@ -8666,6 +8675,18 @@ export class BotMemoryStore {
        SET last_terminal_at = ?
        WHERE kind = 'delegation' AND target_id = ?`,
     );
+    const markThreadSettledStmt = this.db.prepare(
+      `UPDATE bot_threads
+       SET delegation_settled_at = COALESCE(delegation_settled_at, ?)
+       WHERE thread_id = ?
+         AND kind = 'delegation'
+         AND NOT EXISTS (
+           SELECT 1
+           FROM bot_delegations d
+           WHERE d.bot_thread_id = bot_threads.thread_id
+             AND d.status IN ('running', 'waiting_permission', 'needs_input')
+         )`,
+    );
 
     const settled: SettledStaleDelegationEntry[] = [];
     for (const candidate of candidates) {
@@ -8685,6 +8706,9 @@ export class BotMemoryStore {
         continue;
       }
       markLinkTerminalStmt.run(nowIso, candidate.delegation_id);
+      if (candidate.bot_thread_id) {
+        markThreadSettledStmt.run(nowIso, candidate.bot_thread_id);
+      }
       this.insertTaskEventInner({
         taskId: cleanTaskId,
         eventKind: "updated",
@@ -8751,44 +8775,63 @@ export class BotMemoryStore {
     nowIso?: string;
   }): SettledStaleDelegationEntry[] {
     if (this.closed) return [];
+    // Lock-free probe so periodic reconcilers never take BEGIN IMMEDIATE when idle.
+    const hasCandidate = this.db
+      .prepare(`SELECT 1 AS hit FROM bot_delegations WHERE status = 'needs_input' LIMIT 1`)
+      .get() as { hit?: number } | undefined;
+    if (!hasCandidate?.hit) {
+      return [];
+    }
     const rawLimit = options?.limit ?? 200;
     const boundedLimit = Math.max(
       1,
       Math.min(500, Math.floor(Number.isFinite(rawLimit) ? rawLimit : 200)),
     );
     return this.withImmediateTx(() => {
+      // Drive from the small needs_input set via PK lookup + idx_bot_task_links_target.
       const taskRows = this.db
         .prepare(
-          `SELECT DISTINCT t.task_id
-           FROM bot_tasks t
-           WHERE t.status IN ('done', 'cancelled')
-             AND EXISTS (
-               SELECT 1
-               FROM bot_delegations d
-               WHERE d.status = 'needs_input'
-                 AND (
-                   d.task_id = t.task_id
-                   OR (
-                     (d.task_id IS NULL OR TRIM(d.task_id) = '')
-                     AND EXISTS (
-                       SELECT 1
-                       FROM bot_task_links l
-                       WHERE l.kind = 'delegation'
-                         AND l.target_id = d.delegation_id
-                         AND l.task_id = t.task_id
-                     )
-                   )
-                 )
-                 AND NOT EXISTS (
-                   SELECT 1
-                   FROM bot_task_links al
-                   JOIN bot_tasks at ON at.task_id = al.task_id
-                   WHERE al.kind = 'delegation'
-                     AND al.target_id = d.delegation_id
-                     AND at.status IN ('pending', 'in_progress', 'waiting', 'blocked')
-                 )
-             )
-           ORDER BY t.updated_at ASC, t.task_id ASC
+          `SELECT task_id
+           FROM (
+             SELECT d.task_id AS task_id
+             FROM bot_delegations d
+             JOIN bot_tasks t ON t.task_id = d.task_id
+             WHERE d.status = 'needs_input'
+               AND d.task_id IS NOT NULL
+               AND t.status IN ('done', 'cancelled')
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM bot_task_links al
+                 JOIN bot_tasks at ON at.task_id = al.task_id
+                 WHERE al.kind = 'delegation'
+                   AND al.target_id = d.delegation_id
+                   AND at.status IN ('pending', 'in_progress', 'waiting', 'blocked')
+               )
+             UNION
+             SELECT l.task_id AS task_id
+             FROM bot_delegations d
+             JOIN bot_task_links l
+               ON l.kind = 'delegation'
+              AND l.target_id = d.delegation_id
+             JOIN bot_tasks t ON t.task_id = l.task_id
+             WHERE d.status = 'needs_input'
+               AND t.status IN ('done', 'cancelled')
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM bot_tasks dt
+                 WHERE dt.task_id = d.task_id
+                   AND dt.status IN ('pending', 'in_progress', 'waiting', 'blocked')
+               )
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM bot_task_links al
+                 JOIN bot_tasks at ON at.task_id = al.task_id
+                 WHERE al.kind = 'delegation'
+                   AND al.target_id = d.delegation_id
+                   AND at.status IN ('pending', 'in_progress', 'waiting', 'blocked')
+               )
+           )
+           ORDER BY task_id ASC
            LIMIT ?`,
         )
         .all(boundedLimit) as Array<{ task_id: string }>;
