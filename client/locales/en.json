@@ -2130,6 +2130,7 @@
     "readOnlyNotice": "Read-only configuration (editable by owner or maintainers)",
     "teamAttributionHint": "Team shared thread · messages include @{{id}}",
     "chatFallbackTitle": "Bot conversation ({{agentId}})",
+    "switchingThreadTitle": "Switching thread...",
     "openNativeAgentAction": "Open native chat",
     "composerPlaceholder": "Message {{name}}...",
     "sendAction": "Send",
