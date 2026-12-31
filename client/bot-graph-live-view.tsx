@@ -107,6 +107,7 @@ export function BotGraphLiveView({
 
   const [groupBy, setGroupBy] = useState<CommandCenterGroupBy>(defaultGroupBy);
   const [showLegend, setShowLegend] = useState(false);
+  const [stageHeight, setStageHeight] = useState<number>(0);
   const [systemReducedMotion, setSystemReducedMotion] = useState<boolean>(() =>
     prefersReducedMotionWeb(),
   );
@@ -526,7 +527,15 @@ export function BotGraphLiveView({
       ) : null}
 
       {/* Main diagram canvas: Ecosystem (default) vs Hierarchy Matrix */}
-      <View style={styles.stageScrollWrap}>
+      <View
+        style={styles.stageScrollWrap}
+        onLayout={(ev) => {
+          const h = Math.round(ev.nativeEvent?.layout?.height ?? 0);
+          if (h > 0 && h !== stageHeight) {
+            setStageHeight(h);
+          }
+        }}
+      >
         {diagramMode === "flow" ? (
           <ScrollView
             style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
@@ -566,6 +575,7 @@ export function BotGraphLiveView({
                 motionEnabled={motionEnabled}
                 selectedKey={selectedKey}
                 containerWidth={graphPanelWidth}
+                availableHeight={stageHeight}
                 palette={activePalette}
                 theme={theme}
                 onSelect={onSelect}

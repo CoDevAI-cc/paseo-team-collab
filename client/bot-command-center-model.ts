@@ -1226,8 +1226,12 @@ export function computeEcosystemGalaxyLayout(params: {
     const rawTx = toBot ? toBot.cx : toWs!.cx;
     const rawTy = toBot ? toBot.cy : toWs!.cy;
 
-    // Anchor line endpoints cleanly on node outer rims (never intersecting avatars/text inside circles)
-    const trimmed = trimLineToNodePerimeter(
+    // Anchor line endpoints cleanly on node outer rims (never intersecting avatars/text inside circles).
+    // For downward left-side links (e.g. Curator -> docs-portal), start from the outer-left rim and
+    // sweep left around Curator's bottom "空闲待命" pill and CMO.
+    const isLeftDownwardSweep =
+      isProjectMode && !toBot && fromBot.cx < orbitCenterX - 20 && rawTy > fromBot.cy + 120;
+    const baseTrimmed = trimLineToNodePerimeter(
       fromBot.cx,
       fromBot.cy,
       rawTx,
@@ -1235,14 +1239,21 @@ export function computeEcosystemGalaxyLayout(params: {
       fromBot.r + 4,
       (toBot ? toBot.r : toWs!.r) + (toBot ? 4 : 8),
     );
+    const trimmed = isLeftDownwardSweep
+      ? {
+          sx: fromBot.cx - fromBot.r - 4,
+          sy: fromBot.cy + 4,
+          ex: rawTx - toWs!.r - 8,
+          ey: rawTy - 6,
+        }
+      : baseTrimmed;
 
     // Curve left-side Bot edges gracefully around the command orbit so lines stay off Curator/CMO/OPS text
     let bend = idx % 2 === 0 ? 0.14 : -0.14;
     if (toBot) {
       bend = idx % 2 === 0 ? 0.28 : -0.28;
-    } else if (isProjectMode && fromBot.cx < orbitCenterX - 20 && rawTy > fromBot.cy + 120) {
-      // Sweep outer left so line from Curator down to docs-portal clears Curator "空闲待命" & CMO
-      bend = 0.36;
+    } else if (isLeftDownwardSweep) {
+      bend = 0.46;
     } else if (fromBot.cx < orbitCenterX - 30 && rawTx > orbitCenterX + 120) {
       bend = rawTy >= orbitCenterY ? -0.3 : 0.3;
     }

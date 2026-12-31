@@ -56,6 +56,7 @@ export interface BotCommandCenterEcoViewProps {
   motionEnabled: boolean;
   selectedKey: string | null;
   containerWidth: number;
+  availableHeight?: number;
   palette: CommandCenterPalette;
   theme: PluginHostProps["theme"];
   onSelect(selection: BotGraphSelection): void;
@@ -163,6 +164,7 @@ export function BotCommandCenterEcoView({
   motionEnabled,
   selectedKey,
   containerWidth,
+  availableHeight = 0,
   palette,
   theme,
   onSelect,
@@ -191,17 +193,23 @@ export function BotCommandCenterEcoView({
     [topology, extraEdges, visibleBots, groups, show30dOverlay, palette, logicalHeight],
   );
 
-  // Uniform fit-to-view scale shared by SVG + HTML inside one parent frame (web only; native stays 1:1 inside scroll views)
+  // Uniform fit-to-view scale shared by SVG + HTML inside one parent frame (web only; native stays 1:1 inside scroll views).
+  // Caps scale by both container width and visible stage height so bottom badges never clip at 1440×900 or 1280×800.
   const fitScale = useMemo(() => {
     if (Platform.OS !== "web") {
       return 1;
     }
     const safeContainerW = Math.max(320, containerWidth - 6);
-    if (safeContainerW >= ecoLayout.width) {
-      return 1;
+    const widthScale = Math.min(1, safeContainerW / ecoLayout.width);
+    let heightScale = 1;
+    if (availableHeight > 120) {
+      heightScale = Math.min(1, (availableHeight - 16) / ecoLayout.height);
+    } else if (safeContainerW >= 960) {
+      // Frame-1 conservative cap before onLayout reports stage height (keeps scaledH <= 580px at 1440×900)
+      heightScale = groupBy === "project" ? 0.74 : 0.78;
     }
-    return Math.max(0.72, Math.min(1, safeContainerW / ecoLayout.width));
-  }, [containerWidth, ecoLayout.width]);
+    return Math.max(0.68, Math.min(1, widthScale, heightScale));
+  }, [availableHeight, containerWidth, ecoLayout.height, ecoLayout.width, groupBy]);
 
   const scaledW = Math.round(ecoLayout.width * fitScale);
   const scaledH = Math.round(ecoLayout.height * fitScale);
