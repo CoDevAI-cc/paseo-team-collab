@@ -73,7 +73,7 @@ describe("Command Center v3 PR-2 v19 icon_key migration and DTO passthrough", ()
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("upgrades a v18 SQLite database to v19 with nullable icon_key, pre-v19 backup, and idempotent reopen", () => {
+  it("upgrades a v18 SQLite database to current schema (v20) with nullable icon_key, pre-v20 backup, and idempotent reopen", () => {
     const dbPath = path.join(botStore.botsRootDir, "bots.sqlite");
     const legacyDb = new DatabaseSync(dbPath);
     legacyDb.exec(`
@@ -116,13 +116,13 @@ describe("Command Center v3 PR-2 v19 icon_key migration and DTO passthrough", ()
     `);
     legacyDb.close();
 
-    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(19);
+    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(20);
     const mem1 = new BotMemoryStore(botStore);
 
-    // Pre-v19 backup created cleanly
+    // Pre-v20 backup created cleanly
     const backupsAfterFirst = fs
       .readdirSync(botStore.botsRootDir)
-      .filter((name) => name.startsWith("bots.sqlite.pre-v19-") && name.endsWith(".bak"));
+      .filter((name) => name.startsWith("bots.sqlite.pre-v20-") && name.endsWith(".bak"));
     expect(backupsAfterFirst).toHaveLength(1);
 
     // Schema version bumped and icon_key column added as nullable
@@ -130,7 +130,7 @@ describe("Command Center v3 PR-2 v19 icon_key migration and DTO passthrough", ()
     try {
       const ver = (inspectDb.prepare("PRAGMA user_version").get() as { user_version: number })
         .user_version;
-      expect(ver).toBe(19);
+      expect(ver).toBe(20);
       const cols = inspectDb.prepare("PRAGMA table_info(bot_tasks)").all() as Array<{
         name: string;
         type: string;
@@ -162,11 +162,11 @@ describe("Command Center v3 PR-2 v19 icon_key migration and DTO passthrough", ()
 
     mem1.close();
 
-    // Reopening upgraded v19 DB is idempotent and creates no extra backup
+    // Reopening upgraded v20 DB is idempotent and creates no extra backup
     const mem2 = new BotMemoryStore(botStore);
     const backupsAfterSecond = fs
       .readdirSync(botStore.botsRootDir)
-      .filter((name) => name.startsWith("bots.sqlite.pre-v19-") && name.endsWith(".bak"));
+      .filter((name) => name.startsWith("bots.sqlite.pre-v20-") && name.endsWith(".bak"));
     expect(backupsAfterSecond).toHaveLength(1);
     expect(mem2.getTask("tsk_legacy_v18")?.iconKey).toBeNull();
     expect(mem2.getTask("tsk_icon_rocket")?.iconKey).toBe("rocket");
