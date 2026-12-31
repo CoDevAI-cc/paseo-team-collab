@@ -2255,11 +2255,11 @@ describe("model routing switching, plan step-down, and auto-escalation (PR-3)", 
       });
       await escWithTaskService.escalateTask({
         taskId,
-        mode: "advisor",
-        trigger: "loop:repeat:read_file:2",
+        mode: "takeover",
+        trigger: "outer_failure:2",
         sourceAgentId: "ag_orig",
         workspaceId: "ws_1",
-        currentBlocker: "still looping",
+        currentBlocker: "still failing",
         paseo: mockPaseo as never,
         nowMs: baseMs + 1000,
       });
@@ -2775,5 +2775,160 @@ describe("model routing switching, plan step-down, and auto-escalation (PR-3)", 
     expect(notifyTaskUpdated).not.toHaveBeenCalled();
     expect(h.memoryStore.getTask(tBlocked.taskId)?.status).toBe("blocked");
     recoverSpy.mockRestore();
+  });
+
+  it("scopes loop advisor quota per (taskId, sourceAgentId) and skips with low-risk audit without blocking the task", async () => {
+    const h = createHarness(tmpDir);
+    openCleanups.push(() => {
+      h.routingEscalation.dispose();
+      h.routingFailover.dispose();
+      h.memoryStore.close();
+      h.usageLedger.close();
+    });
+
+    const task1 = h.memoryStore.createTask({
+      title: "Loop advisor quota task 1",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+    });
+    const task2 = h.memoryStore.createTask({
+      title: "Loop advisor quota task 2",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+    });
+    let seq = 0;
+    const mockPaseo = {
+      ...makeSnapshot([{ provider: "claude", models: [{ id: "sonnet" }, { id: "opus" }] }]),
+      agents: { ref: () => ({ archive: async () => {} }) },
+      workspaces: {
+        ref: () => ({
+          agents: {
+            create: async () => {
+              seq += 1;
+              return { id: `ag_adv_${seq}` };
+            },
+          },
+        }),
+      },
+    };
+
+    // 1. (task1, ag_a) gets its first loop advisor
+    const firstA = await h.routingEscalation.escalateTask({
+      taskId: task1.taskId,
+      mode: "advisor",
+      trigger: "loop:repeat:read_file:1",
+      sourceAgentId: "ag_a",
+      workspaceId: "ws_1",
+      currentBlocker: "repeated read",
+      paseo: mockPaseo as never,
+    });
+    expect(firstA).toMatchObject({ escalated: true, newAgentId: "ag_adv_1", stepNumber: 1 });
+
+    // 2. (task1, ag_b) has an isolated quota -> ALSO gets its first loop advisor
+    const firstB = await h.routingEscalation.escalateTask({
+      taskId: task1.taskId,
+      mode: "advisor",
+      trigger: "loop:repeat:read_file:2",
+      sourceAgentId: "ag_b",
+      workspaceId: "ws_1",
+      currentBlocker: "repeated read on sibling worker",
+      paseo: mockPaseo as never,
+    });
+    expect(firstB).toMatchObject({ escalated: true, newAgentId: "ag_adv_2", stepNumber: 1 });
+
+    // 3. (task2, ag_a) has an isolated quota -> ALSO gets its first loop advisor
+    const task2A = await h.routingEscalation.escalateTask({
+      taskId: task2.taskId,
+      mode: "advisor",
+      trigger: "loop:repeat:read_file:3",
+      sourceAgentId: "ag_a",
+      workspaceId: "ws_1",
+      currentBlocker: "repeated read on another task",
+      paseo: mockPaseo as never,
+    });
+    expect(task2A).toMatchObject({ escalated: true, newAgentId: "ag_adv_3", stepNumber: 1 });
+
+    // 4. (task1, ag_a) hitting cap skips with audit: NOT blocked, NO urgent alert
+    const secondA = await h.routingEscalation.escalateTask({
+      taskId: task1.taskId,
+      mode: "advisor",
+      trigger: "loop:pingpong:read_file+edit_file",
+      sourceAgentId: "ag_a",
+      workspaceId: "ws_1",
+      currentBlocker: "still looping",
+      paseo: mockPaseo as never,
+    });
+    expect(secondA).toMatchObject({
+      escalated: false,
+      blocked: false,
+      reason: "max_loop_advisor_steps_reached",
+    });
+    expect(seq).toBe(3);
+    expect(h.memoryStore.getTask(task1.taskId)?.status).toBe("in_progress");
+    expect(h.memoryStore.countTaskRoutingEvents(task1.taskId, "escalation_blocked")).toBe(0);
+    expect(h.memoryStore.countTaskRoutingEvents(task1.taskId, "escalation_skipped")).toBe(1);
+    expect(h.sendInAppNotification).not.toHaveBeenCalled();
+
+    const skipAudit = h.usageLedger
+      .queryAuditEvents({ limit: 50 })
+      .events.find((e) => e.action === "bot.routing.escalation_skipped");
+    expect(skipAudit).toMatchObject({
+      category: "policy_guard",
+      riskLevel: "info",
+      agentId: "ag_a",
+    });
+    expect(
+      h.usageLedger
+        .queryAuditEvents({ limit: 50 })
+        .events.some((e) => e.action === "bot.routing.escalation_blocked"),
+    ).toBe(false);
+
+    // 5. Fresh service instance (simulating restart) still enforces persisted quota per (taskId, sourceAgentId)
+    const restarted = new RoutingEscalationService({
+      botStore: h.botStore,
+      memoryStore: h.memoryStore,
+      modelRouter: h.modelRouter,
+      usageLedger: h.usageLedger,
+      botNotifier: h.botNotifier,
+      getScheduler: () => h.botScheduler,
+      getHostModelRoutingSettings: () => h.hostSettings,
+      getHostId: () => "host-1",
+    });
+    try {
+      const afterRestartSkip = await restarted.escalateTask({
+        taskId: task1.taskId,
+        mode: "advisor",
+        trigger: "loop:contract:edit_file",
+        sourceAgentId: "ag_a",
+        workspaceId: "ws_1",
+        currentBlocker: "loop after restart",
+        paseo: mockPaseo as never,
+      });
+      expect(afterRestartSkip).toMatchObject({
+        escalated: false,
+        blocked: false,
+        reason: "max_loop_advisor_steps_reached",
+      });
+      expect(h.memoryStore.getTask(task1.taskId)?.status).toBe("in_progress");
+      expect(seq).toBe(3);
+
+      // Different source agent on task1 still has quota after restart
+      const afterRestartC = await restarted.escalateTask({
+        taskId: task1.taskId,
+        mode: "advisor",
+        trigger: "loop:contract:edit_file",
+        sourceAgentId: "ag_c",
+        workspaceId: "ws_1",
+        currentBlocker: "first loop for ag_c",
+        paseo: mockPaseo as never,
+      });
+      expect(afterRestartC).toMatchObject({
+        escalated: true,
+        newAgentId: "ag_adv_4",
+        stepNumber: 1,
+      });
+    } finally {
+      restarted.dispose();
+    }
   });
 });

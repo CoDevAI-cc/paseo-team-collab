@@ -397,6 +397,176 @@ describe("shared/live-issue", () => {
       }),
     )?.toMatchObject({ kind: "looping", key: "loop:pingpong:read_file+run_command" });
   });
+
+  it("includes read pagination parameters in loop:repeat target key", () => {
+    const mkReadByLineRange = (idx: number, startLine: number, endLine: number) => ({
+      timestamp: new Date(baseNow - (40 - idx * 8) * 1000).toISOString(),
+      item: {
+        type: "tool_call",
+        callId: `rl_${idx}`,
+        name: "read_file",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "read",
+          filePath: "/repo/large-service.ts",
+          input: { Path: "/repo/large-service.ts", StartLine: startLine, EndLine: endLine },
+        },
+      },
+    });
+
+    // Sequential paginated reads of the same file (StartLine/EndLine) -> NOT looping
+    expect(
+      detectLiveIssue({
+        entries: [
+          mkReadByLineRange(0, 1, 200),
+          mkReadByLineRange(1, 201, 400),
+          mkReadByLineRange(2, 401, 600),
+          mkReadByLineRange(3, 601, 800),
+        ],
+        nowMs: baseNow,
+      }),
+    ).toBeNull();
+
+    // Sequential paginated reads via offset/limit directly on detail -> NOT looping
+    const mkReadByOffsetLimit = (idx: number, offset: number, limit: number) => ({
+      timestamp: new Date(baseNow - (40 - idx * 8) * 1000).toISOString(),
+      item: {
+        type: "tool_call",
+        callId: `ro_${idx}`,
+        name: "read",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "read",
+          filePath: "/repo/large-service.ts",
+          offset,
+          limit,
+        },
+      },
+    });
+    expect(
+      detectLiveIssue({
+        entries: [
+          mkReadByOffsetLimit(0, 0, 100),
+          mkReadByOffsetLimit(1, 100, 100),
+          mkReadByOffsetLimit(2, 200, 100),
+          mkReadByOffsetLimit(3, 300, 100),
+        ],
+        nowMs: baseNow,
+      }),
+    ).toBeNull();
+
+    // 4 identical paginated reads -> still triggers loop:repeat
+    expect(
+      detectLiveIssue({
+        entries: [
+          mkReadByLineRange(0, 1, 200),
+          mkReadByLineRange(1, 1, 200),
+          mkReadByLineRange(2, 1, 200),
+          mkReadByLineRange(3, 1, 200),
+        ],
+        nowMs: baseNow,
+      }),
+    )?.toMatchObject({ kind: "looping", toolName: "read_file", repeatCount: 4 });
+
+    expect(
+      detectLiveIssue({
+        entries: [
+          mkReadByOffsetLimit(0, 100, 50),
+          mkReadByOffsetLimit(1, 100, 50),
+          mkReadByOffsetLimit(2, 100, 50),
+          mkReadByOffsetLimit(3, 100, 50),
+        ],
+        nowMs: baseNow,
+      }),
+    )?.toMatchObject({ kind: "looping", toolName: "read", repeatCount: 4 });
+  });
+
+  it("avoids loop:pingpong on distinct file edits/reads paired with passing tests, but triggers on repeated targets or failing commands", () => {
+    const mkFile = (idx: number, name: "read_file" | "edit_file", filePath: string) => ({
+      timestamp: new Date(baseNow - (60 - idx * 8) * 1000).toISOString(),
+      item: {
+        type: "tool_call",
+        callId: `f_${idx}`,
+        name,
+        status: "completed",
+        error: null,
+        detail: { type: name === "read_file" ? "read" : "edit", filePath },
+      },
+    });
+    const mkCmd = (idx: number, command: string, status: "completed" | "failed") => ({
+      timestamp: new Date(baseNow - (60 - idx * 8) * 1000).toISOString(),
+      item: {
+        type: "tool_call",
+        callId: `c_${idx}`,
+        name: "run_command",
+        status,
+        error: status === "failed" ? "exit 1" : null,
+        detail: { type: "shell", command },
+      },
+    });
+
+    // Editing different files + running passing test suite -> NOT pingpong
+    expect(
+      detectLiveIssue({
+        entries: [
+          mkFile(0, "edit_file", "/repo/a.ts"),
+          mkCmd(1, "npm test", "completed"),
+          mkFile(2, "edit_file", "/repo/b.ts"),
+          mkCmd(3, "npm test", "completed"),
+          mkFile(4, "edit_file", "/repo/c.ts"),
+          mkCmd(5, "npm test", "completed"),
+        ],
+        nowMs: baseNow,
+      }),
+    ).toBeNull();
+
+    // Reading different files + running distinct passing test commands -> NOT pingpong
+    expect(
+      detectLiveIssue({
+        entries: [
+          mkFile(0, "read_file", "/repo/a.ts"),
+          mkCmd(1, "vitest run a.test.ts", "completed"),
+          mkFile(2, "read_file", "/repo/b.ts"),
+          mkCmd(3, "vitest run b.test.ts", "completed"),
+          mkFile(4, "read_file", "/repo/c.ts"),
+          mkCmd(5, "vitest run c.test.ts", "completed"),
+        ],
+        nowMs: baseNow,
+      }),
+    ).toBeNull();
+
+    // Editing different files + consecutively failing commands -> still triggers loop:pingpong
+    expect(
+      detectLiveIssue({
+        entries: [
+          mkFile(0, "edit_file", "/repo/a.ts"),
+          mkCmd(1, "npm test", "failed"),
+          mkFile(2, "edit_file", "/repo/b.ts"),
+          mkCmd(3, "npm test", "failed"),
+          mkFile(4, "edit_file", "/repo/c.ts"),
+          mkCmd(5, "npm test", "failed"),
+        ],
+        nowMs: baseNow,
+      }),
+    )?.toMatchObject({ kind: "looping", key: "loop:pingpong:edit_file+run_command" });
+
+    // Repeating same file + repeating same passing command -> still triggers loop:pingpong
+    expect(
+      detectLiveIssue({
+        entries: [
+          mkFile(0, "edit_file", "/repo/same.ts"),
+          mkCmd(1, "npm test", "completed"),
+          mkFile(2, "edit_file", "/repo/same.ts"),
+          mkCmd(3, "npm test", "completed"),
+          mkFile(4, "edit_file", "/repo/same.ts"),
+          mkCmd(5, "npm test", "completed"),
+        ],
+        nowMs: baseNow,
+      }),
+    )?.toMatchObject({ kind: "looping", key: "loop:pingpong:edit_file+run_command" });
+  });
 });
 
 describe("shared/permission-view", () => {

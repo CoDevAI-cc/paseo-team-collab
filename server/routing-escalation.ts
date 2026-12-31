@@ -83,6 +83,25 @@ function buildBotProviderSpec(bot: BotDefinition): string | null {
   return prov;
 }
 
+function isLoopTrigger(trigger: string | null | undefined): boolean {
+  const clean = trigger?.trim() ?? "";
+  if (!clean) {
+    return false;
+  }
+  return LOOP_KEY_PREFIXES.some((prefix) => clean.startsWith(prefix));
+}
+
+function buildLoopAdvisorQuotaKey(
+  taskId: string,
+  sourceAgentId: string | null | undefined,
+): string {
+  // Fallback to "__no_task__" when taskId is empty so quota accounting stays isolated
+  // per source agent rather than collapsing unrelated entries into a blank key.
+  const normalizedTaskId = taskId.trim() || "__no_task__";
+  const normalizedSourceAgentId = sourceAgentId?.trim() || "__unknown_agent__";
+  return `${normalizedTaskId}::${normalizedSourceAgentId}`;
+}
+
 /** Matches strictly `kind === "looping"` with `loop:contract` / `loop:repeat` / `loop:pingpong`. Excludes `stuck:*`. */
 export function isLoopLiveIssueKey(
   liveIssue: Pick<LiveIssue, "kind" | "key"> | null | undefined,
@@ -90,11 +109,7 @@ export function isLoopLiveIssueKey(
   if (!liveIssue || liveIssue.kind !== "looping") {
     return false;
   }
-  const key = liveIssue.key?.trim() ?? "";
-  if (!key) {
-    return false;
-  }
-  return LOOP_KEY_PREFIXES.some((prefix) => key.startsWith(prefix));
+  return isLoopTrigger(liveIssue.key);
 }
 
 export interface EscalationHandoffPromptInput {
@@ -266,6 +281,7 @@ export class RoutingEscalationService {
 
   private readonly inFlightTaskIds = new Set<string>();
   private readonly failureStreakByTaskId = new Map<string, number>();
+  private readonly loopAdvisorCountByKey = new Map<string, number>();
   private readonly seenLoopKeys = new Map<string, number>();
   private disposed = false;
 
@@ -311,6 +327,109 @@ export class RoutingEscalationService {
       pausedByGuardrail: bot.guardrails.pausedByGuardrail,
       pauseReason: bot.guardrails.pausedByGuardrail ? "Paused by guardrail circuit breaker" : null,
     };
+  }
+
+  private countLoopAdvisorEscalations(
+    taskId: string,
+    sourceAgentId: string | null | undefined,
+  ): number {
+    const cleanTaskId = taskId.trim();
+    const cleanSourceAgentId = sourceAgentId?.trim() || null;
+    const quotaKey = buildLoopAdvisorQuotaKey(cleanTaskId, cleanSourceAgentId);
+    const inMemoryCount = this.loopAdvisorCountByKey.get(quotaKey) ?? 0;
+    if (!cleanTaskId) {
+      return inMemoryCount;
+    }
+
+    let persistedCount = 0;
+    for (const ev of this.memoryStore.listTaskEvents(cleanTaskId, 200)) {
+      if (!ev.detailJson) continue;
+      try {
+        const parsed = JSON.parse(ev.detailJson) as {
+          routingEvent?: unknown;
+          mode?: unknown;
+          trigger?: unknown;
+          fromAgentId?: unknown;
+        } | null;
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          parsed.routingEvent === "escalated" &&
+          parsed.mode === "advisor" &&
+          isLoopTrigger(typeof parsed.trigger === "string" ? parsed.trigger : null)
+        ) {
+          const evSourceAgentId =
+            typeof parsed.fromAgentId === "string" && parsed.fromAgentId.trim()
+              ? parsed.fromAgentId.trim()
+              : null;
+          if (evSourceAgentId === cleanSourceAgentId) {
+            persistedCount += 1;
+          }
+        }
+      } catch {
+        // Ignore malformed detail JSON rows
+      }
+    }
+    return Math.max(inMemoryCount, persistedCount);
+  }
+
+  private recordLoopAdvisorSkipped(params: {
+    task: BotTaskDbRow;
+    bot: BotDefinition;
+    reason: string;
+    message: string;
+    trigger: string;
+    mode: RoutingEscalationMode;
+    sourceAgentId?: string | null;
+    workspaceId?: string | null;
+    nowIso: string;
+    extraDetail?: Record<string, unknown>;
+  }): void {
+    const safeMessage = redactSecrets(params.message).slice(0, 400);
+    const detailJson = redactSecrets(
+      JSON.stringify({
+        routingEvent: "escalation_skipped",
+        reason: params.reason,
+        trigger: params.trigger,
+        mode: params.mode,
+        fromAgentId: params.sourceAgentId ?? null,
+        ...params.extraDetail,
+      }),
+    );
+
+    // Do not mark the task `blocked` or emit an urgent alert when only extra loop-advisor dispatch is skipped.
+    try {
+      this.memoryStore.appendTaskEvent({
+        taskId: params.task.taskId,
+        eventKind: "updated",
+        actorKind: "system",
+        actorId: `bot:${params.bot.id}`,
+        summary: safeMessage,
+        detailJson,
+        createdAt: params.nowIso,
+      });
+    } catch {
+      // Ignore task event persistence failure
+    }
+
+    try {
+      this.usageLedger?.recordAuditEvent({
+        timestamp: params.nowIso,
+        category: "policy_guard",
+        action: "bot.routing.escalation_skipped",
+        riskLevel: "info",
+        actorSource: "policy_guard",
+        actorId: `bot:${params.bot.id}`,
+        actorName: params.bot.name,
+        targetOwnerId: params.bot.ownerMemberId,
+        workspaceId: params.workspaceId ?? null,
+        agentId: params.sourceAgentId ?? null,
+        summary: safeMessage,
+        detail: detailJson,
+      });
+    } catch {
+      // Ignore audit persistence failure
+    }
   }
 
   private async blockTaskOnEscalationDenied(params: {
@@ -620,10 +739,40 @@ export class RoutingEscalationService {
         };
       }
 
-      // 4. Max auto escalation steps per task
+      // 4. Max auto escalation steps
+      // Loop advisor quota is scoped per `(taskId, sourceAgentId)` and skips with audit on cap
+      // so healthy tasks are not forced into `blocked`. Non-loop escalations keep task-wide blocking.
+      const isLoopAdvisor = input.mode === "advisor" && isLoopTrigger(input.trigger);
       const maxAutoSteps = hostSettings.escalation?.maxAutoStepsPerTask ?? 1;
-      const escalatedCount = this.memoryStore.countTaskRoutingEvents(taskId, "escalated");
+      const escalatedCount = isLoopAdvisor
+        ? this.countLoopAdvisorEscalations(taskId, sourceAgentId)
+        : this.memoryStore.countTaskRoutingEvents(taskId, "escalated");
       if (escalatedCount >= maxAutoSteps) {
+        if (isLoopAdvisor) {
+          const reasonText = `Loop advisor limit reached for task '${taskId}' and agent '${sourceAgentId ?? "unknown"}' (${escalatedCount}/${maxAutoSteps}); skipped additional read-only advisor dispatch.`;
+          this.recordLoopAdvisorSkipped({
+            task,
+            bot,
+            reason: "max_loop_advisor_steps_reached",
+            message: reasonText,
+            trigger: input.trigger,
+            mode: input.mode,
+            sourceAgentId,
+            workspaceId: resolvedWorkspaceId,
+            nowIso,
+            extraDetail: {
+              quotaKey: buildLoopAdvisorQuotaKey(taskId, sourceAgentId),
+              escalatedCount,
+              maxAutoStepsPerTask: maxAutoSteps,
+            },
+          });
+          return {
+            escalated: false,
+            blocked: false,
+            reason: "max_loop_advisor_steps_reached",
+            message: reasonText,
+          };
+        }
         const reasonText = `Escalation step limit reached for task '${taskId}' (${escalatedCount}/${maxAutoSteps}); blocked for human intervention.`;
         await this.blockTaskOnEscalationDenied({
           task,
@@ -993,6 +1142,11 @@ export class RoutingEscalationService {
         // Ignore audit persistence failure
       }
 
+      if (isLoopAdvisor) {
+        const quotaKey = buildLoopAdvisorQuotaKey(taskId, sourceAgentId);
+        setBoundedMap(this.loopAdvisorCountByKey, quotaKey, escalatedCount + 1);
+      }
+
       this.failureStreakByTaskId.delete(taskId);
       return {
         escalated: true,
@@ -1310,12 +1464,18 @@ export class RoutingEscalationService {
         this.seenLoopKeys.delete(key);
       }
     }
+    for (const key of Array.from(this.loopAdvisorCountByKey.keys())) {
+      if (key.startsWith(prefix)) {
+        this.loopAdvisorCountByKey.delete(key);
+      }
+    }
   }
 
   dispose(): void {
     this.disposed = true;
     this.inFlightTaskIds.clear();
     this.failureStreakByTaskId.clear();
+    this.loopAdvisorCountByKey.clear();
     this.seenLoopKeys.clear();
   }
 }
