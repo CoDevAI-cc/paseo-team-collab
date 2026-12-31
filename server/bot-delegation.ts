@@ -5071,6 +5071,25 @@ export class BotDelegationCoordinator {
       completedAt: null,
     });
     this.memoryStore.setThreadDelegationSettled(thread.threadId, null);
+    if (approverBot.scope === "team") {
+      this.botTaskService?.notifyDelegationUpdated(
+        {
+          delegationId,
+          botId: approverBot.id,
+          callerBotId: null,
+          botAgentId: thread.agentId,
+          taskId: null,
+          status: "running",
+        },
+        nowIso,
+      );
+    } else {
+      this.botTaskService?.notifyGraphSync({
+        botIds: [],
+        eventKind: "sync",
+        updatedAt: nowIso,
+      });
+    }
 
     const gateState = {
       callerAgentId: params.agent.id,
