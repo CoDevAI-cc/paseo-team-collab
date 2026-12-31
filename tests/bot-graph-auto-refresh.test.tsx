@@ -1,6 +1,7 @@
 import React, { act } from "react";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import TestRenderer from "react-test-renderer";
+import { StyleSheet } from "react-native";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as previewHost from "../preview/host.js";
 
@@ -388,6 +389,7 @@ describe("BotGraphScreen auto-refresh lifecycle and draft preservation", () => {
       includeHistory30d: false,
     });
     const bot = baseTopo.bots[0]!;
+    const altBot = baseTopo.bots[1]!;
     const blockedTask: NonNullable<BotGraphTopologyPayload["tasks"]>[number] = {
       nodeKey: "task:tsk_blocked_draft",
       taskId: "tsk_blocked_draft",
@@ -445,6 +447,15 @@ describe("BotGraphScreen auto-refresh lifecycle and draft preservation", () => {
               bot: {
                 id: bot.botId,
                 name: bot.name,
+                shortName: null,
+                scope: "team",
+              },
+              canEdit: true,
+            },
+            {
+              bot: {
+                id: altBot.botId,
+                name: altBot.name,
                 shortName: null,
                 scope: "team",
               },
@@ -510,6 +521,14 @@ describe("BotGraphScreen auto-refresh lifecycle and draft preservation", () => {
       });
       await flushMicrotasks();
 
+      const altTargetBtn = findByTestIdUnique(
+        tree.root,
+        `bot-graph-blocked-handoff-target-${blockedTask.taskId}-${altBot.botId}`,
+      );
+      await act(async () => {
+        altTargetBtn.props.onPress?.();
+      });
+
       const noteInput = findByTestIdUnique(
         tree.root,
         `bot-graph-blocked-handoff-note-${blockedTask.taskId}`,
@@ -518,7 +537,7 @@ describe("BotGraphScreen auto-refresh lifecycle and draft preservation", () => {
         noteInput.props.onChangeText("Please rerun with isolated fixtures");
       });
 
-      // Trigger background refresh: canvas stays mounted, drawer stays open, and draft stays intact
+      // Trigger background refresh: canvas stays mounted, drawer stays open, and target + note drafts stay intact
       act(() => {
         notifyBotTasksChanged();
       });
@@ -530,14 +549,151 @@ describe("BotGraphScreen auto-refresh lifecycle and draft preservation", () => {
       expect(findByTestIdUnique(tree.root, "bot-live-graph-panel")).toBeTruthy();
       expect(findByTestIdUnique(tree.root, `bot-graph-blocked-drawer-${bot.botId}`)).toBeTruthy();
       expect(
+        StyleSheet.flatten(
+          findByTestIdUnique(
+            tree.root,
+            `bot-graph-blocked-handoff-target-${blockedTask.taskId}-${altBot.botId}`,
+          ).props.style,
+        )?.borderColor,
+      ).toBe(TEST_THEME.colors.accent);
+      expect(
         findByTestIdUnique(tree.root, `bot-graph-blocked-handoff-note-${blockedTask.taskId}`).props
           .value,
       ).toBe("Please rerun with isolated fixtures");
+    } finally {
+      await act(async () => {
+        tree?.unmount();
+      });
+      reg.dispose();
+    }
+  });
+
+  it("queues a catch-up refresh when returning visible while an older request is still in flight", async () => {
+    setPlatformOs("web");
+    vi.useFakeTimers();
+    const mockDoc = installMockDocument();
+
+    const baseTopo = buildShowcaseBotTopology("host-v", {
+      mode: "live",
+      includeHistory30d: false,
+    });
+    const resolvers: Array<(payload: BotGraphTopologyPayload) => void> = [];
+    const getBotTopology = vi.fn(
+      () =>
+        new Promise<BotGraphTopologyPayload>((res) => {
+          resolvers.push(res);
+        }),
+    );
+    hostsOverrideBox.current = [{ serverId: "host-v", label: "Host V", status: "online" }];
+    const reg = registerTeamCollabHost(
+      makeMinimalHostEntry("host-v", "Host V", { getBotTopology }),
+    );
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "host-v", label: "Host V" } as never}
+            layout={{ compact: false, platform: "web", width: 1280, height: 820 } as never}
+            params={{ hostId: "host-v", actorMemberId: "alice" }}
+          />,
+        );
+      });
+      await flushMicrotasks();
+      expect(getBotTopology).toHaveBeenCalledTimes(1);
+
+      // Tab goes hidden and returns visible while request #1 is still in flight
+      act(() => {
+        mockDoc.setVisibility("hidden");
+        mockDoc.setVisibility("visible");
+      });
+      // Must not fire duplicate request while #1 is in flight
+      expect(getBotTopology).toHaveBeenCalledTimes(1);
+
+      // When request #1 settles, pending catch-up immediately triggers request #2
+      await act(async () => {
+        resolvers[0]!(baseTopo);
+      });
+      await flushMicrotasks();
+      expect(getBotTopology).toHaveBeenCalledTimes(2);
 
       await act(async () => {
-        tree.unmount();
+        resolvers[1]!(baseTopo);
       });
+      await flushMicrotasks();
+      expect(getBotTopology).toHaveBeenCalledTimes(2);
     } finally {
+      await act(async () => {
+        tree?.unmount();
+      });
+      mockDoc.restore();
+      reg.dispose();
+    }
+  });
+
+  it("keeps stale history_30d snapshot visible when a background refresh fails", async () => {
+    setPlatformOs("web");
+    vi.useFakeTimers();
+
+    const liveTopo = buildShowcaseBotTopology("host-h", {
+      mode: "live",
+      includeHistory30d: false,
+    });
+    const historyTopo = buildShowcaseBotTopology("host-h", {
+      mode: "history_30d",
+      includeHistory30d: true,
+    });
+    let historyCalls = 0;
+    const getBotTopology = vi.fn(async (input?: Record<string, unknown>) => {
+      if (input?.mode === "history_30d") {
+        historyCalls += 1;
+        if (historyCalls === 1) {
+          return historyTopo;
+        }
+        throw new Error("history temporary failure");
+      }
+      return liveTopo;
+    });
+    hostsOverrideBox.current = [{ serverId: "host-h", label: "Host H", status: "online" }];
+    const reg = registerTeamCollabHost(
+      makeMinimalHostEntry("host-h", "Host H", { getBotTopology }),
+    );
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={TEST_THEME}
+            host={{ id: "host-h", label: "Host H" } as never}
+            layout={{ compact: false, platform: "web", width: 1280, height: 820 } as never}
+            params={{ hostId: "host-h", actorMemberId: "alice", tab: "history" }}
+          />,
+        );
+      });
+      await flushMicrotasks();
+      expect(historyCalls).toBe(1);
+      const textBefore = JSON.stringify(tree.toJSON());
+      expect(textBefore).toContain("v2.3.8 changelog broadcast");
+
+      // Event refresh fails for history_30d: stale snapshot remains and error message appears
+      act(() => {
+        notifyBotTasksChanged();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(BOT_GRAPH_REFRESH_DEBOUNCE_MS);
+      });
+      await flushMicrotasks();
+      expect(historyCalls).toBe(2);
+      const textAfter = JSON.stringify(tree.toJSON());
+      expect(textAfter).toContain("history temporary failure");
+      expect(textAfter).toContain("v2.3.8 changelog broadcast");
+    } finally {
+      await act(async () => {
+        tree?.unmount();
+      });
       reg.dispose();
     }
   });

@@ -587,11 +587,14 @@ export default function contribute(
     }
   };
   let cachedOfficeSharePresenceSummary = true;
+  let hasOfficeSharePresenceBaseline = false;
   let hasLiveBotsSettingsState = false;
   const unsubscribeBotsSettings = botsSettingsHandle.subscribe((state) => {
     if (state.status === "ready") {
       const nextShare = state.values?.office?.sharePresenceSummary !== false;
-      const changed = hasLiveBotsSettingsState && nextShare !== cachedOfficeSharePresenceSummary;
+      const changed =
+        hasOfficeSharePresenceBaseline && nextShare !== cachedOfficeSharePresenceSummary;
+      hasOfficeSharePresenceBaseline = true;
       hasLiveBotsSettingsState = true;
       cachedOfficeSharePresenceSummary = nextShare;
       if (changed && !serverDisposed) {
@@ -604,6 +607,7 @@ export default function contribute(
     .then((botsState) => {
       if (serverDisposed) return botsState;
       if (!hasLiveBotsSettingsState && botsState.status === "ready") {
+        hasOfficeSharePresenceBaseline = true;
         cachedOfficeSharePresenceSummary = botsState.values?.office?.sharePresenceSummary !== false;
       }
       return botsState;
@@ -3161,7 +3165,8 @@ export default function contribute(
     const res = await botRuntime.createBot(input, servicePaseo);
     invalidateSnapshotCache();
     botTaskService.notifyGraphSync({
-      botIds: res.summary?.bot?.id ? [res.summary.bot.id] : [],
+      botIds:
+        res.summary?.bot?.scope === "team" && res.summary?.bot?.id ? [res.summary.bot.id] : [],
       eventKind: "sync",
     });
     invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
@@ -3183,7 +3188,12 @@ export default function contribute(
       giteaUdsServer.invalidateScopedSessionsForBot(input.botId);
     }
     invalidateSnapshotCache();
-    botTaskService.notifyGraphSync({ botIds: [input.botId], eventKind: "sync" });
+    const isPersonalTransition = prevBot?.scope === "personal" || nextBot?.scope === "personal";
+    const isTeamBot = !isPersonalTransition && nextBot?.scope === "team";
+    botTaskService.notifyGraphSync({
+      botIds: isTeamBot ? [input.botId] : [],
+      eventKind: "sync",
+    });
     invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     triageMonitor.bumpRevision();
     return res;
@@ -3194,10 +3204,14 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     reconcileInitialMemberPrimaryBotsIfReady();
+    const prevBot = botStore.getBot(input.botId);
     const res = await botRuntime.deleteBot(input, servicePaseo);
     giteaUdsServer.invalidateScopedSessionsForBot(input.botId);
     invalidateSnapshotCache();
-    botTaskService.notifyGraphSync({ botIds: [input.botId], eventKind: "sync" });
+    botTaskService.notifyGraphSync({
+      botIds: prevBot?.scope === "team" ? [input.botId] : [],
+      eventKind: "sync",
+    });
     invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     triageMonitor.bumpRevision();
     return res;
@@ -3210,7 +3224,8 @@ export default function contribute(
     reconcileInitialMemberPrimaryBotsIfReady();
     const res = await botRuntime.ensurePrimaryBot(input, servicePaseo);
     botTaskService.notifyGraphSync({
-      botIds: res.summary?.bot?.id ? [res.summary.bot.id] : [],
+      botIds:
+        res.summary?.bot?.scope === "team" && res.summary?.bot?.id ? [res.summary.bot.id] : [],
       eventKind: "sync",
     });
     invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
@@ -4844,11 +4859,11 @@ export default function contribute(
       const managedBotMeta = parseManagedBotMetadata(agent.metadata);
       const threadByAgent = botMemoryStore.getThreadByAgentId(agent.id);
       const resolvedBotId = threadByAgent?.botId ?? managedBotMeta?.botId ?? null;
+      const managedBot = resolvedBotId ? botStore.getBot(resolvedBotId) : null;
       botTaskService.notifyGraphSync({
-        botIds: resolvedBotId ? [resolvedBotId] : [],
+        botIds: managedBot?.scope === "team" ? [managedBot.id] : [],
         eventKind: "sync",
       });
-      const managedBot = resolvedBotId ? botStore.getBot(resolvedBotId) : null;
       const activeThreadId =
         threadByAgent?.threadId ??
         (!isChildSubagent ? managedBotMeta?.threadId : null) ??

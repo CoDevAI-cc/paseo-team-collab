@@ -2458,17 +2458,34 @@ export default function contribute(client: PluginClientContext) {
       }
     }
     let attemptClosed = false;
+    let activeSub: PluginSubscriptionHandle | null = null;
     const handleAttemptDisconnect = () => {
       if (attemptClosed || stopped || lifetime.signal.aborted) {
         return;
       }
       attemptClosed = true;
+      if (activeSub) {
+        try {
+          activeSub();
+        } catch {
+          // Ignore teardown error for rejected/disconnected stream
+        }
+      }
       if (tasksEventsSub === activeSub) {
         tasksEventsSub = null;
       }
       scheduleTasksEventsReconnect();
     };
-    let activeSub: PluginSubscriptionHandle | null = null;
+    const handleAttemptConnected = () => {
+      if (attemptClosed || stopped || lifetime.signal.aborted) {
+        return;
+      }
+      tasksEventsReconnectAttempts = 0;
+      if (isReconnect) {
+        notifyBotTasksChanged();
+        notifyTeamBotsChanged();
+      }
+    };
     try {
       activeSub = client.subscribe(
         teamCollabBotsTasksEventsSubscription,
@@ -2496,21 +2513,11 @@ export default function contribute(client: PluginClientContext) {
       } else {
         tasksEventsSub = activeSub;
       }
-      void activeSub?.ready?.then(
-        () => {
-          if (attemptClosed || stopped || lifetime.signal.aborted) {
-            return;
-          }
-          tasksEventsReconnectAttempts = 0;
-          if (isReconnect) {
-            notifyBotTasksChanged();
-            notifyTeamBotsChanged();
-          }
-        },
-        () => {
-          handleAttemptDisconnect();
-        },
-      );
+      if (activeSub?.ready) {
+        void activeSub.ready.then(handleAttemptConnected, handleAttemptDisconnect);
+      } else {
+        handleAttemptConnected();
+      }
     } catch {
       tasksEventsSub = null;
       scheduleTasksEventsReconnect();

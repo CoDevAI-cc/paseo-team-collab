@@ -307,6 +307,8 @@ export function BotGraphScreen({
   const cacheEpochRef = useRef(0);
   const identityEpochRef = useRef(0);
   const inFlightRefreshCountRef = useRef(0);
+  const pendingVisibleCatchUpRef = useRef(false);
+  const refreshActiveTabRef = useRef<() => void>(() => {});
   const tabCacheRef = useRef<Map<string, BotGraphTopologyPayload>>(new Map());
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -365,6 +367,7 @@ export function BotGraphScreen({
     }
     return () => {
       mountedRef.current = false;
+      pendingVisibleCatchUpRef.current = false;
       if (refreshTimerRef.current !== null) {
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
@@ -409,6 +412,7 @@ export function BotGraphScreen({
     prevActorMemberIdRef.current = effectiveActorMemberId;
     identityEpochRef.current += 1;
     inFlightRefreshCountRef.current = 0;
+    pendingVisibleCatchUpRef.current = false;
     if (refreshTimerRef.current !== null) {
       clearTimeout(refreshTimerRef.current);
       refreshTimerRef.current = null;
@@ -631,7 +635,12 @@ export function BotGraphScreen({
         if (identityEpochAtStart === identityEpochRef.current) {
           inFlightRefreshCountRef.current = Math.max(0, inFlightRefreshCountRef.current - 1);
           if (inFlightRefreshCountRef.current === 0 && mountedRef.current) {
-            resetFallbackTimerRef.current();
+            if (pendingVisibleCatchUpRef.current && !isWebDocumentHidden()) {
+              pendingVisibleCatchUpRef.current = false;
+              refreshActiveTabRef.current();
+            } else {
+              resetFallbackTimerRef.current();
+            }
           }
         }
         if (mountedRef.current && seq === topoSeqRef.current) {
@@ -724,15 +733,17 @@ export function BotGraphScreen({
         setTarget(payload);
       } catch (err) {
         if (!mountedRef.current || seq !== tabSeqRef.current) return;
-        if (mode === "history_30d") {
-          setHistoryEventsState((cur) => (cur?.key === cacheKey ? null : cur));
-        }
         setTabErrorMsg(err instanceof Error ? err.message : String(err));
       } finally {
         if (identityEpochAtStart === identityEpochRef.current) {
           inFlightRefreshCountRef.current = Math.max(0, inFlightRefreshCountRef.current - 1);
           if (inFlightRefreshCountRef.current === 0 && mountedRef.current) {
-            resetFallbackTimerRef.current();
+            if (pendingVisibleCatchUpRef.current && !isWebDocumentHidden()) {
+              pendingVisibleCatchUpRef.current = false;
+              refreshActiveTabRef.current();
+            } else {
+              resetFallbackTimerRef.current();
+            }
           }
         }
         if (mountedRef.current && seq === tabSeqRef.current) {
@@ -771,7 +782,12 @@ export function BotGraphScreen({
         if (identityEpochAtStart === identityEpochRef.current) {
           inFlightRefreshCountRef.current = Math.max(0, inFlightRefreshCountRef.current - 1);
           if (inFlightRefreshCountRef.current === 0 && mountedRef.current) {
-            resetFallbackTimerRef.current();
+            if (pendingVisibleCatchUpRef.current && !isWebDocumentHidden()) {
+              pendingVisibleCatchUpRef.current = false;
+              refreshActiveTabRef.current();
+            } else {
+              resetFallbackTimerRef.current();
+            }
           }
         }
         if (mountedRef.current && seq === flowSeqRef.current) {
@@ -871,6 +887,7 @@ export function BotGraphScreen({
     };
     clearFallbackTimerRef.current = clearFallbackTimer;
     resetFallbackTimerRef.current = scheduleFallbackTimer;
+    refreshActiveTabRef.current = refreshActiveTab;
 
     scheduleFallbackTimer();
 
@@ -897,9 +914,14 @@ export function BotGraphScreen({
           refreshTimerRef.current = null;
         }
         if (inFlightRefreshCountRef.current === 0) {
+          pendingVisibleCatchUpRef.current = false;
           refreshActiveTab();
+          if (inFlightRefreshCountRef.current === 0) {
+            scheduleFallbackTimer();
+          }
+        } else {
+          pendingVisibleCatchUpRef.current = true;
         }
-        scheduleFallbackTimer();
       },
       () => {
         clearFallbackTimer();

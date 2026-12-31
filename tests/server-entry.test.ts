@@ -2586,4 +2586,100 @@ describe("index.server.ts entry point", () => {
     );
     expect(received).toHaveLength(countBeforeUnrelated);
   });
+
+  it("sets office sharePresenceSummary baseline from read() without initial subscribe replay and omits personal botIds from sync events", async () => {
+    const botStore = new BotStore({ dataDir: tmpDir });
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot-personal-quiet",
+        name: "Personal Quiet Bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+      }),
+    );
+
+    const mock = createMockServer();
+    const botsSubscribers: Array<
+      (state: {
+        status: "ready";
+        revision: string;
+        values: { bots: unknown[]; office: { sharePresenceSummary: boolean } };
+      }) => void
+    > = [];
+    const baseRegisterSettings = mock.server.registerSettings.bind(mock.server);
+    const customServer: PluginServerContext = {
+      ...mock.server,
+      registerSettings(definition) {
+        if (definition.id === "team-bots") {
+          return {
+            read: async () => ({
+              status: "ready" as const,
+              revision: "rev_read_only",
+              values: { bots: [], office: { sharePresenceSummary: true } },
+            }),
+            subscribe: (cb: unknown) => {
+              botsSubscribers.push(cb as never);
+              return () => {};
+            },
+          } as never;
+        }
+        return baseRegisterSettings(definition);
+      },
+    };
+
+    teardown = contribute(customServer, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const subHandler = mock.registeredSubscriptionHandlers.get(
+      teamCollabBotsTasksEventsSubscription.name,
+    )!;
+    const received: Array<{ eventKind?: string; botIds?: string[] }> = [];
+    const ac = new AbortController();
+    subHandler(
+      {},
+      {
+        push: (ev) => {
+          received.push(ev as { eventKind?: string; botIds?: string[] });
+        },
+        signal: ac.signal,
+      },
+    );
+
+    // First subscribe event toggles relative to read() baseline (no initial subscribe replay) -> emits immediately
+    botsSubscribers.forEach((cb) =>
+      cb({
+        status: "ready",
+        revision: "rev_sub_first",
+        values: { bots: [], office: { sharePresenceSummary: false } },
+      }),
+    );
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ eventKind: "sync", botIds: [] });
+
+    // Personal bot turn.before must emit sync with botIds: [] (no personal bot ID leak)
+    const turnBefore = mock.registeredHooks.get("agent.turn.before")?.[0];
+    expect(turnBefore).toBeTypeOf("function");
+    await turnBefore!(
+      {
+        agent: {
+          id: "ag_personal_quiet",
+          cwd: tmpDir,
+          metadata: { [TEAM_COLLAB_BOT_ID_META_KEY]: "bot-personal-quiet" },
+        },
+        turnId: "turn_p1",
+      },
+      { paseo: {} },
+    );
+    expect(received).toHaveLength(2);
+    expect(received[1]).toMatchObject({ eventKind: "sync", botIds: [] });
+
+    // Personal bot delete RPC must also emit sync with botIds: []
+    const deleteHandler = mock.registeredRpcHandlers.get(Contracts.teamCollabBotsDeleteRpc.name);
+    expect(deleteHandler).toBeTypeOf("function");
+    await deleteHandler!({ botId: "bot-personal-quiet", actorMemberId: "alice" }, { paseo: {} });
+    expect(received).toHaveLength(3);
+    expect(received[2]).toMatchObject({ eventKind: "sync", botIds: [] });
+
+    ac.abort();
+  });
 });
