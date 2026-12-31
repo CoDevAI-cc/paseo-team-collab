@@ -111,6 +111,7 @@ export const SavedViewsQuickBar = memo(function SavedViewsQuickBar({
     for (const st of facetFilters.statuses) {
       let label: string = st;
       if (st === "running") label = t("filterSheet.statusRunning");
+      else if (st === "waiting_permission") label = t("filterSheet.statusWaitingPermission");
       else if (st === "needs_input") label = t("filterSheet.statusNeedsInput");
       else if (st === "attention") label = t("filterSheet.statusAttention");
       else if (st === "error") label = t("filterSheet.statusError");
@@ -689,6 +690,7 @@ export const SidebarFilterSheet = memo(function SidebarFilterSheet({
 
   const statusOptions: ReadonlyArray<{ value: SidebarStatusFacet; label: string }> = useMemo(
     () => [
+      { value: "waiting_permission", label: t("filterSheet.statusWaitingPermission") },
       { value: "needs_input", label: t("filterSheet.statusNeedsInput") },
       { value: "error", label: t("filterSheet.statusError") },
       { value: "unread", label: t("filterSheet.statusUnread") },

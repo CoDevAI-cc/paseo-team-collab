@@ -30,6 +30,8 @@ function resolveBotStatusLabel(
     key:
       | "bots.statusWaitingPermission"
       | "bots.statusNeedsInput"
+      | "bots.statusBlockedByCallee"
+      | "bots.statusDelegationWaiting"
       | "bots.statusError"
       | "bots.statusDelegated"
       | "bots.statusRunning"
@@ -48,6 +50,8 @@ function resolveBotStatusLabel(
       ? t("bots.statusDelegated")
       : t("bots.statusRunning");
   }
+  if ((summary.blockedByCalleeCount ?? 0) > 0) return t("bots.statusBlockedByCallee");
+  if (summary.status === "delegation_waiting") return t("bots.statusDelegationWaiting");
   if (summary.status === "unread") {
     return summary.unreadCount > 1
       ? t("bots.statusUnreadCount", { count: summary.unreadCount })

@@ -72,6 +72,8 @@ export interface BotDockProps {
 type BotStatusTranslationKey =
   | "bots.dockStatusWaitingPermission"
   | "bots.dockStatusNeedsInput"
+  | "bots.statusBlockedByCallee"
+  | "bots.dockStatusDelegationWaiting"
   | "bots.statusError"
   | "bots.dockStatusDelegated"
   | "bots.statusRunning"
@@ -240,6 +242,26 @@ function resolveBotDockStatusMeta(
       dotColor: theme.colors.accent,
     };
   }
+  if ((item.blockedByCalleeCount ?? 0) > 0) {
+    return {
+      label: t("bots.statusBlockedByCallee"),
+      color: theme.colors.statusWarning,
+      pillText: null,
+      pillBg: null,
+      chipBorderColor: theme.colors.statusWarning,
+      dotColor: theme.colors.statusWarning,
+    };
+  }
+  if (item.status === "delegation_waiting") {
+    return {
+      label: t("bots.dockStatusDelegationWaiting"),
+      color: theme.colors.foregroundMuted,
+      pillText: null,
+      pillBg: null,
+      chipBorderColor: theme.colors.border,
+      dotColor: theme.colors.foregroundMuted,
+    };
+  }
   if (alerts.unreadMessageCount > 0 || (item.status === "unread" && alerts.evolutionCount === 0)) {
     const count = Math.max(1, alerts.unreadMessageCount);
     const label = count > 1 ? t("bots.statusUnreadCount", { count }) : t("bots.statusUnread");
@@ -295,6 +317,9 @@ function resolveThreadDotColor(
   }
   if (status === "running") {
     return theme.colors.accent;
+  }
+  if (status === "delegation_waiting") {
+    return theme.colors.foregroundMuted;
   }
   if (status === "unread" || unread) {
     return theme.colors.statusDanger;

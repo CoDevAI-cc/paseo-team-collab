@@ -537,10 +537,17 @@ function resolveStrictPresenceFields(presence: OfficePresenceInput | null): {
 
 function resolveStatusLabel(status: string | null | undefined, t: TeamCollabTranslateFn): string {
   const normalized = (status ?? "idle").trim().toLowerCase();
-  if (normalized === "blocked" || normalized === "error" || normalized === "waiting_permission") {
+  if (normalized === "waiting_permission") {
+    return t("botGraph.officeStatusWaitingPermission");
+  }
+  if (normalized === "blocked" || normalized === "error") {
     return t("botGraph.officeStatusBlocked");
   }
   if (normalized === "needs_input") return t("botGraph.officeStatusPending");
+  if (normalized === "delegation_waiting") {
+    return t("botGraph.officeStatusDelegationWaiting");
+  }
+  if (normalized === "unread") return t("botGraph.officeStatusUnread");
   if (normalized === "running") return t("botGraph.officeStatusRunning");
   if (normalized === "paused") return t("botGraph.officeStatusPaused");
   return t("botGraph.officeStatusIdle");
@@ -1453,6 +1460,15 @@ function OfficeIsometricSvg({
     } else if (badges?.status.kind === "pending") {
       statusBadgeText = t("botGraph.officeBadgePendingShort", { count: badges.status.count });
       statusBadgeColor = theme.colors.statusWarning;
+    } else if (badges?.status.kind === "downstream") {
+      statusBadgeText = t("botGraph.blockedByCalleeCount", { count: badges.status.count });
+      statusBadgeColor = theme.colors.statusWarning;
+    } else if (badges?.status.kind === "upstream") {
+      statusBadgeText = t("botGraph.officeStatusDelegationWaiting");
+      statusBadgeColor = theme.colors.foregroundMuted;
+    } else if (badges?.status.kind === "unread") {
+      statusBadgeText = t("botGraph.officeStatusUnread");
+      statusBadgeColor = theme.colors.accent;
     } else if (tone === "blocked") {
       statusBadgeText = "!";
       statusBadgeColor = theme.colors.statusDanger;

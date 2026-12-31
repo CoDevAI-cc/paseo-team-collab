@@ -122,6 +122,9 @@ function resolveThreadStatusColor(
   if (status === "running") {
     return theme.colors.accent;
   }
+  if (status === "delegation_waiting") {
+    return theme.colors.foregroundMuted;
+  }
   if (status === "unread" || unread === true) {
     return theme.colors.statusDanger;
   }
@@ -2009,6 +2012,10 @@ export function BotWorkbenchScreen({
       (summary.delegatedRunningCount ?? 0) > 0
         ? t("bots.statusDelegated")
         : t("bots.statusRunning");
+  } else if ((summary.blockedByCalleeCount ?? 0) > 0) {
+    statusLabel = t("bots.statusBlockedByCallee");
+  } else if (summary.status === "delegation_waiting") {
+    statusLabel = t("bots.statusDelegationWaiting");
   } else if (summary.status === "unread") {
     statusLabel =
       summary.unreadCount > 1
@@ -2098,9 +2105,12 @@ export function BotWorkbenchScreen({
   } else if (
     summary.status === "waiting_permission" ||
     summary.status === "needs_input" ||
-    summary.status === "paused"
+    summary.status === "paused" ||
+    (summary.blockedByCalleeCount ?? 0) > 0
   ) {
     compactAvatarStatusColor = theme.colors.statusWarning;
+  } else if (summary.status === "delegation_waiting") {
+    compactAvatarStatusColor = theme.colors.foregroundMuted;
   } else if (summary.status === "error" || summary.status === "unread") {
     compactAvatarStatusColor = theme.colors.statusDanger;
   }
@@ -3032,7 +3042,7 @@ export function BotWorkbenchScreen({
         thr.liveStatus === "needs_input" ||
         thr.liveStatus === "error" ||
         thr.liveStatus === "unread" ||
-        thr.unread === true ||
+        (thr.unread === true && thr.liveStatus !== "delegation_waiting") ||
         (thr.pendingPermissions ?? 0) > 0),
   );
 

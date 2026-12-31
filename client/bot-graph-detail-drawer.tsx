@@ -1218,7 +1218,13 @@ export function BotGraphDetailDrawer({
               </Text>
               <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
                 {b.scope === "team" ? t("botGraph.scopeTeam") : t("botGraph.scopePersonal")} ·{" "}
-                {t(getBotRuntimeStatusLabelKey(b.status))}
+                {(b.blockedByCalleeCount ?? 0) > 0 &&
+                b.status !== "waiting_permission" &&
+                b.status !== "needs_input" &&
+                b.status !== "error" &&
+                b.status !== "running"
+                  ? t("botGraph.blockedByCalleeCount", { count: b.blockedByCalleeCount ?? 0 })
+                  : t(getBotRuntimeStatusLabelKey(b.status))}
               </Text>
             </View>
           </View>
@@ -1272,6 +1278,24 @@ export function BotGraphDetailDrawer({
                     "botGraph.driftAlertCountOne",
                     "botGraph.driftAlertCount",
                   )}
+                </Text>
+              </View>
+            ) : null}
+            {(b.blockedByCalleeCount ?? 0) > 0 ? (
+              <View
+                testID={`bot-graph-drawer-blocked-downstream-${b.botId}`}
+                style={[
+                  styles.pill,
+                  {
+                    borderColor: theme.colors.statusWarning,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                <Text
+                  style={{ fontSize: 11, fontWeight: "600", color: theme.colors.statusWarning }}
+                >
+                  {t("botGraph.blockedByCalleeCount", { count: b.blockedByCalleeCount ?? 0 })}
                 </Text>
               </View>
             ) : null}
@@ -1458,6 +1482,12 @@ export function BotGraphDetailDrawer({
                     } else if (thr.needsReply || thr.runtimeStatus === "needs_input") {
                       statusHint = t("botGraph.runtimeStatusNeedsInput");
                       statusColor = theme.colors.statusWarning;
+                    } else if (thr.runtimeStatus === "delegation_waiting") {
+                      statusHint = t("botGraph.runtimeStatusDelegationWaiting");
+                      statusColor = theme.colors.foregroundMuted;
+                    } else if (thr.runtimeStatus === "unread") {
+                      statusHint = t("botGraph.runtimeStatusUnread");
+                      statusColor = theme.colors.accent;
                     }
                     const lifecycleColor =
                       thr.lifecycleState === "ready_to_archive"

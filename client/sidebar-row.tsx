@@ -1237,7 +1237,7 @@ export const SidebarWorkspaceRow = memo(function SidebarWorkspaceRow({
   const isDelegatedRunning = runningState.isDelegatedRunning;
   const isActiveRunning = runningState.isRunning;
   const statusBucket = resolveWorkspaceStatusBucket(item);
-  const isWarning = statusBucket === "needs_input";
+  const isWarning = statusBucket === "waiting_permission" || statusBucket === "needs_input";
   const isUnclaimedCommitBlocked = isActionableCommitBlock(item.guard);
   const isError = statusBucket === "error";
   const isUnread = statusBucket === "unread";

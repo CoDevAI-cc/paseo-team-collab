@@ -357,6 +357,11 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
 
     const items: SidebarWorkspaceItem[] = [
       makeItem({
+        workspaceId: "ws_perm",
+        agentStatus: "waiting_permission",
+        triage: { ...baseTriage, permissionCount: 1, totalActionableCount: 1 },
+      }),
+      makeItem({
         workspaceId: "ws_q_running",
         agentStatus: "running",
         runningAgentCount: 1,
@@ -385,6 +390,13 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
 
     expect(
       items
+        .filter((i) =>
+          matchesFacetFilters(i, { ...EMPTY_FILTERS, statuses: ["waiting_permission"] }),
+        )
+        .map((i) => i.workspaceId),
+    ).toEqual(["ws_perm"]);
+    expect(
+      items
         .filter((i) => matchesFacetFilters(i, { ...EMPTY_FILTERS, statuses: ["needs_input"] }))
         .map((i) => i.workspaceId),
     ).toEqual(["ws_q_running"]);
@@ -411,13 +423,23 @@ describe("shared/faceted-filters, settings/contracts extensions & SavedViewsStor
 
     const counts = computeFacetCounts(items, EMPTY_FILTERS);
     expect(counts.statuses).toEqual({
+      waiting_permission: 1,
       needs_input: 1,
       error: 1,
       unread: 1,
       running: 1,
-      attention: 3,
+      attention: 4,
       idle: 1,
     });
+
+    // Historical SavedSidebarView containing only needs_input parses without migration
+    const legacyParsed = SavedSidebarViewSchema.parse({
+      id: "v_legacy",
+      name: "Legacy Needs Input",
+      facets: { statuses: ["needs_input"] },
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    expect(legacyParsed.facets.statuses).toEqual(["needs_input"]);
   });
 
   it("groups sidebar items by host and pr state, searches notes and #PR/#Issue tokens, and resolves Compact / Standard / Custom row fields", () => {

@@ -52,6 +52,9 @@ function resolveThreadStatusDotColor(
   if (status === "running") {
     return theme.colors.accent;
   }
+  if (status === "delegation_waiting") {
+    return theme.colors.foregroundMuted;
+  }
   if (status === "unread" || unread === true) {
     return theme.colors.statusDanger;
   }

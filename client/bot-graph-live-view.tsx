@@ -160,7 +160,7 @@ function resolveLiveEdgeStyle(
 }
 
 function resolveBotStatusBadgeColors(
-  kind: "blocked" | "pending" | "running" | "idle",
+  kind: "blocked" | "pending" | "downstream" | "upstream" | "unread" | "running" | "idle",
   theme: PluginHostProps["theme"],
 ): { bg: string; fg: string; border: string } {
   if (kind === "blocked") {
@@ -175,6 +175,20 @@ function resolveBotStatusBadgeColors(
       bg: theme.colors.statusWarning,
       fg: theme.colors.surface0,
       border: theme.colors.statusWarning,
+    };
+  }
+  if (kind === "downstream") {
+    return {
+      bg: withColorAlpha(theme.colors.statusWarning, 0.14),
+      fg: theme.colors.statusWarning,
+      border: withColorAlpha(theme.colors.statusWarning, 0.45),
+    };
+  }
+  if (kind === "unread") {
+    return {
+      bg: withColorAlpha(theme.colors.accent, 0.14),
+      fg: theme.colors.accent,
+      border: withColorAlpha(theme.colors.accent, 0.4),
     };
   }
   if (kind === "running") {
@@ -1277,6 +1291,16 @@ export function BotGraphLiveView({
                   statusText = t("botGraph.liveStatusStuck");
                 } else if (corners.status.kind === "pending") {
                   statusText = t("botGraph.liveStatusWaitingReply", {
+                    count: corners.status.count,
+                  });
+                } else if (corners.status.kind === "downstream") {
+                  statusText = t("botGraph.blockedByCalleeCount", {
+                    count: corners.status.count,
+                  });
+                } else if (corners.status.kind === "upstream") {
+                  statusText = t("botGraph.runtimeStatusDelegationWaiting");
+                } else if (corners.status.kind === "unread") {
+                  statusText = t("botGraph.liveStatusUnread", {
                     count: corners.status.count,
                   });
                 } else if (corners.status.kind === "running") {

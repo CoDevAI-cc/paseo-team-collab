@@ -462,4 +462,46 @@ describe("buildWorkspaceDetailModel", () => {
       "https://docs.acme.dev",
     ]);
   });
+
+  it("distinguishes waiting_permission and needs_input agent status copy", () => {
+    const baseColors = {
+      foreground: "#111",
+      foregroundMuted: "#666",
+      accent: "#3b82f6",
+      statusWarning: "#f59e0b",
+      statusDanger: "#ef4444",
+      statusSuccess: "#10b981",
+      ownerColor: "#2563eb",
+      mergedStatusColor: "#7c3aed",
+    };
+    const permModel = buildWorkspaceDetailModel({
+      item: makeItem({ agentStatus: "waiting_permission" }),
+      showHostBadge: false,
+      densityMode: "standard",
+      nowMs: 1_700_000_000_000,
+      colors: baseColors,
+      t: (key) => key,
+      formatDuration: () => "1m",
+      formatCompactNumber: (n) => String(n),
+      formatUsd: (v) => `$${v.toFixed(2)}`,
+    });
+    const replyModel = buildWorkspaceDetailModel({
+      item: makeItem({ agentStatus: "needs_input" }),
+      showHostBadge: false,
+      densityMode: "standard",
+      nowMs: 1_700_000_000_000,
+      colors: baseColors,
+      t: (key) => key,
+      formatDuration: () => "1m",
+      formatCompactNumber: (n) => String(n),
+      formatUsd: (v) => `$${v.toFixed(2)}`,
+    });
+
+    expect(permModel.rows.find((r) => r.id === "agent")?.value).toBe(
+      "sidebarRow.detailAgentWaitingPermission",
+    );
+    expect(replyModel.rows.find((r) => r.id === "agent")?.value).toBe(
+      "sidebarRow.detailAgentNeedsInput",
+    );
+  });
 });

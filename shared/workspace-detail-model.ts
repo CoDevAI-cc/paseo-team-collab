@@ -447,6 +447,9 @@ export function buildWorkspaceDetailModel(
       agentStatusText = t("sidebarRow.detailAgentRunning", { count: totalRunning });
     }
     agentStatusColor = colors.accent;
+  } else if (item.agentStatus === "waiting_permission") {
+    agentStatusText = t("sidebarRow.detailAgentWaitingPermission");
+    agentStatusColor = colors.statusWarning;
   } else if (item.agentStatus === "needs_input") {
     agentStatusText = t("sidebarRow.detailAgentNeedsInput");
     agentStatusColor = colors.statusWarning;

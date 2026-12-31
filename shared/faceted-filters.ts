@@ -25,6 +25,7 @@ import {
 } from "./sidebar-model.js";
 
 export const ALL_STATUS_FACETS: readonly SidebarStatusFacet[] = [
+  "waiting_permission",
   "needs_input",
   "error",
   "unread",
@@ -434,6 +435,7 @@ export function computeFacetCounts(
   const opts = collectDefaultOptions(items, filters, availableOptions);
 
   const statusCounts: Record<SidebarStatusFacet, number> = {
+    waiting_permission: 0,
     needs_input: 0,
     error: 0,
     unread: 0,

@@ -244,6 +244,8 @@ export function buildMemberLifecycleSegments(
   const waitingPermissionBots = ls?.waitingPermissionBots ?? 0;
   const needsReplyBots = ls?.needsReplyBots ?? 0;
   const errorBots = ls?.errorBots ?? 0;
+  const delegationWaitingBots = ls?.delegationWaitingBots ?? 0;
+  const unreadBots = ls?.unreadBots ?? 0;
   const pausedBots = ls?.pausedBots ?? 0;
 
   if (runningBots > 0) {
@@ -274,6 +276,20 @@ export function buildMemberLifecycleSegments(
       tone: "danger",
     });
   }
+  if (delegationWaitingBots > 0) {
+    segments.push({
+      key: "delegation_waiting",
+      label: t("botGraph.runtimeStatusDelegationWaiting"),
+      tone: "muted",
+    });
+  }
+  if (unreadBots > 0) {
+    segments.push({
+      key: "unread",
+      label: t("botGraph.liveStatusUnread", { count: unreadBots }),
+      tone: "accent",
+    });
+  }
   if (pausedBots > 0) {
     segments.push({
       key: "paused",
@@ -287,6 +303,8 @@ export function buildMemberLifecycleSegments(
     waitingPermissionBots === 0 &&
     needsReplyBots === 0 &&
     errorBots === 0 &&
+    delegationWaitingBots === 0 &&
+    unreadBots === 0 &&
     pausedBots === 0
   ) {
     segments.push({
@@ -459,10 +477,10 @@ function resolveBotTopAccentColor(
   if (bot.driftAlertTaskCount > 0 || bot.waitingPermissionCount > 0 || bot.status === "error") {
     return theme.colors.statusDanger;
   }
-  if (bot.status === "needs_input") {
+  if (bot.status === "needs_input" || (bot.blockedByCalleeCount ?? 0) > 0) {
     return theme.colors.statusWarning;
   }
-  if (bot.status === "running") {
+  if (bot.status === "running" || bot.status === "unread") {
     return theme.colors.accent;
   }
   return null;
@@ -484,6 +502,9 @@ function resolveThreadTopAccentColor(
   }
   if (thr.needsReply || thr.runtimeStatus === "needs_input") {
     return theme.colors.statusWarning;
+  }
+  if (thr.runtimeStatus === "unread") {
+    return theme.colors.accent;
   }
   return null;
 }
@@ -1291,6 +1312,12 @@ export function BotTopologyView({
               } else if (thr.needsReply || thr.runtimeStatus === "needs_input") {
                 statusHint = t("botGraph.runtimeStatusNeedsInput");
                 statusColor = theme.colors.statusWarning;
+              } else if (thr.runtimeStatus === "delegation_waiting") {
+                statusHint = t("botGraph.runtimeStatusDelegationWaiting");
+                statusColor = theme.colors.foregroundMuted;
+              } else if (thr.runtimeStatus === "unread") {
+                statusHint = t("botGraph.runtimeStatusUnread");
+                statusColor = theme.colors.accent;
               }
               const lifecycleColor =
                 thr.lifecycleState === "ready_to_archive"
@@ -1476,6 +1503,12 @@ export function BotTopologyView({
     } else if (thr.needsReply || thr.runtimeStatus === "needs_input") {
       statusHint = t("botGraph.runtimeStatusNeedsInput");
       statusColor = theme.colors.statusWarning;
+    } else if (thr.runtimeStatus === "delegation_waiting") {
+      statusHint = t("botGraph.runtimeStatusDelegationWaiting");
+      statusColor = theme.colors.foregroundMuted;
+    } else if (thr.runtimeStatus === "unread") {
+      statusHint = t("botGraph.runtimeStatusUnread");
+      statusColor = theme.colors.accent;
     }
     const lifecycleColor =
       thr.lifecycleState === "ready_to_archive"
@@ -2255,7 +2288,16 @@ export function BotTopologyView({
                           {b.scope === "team"
                             ? t("botGraph.scopeTeam")
                             : t("botGraph.scopePersonal")}{" "}
-                          · {t(getBotRuntimeStatusLabelKey(b.status))}
+                          ·{" "}
+                          {(b.blockedByCalleeCount ?? 0) > 0 &&
+                          b.status !== "waiting_permission" &&
+                          b.status !== "needs_input" &&
+                          b.status !== "error" &&
+                          b.status !== "running"
+                            ? t("botGraph.blockedByCalleeCount", {
+                                count: b.blockedByCalleeCount ?? 0,
+                              })
+                            : t(getBotRuntimeStatusLabelKey(b.status))}
                         </Text>
                       </View>
                     </View>
@@ -2839,7 +2881,16 @@ export function BotTopologyView({
                             {b.scope === "team"
                               ? t("botGraph.scopeTeam")
                               : t("botGraph.scopePersonal")}{" "}
-                            · {t(getBotRuntimeStatusLabelKey(b.status))}
+                            ·{" "}
+                            {(b.blockedByCalleeCount ?? 0) > 0 &&
+                            b.status !== "waiting_permission" &&
+                            b.status !== "needs_input" &&
+                            b.status !== "error" &&
+                            b.status !== "running"
+                              ? t("botGraph.blockedByCalleeCount", {
+                                  count: b.blockedByCalleeCount ?? 0,
+                                })
+                              : t(getBotRuntimeStatusLabelKey(b.status))}
                           </Text>
                         </View>
                       </View>
