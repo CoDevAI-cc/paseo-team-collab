@@ -22,7 +22,7 @@ export const QUALITY_WINDOW_MS: Readonly<Record<RoutingQualityWindow, number>> =
   "7d": 7 * 24 * 60 * 60 * 1000,
 };
 
-const SILENT_STOP_MARKER_PATTERN = /\[(?:silent_stop|unfinished_stop)\]/i;
+const SILENT_STOP_MARKER_PATTERN = /^\s*\[(?:silent_stop|unfinished_stop)\]/i;
 
 export interface RoutingQualityThresholds {
   /** Minimum terminal dispatch sample count before emitting healthy/degraded. Enforces N >= 5 when >= 5. */
@@ -57,6 +57,7 @@ export interface EvaluateRoutingQualityOptions {
   readonly nowMs?: number;
   readonly maxDispatches?: number;
   readonly thresholds?: RoutingQualityThresholds;
+  readonly sourceBotIds?: readonly string[];
 }
 
 export interface RoutingQualityMonitorOptions {
@@ -255,19 +256,41 @@ export function evaluateRoutingQualitySignals(
   const thresholds = resolveThresholds(options.thresholds);
   const maxDispatches = normalizeMaxDispatches(options.maxDispatches);
 
-  const dispatches = options.memoryStore.listTerminalDispatchesSince(sinceIso, maxDispatches);
+  const normalizedSourceBotIds =
+    options.sourceBotIds !== undefined
+      ? Array.from(
+          new Set(
+            options.sourceBotIds
+              .filter((id): id is string => typeof id === "string")
+              .map((id) => id.trim())
+              .filter(Boolean),
+          ),
+        )
+      : undefined;
+  const emptySnapshot = (): RoutingQualitySignalSnapshot => ({
+    generatedAt,
+    window,
+    sinceIso,
+    minSamples: thresholds.minSamples,
+    totalDispatches: 0,
+    joinedDispatches: 0,
+    models: [],
+    recipes: [],
+    degradedCount: 0,
+  });
+
+  if (normalizedSourceBotIds !== undefined && normalizedSourceBotIds.length === 0) {
+    return emptySnapshot();
+  }
+
+  const dispatches =
+    normalizedSourceBotIds !== undefined
+      ? options.memoryStore.listTerminalDispatchesSince(sinceIso, maxDispatches, {
+          sourceBotIds: normalizedSourceBotIds,
+        })
+      : options.memoryStore.listTerminalDispatchesSince(sinceIso, maxDispatches);
   if (dispatches.length === 0) {
-    return {
-      generatedAt,
-      window,
-      sinceIso,
-      minSamples: thresholds.minSamples,
-      totalDispatches: 0,
-      joinedDispatches: 0,
-      models: [],
-      recipes: [],
-      degradedCount: 0,
-    };
+    return emptySnapshot();
   }
 
   const dispatchIds = dispatches.map((d) => d.dispatchId).filter(Boolean);
@@ -344,7 +367,8 @@ export function evaluateRoutingQualitySignals(
     }
 
     const silentAbnormal =
-      (dispatch.resultSummary !== null &&
+      (dispatch.status === "failed" &&
+        dispatch.resultSummary !== null &&
         SILENT_STOP_MARKER_PATTERN.test(dispatch.resultSummary)) ||
       turns.some(isSilentAbnormalTurn);
     const reworkFailure =

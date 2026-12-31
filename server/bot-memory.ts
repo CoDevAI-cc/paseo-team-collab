@@ -5032,6 +5032,7 @@ export class BotMemoryStore {
   listTerminalDispatchesSince(
     sinceIso: string,
     limit = 1000,
+    options?: { sourceBotIds?: readonly string[] },
   ): Array<{
     dispatchId: string;
     targetAgentId: string;
@@ -5048,17 +5049,73 @@ export class BotMemoryStore {
     const cleanSince = sinceIso.trim();
     if (!cleanSince) return [];
     const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(2000, Math.floor(limit))) : 1000;
-    const rows = this.db
-      .prepare(
-        `SELECT dispatch_id, target_agent_id, turn_id, status, result_summary,
-                recipe_id, recipe_version, model_tier, review_outcome, created_at
-         FROM bot_dispatches
-         WHERE created_at >= ?
-           AND status != 'running'
-         ORDER BY created_at DESC, rowid DESC
-         LIMIT ?`,
-      )
-      .all(cleanSince, bounded) as Record<string, unknown>[];
+    const sourceBotIds =
+      options?.sourceBotIds !== undefined
+        ? Array.from(
+            new Set(
+              options.sourceBotIds
+                .filter((id): id is string => typeof id === "string")
+                .map((id) => id.trim())
+                .filter(Boolean),
+            ),
+          )
+        : undefined;
+    if (sourceBotIds !== undefined && sourceBotIds.length === 0) {
+      return [];
+    }
+    const baseColumns = `dispatch_id, target_agent_id, turn_id, status, result_summary,
+                recipe_id, recipe_version, model_tier, review_outcome, created_at`;
+    let rows: Record<string, unknown>[];
+    if (sourceBotIds === undefined) {
+      rows = this.db
+        .prepare(
+          `SELECT ${baseColumns}
+           FROM bot_dispatches
+           WHERE created_at >= ?
+             AND status != 'running'
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?`,
+        )
+        .all(cleanSince, bounded) as Record<string, unknown>[];
+    } else if (sourceBotIds.length <= 500) {
+      const placeholders = sourceBotIds.map(() => "?").join(", ");
+      rows = this.db
+        .prepare(
+          `SELECT ${baseColumns}
+           FROM bot_dispatches
+           WHERE created_at >= ?
+             AND status != 'running'
+             AND source_bot_id IN (${placeholders})
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?`,
+        )
+        .all(cleanSince, ...sourceBotIds, bounded) as Record<string, unknown>[];
+    } else {
+      const chunkSize = 500;
+      const merged: Record<string, unknown>[] = [];
+      for (let i = 0; i < sourceBotIds.length; i += chunkSize) {
+        const chunk = sourceBotIds.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const part = this.db
+          .prepare(
+            `SELECT ${baseColumns}, rowid AS _rowid
+             FROM bot_dispatches
+             WHERE created_at >= ?
+               AND status != 'running'
+               AND source_bot_id IN (${placeholders})
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?`,
+          )
+          .all(cleanSince, ...chunk, bounded) as Record<string, unknown>[];
+        merged.push(...part);
+      }
+      merged.sort((a, b) => {
+        const tsDiff = String(b.created_at ?? "").localeCompare(String(a.created_at ?? ""));
+        if (tsDiff !== 0) return tsDiff;
+        return Number(b._rowid ?? 0) - Number(a._rowid ?? 0);
+      });
+      rows = merged.slice(0, bounded);
+    }
     return rows.map((row) => {
       const statusRaw = String(row.status ?? "completed");
       const status: BotDispatchStatus =

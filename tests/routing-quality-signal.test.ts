@@ -423,7 +423,7 @@ describe("routing-quality-signal", () => {
           createdAt: ts,
         });
         memoryStore.updateBotDispatchStatus(`dsp_marker_${i}`, {
-          status: "completed",
+          status: "failed",
           resultSummary: "[silent_stop] empty assistant response",
           updatedAt: ts,
           completedAt: ts,
@@ -636,7 +636,8 @@ describe("routing-quality-signal", () => {
       });
       expect(validatedInspect.qualityHealth?.window24h.degradedCount).toBe(1);
 
-      // Personal and project-scoped bots must NOT receive host-wide quality aggregates.
+      // Unscoped personal bots with an ownerMemberId may read strictly their owner's dispatches
+      // (here the 5 dispatches belong to sourceBotId="bot-cto", not jerry's bots).
       const personalBot = makeBotDefinition({
         id: "bot-ops-personal",
         ownerMemberId: "jerry",
@@ -665,7 +666,45 @@ describe("routing-quality-signal", () => {
             },
           },
         } as unknown as Parameters<typeof triageTool.execute>[1]);
-      expect(JSON.parse(personalRes.text ?? "{}")).not.toHaveProperty("routingQuality");
+      const personalParsed = JSON.parse(personalRes.text ?? "{}") as {
+        routingQuality?: { totalDispatches: number; degradedCount: number };
+      };
+      expect(personalParsed.routingQuality).toBeDefined();
+      expect(personalParsed.routingQuality?.totalDispatches).toBe(0);
+      expect(personalParsed.routingQuality?.degradedCount).toBe(0);
+
+      // Personal bots without ownerMemberId must NOT receive routingQuality.
+      const ownerlessPersonalBot = {
+        ...makeBotDefinition({
+          id: "bot-ops-personal-no-owner",
+          ownerMemberId: "placeholder",
+          scope: "personal",
+          enabledBuiltinToolGroups: ["ops"],
+        }),
+        ownerMemberId: "   ",
+      };
+      const ownerlessTools = createBotBuiltinTools({
+        bot: ownerlessPersonalBot,
+        hostId: "local",
+        botStore: { getBot: () => ownerlessPersonalBot } as unknown as BotStore,
+        memoryStore,
+        usageLedger,
+        triageMonitor: mockTriage,
+      });
+      const ownerlessRes = await ownerlessTools
+        .find((t) => t.name === "bot_triage_summary")!
+        .execute({ maxItems: 10 }, {
+          agentId: "ag_bot_personal_no_owner",
+          paseo: {
+            workspaces: {
+              list: async () => ({
+                entries: [],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              }),
+            },
+          },
+        } as unknown as Parameters<typeof triageTool.execute>[1]);
+      expect(JSON.parse(ownerlessRes.text ?? "{}")).not.toHaveProperty("routingQuality");
 
       const projectBotBase = makeBotDefinition({
         id: "bot-ops-project",
@@ -703,6 +742,305 @@ describe("routing-quality-signal", () => {
           },
         } as unknown as Parameters<typeof triageTool.execute>[1]);
       expect(JSON.parse(projectRes.text ?? "{}")).not.toHaveProperty("routingQuality");
+    } finally {
+      memoryStore.close();
+      usageLedger.close();
+    }
+  });
+
+  it("scopes personal bot routingQuality strictly to ownerMemberId and filters before LIMIT", async () => {
+    const { botStore, memoryStore, usageLedger } = createFixture();
+    try {
+      const nowMs = Date.now();
+      const jerryBotA = makeBotDefinition({
+        id: "bot-jerry-a",
+        ownerMemberId: "jerry",
+        scope: "personal",
+        enabledBuiltinToolGroups: ["ops"],
+      });
+      const jerryBotB = makeBotDefinition({
+        id: "bot-jerry-b",
+        ownerMemberId: "jerry",
+        scope: "team",
+        enabledBuiltinToolGroups: ["ops"],
+      });
+      const aliceBot = makeBotDefinition({
+        id: "bot-alice-a",
+        ownerMemberId: "alice",
+        scope: "personal",
+        enabledBuiltinToolGroups: ["ops"],
+      });
+      botStore.upsertBot(jerryBotA);
+      botStore.upsertBot(jerryBotB);
+      botStore.upsertBot(aliceBot);
+
+      const addOwnedDispatch = (input: {
+        dispatchId: string;
+        sourceBotId: string;
+        agentId: string;
+        turnId: string;
+        provider: string;
+        model: string;
+        createdAt: string;
+        stopKind?: "completed" | "silent";
+      }) => {
+        memoryStore.createBotDispatch({
+          dispatchId: input.dispatchId,
+          sourceBotId: input.sourceBotId,
+          targetAgentId: input.agentId,
+          action: "create",
+          createdAt: input.createdAt,
+        });
+        memoryStore.updateBotDispatchStatus(input.dispatchId, {
+          status: "completed",
+          updatedAt: input.createdAt,
+          completedAt: input.createdAt,
+        });
+        usageLedger.recordTurnEnd({
+          agentId: input.agentId,
+          turnId: input.turnId,
+          dispatchId: input.dispatchId,
+          finishedAt: input.createdAt,
+          referenceNowMs: Date.parse(input.createdAt),
+          owner: OWNER,
+          provider: input.provider,
+          model: input.model,
+          durationMs: 900,
+          toolCallCount: 2,
+          outcome: "completed",
+          stopKind: input.stopKind ?? "completed",
+          asksUser: false,
+          currentUsage: { inputTokens: 100, outputTokens: 50, totalCostUsd: 0.01 },
+        });
+      };
+
+      // Older jerry dispatches across both jerry bots.
+      addOwnedDispatch({
+        dispatchId: "dsp_j_a_1",
+        sourceBotId: "bot-jerry-a",
+        agentId: "ag_j_a_1",
+        turnId: "t_j_a_1",
+        provider: "antigravity",
+        model: "gemini-helium",
+        createdAt: new Date(nowMs - 20 * 60_000).toISOString(),
+      });
+      addOwnedDispatch({
+        dispatchId: "dsp_j_b_1",
+        sourceBotId: "bot-jerry-b",
+        agentId: "ag_j_b_1",
+        turnId: "t_j_b_1",
+        provider: "antigravity",
+        model: "gemini-helium",
+        createdAt: new Date(nowMs - 19 * 60_000).toISOString(),
+      });
+      // Newer alice dispatches that would crowd out jerry's rows if LIMIT ran before filtering.
+      for (let i = 0; i < 6; i += 1) {
+        addOwnedDispatch({
+          dispatchId: `dsp_a_${i}`,
+          sourceBotId: "bot-alice-a",
+          agentId: `ag_a_${i}`,
+          turnId: `t_a_${i}`,
+          provider: "codex",
+          model: "gpt-5",
+          createdAt: new Date(nowMs - (i + 1) * 60_000).toISOString(),
+          stopKind: "silent",
+        });
+      }
+
+      const sinceIso = new Date(nowMs - 24 * 60 * 60_000).toISOString();
+      // Empty sourceBotIds must return [] and never fall back to host-wide rows.
+      expect(memoryStore.listTerminalDispatchesSince(sinceIso, 100, { sourceBotIds: [] })).toEqual(
+        [],
+      );
+      expect(
+        memoryStore.listTerminalDispatchesSince(sinceIso, 100, { sourceBotIds: ["   ", ""] }),
+      ).toEqual([]);
+      // SQL WHERE filter must happen BEFORE LIMIT so alice's newer 6 rows do not crowd out jerry's 2.
+      const filteredLimit2 = memoryStore.listTerminalDispatchesSince(sinceIso, 2, {
+        sourceBotIds: ["bot-jerry-a", "bot-jerry-b"],
+      });
+      expect(filteredLimit2.map((r) => r.dispatchId).sort()).toEqual(["dsp_j_a_1", "dsp_j_b_1"]);
+
+      // evaluateRoutingQualitySignals with empty sourceBotIds must not call listTerminalDispatchesSince.
+      const spyList = vi.fn(() => {
+        throw new Error("should not query store when sourceBotIds normalizes to empty");
+      });
+      const emptySnap = evaluateRoutingQualitySignals({
+        memoryStore: { listTerminalDispatchesSince: spyList },
+        usageLedger,
+        nowMs,
+        sourceBotIds: ["  "],
+      });
+      expect(spyList).not.toHaveBeenCalled();
+      expect(emptySnap.totalDispatches).toBe(0);
+
+      // Personal bot triage summary aggregates jerry's two bots only, excluding alice's bot.
+      const mockTriage = {
+        getSnapshot: vi.fn(async () => ({
+          counts: {
+            permission: 0,
+            question: 0,
+            error: 0,
+            liveIssue: 0,
+            handoff: 0,
+            unread: 0,
+            running: 0,
+            delegatedRunning: 0,
+            totalActionable: 0,
+          },
+          items: [],
+          handoffs: [],
+        })),
+      } as unknown as TriageMonitor;
+
+      const tools = createBotBuiltinTools({
+        bot: jerryBotA,
+        hostId: "local",
+        botStore,
+        memoryStore,
+        usageLedger,
+        triageMonitor: mockTriage,
+      });
+      const res = await tools
+        .find((t) => t.name === "bot_triage_summary")!
+        .execute({ maxItems: 10 }, {
+          agentId: "ag_jerry_personal",
+          paseo: {
+            workspaces: {
+              list: async () => ({
+                entries: [],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              }),
+            },
+          },
+        } as unknown as Parameters<(typeof tools)[number]["execute"]>[1]);
+      const parsed = JSON.parse(res.text ?? "{}") as {
+        routingQuality?: {
+          totalDispatches: number;
+          joinedDispatches: number;
+          degradedCount: number;
+          models: Array<{ key: string; sampleCount: number }>;
+        };
+      };
+      expect(parsed.routingQuality).toMatchObject({
+        totalDispatches: 2,
+        joinedDispatches: 2,
+        degradedCount: 0,
+      });
+      expect(parsed.routingQuality?.models).toHaveLength(1);
+      expect(parsed.routingQuality?.models[0]).toMatchObject({
+        key: "antigravity/gemini-helium",
+        sampleCount: 2,
+      });
+
+      // Fallback when botStore.listBots is unavailable keeps scope restricted to [liveBot.id].
+      const fallbackTools = createBotBuiltinTools({
+        bot: jerryBotA,
+        hostId: "local",
+        botStore: { getBot: () => jerryBotA } as unknown as BotStore,
+        memoryStore,
+        usageLedger,
+        triageMonitor: mockTriage,
+      });
+      const fallbackRes = await fallbackTools
+        .find((t) => t.name === "bot_triage_summary")!
+        .execute({ maxItems: 10 }, {
+          agentId: "ag_jerry_fallback",
+          paseo: {
+            workspaces: {
+              list: async () => ({
+                entries: [],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              }),
+            },
+          },
+        } as unknown as Parameters<(typeof tools)[number]["execute"]>[1]);
+      const fallbackParsed = JSON.parse(fallbackRes.text ?? "{}") as {
+        routingQuality?: { totalDispatches: number };
+      };
+      expect(fallbackParsed.routingQuality?.totalDispatches).toBe(1);
+    } finally {
+      memoryStore.close();
+      usageLedger.close();
+    }
+  });
+
+  it("anchors silent_stop markers to line start on failed dispatches while preserving turn fallback", () => {
+    const { memoryStore, usageLedger } = createFixture();
+    try {
+      const nowMs = Date.parse("2026-12-30T12:00:00.000Z");
+      const addCase = (
+        id: string,
+        status: "completed" | "failed",
+        resultSummary: string,
+        recipeId: string,
+        stopKind?: "completed" | "silent",
+      ) => {
+        const ts = new Date(nowMs - 60_000).toISOString();
+        memoryStore.createBotDispatch({
+          dispatchId: id,
+          sourceBotId: "bot-cto",
+          targetAgentId: `ag_${id}`,
+          action: "create",
+          recipeId,
+          recipeVersion: "v1",
+          createdAt: ts,
+        });
+        memoryStore.updateBotDispatchStatus(id, {
+          status,
+          resultSummary,
+          updatedAt: ts,
+          completedAt: ts,
+        });
+        if (stopKind) {
+          usageLedger.recordTurnEnd({
+            agentId: `ag_${id}`,
+            turnId: `t_${id}`,
+            dispatchId: id,
+            finishedAt: ts,
+            referenceNowMs: Date.parse(ts),
+            owner: OWNER,
+            provider: "antigravity",
+            model: "gemini-helium",
+            durationMs: 500,
+            toolCallCount: 1,
+            outcome: "completed",
+            stopKind,
+            asksUser: false,
+            currentUsage: { inputTokens: 10, outputTokens: 10, totalCostUsd: 0.001 },
+          });
+        }
+      };
+
+      // Non-failed dispatches quoting markers at line start or mid-text must NOT count as silentAbnormal.
+      addCase("dsp_c_lead", "completed", "[silent_stop] fixed regex bug", "clean");
+      addCase("dsp_c_lead_u", "completed", "  [unfinished_stop] discussed in report", "clean");
+      addCase("dsp_c_mid", "completed", "Report mentions [silent_stop] false positive", "clean");
+      // Failed dispatch mentioning marker only mid-text (not anchored at start) must NOT count as silentAbnormal.
+      addCase("dsp_f_mid", "failed", "Task failed while auditing [silent_stop] regex", "clean");
+      // Without /m flag, a marker on a subsequent line after non-whitespace must NOT count.
+      addCase("dsp_f_line2", "failed", "Header line\n[silent_stop] quoted block", "clean");
+
+      // Failed dispatches with marker anchored at start (with optional leading whitespace, case-insensitive) MUST count.
+      addCase("dsp_f_lead", "failed", "[silent_stop] empty response", "hit");
+      addCase("dsp_f_ws", "failed", " \t [UNFINISHED_STOP] truncated", "hit");
+      addCase("dsp_f_nl", "failed", "\n[Silent_Stop] newline leading", "hit");
+      // Historical turn stopKind fallback MUST still count even when dispatch is completed without marker text.
+      addCase("dsp_turn_fb", "completed", "normal summary", "hit", "silent");
+
+      const snap = evaluateRoutingQualitySignals({
+        memoryStore,
+        usageLedger,
+        nowMs,
+        window: "24h",
+      });
+      const clean = snap.recipes.find((r) => r.recipeId === "clean")!;
+      expect(clean.sampleCount).toBe(5);
+      expect(clean.silentAbnormalCount).toBe(0);
+
+      const hit = snap.recipes.find((r) => r.recipeId === "hit")!;
+      expect(hit.sampleCount).toBe(4);
+      expect(hit.silentAbnormalCount).toBe(4);
     } finally {
       memoryStore.close();
       usageLedger.close();
