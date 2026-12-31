@@ -487,6 +487,8 @@ export const BotGraphTopologyTaskNodeSchema = z.object({
   delegationDepthLimitReached: z.boolean().catch(false).default(false),
   delegationRunCount: z.number().int().nonnegative().catch(0).default(0),
   reopenCount: z.number().int().nonnegative().catch(0).default(0),
+  blockedReason: z.string().nullable().optional(),
+  parentTaskCompleted: z.boolean().optional(),
   isExpanded: z.boolean().default(true),
 });
 export type BotGraphTopologyTaskNode = z.infer<typeof BotGraphTopologyTaskNodeSchema>;

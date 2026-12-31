@@ -186,7 +186,11 @@ function getSelectionKey(selection: BotGraphSelection | null): string | null {
   if (selection.kind === "trigger") return selection.trigger.nodeKey;
   if (selection.kind === "bot") return selection.bot.nodeKey;
   if (selection.kind === "bot_schedules") return `${selection.bot.nodeKey}:schedules`;
-  if (selection.kind === "bot_blocked") return `${selection.bot.nodeKey}:blocked`;
+  if (selection.kind === "bot_blocked") {
+    return selection.focusRootTaskId
+      ? `${selection.bot.nodeKey}:blocked:${selection.focusRootTaskId}`
+      : `${selection.bot.nodeKey}:blocked`;
+  }
   return selection.agent.nodeKey;
 }
 
@@ -1139,7 +1143,13 @@ export function BotGraphScreen({
     }
     if (selection.kind === "bot_blocked") {
       const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
-      return fresh ? { kind: "bot_blocked", bot: fresh } : null;
+      return fresh
+        ? {
+            kind: "bot_blocked",
+            bot: fresh,
+            ...(selection.focusRootTaskId ? { focusRootTaskId: selection.focusRootTaskId } : {}),
+          }
+        : null;
     }
     if (selection.kind === "thread") {
       const fresh = (activeDrawerTopology.threads ?? []).find(
@@ -2197,6 +2207,24 @@ export function BotGraphScreen({
                       onSelect={(nextSel) => setSelection(nextSel)}
                       onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
                       onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
+                      onOpenBlockedForRoot={(choice) => {
+                        const blockedSubtask = (topology.tasks ?? []).find(
+                          (tk) => tk.rootTaskId === choice.rootTaskId && tk.status === "blocked",
+                        );
+                        const targetBot =
+                          (blockedSubtask
+                            ? topology.bots.find((b) => b.botId === blockedSubtask.ownerBotId)
+                            : undefined) ??
+                          topology.bots.find((b) => b.botId === choice.ownerBotId) ??
+                          topology.bots[0];
+                        if (targetBot) {
+                          setSelection({
+                            kind: "bot_blocked",
+                            bot: targetBot,
+                            focusRootTaskId: choice.rootTaskId,
+                          });
+                        }
+                      }}
                       onOpenRootTask={(rootTaskId) => handleOpenTaskFlow(rootTaskId)}
                       onJumpToTriggers={() => {
                         setViewMode("triggers");
