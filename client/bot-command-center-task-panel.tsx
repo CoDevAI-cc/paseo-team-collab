@@ -50,6 +50,7 @@ export interface BotCommandCenterTaskPanelProps {
 
 function resolveStageStyle(
   stage: LiveBusinessStage,
+  hasReplyThread: boolean,
   palette: CommandCenterPalette,
   t: TeamCollabTranslateFn,
 ): { label: string; color: string; bg: string; border: string } {
@@ -61,9 +62,17 @@ function resolveStageStyle(
       border: palette.badBorder,
     };
   }
-  if (stage === "pending_confirm") {
+  if (hasReplyThread && stage !== "done") {
     return {
       label: t("botGraph.liveStagePendingConfirm"),
+      color: palette.warn,
+      bg: palette.warnSoft,
+      border: palette.warnBorder,
+    };
+  }
+  if (stage === "pending_confirm") {
+    return {
+      label: t("botGraph.taskPanelBadgePendingConfirm"),
       color: palette.warn,
       bg: palette.warnSoft,
       border: palette.warnBorder,
@@ -695,7 +704,8 @@ export function BotCommandCenterTaskPanel({
             </View>
           ) : (
             filteredRootTasks.map(({ choice, stage, progress }) => {
-              const stageMeta = resolveStageStyle(stage, palette, t);
+              const hasReplyThread = replyRootTaskIds.has(choice.rootTaskId);
+              const stageMeta = resolveStageStyle(stage, hasReplyThread, palette, t);
               const rootNode = rootTaskNodeById.get(choice.rootTaskId);
               const ownerBot = botById.get(choice.ownerBotId);
               const subs = subtasksByRootId.get(choice.rootTaskId) ?? [];
@@ -713,7 +723,6 @@ export function BotCommandCenterTaskPanel({
               const isBusy = Boolean(busyTaskIds[choice.rootTaskId]);
               const isTerminal = choice.status === "done" || choice.status === "cancelled";
               const hasTransferCandidates = visibleBots.some((b) => b.botId !== choice.ownerBotId);
-              const hasReplyThread = replyRootTaskIds.has(choice.rootTaskId);
               const isNotStartedPending =
                 choice.status === "pending" &&
                 !hasReplyThread &&
@@ -746,7 +755,11 @@ export function BotCommandCenterTaskPanel({
 
               let barColor = palette.run;
               if (stage === "blocked") barColor = palette.bad;
-              else if (stage === "pending_review" || stage === "pending_confirm") {
+              else if (
+                stage === "pending_review" ||
+                stage === "pending_confirm" ||
+                (hasReplyThread && !isTerminal)
+              ) {
                 barColor = palette.warn;
               } else if (stage === "done") barColor = palette.ok;
 

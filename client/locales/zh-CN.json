@@ -3596,6 +3596,7 @@
     "taskPanelCrossBotBlocker": "含 {{bot}} 阻塞子项",
     "taskPanelAcceptAction": "验收通过",
     "taskPanelReplyAction": "去回复",
+    "taskPanelBadgePendingConfirm": "待确认",
     "taskPanelCloseAction": "关闭",
     "taskPanelTransferAction": "转派",
     "taskPanelTransferTargetLabel": "选择转派目标助手",

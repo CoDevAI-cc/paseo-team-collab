@@ -241,6 +241,9 @@ describe("PR-P2: PC task stats copy, stage button gating, deduplication, and M3 
 
     expect(zhBg.closeActionA11y).toBe("关闭");
     expect(enBg.closeActionA11y).toBe("Close");
+    expect(zhBg.taskPanelBadgePendingConfirm).toBe("待确认");
+    expect(enBg.taskPanelBadgePendingConfirm).toBe("Confirm");
+    expect(enBg.ccEcoHintProject).toBe("Project → Workspace → Agents");
   });
 
   it("gates primary task card buttons strictly by stage (blocked, pending_confirm, pending_review, in_progress)", async () => {
@@ -450,6 +453,9 @@ describe("PR-P2: PC task stats copy, stage button gating, deduplication, and M3 
     expect(findAllByTestId(tree.root, "cc-task-accept-r_blocked")).toHaveLength(0);
 
     const replyBtn = findByTestId(tree.root, "cc-task-reply-r_reply");
+    expect(collectText(findByTestId(tree.root, "bot-live-root-stage-r_reply")).join("")).toBe(
+      "待回复",
+    );
     expect(collectText(replyBtn).join("")).toBe("去回复");
     expect(findAllByTestId(tree.root, "cc-task-accept-r_reply")).toHaveLength(0);
     await act(async () => {
@@ -470,7 +476,10 @@ describe("PR-P2: PC task stats copy, stage button gating, deduplication, and M3 
     ) as { backgroundColor?: string };
     expect(progAcceptStyle.backgroundColor).toBe(palette.surface2);
 
-    // subtreePendingRollupTasks > 0 without reply thread keeps green Accept (never mis-labeled Reply)
+    // subtreePendingRollupTasks > 0 without reply thread keeps green Accept and uses "待确认" badge (never "待回复")
+    expect(collectText(findByTestId(tree.root, "bot-live-root-stage-r_rollup")).join("")).toBe(
+      "待确认",
+    );
     expect(findAllByTestId(tree.root, "cc-task-reply-r_rollup")).toHaveLength(0);
     const rollupAcceptStyle = StyleSheet.flatten(
       findByTestId(tree.root, "cc-task-accept-r_rollup").props.style,
