@@ -6,6 +6,7 @@ import {
   TEAM_COLLAB_OWNER_META_KEY,
   type BotDefinition,
   type BotTaskIconKey,
+  type BotTaskRecord,
   type CommandCenterErrorCode,
   type TeamCollabBotsDirectDelegateInput,
   type TeamCollabBotsDirectDelegateOutput,
@@ -302,7 +303,7 @@ export class CommandCenterWritesService {
   private validateIconKey(raw: string | null | undefined): BotTaskIconKey | null {
     if (raw === undefined || raw === null) return null;
     if (!isBotTaskIconKey(raw)) {
-      throw new CommandCenterError("INVALID_TARGET_BOT", `Invalid iconKey '${String(raw)}'.`);
+      throw new CommandCenterError("INVALID_ICON_KEY", `Invalid iconKey '${String(raw)}'.`);
     }
     return raw;
   }
@@ -314,36 +315,26 @@ export class CommandCenterWritesService {
   ): Promise<string | null> {
     const clean = typeof workspaceId === "string" ? workspaceId.trim() : "";
     if (!clean) return null;
+    const deny = () =>
+      new CommandCenterError("PERMISSION_DENIED", `Workspace '${clean}' is not accessible.`);
     if (!this.listWorkspacesFn) {
-      throw new CommandCenterError(
-        "PERMISSION_DENIED",
-        `Cannot verify visibility of workspace '${clean}'.`,
-      );
+      throw deny();
     }
     const list = await this.listWorkspacesFn(paseo);
     const ws = list.find((item) => item.id === clean);
     if (!ws) {
-      throw new CommandCenterError(
-        "PERMISSION_DENIED",
-        `Workspace '${clean}' is not accessible to actor.`,
-      );
+      throw deny();
     }
     const { ownerKind, ownerId } = extractWorkspaceOwnerFromRaw(ws);
     const roster = this.getRosterMembers();
     if (ownerKind === "bot" && ownerId) {
       const ownerBot = this.botStore.getBot(ownerId);
-      if (!canMemberViewBotRecord(ownerBot, actor, roster)) {
-        throw new CommandCenterError(
-          "PERMISSION_DENIED",
-          `Workspace '${clean}' is owned by an inaccessible bot.`,
-        );
+      if (!canMemberWriteBot(ownerBot, actor, roster)) {
+        throw deny();
       }
     } else if (ownerKind === "member" && ownerId) {
       if (normalizeActorId(ownerId) !== normalizeActorId(actor)) {
-        throw new CommandCenterError(
-          "PERMISSION_DENIED",
-          `Workspace '${clean}' is owned by another member.`,
-        );
+        throw deny();
       }
     }
     return clean;
@@ -363,6 +354,7 @@ export class CommandCenterWritesService {
       });
       return;
     }
+    this.taskService.invalidateTaskCountsCache();
     this.taskService.notifyGraphSync({
       botIds: uniqueBots,
       taskId: params.taskId ?? null,
@@ -396,7 +388,8 @@ export class CommandCenterWritesService {
     const iconKey = this.validateIconKey(input.iconKey);
     const decisionText = input.decisionText.trim();
     const redactedDecision = redactSecrets(decisionText);
-    const title = (input.title?.trim() || redactedDecision.slice(0, 80) || "Decision dispatch")
+    const rawTitle = input.title?.trim() ? redactSecrets(input.title.trim()) : "";
+    const title = (rawTitle || redactedDecision.slice(0, 80) || "Decision dispatch")
       .trim()
       .slice(0, 160);
 
@@ -449,40 +442,22 @@ export class CommandCenterWritesService {
 
         let targetThreadId: string | null = null;
         if (this.dispatchSender) {
+          let sendRes: { ok: boolean; threadId: string; agentId: string };
           try {
-            const sendRes = await this.dispatchSender({
+            sendRes = await this.dispatchSender({
               botId: targetBot.id,
               actorMemberId: actor,
               fallbackThreadTitle: title,
               message: [
                 `[Task Assigned: ${taskId}] ${title}`,
                 `Source Thread: ${input.threadId} (${sourceBot.name})`,
-                `Decision: ${decisionText}`,
+                `Decision: ${redactedDecision}`,
               ].join("\n"),
               paseo,
             });
             if (!sendRes?.ok || !sendRes.threadId) {
               throw new Error(`Dispatch sender failed for target bot '${targetBot.id}'.`);
             }
-            targetThreadId = sendRes.threadId;
-            const sentAt = new Date(this.nowMs()).toISOString();
-            this.memoryStore.updateDelegationTargetThread(
-              delegationId,
-              sendRes.threadId,
-              sendRes.agentId,
-              sentAt,
-            );
-            this.memoryStore.addTaskLink({
-              taskId,
-              kind: "thread",
-              targetId: sendRes.threadId,
-              hostId: this.getHostId(),
-              targetBotId: targetBot.id,
-              relation: "executes",
-              label: targetBot.name,
-              actorKind: "member",
-              actorId: actor,
-            });
           } catch (err) {
             this.memoryStore.rollbackReplyAndDispatchCompensation({
               threadId: input.threadId,
@@ -491,7 +466,37 @@ export class CommandCenterWritesService {
               taskId,
               delegationId,
             });
+            this.notifyMutated({
+              botIds: [sourceBot.id, targetBot.id],
+              taskId,
+              eventKind: "sync",
+            });
             throw err;
+          }
+          targetThreadId = sendRes.threadId;
+          try {
+            const sentAt = new Date(this.nowMs()).toISOString();
+            this.memoryStore.recordDispatchedTargetThread({
+              delegationId,
+              taskId,
+              botThreadId: sendRes.threadId,
+              botAgentId: sendRes.agentId,
+              hostId: this.getHostId(),
+              targetBotId: targetBot.id,
+              targetBotName: targetBot.name,
+              actorId: actor,
+              updatedAt: sentAt,
+            });
+          } catch (linkErr) {
+            console.warn(
+              "[TeamCollab][CommandCenter] Post-dispatch target thread link failed; keeping settled thread and dispatched task:",
+              {
+                taskId,
+                delegationId,
+                targetThreadId,
+                error: linkErr instanceof Error ? linkErr.message : String(linkErr),
+              },
+            );
           }
         }
 
@@ -548,12 +553,6 @@ export class CommandCenterWritesService {
         );
       }
       transferTargetBot = this.assertWritableTargetBot(input.targetBotId, actor);
-      if (transferTargetBot.id === existing.ownerBotId) {
-        throw new CommandCenterError(
-          "INVALID_TARGET_BOT",
-          `Task '${input.taskId}' is already owned by '${transferTargetBot.id}'.`,
-        );
-      }
     }
 
     const note = input.note?.trim() ? redactSecrets(input.note.trim()).slice(0, 2000) : null;
@@ -573,6 +572,12 @@ export class CommandCenterWritesService {
         const latest = this.memoryStore.getTask(input.taskId);
         if (!latest) {
           throw new CommandCenterError("NOT_FOUND", `Task '${input.taskId}' not found.`);
+        }
+        if (transferTargetBot && transferTargetBot.id === latest.ownerBotId) {
+          throw new CommandCenterError(
+            "INVALID_TARGET_BOT",
+            `Task '${input.taskId}' is already owned by '${transferTargetBot.id}'.`,
+          );
         }
         if (input.expectedUpdatedAt && latest.updatedAt !== input.expectedUpdatedAt) {
           throw new CommandCenterError(
@@ -661,7 +666,7 @@ export class CommandCenterWritesService {
     const targetBot = this.assertWritableTargetBot(input.targetBotId, actor);
     const workspaceId = await this.assertWorkspaceVisible(input.workspaceId, actor, paseo);
     const iconKey = this.validateIconKey(input.iconKey);
-    const title = input.title.trim().slice(0, 160);
+    const title = redactSecrets(input.title.trim()).trim().slice(0, 160);
     const summary = redactSecrets(input.summary ?? "").slice(0, 4000);
     const priority = input.priority ?? "normal";
 
@@ -681,7 +686,7 @@ export class CommandCenterWritesService {
         const nowIso = new Date(this.nowMs()).toISOString();
         const taskId = `tsk_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
         const delegationId = `del_cc_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
-        this.memoryStore.directDelegateCreateAtomic({
+        const createdRow = this.memoryStore.directDelegateCreateAtomic({
           actorMemberId: actor,
           targetBotId: targetBot.id,
           targetBotName: targetBot.name,
@@ -705,8 +710,9 @@ export class CommandCenterWritesService {
         let threadId: string | null = null;
         let agentId: string | null = null;
         if (this.dispatchSender) {
+          let sendRes: { ok: boolean; threadId: string; agentId: string };
           try {
-            const sendRes = await this.dispatchSender({
+            sendRes = await this.dispatchSender({
               botId: targetBot.id,
               actorMemberId: actor,
               fallbackThreadTitle: title,
@@ -719,42 +725,83 @@ export class CommandCenterWritesService {
             if (!sendRes?.ok || !sendRes.threadId) {
               throw new Error(`Dispatch sender failed for target bot '${targetBot.id}'.`);
             }
-            threadId = sendRes.threadId;
-            agentId = sendRes.agentId;
-            this.memoryStore.updateDelegationTargetThread(
-              delegationId,
-              sendRes.threadId,
-              sendRes.agentId,
-              new Date(this.nowMs()).toISOString(),
-            );
-            this.memoryStore.addTaskLink({
-              taskId,
-              kind: "thread",
-              targetId: sendRes.threadId,
-              hostId: this.getHostId(),
-              targetBotId: targetBot.id,
-              relation: "executes",
-              label: targetBot.name,
-              actorKind: "member",
-              actorId: actor,
-            });
           } catch (err) {
             this.memoryStore.deleteUncommittedDirectDelegateCompensation({
               taskId,
               delegationId,
             });
+            this.notifyMutated({
+              botIds: [targetBot.id],
+              taskId,
+              eventKind: "sync",
+            });
             throw err;
+          }
+          threadId = sendRes.threadId;
+          agentId = sendRes.agentId;
+          try {
+            this.memoryStore.recordDispatchedTargetThread({
+              delegationId,
+              taskId,
+              botThreadId: sendRes.threadId,
+              botAgentId: sendRes.agentId,
+              hostId: this.getHostId(),
+              targetBotId: targetBot.id,
+              targetBotName: targetBot.name,
+              actorId: actor,
+              updatedAt: new Date(this.nowMs()).toISOString(),
+            });
+          } catch (linkErr) {
+            console.warn(
+              "[TeamCollab][CommandCenter] Post-dispatch target thread link failed; keeping dispatched task:",
+              {
+                taskId,
+                delegationId,
+                threadId,
+                error: linkErr instanceof Error ? linkErr.message : String(linkErr),
+              },
+            );
           }
         }
 
-        const fetched = await this.taskService.getTaskForMember({
-          actorMemberId: actor,
-          taskId,
-          paseo,
-        });
-        if (!fetched.found || !fetched.detail) {
-          throw new CommandCenterError("NOT_FOUND", `Created task '${taskId}' could not be read.`);
+        let hydratedTask: BotTaskRecord | null = null;
+        try {
+          const fetched = await this.taskService.getTaskForMember({
+            actorMemberId: actor,
+            taskId,
+            paseo,
+          });
+          if (fetched.found && fetched.detail) {
+            hydratedTask = fetched.detail.task;
+          }
+        } catch (readErr) {
+          console.warn(
+            "[TeamCollab][CommandCenter] Post-dispatch task read failed; returning fallback task snapshot to preserve idempotency:",
+            {
+              taskId,
+              delegationId,
+              error: readErr instanceof Error ? readErr.message : String(readErr),
+            },
+          );
         }
+
+        const taskRecord: BotTaskRecord = hydratedTask ?? {
+          ...createdRow,
+          ownerBotName: targetBot.name,
+          dependsOn: [],
+          unmetDependencies: [],
+          links: [],
+          deliverables: [],
+          executionSummary: {
+            activeCount: 0,
+            terminalCount: 0,
+            failedCount: 0,
+            lastTerminalAt: null,
+            links: [],
+          },
+          driftState: "none",
+          driftReason: null,
+        };
 
         this.notifyMutated({
           botIds: [targetBot.id],
@@ -770,7 +817,7 @@ export class CommandCenterWritesService {
           threadId,
           agentId,
           iconKey,
-          task: fetched.detail.task,
+          task: taskRecord,
           replayed: false,
         };
       },

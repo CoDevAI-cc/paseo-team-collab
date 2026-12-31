@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotGraphService } from "../server/bot-graph-service.js";
 import { BOT_MEMORY_SCHEMA_VERSION, BotMemoryStore } from "../server/bot-memory.js";
 import { BotStore } from "../server/bot-store.js";
@@ -877,7 +877,7 @@ describe("Command Center v3 PR-2 write RPCs, auth, idempotency, concurrency, and
       threadId: "thr_need_reply",
       decisionText: "Use token sk-1234567890abcdef1234567890abcdef and proceed",
       targetBotId: "bot-alpha-2",
-      title: "Option A rollout",
+      title: "Option A rollout sk-1234567890abcdef1234567890abcdef",
       iconKey: "layers",
       workspaceId: "ws-alice",
     });
@@ -887,9 +887,13 @@ describe("Command Center v3 PR-2 write RPCs, auth, idempotency, concurrency, and
     expect(memoryStore.getThread("thr_need_reply")?.lastTurnAsksUser).toBe(false);
     expect(memoryStore.getThread("thr_need_reply")?.delegationSettledAt).toBe(res.settledAt);
     expect(memoryStore.getTask(res.taskId)?.iconKey).toBe("layers");
+    expect(memoryStore.getTask(res.taskId)?.title).not.toContain(
+      "sk-1234567890abcdef1234567890abcdef",
+    );
     expect(memoryStore.getTask(res.taskId)?.summary).not.toContain(
       "sk-1234567890abcdef1234567890abcdef",
     );
+    expect(dispatchCalls[0]?.message).not.toContain("sk-1234567890abcdef1234567890abcdef");
     expect(graphService.getWriteGeneration()).toBeGreaterThan(genBefore);
 
     // Duplicate settlement without idempotencyKey returns CONFLICT_ALREADY_SETTLED
@@ -901,5 +905,272 @@ describe("Command Center v3 PR-2 write RPCs, auth, idempotency, concurrency, and
         targetBotId: "bot-alpha-2",
       }),
     ).rejects.toMatchObject({ code: "CONFLICT_ALREADY_SETTLED" });
+  });
+
+  it("R1 regressions: H1 transfer replay, H2 directDelegate title redaction, H3 post-dispatch link/read faults & concurrent rollback guard, M4 uniform workspace denial & host-wide roster check, M5 archived thread rejection, L6 actorMemberId control-char rejection, L7 INVALID_ICON_KEY, L8 fallback cache invalidation", async () => {
+    // H1: task_action(transfer) retry with same idempotencyKey replays { ok: true, replayed: true }
+    const transferable = memoryStore.createTask({
+      taskId: "tsk_xfer_idem",
+      title: "Transfer idempotent",
+      ownerBotId: "bot-alpha",
+      requesterKind: "member",
+      requesterId: "member-a",
+      status: "in_progress",
+      nowIso: "2026-12-31T07:50:00.000Z",
+    });
+    const x1 = await writes.taskAction({
+      actorMemberId: "member-a",
+      taskId: transferable.taskId,
+      action: "transfer",
+      targetBotId: "bot-alpha-2",
+      note: "First attempt",
+      idempotencyKey: "idem-xfer-1",
+    });
+    const x2 = await writes.taskAction({
+      actorMemberId: "member-a",
+      taskId: transferable.taskId,
+      action: "transfer",
+      targetBotId: "bot-alpha-2",
+      note: "First attempt",
+      idempotencyKey: "idem-xfer-1",
+    });
+    expect(x1.ok).toBe(true);
+    expect(x1.replayed).toBe(false);
+    expect(x2.ok).toBe(true);
+    expect(x2.replayed).toBe(true);
+    expect(x2.eventId).toBe(x1.eventId);
+
+    // H2: directDelegate redacts explicit title in DB and outbound message
+    const ddSecret = await writes.directDelegate({
+      actorMemberId: "member-a",
+      targetBotId: "bot-alpha",
+      title: "Rotate key sk-9999999999abcdef9999999999abcdef",
+      summary: "Check token sk-8888888888abcdef8888888888abcdef",
+      priority: "high",
+      iconKey: "shield",
+    });
+    expect(ddSecret.task.title).not.toContain("sk-9999999999abcdef9999999999abcdef");
+    expect(ddSecret.task.summary).not.toContain("sk-8888888888abcdef8888888888abcdef");
+    expect(dispatchCalls[dispatchCalls.length - 1]?.message).not.toContain(
+      "sk-9999999999abcdef9999999999abcdef",
+    );
+
+    // H3a: post-dispatch recordDispatchedTargetThread failure MUST keep settled thread & dispatched task
+    seedNeedsReplyThread("thr_h3_keep", "bot-alpha");
+    const linkSpy = vi
+      .spyOn(memoryStore, "recordDispatchedTargetThread")
+      .mockImplementationOnce(() => {
+        throw new Error("Transient link write error");
+      });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const keptRes = await writes.threadReplyAndDispatch({
+      actorMemberId: "member-a",
+      threadId: "thr_h3_keep",
+      decisionText: "Keep after link error",
+      targetBotId: "bot-alpha-2",
+    });
+    expect(keptRes.ok).toBe(true);
+    expect(memoryStore.getThread("thr_h3_keep")?.delegationSettledAt).toBe(keptRes.settledAt);
+    expect(memoryStore.getTask(keptRes.taskId)).not.toBeNull();
+    expect(warnSpy).toHaveBeenCalled();
+    linkSpy.mockRestore();
+
+    // H3b: dispatch failure rollback does NOT overwrite a concurrent new turn AND still invalidates caches
+    seedNeedsReplyThread("thr_h3_race", "bot-alpha");
+    const mutBefore = graphMutatedEvents.length;
+    const genBefore = graphService.getWriteGeneration();
+    dispatchImpl = async () => {
+      // Simulate a concurrent turn advancing last_activity_at while waiting on dispatchSender
+      const raceDb = new DatabaseSync(memoryStore.dbPath);
+      try {
+        raceDb
+          .prepare(
+            `UPDATE bot_threads SET last_activity_at = ?, last_turn_asks_user = 1 WHERE thread_id = ?`,
+          )
+          .run("2026-12-31T08:05:00.000Z", "thr_h3_race");
+      } finally {
+        raceDb.close();
+      }
+      throw new Error("Simulated dispatch timeout");
+    };
+    await expect(
+      writes.threadReplyAndDispatch({
+        actorMemberId: "member-a",
+        threadId: "thr_h3_race",
+        decisionText: "Should rollback safely",
+        targetBotId: "bot-alpha-2",
+      }),
+    ).rejects.toThrow(/Simulated dispatch timeout/);
+    const afterRaceThread = memoryStore.getThread("thr_h3_race");
+    expect(afterRaceThread?.lastActivityAt).toBe("2026-12-31T08:05:00.000Z");
+    expect(graphMutatedEvents.length).toBeGreaterThan(mutBefore);
+    expect(graphService.getWriteGeneration()).toBeGreaterThan(genBefore);
+
+    // H3c: directDelegate post-dispatch getTaskForMember failure MUST still cache idempotency & prevent double dispatch
+    let ddCalls = 0;
+    dispatchImpl = async (params) => {
+      ddCalls += 1;
+      dispatchCalls.push({ botId: params.botId, message: params.message });
+      return { ok: true, threadId: `thr_dd_rf_${ddCalls}`, agentId: `ag_dd_rf_${ddCalls}` };
+    };
+    const readSpy = vi
+      .spyOn(taskService, "getTaskForMember")
+      .mockRejectedValueOnce(new Error("Temporary read failure"));
+    const dd1 = await writes.directDelegate({
+      actorMemberId: "member-a",
+      targetBotId: "bot-alpha",
+      title: "Read fail resilient",
+      summary: "Keep idempotency",
+      priority: "normal",
+      idempotencyKey: "idem-dd-read-fail",
+    });
+    const dd2 = await writes.directDelegate({
+      actorMemberId: "member-a",
+      targetBotId: "bot-alpha",
+      title: "Read fail resilient",
+      summary: "Keep idempotency",
+      priority: "normal",
+      idempotencyKey: "idem-dd-read-fail",
+    });
+    expect(dd1.ok).toBe(true);
+    expect(dd1.task.taskId).toBe(dd1.taskId);
+    expect(dd2.replayed).toBe(true);
+    expect(dd2.taskId).toBe(dd1.taskId);
+    expect(ddCalls).toBe(1);
+    readSpy.mockRestore();
+    warnSpy.mockRestore();
+
+    // M4: uniform workspace denial message + non-roster member blocked from host-wide team bot workspace
+    const hostWideBot = makeBotDefinition({
+      id: "bot-host-wide",
+      name: "Host Wide",
+      shortName: "HW",
+      scope: "team",
+      teamSlug: null,
+      ownerMemberId: "member-a",
+      primaryAgentId: "ag_hw",
+      guardrails: { ...DEFAULT_BOT_GUARDRAILS, writePolicy: "safe-auto" },
+    });
+    botStore.upsertBot(hostWideBot);
+    workspaces.push({ id: "ws-hw", ownerKind: "bot", ownerId: "bot-host-wide" });
+
+    await expect(
+      writes.directDelegate({
+        actorMemberId: "member-b",
+        targetBotId: "bot-b-priv",
+        title: "Probe missing",
+        summary: "",
+        priority: "normal",
+        workspaceId: "ws-does-not-exist",
+      }),
+    ).rejects.toThrow("PERMISSION_DENIED: Workspace 'ws-does-not-exist' is not accessible.");
+    await expect(
+      writes.directDelegate({
+        actorMemberId: "member-b",
+        targetBotId: "bot-b-priv",
+        title: "Probe member",
+        summary: "",
+        priority: "normal",
+        workspaceId: "ws-alice",
+      }),
+    ).rejects.toThrow("PERMISSION_DENIED: Workspace 'ws-alice' is not accessible.");
+    await expect(
+      writes.directDelegate({
+        actorMemberId: "member-b",
+        targetBotId: "bot-b-priv",
+        title: "Probe bot",
+        summary: "",
+        priority: "normal",
+        workspaceId: "ws-bot-a",
+      }),
+    ).rejects.toThrow("PERMISSION_DENIED: Workspace 'ws-bot-a' is not accessible.");
+    await expect(
+      writes.directDelegate({
+        actorMemberId: "outsider",
+        targetBotId: "bot-host-wide",
+        title: "Outsider probe",
+        summary: "",
+        priority: "normal",
+        workspaceId: "ws-hw",
+      }),
+    ).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+
+    // M5: archived thread rejected with CONFLICT_ALREADY_SETTLED
+    seedNeedsReplyThread("thr_archived", "bot-alpha");
+    memoryStore.setThreadArchived("thr_archived", true, "user", "2026-12-31T08:01:00.000Z");
+    await expect(
+      writes.threadReplyAndDispatch({
+        actorMemberId: "member-a",
+        threadId: "thr_archived",
+        decisionText: "Reply on archived",
+        targetBotId: "bot-alpha-2",
+      }),
+    ).rejects.toMatchObject({ code: "CONFLICT_ALREADY_SETTLED" });
+
+    // L6: control chars in actorMemberId rejected by TeamMemberIdSchema
+    const badSamples: Array<{
+      parse: (v: unknown) => { success: boolean };
+      sample: Record<string, unknown>;
+    }> = [
+      {
+        parse: (v) => teamCollabBotsThreadReplyAndDispatchRpc.input.safeParse(v),
+        sample: {
+          actorMemberId: "member-a\0evil",
+          threadId: "thr_1",
+          decisionText: "Go",
+          targetBotId: "bot-alpha",
+        },
+      },
+      {
+        parse: (v) => teamCollabBotsTaskActionRpc.input.safeParse(v),
+        sample: { actorMemberId: "member-a\0evil", taskId: "tsk_1", action: "accept" },
+      },
+      {
+        parse: (v) => teamCollabBotsDirectDelegateRpc.input.safeParse(v),
+        sample: { actorMemberId: "member-a\0evil", targetBotId: "bot-alpha", title: "X" },
+      },
+    ];
+    for (const { parse, sample } of badSamples) {
+      expect(parse(sample).success).toBe(false);
+    }
+
+    // L7: invalid iconKey at service layer returns INVALID_ICON_KEY
+    await expect(
+      writes.directDelegate({
+        actorMemberId: "member-a",
+        targetBotId: "bot-alpha",
+        title: "Bad icon service",
+        summary: "",
+        priority: "normal",
+        iconKey: "bad-icon" as never,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ICON_KEY" });
+
+    // L8: default notifyMutated fallback (no onGraphMutated provided) calls invalidateTaskCountsCache
+    const countsSpy = vi.spyOn(taskService, "invalidateTaskCountsCache");
+    const syncSpy = vi.spyOn(taskService, "notifyGraphSync");
+    const fallbackWrites = new CommandCenterWritesService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "host-test",
+      getRosterMembers: () => roster,
+      nowMs: () => nowClockMs,
+    });
+    const tL8 = memoryStore.createTask({
+      taskId: "tsk_l8",
+      title: "Fallback cache test",
+      ownerBotId: "bot-alpha",
+      status: "pending",
+    });
+    await fallbackWrites.taskAction({
+      actorMemberId: "member-a",
+      taskId: tL8.taskId,
+      action: "close",
+    });
+    expect(countsSpy).toHaveBeenCalled();
+    expect(syncSpy).toHaveBeenCalled();
+    countsSpy.mockRestore();
+    syncSpy.mockRestore();
   });
 });

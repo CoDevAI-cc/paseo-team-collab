@@ -9549,7 +9549,7 @@ export class BotMemoryStore {
     return this.withImmediateTx(() => {
       const threadRow = this.db
         .prepare(
-          `SELECT thread_id, last_turn_asks_user, last_turn_stop_kind, delegation_settled_at, last_activity_at
+          `SELECT thread_id, last_turn_asks_user, last_turn_stop_kind, delegation_settled_at, last_activity_at, archived_at
            FROM bot_threads
            WHERE thread_id = ?`,
         )
@@ -9560,10 +9560,14 @@ export class BotMemoryStore {
             last_turn_stop_kind: string | null;
             delegation_settled_at: string | null;
             last_activity_at: string;
+            archived_at: string | null;
           }
         | undefined;
       if (!threadRow) {
         return { ok: false as const, reason: "thread_not_found" as const };
+      }
+      if (threadRow.archived_at !== null && threadRow.archived_at !== undefined) {
+        return { ok: false as const, reason: "already_settled" as const };
       }
       const prevAsksUser = Number(threadRow.last_turn_asks_user ?? 0);
       const prevSettledAt = threadRow.delegation_settled_at ?? null;
@@ -9579,6 +9583,7 @@ export class BotMemoryStore {
                delegation_settled_at = ?,
                last_activity_at = ?
            WHERE thread_id = ?
+             AND archived_at IS NULL
              AND (delegation_settled_at IS NULL OR last_turn_asks_user = 1)`,
         )
         .run(params.nowIso, params.nowIso, params.threadId);
@@ -9641,7 +9646,8 @@ export class BotMemoryStore {
                delegation_settled_at = ?,
                last_activity_at = ?
            WHERE thread_id = ?
-             AND delegation_settled_at = ?`,
+             AND delegation_settled_at = ?
+             AND last_activity_at = ?`,
         )
         .run(
           params.previousThreadState.lastTurnAsksUser,
@@ -9649,6 +9655,7 @@ export class BotMemoryStore {
           params.previousThreadState.delegationSettledAt,
           params.previousThreadState.lastActivityAt,
           params.threadId,
+          params.settledAt,
           params.settledAt,
         );
       this.db.prepare(`DELETE FROM bot_task_events WHERE task_id = ?`).run(params.taskId);
@@ -9731,6 +9738,40 @@ export class BotMemoryStore {
       )
       .run(botThreadId, botAgentId, updatedAt, delegationId);
     this.bumpTaskWriteGen();
+  }
+
+  recordDispatchedTargetThread(params: {
+    delegationId: string;
+    taskId: string;
+    botThreadId: string;
+    botAgentId: string;
+    hostId: string;
+    targetBotId: string;
+    targetBotName: string;
+    actorId: string;
+    updatedAt: string;
+  }): void {
+    if (this.closed) return;
+    this.withImmediateTx(() => {
+      this.db
+        .prepare(
+          `UPDATE bot_delegations
+           SET bot_thread_id = ?, bot_agent_id = ?, updated_at = ?
+           WHERE delegation_id = ?`,
+        )
+        .run(params.botThreadId, params.botAgentId, params.updatedAt, params.delegationId);
+      this.addTaskLinkInner({
+        taskId: params.taskId,
+        kind: "thread",
+        targetId: params.botThreadId,
+        hostId: params.hostId,
+        targetBotId: params.targetBotId,
+        relation: "executes",
+        label: params.targetBotName,
+        createdAt: params.updatedAt,
+      });
+      this.bumpTaskWriteGen();
+    });
   }
 
   listTaskDependencies(taskId: string): string[] {

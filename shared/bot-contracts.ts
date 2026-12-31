@@ -75,6 +75,7 @@ import {
   BotWebhookChannelSchema,
   BuiltinSkillInstallStatusSchema,
   BuiltinSkillToolGroupSchema,
+  TeamMemberIdSchema,
   TextOptimizeFieldKindSchema,
 } from "./bots.js";
 
@@ -2133,6 +2134,7 @@ export const CommandCenterErrorCodeSchema = z.enum([
   "CONFLICT_IDEMPOTENCY_MISMATCH",
   "PERMISSION_DENIED",
   "INVALID_TARGET_BOT",
+  "INVALID_ICON_KEY",
   "NOT_FOUND",
 ]);
 export type CommandCenterErrorCode = z.infer<typeof CommandCenterErrorCodeSchema>;
@@ -2144,7 +2146,7 @@ export const teamCollabBotsThreadReplyAndDispatchRpc = definePermittedRpc({
   name: "team_collab.bots.thread_reply_and_dispatch.request",
   permissions: ["workspace.write"],
   input: z.object({
-    actorMemberId: z.string().trim().min(1).max(64),
+    actorMemberId: TeamMemberIdSchema,
     threadId: z.string().trim().min(1).max(128),
     decisionText: z.string().trim().min(1).max(4000),
     targetBotId: BotIdSchema,
@@ -2177,7 +2179,7 @@ export const teamCollabBotsTaskActionRpc = definePermittedRpc({
   name: "team_collab.bots.task_action.request",
   permissions: ["workspace.write"],
   input: z.object({
-    actorMemberId: z.string().trim().min(1).max(64),
+    actorMemberId: TeamMemberIdSchema,
     taskId: BotTaskIdSchema,
     action: CommandCenterTaskActionKindSchema,
     targetBotId: BotIdSchema.optional(),
@@ -2202,7 +2204,7 @@ export const teamCollabBotsDirectDelegateRpc = definePermittedRpc({
   name: "team_collab.bots.direct_delegate.request",
   permissions: ["workspace.write"],
   input: z.object({
-    actorMemberId: z.string().trim().min(1).max(64),
+    actorMemberId: TeamMemberIdSchema,
     targetBotId: BotIdSchema,
     title: z.string().trim().min(1).max(160),
     summary: z.string().max(4000).optional().default(""),

@@ -155,6 +155,7 @@ commandCenterSummary?: {
   - `CONFLICT_IDEMPOTENCY_MISMATCH`：同一 `actorMemberId` 同一 `idempotencyKey` 传入不同请求体；
   - `PERMISSION_DENIED`：`actorMemberId` 对来源线程、任务、工作区或目标 Bot 无操作权限；
   - `INVALID_TARGET_BOT`：`targetBotId` 不存在、已隐藏/停用或不允许派发；
+  - `INVALID_ICON_KEY`：`iconKey` 不在 10 图标白名单内；
   - `NOT_FOUND`：目标线程或任务不存在。
 
 ## 3. PR-3 ~ PR-5 边界约束
