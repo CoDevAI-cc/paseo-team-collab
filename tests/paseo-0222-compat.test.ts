@@ -190,7 +190,7 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
     const coreRpcs = coreContracts.filter((c) => "output" in c.contract);
     const coreSubs = coreContracts.filter((c) => "event" in c.contract);
 
-    expect(coreRpcs).toHaveLength(46);
+    expect(coreRpcs).toHaveLength(47);
     expect(coreSubs).toHaveLength(1);
     expect(botRpcs).toHaveLength(74);
     expect(botSubs).toHaveLength(2);
@@ -211,7 +211,7 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
         );
       }
     }
-    expect(seenNames.size).toBe(123);
+    expect(seenNames.size).toBe(124);
 
     expect(teamCollabModelRoutingPoolInspectRpc.permissions).toEqual(["daemon.read"]);
     expect(teamCollabModelRoutingPreviewRpc.permissions).toEqual(["daemon.read"]);

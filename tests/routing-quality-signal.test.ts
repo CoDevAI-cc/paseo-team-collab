@@ -129,7 +129,7 @@ afterEach(() => {
 
 describe("routing-quality-signal", () => {
   it("keeps bots.sqlite schema at v18", () => {
-    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(19);
+    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(20);
   });
 
   it("detects 5/6 silent or unfinished stops as degraded and emits bot.routing.quality_degraded", () => {

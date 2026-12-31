@@ -9,9 +9,12 @@ import {
   formatRoutingDecisionSummary,
   formatRoutingRelayHeadline,
   isInternalBotAgentRecord,
+  isInternalBotWorkspaceRecord,
   isManagedBotDirectory,
   isManagedBotMetadata,
   isProjectAllowedByGuardrails,
+  isRemoteProjectAllowedByGuardrails,
+  REMOTE_DISPATCH_AUTHZ_PROBE_RPC,
   resolveDefaultFirstByteTimeoutSec,
   TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
   TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
@@ -26,16 +29,19 @@ import {
   type ReviewMode,
   type RoutingCapabilityRequirement,
   type RoutingRiskLevel,
+  type TeamCollabDispatchRemoteAuthzProbeOutput,
   type UnattendedChildModeGuardResult,
 } from "../shared/contracts.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
 import type { BotDispatchRecord, BotMemoryStore } from "./bot-memory.js";
 import type { BotStore } from "./bot-store.js";
 import type { BotTaskService } from "./bot-task-service.js";
+import { getPluginRpcInvoker } from "./cross-host-handoff.js";
 import {
   appendToolCallBudgetSystemPrompt,
   clearDispatchToolCallBudget,
 } from "./dispatch-guards.js";
+import { withSettlementTimeout } from "./dispatch-settlement-guard.js";
 import { ModelRouter, type ModelRouteResolveResult } from "./model-router.js";
 import { isUnsupportedModeError, RoutingExecutionKernel } from "./routing-execution-kernel.js";
 import { buildChildRelayKey, type RoutingFailoverManager } from "./routing-failover.js";
@@ -85,6 +91,55 @@ export interface DispatchExecutorDeps {
   readonly routingKernel?: RoutingExecutionKernel;
   readonly getLiveBot: () => BotDefinition;
   readonly getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
+  readonly onRemoteDispatchCreated?: (dispatchId: string) => void;
+}
+
+export interface ExecuteRemoteDispatchSendInput {
+  readonly serverId: string;
+  readonly originServerId: string;
+  readonly originMemberId: string;
+  readonly originTeamSlug?: string | null;
+  readonly originSharedGroupId?: number | null;
+  readonly agentId?: string;
+  readonly workspaceId?: string;
+  readonly prompt: string;
+  readonly title?: string;
+  readonly taskId?: string | null;
+  readonly taskTitle?: string | null;
+  readonly notifyOnComplete: boolean;
+  readonly sourceThreadId?: string | null;
+  readonly readonly?: boolean;
+  readonly confirmed?: boolean;
+  readonly confirmServerId?: string;
+  readonly paseo: PaseoApi;
+}
+
+export interface ExecuteRemoteDispatchCreateInput {
+  readonly serverId: string;
+  readonly originServerId: string;
+  readonly originMemberId: string;
+  readonly originTeamSlug?: string | null;
+  readonly originSharedGroupId?: number | null;
+  readonly workspaceId?: string;
+  readonly prompt: string;
+  readonly title?: string;
+  readonly provider?: string;
+  readonly modeId?: string;
+  readonly thinkingOptionId?: string;
+  readonly systemPrompt?: string;
+  readonly labels?: Readonly<Record<string, string>>;
+  readonly allowInteractiveMode?: boolean;
+  readonly readonly?: boolean;
+  readonly taskId?: string | null;
+  readonly taskTitle?: string | null;
+  readonly notifyOnComplete: boolean;
+  readonly sourceThreadId?: string | null;
+  readonly recipeId?: string | null;
+  readonly recipeVersion?: string | null;
+  readonly recipeDigest?: string | null;
+  readonly confirmed?: boolean;
+  readonly confirmServerId?: string;
+  readonly paseo: PaseoApi;
 }
 
 export interface DispatchSessionRoutingOptions {
@@ -139,6 +194,7 @@ export interface DispatchWatchAttemptState {
 
 export interface ExecuteDispatchSendInput {
   readonly agentId?: string;
+  readonly workspaceId?: string;
   readonly prompt: string;
   readonly title?: string;
   readonly taskId?: string | null;
@@ -1565,5 +1621,788 @@ export class DispatchExecutor {
         }
       },
     });
+  }
+
+  private async ensureRemoteHostOnline(
+    paseo: PaseoApi,
+    serverId: string,
+  ): Promise<{ ok: true } | { ok: false; error: DispatchToolOutcome }> {
+    if (!paseo?.hosts?.list || !paseo?.hosts?.client) {
+      return {
+        ok: false,
+        error: {
+          text: `Refused: cross-host client API is unavailable on this daemon.`,
+          isError: true,
+          structuredContent: { ok: false, errorCode: "remote_host_offline", serverId },
+        },
+      };
+    }
+    try {
+      const hostDir = await withSettlementTimeout(
+        Promise.resolve().then(() => paseo.hosts.list!()),
+        5_000,
+      );
+      if (!hostDir) {
+        return {
+          ok: false,
+          error: {
+            text: `Refused: timed out verifying online status of remote host '${serverId}'.`,
+            isError: true,
+            structuredContent: { ok: false, errorCode: "remote_host_offline", serverId },
+          },
+        };
+      }
+      const target = hostDir?.hosts?.find((h) => h?.serverId === serverId);
+      if (!target || target.status !== "online") {
+        return {
+          ok: false,
+          error: {
+            text: `Refused: remote host '${serverId}' is offline or not connected.`,
+            isError: true,
+            structuredContent: { ok: false, errorCode: "remote_host_offline", serverId },
+          },
+        };
+      }
+      return { ok: true };
+    } catch {
+      return {
+        ok: false,
+        error: {
+          text: `Refused: unable to verify online status of remote host '${serverId}'.`,
+          isError: true,
+          structuredContent: { ok: false, errorCode: "remote_host_offline", serverId },
+        },
+      };
+    }
+  }
+
+  private async probeRemoteAuthz(params: {
+    remoteClient: unknown;
+    serverId: string;
+    liveBot: BotDefinition;
+    action: "create" | "send";
+    workspaceId?: string;
+    agentId?: string;
+    originServerId: string;
+    originMemberId: string;
+    originTeamSlug?: string | null;
+    originSharedGroupId?: number | null;
+  }): Promise<
+    | { ok: true; probe: TeamCollabDispatchRemoteAuthzProbeOutput }
+    | { ok: false; error: DispatchToolOutcome }
+  > {
+    const invoker = getPluginRpcInvoker(params.remoteClient);
+    if (!invoker) {
+      recordDispatchAudit(this.deps.usageLedger, params.liveBot, {
+        category: "policy_guard",
+        action: "bot.dispatch_agent.remote_plugin_unavailable",
+        riskLevel: "high",
+        workspaceId: params.workspaceId ?? null,
+        agentId: params.agentId ?? null,
+        summary: `Blocked remote ${params.action} to '${params.serverId}': remote team-collab RPC unavailable`,
+      });
+      return {
+        ok: false,
+        error: {
+          text: `Refused: remote host '${params.serverId}' does not expose team-collab authorization RPC.`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_plugin_unavailable",
+            serverId: params.serverId,
+          },
+        },
+      };
+    }
+
+    let rawProbe: unknown;
+    try {
+      rawProbe = await withSettlementTimeout(
+        invoker("team-collab", REMOTE_DISPATCH_AUTHZ_PROBE_RPC, {
+          action: params.action,
+          ...(params.workspaceId ? { workspaceId: params.workspaceId } : {}),
+          ...(params.agentId ? { agentId: params.agentId } : {}),
+          originServerId: params.originServerId,
+          originMemberId: params.originMemberId,
+          ...(params.originTeamSlug !== undefined ? { originTeamSlug: params.originTeamSlug } : {}),
+          ...(params.originSharedGroupId !== undefined
+            ? { originSharedGroupId: params.originSharedGroupId }
+            : {}),
+        }),
+        10_000,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      recordDispatchAudit(this.deps.usageLedger, params.liveBot, {
+        category: "policy_guard",
+        action: "bot.dispatch_agent.remote_plugin_unavailable",
+        riskLevel: "high",
+        workspaceId: params.workspaceId ?? null,
+        agentId: params.agentId ?? null,
+        summary: `Blocked remote ${params.action} to '${params.serverId}': authz probe failed`,
+        detail: redactSecrets(msg).slice(0, 400),
+      });
+      return {
+        ok: false,
+        error: {
+          text: `Refused: remote authorization probe failed on '${params.serverId}' (${redactSecrets(msg)}).`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_plugin_unavailable",
+            serverId: params.serverId,
+          },
+        },
+      };
+    }
+
+    if (!rawProbe || typeof rawProbe !== "object") {
+      return {
+        ok: false,
+        error: {
+          text: `Refused: remote authorization probe timed out or returned empty response on '${params.serverId}'.`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_plugin_unavailable",
+            serverId: params.serverId,
+          },
+        },
+      };
+    }
+    const probe = rawProbe as TeamCollabDispatchRemoteAuthzProbeOutput;
+    if (probe.isManagedBot) {
+      recordDispatchAudit(this.deps.usageLedger, params.liveBot, {
+        category: "policy_guard",
+        action: "bot.dispatch_agent.remote_managed_bot_forbidden",
+        riskLevel: "high",
+        workspaceId: probe.workspaceId ?? params.workspaceId ?? null,
+        agentId: params.agentId ?? null,
+        summary: `Blocked remote ${params.action} to managed Team Bot target on '${params.serverId}'`,
+      });
+      return {
+        ok: false,
+        error: {
+          text:
+            probe.message ||
+            "Refused: cannot dispatch to a remote managed Team Bot workspace or agent.",
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_managed_bot_forbidden",
+            serverId: params.serverId,
+          },
+        },
+      };
+    }
+    if (!probe.ok || !probe.authorized || !probe.authzSource) {
+      const errorCode = probe.errorCode || "remote_authz_denied";
+      recordDispatchAudit(this.deps.usageLedger, params.liveBot, {
+        category: "policy_guard",
+        action: "bot.dispatch_agent.remote_authz_denied",
+        riskLevel: "high",
+        workspaceId: probe.workspaceId ?? params.workspaceId ?? null,
+        agentId: params.agentId ?? null,
+        summary: `Blocked unauthorized remote ${params.action} to '${params.serverId}' (${errorCode})`,
+        detail: JSON.stringify({
+          originServerId: params.originServerId,
+          targetServerId: params.serverId,
+          originMemberId: params.originMemberId,
+          errorCode,
+        }),
+      });
+      return {
+        ok: false,
+        error: {
+          text:
+            probe.message ||
+            `Refused: caller is not authorized on remote host '${params.serverId}'.`,
+          isError: true,
+          structuredContent: { ok: false, errorCode, serverId: params.serverId },
+        },
+      };
+    }
+
+    if (
+      !isRemoteProjectAllowedByGuardrails(
+        params.liveBot.guardrails,
+        params.serverId,
+        probe.projectCandidates ?? [],
+      )
+    ) {
+      recordDispatchAudit(this.deps.usageLedger, params.liveBot, {
+        category: "policy_guard",
+        action: "bot.dispatch_agent.remote_project_denied",
+        riskLevel: "high",
+        workspaceId: probe.workspaceId ?? params.workspaceId ?? null,
+        agentId: params.agentId ?? null,
+        summary: `Blocked remote ${params.action} to '${params.serverId}': project not in allowedRemoteProjectKeys`,
+        detail: JSON.stringify({
+          originServerId: params.originServerId,
+          targetServerId: params.serverId,
+          projectCandidates: probe.projectCandidates ?? [],
+        }),
+      });
+      return {
+        ok: false,
+        error: {
+          text: `Refused: remote workspace on '${params.serverId}' is outside bot allowedRemoteProjectKeys.`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_project_not_allowed",
+            serverId: params.serverId,
+          },
+        },
+      };
+    }
+
+    return { ok: true, probe };
+  }
+
+  async executeRemoteSend(input: ExecuteRemoteDispatchSendInput): Promise<DispatchToolOutcome> {
+    const liveBot = this.deps.getLiveBot();
+    const { memoryStore, usageLedger, botTaskService } = this.deps;
+    if (!input.agentId) {
+      return { text: "agentId is required when action='send'.", isError: true };
+    }
+    const online = await this.ensureRemoteHostOnline(input.paseo, input.serverId);
+    if (!online.ok) return online.error;
+
+    type RemoteSendClient = {
+      agents?: {
+        ref?: (id: string) => {
+          refresh?: () => Promise<unknown>;
+          current?: () => Record<string, unknown> | null | undefined;
+          send: (text: string, opts?: unknown) => Promise<unknown>;
+        };
+      };
+      dispose?: () => Promise<void> | void;
+    };
+    let remoteClient: RemoteSendClient | null = null;
+
+    try {
+      const client = (await withSettlementTimeout(
+        Promise.resolve().then(() => input.paseo.hosts.client(input.serverId)),
+        5_000,
+      )) as unknown as RemoteSendClient | null;
+      if (!client) {
+        return {
+          text: `Refused: timed out connecting to remote host '${input.serverId}'.`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_host_offline",
+            serverId: input.serverId,
+          },
+        };
+      }
+      remoteClient = client;
+      const probeRes = await this.probeRemoteAuthz({
+        remoteClient: client,
+        serverId: input.serverId,
+        liveBot,
+        action: "send",
+        agentId: input.agentId,
+        workspaceId: input.workspaceId,
+        originServerId: input.originServerId,
+        originMemberId: input.originMemberId,
+        originTeamSlug: input.originTeamSlug,
+        originSharedGroupId: input.originSharedGroupId,
+      });
+      if (!probeRes.ok) return probeRes.error;
+
+      const ref = client?.agents?.ref?.(input.agentId);
+      if (!ref || typeof ref.send !== "function") {
+        return {
+          text: `Refused: remote host '${input.serverId}' does not expose agent '${input.agentId}'.`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_agent_not_found",
+            serverId: input.serverId,
+          },
+        };
+      }
+      const refreshed =
+        typeof ref.refresh === "function"
+          ? await withSettlementTimeout(
+              Promise.resolve()
+                .then(() => ref.refresh!())
+                .catch(() => null),
+              5_000,
+            )
+          : null;
+      const unwrapped =
+        refreshed && typeof refreshed === "object"
+          ? ((refreshed as { agent?: unknown }).agent ?? refreshed)
+          : (ref.current?.() ?? null);
+      const ag =
+        unwrapped && typeof unwrapped === "object" ? (unwrapped as Record<string, unknown>) : null;
+      if (!ag) {
+        return {
+          text: `Refused: remote agent '${input.agentId}' was not found on '${input.serverId}'.`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_agent_not_found",
+            serverId: input.serverId,
+          },
+        };
+      }
+      if (typeof ag.archivedAt === "string" && ag.archivedAt.trim()) {
+        return {
+          text: `Refused: remote agent '${input.agentId}' is archived on '${input.serverId}'.`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_agent_not_found",
+            serverId: input.serverId,
+          },
+        };
+      }
+      if (
+        isInternalBotAgentRecord(ag as Parameters<typeof isInternalBotAgentRecord>[0]) ||
+        isManagedBotMetadata(ag.metadata)
+      ) {
+        return {
+          text: "Refused: cannot dispatch into a remote managed Team Bot agent.",
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_managed_bot_forbidden",
+            serverId: input.serverId,
+          },
+        };
+      }
+
+      const agLabels =
+        ag.labels && typeof ag.labels === "object" ? (ag.labels as Record<string, unknown>) : null;
+      const agMeta =
+        ag.metadata && typeof ag.metadata === "object"
+          ? (ag.metadata as Record<string, unknown>)
+          : null;
+      const isTargetAgentReadonly =
+        agLabels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true" ||
+        agMeta?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true";
+      const isConfirmedMatch = input.confirmed === true && input.confirmServerId === input.serverId;
+
+      const workspaceId =
+        (typeof ag.workspaceId === "string" && ag.workspaceId.trim()) ||
+        probeRes.probe.workspaceId ||
+        null;
+
+      // H2: Remote action="send" requires explicit confirmation unless target agent itself is marked readonly.
+      if (!isConfirmedMatch && !isTargetAgentReadonly) {
+        return {
+          text: `Confirmation required: remote send dispatch to non-readonly agent '${input.agentId}' on '${input.serverId}' requires confirmed=true and confirmServerId='${input.serverId}'.`,
+          structuredContent: {
+            confirmationRequired: true,
+            targetServerId: input.serverId,
+            requiredConfirmServerId: input.serverId,
+            action: "send",
+            agentId: input.agentId,
+            workspaceId,
+            readonly: false,
+          },
+        };
+      }
+
+      const rawActiveTurn = ag.activeTurn as { turnId?: unknown; id?: unknown } | null | undefined;
+      let preexistingTurnId: string | null = null;
+      if (typeof rawActiveTurn?.turnId === "string" && rawActiveTurn.turnId.trim()) {
+        preexistingTurnId = rawActiveTurn.turnId.trim();
+      } else if (typeof rawActiveTurn?.id === "string" && rawActiveTurn.id.trim()) {
+        preexistingTurnId = rawActiveTurn.id.trim();
+      }
+
+      const dispatch = memoryStore?.createBotDispatch({
+        sourceBotId: liveBot.id,
+        sourceThreadId: input.sourceThreadId ?? null,
+        targetAgentId: input.agentId,
+        workspaceId,
+        targetServerId: input.serverId,
+        originServerId: input.originServerId,
+        action: "send",
+        notifyOnComplete: input.notifyOnComplete,
+        promptPreview: input.prompt,
+        taskId: input.taskId ?? null,
+        queuedBehindTurnId: preexistingTurnId,
+      });
+
+      const attributedPrompt = `[dispatched by bot:${liveBot.id}@${input.originServerId}] ${input.prompt}`;
+      try {
+        try {
+          await ref.send(attributedPrompt, { activeTurnBehavior: "queue" } as never);
+        } catch (err) {
+          if (isUnsupportedActiveTurnBehaviorError(err)) {
+            await ref.send(attributedPrompt);
+          } else {
+            throw err;
+          }
+        }
+      } catch (err) {
+        if (dispatch) {
+          const failedAt = new Date().toISOString();
+          const errMsg = err instanceof Error ? err.message : String(err);
+          memoryStore?.updateBotDispatchStatus(dispatch.dispatchId, {
+            status: "failed",
+            resultSummary: redactSecrets(errMsg).slice(0, 2000),
+            completedAt: failedAt,
+            updatedAt: failedAt,
+          });
+        }
+        return {
+          text: `Failed to send prompt to remote agent '${input.agentId}' on '${input.serverId}': ${redactSecrets(err instanceof Error ? err.message : String(err))}`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_dispatch_failed",
+            serverId: input.serverId,
+          },
+        };
+      }
+
+      recordDispatchAudit(usageLedger, liveBot, {
+        category: "workspace_lifecycle",
+        action: "bot.dispatch_agent.remote_send",
+        riskLevel: input.readonly === true && isTargetAgentReadonly ? "medium" : "high",
+        workspaceId,
+        agentId: input.agentId,
+        summary: `Bot '${liveBot.id}' sent remote task to agent ${input.agentId} on '${input.serverId}'`,
+        detail: JSON.stringify({
+          originServerId: input.originServerId,
+          targetServerId: input.serverId,
+          originMemberId: input.originMemberId,
+          workspaceId,
+          agentId: input.agentId,
+          authzSource: probeRes.probe.authzSource,
+          confirmed: input.confirmed === true,
+          confirmServerId: input.confirmServerId ?? null,
+        }),
+      });
+
+      let taskRes: { taskId: string; autoCreated: boolean } | null = null;
+      if (botTaskService && dispatch) {
+        try {
+          taskRes = await botTaskService.ensureTaskForDispatch({
+            bot: liveBot,
+            dispatchId: dispatch.dispatchId,
+            promptPreview: input.prompt,
+            requestedTitle: input.taskTitle ?? input.title ?? null,
+            targetHostId: input.serverId,
+            paseo: input.paseo as never,
+          });
+        } catch (taskErr) {
+          console.warn(
+            `[TeamCollab] ensureTaskForDispatch failed after remote send '${dispatch.dispatchId}':`,
+            redactSecrets(taskErr instanceof Error ? taskErr.message : String(taskErr)),
+          );
+        }
+      }
+
+      if (dispatch) {
+        this.deps.onRemoteDispatchCreated?.(dispatch.dispatchId);
+      }
+
+      return {
+        text: `Queued prompt on remote agent '${input.agentId}' on '${input.serverId}'${taskRes ? ` (taskId=${taskRes.taskId})` : ""}.`,
+        structuredContent: {
+          action: "send",
+          serverId: input.serverId,
+          originServerId: input.originServerId,
+          agentId: input.agentId,
+          authzSource: probeRes.probe.authzSource,
+          ...(dispatch
+            ? { dispatchId: dispatch.dispatchId, notifyOnComplete: dispatch.notifyOnComplete }
+            : {}),
+          ...(taskRes ? { taskId: taskRes.taskId, taskAutoCreated: taskRes.autoCreated } : {}),
+        },
+      };
+    } finally {
+      const toDispose = remoteClient;
+      if (toDispose && typeof toDispose.dispose === "function") {
+        await Promise.resolve(toDispose.dispose()).catch(() => {});
+      }
+    }
+  }
+
+  async executeRemoteCreate(input: ExecuteRemoteDispatchCreateInput): Promise<DispatchToolOutcome> {
+    const liveBot = this.deps.getLiveBot();
+    const { memoryStore, usageLedger, botTaskService } = this.deps;
+    if (!input.workspaceId) {
+      return { text: "workspaceId is required when action='create'.", isError: true };
+    }
+    const online = await this.ensureRemoteHostOnline(input.paseo, input.serverId);
+    if (!online.ok) return online.error;
+
+    type RemoteCreateClient = {
+      workspaces?: {
+        ref?: (id: string) => WorkspaceAgentsCreateClient & {
+          refresh?: () => Promise<unknown>;
+          current?: () => Record<string, unknown> | null | undefined;
+        };
+      };
+      providers?: PaseoApi["providers"];
+      dispose?: () => Promise<void> | void;
+    };
+    let remoteClient: RemoteCreateClient | null = null;
+
+    try {
+      const client = (await withSettlementTimeout(
+        Promise.resolve().then(() => input.paseo.hosts.client(input.serverId)),
+        5_000,
+      )) as unknown as RemoteCreateClient | null;
+      if (!client) {
+        return {
+          text: `Refused: timed out connecting to remote host '${input.serverId}'.`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_host_offline",
+            serverId: input.serverId,
+          },
+        };
+      }
+      remoteClient = client;
+      const probeRes = await this.probeRemoteAuthz({
+        remoteClient: client,
+        serverId: input.serverId,
+        liveBot,
+        action: "create",
+        workspaceId: input.workspaceId,
+        originServerId: input.originServerId,
+        originMemberId: input.originMemberId,
+        originTeamSlug: input.originTeamSlug,
+        originSharedGroupId: input.originSharedGroupId,
+      });
+      if (!probeRes.ok) return probeRes.error;
+
+      const wsRef = client?.workspaces?.ref?.(input.workspaceId);
+      if (!wsRef || typeof wsRef.agents?.create !== "function") {
+        return {
+          text: `Refused: remote workspace '${input.workspaceId}' is unavailable on '${input.serverId}'.`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_workspace_not_found",
+            serverId: input.serverId,
+          },
+        };
+      }
+      const wsRefreshed =
+        typeof wsRef.refresh === "function"
+          ? await withSettlementTimeout(
+              Promise.resolve()
+                .then(() => wsRef.refresh!())
+                .catch(() => null),
+              5_000,
+            )
+          : null;
+      const wsRaw =
+        wsRefreshed && typeof wsRefreshed === "object"
+          ? ((wsRefreshed as { workspace?: unknown }).workspace ?? wsRefreshed)
+          : (wsRef.current?.() ?? null);
+      if (wsRaw && typeof wsRaw === "object") {
+        const wsObj = wsRaw as WorkspaceLikeSnapshot;
+        if (
+          isManagedBotMetadata(wsObj.metadata) ||
+          isManagedBotDirectory(getWorkspaceDirPath(wsObj)) ||
+          isInternalBotWorkspaceRecord(wsObj as Parameters<typeof isInternalBotWorkspaceRecord>[0])
+        ) {
+          return {
+            text: "Refused: cannot operate on a remote managed Team Bot workspace.",
+            isError: true,
+            structuredContent: {
+              ok: false,
+              errorCode: "remote_managed_bot_forbidden",
+              serverId: input.serverId,
+            },
+          };
+        }
+      }
+
+      const providerSpec =
+        (await withSettlementTimeout(
+          resolveDefaultDispatchProvider(input.provider, liveBot, client as unknown as PaseoApi),
+          5_000,
+        )) ??
+        input.provider?.trim() ??
+        liveBot.provider?.trim() ??
+        "claude";
+      // Use an isolated per-request capabilities reader so remote capabilities never pollute local cache.
+      const remoteModeCapsReader = createProviderModeCapabilitiesReader();
+      const providerCaps = await withSettlementTimeout(
+        remoteModeCapsReader.get(client as never, providerSpec),
+        5_000,
+      );
+      const guardEval = evaluateUnattendedChildModeGuard({
+        writePolicy: liveBot.guardrails.writePolicy,
+        guardAction: liveBot.guardrails.unattendedChildModeGuard ?? "coerce",
+        requestedModeId: input.modeId ?? null,
+        capabilities: providerCaps,
+        allowInteractiveOverride: input.allowInteractiveMode === true,
+      });
+      if (guardEval.outcome === "block") {
+        recordDispatchAudit(usageLedger, liveBot, {
+          category: "policy_guard",
+          action: "bot.child_mode_guard.blocked",
+          riskLevel: "medium",
+          workspaceId: input.workspaceId,
+          summary: `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' for remote dispatch to '${input.serverId}' (${guardEval.reason})`,
+        });
+        return {
+          text: `Blocked interactive mode '${guardEval.requestedModeId ?? "default"}' on remote unattended child agent (${guardEval.reason}).`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_mode_blocked",
+            serverId: input.serverId,
+          },
+        };
+      }
+      const appliedMode =
+        guardEval.outcome === "coerce" && guardEval.effectiveModeId
+          ? guardEval.effectiveModeId
+          : input.modeId?.trim() || undefined;
+
+      const dispatchId = `dsp_${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
+      const remoteLabels: Record<string, string> = {
+        ...input.labels,
+        [TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY]: "true",
+      };
+      if (input.readonly === true) {
+        remoteLabels[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] = "true";
+      } else {
+        delete remoteLabels[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY];
+      }
+      const remoteMetadata: Record<string, string> = {
+        [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: liveBot.id,
+        "team-collab.origin-host-id": input.originServerId,
+        "team-collab.dispatch-id": dispatchId,
+        ...(input.readonly === true ? { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" } : {}),
+        ...(input.taskId ? { [TEAM_COLLAB_TASK_ID_META_KEY]: input.taskId } : {}),
+        ...(input.allowInteractiveMode === true
+          ? { [TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]: "true" }
+          : {}),
+      };
+      const leafSystemPrompt = [
+        input.systemPrompt?.trim(),
+        "[Leaf Dispatch Guard]\nThis session is a leaf worker. Nested agent dispatch is strictly forbidden (including bot_dispatch_agent, create_agent, invoke_subagent, define_subagent, swarm, and run_workflow). Complete the assigned task directly in this session and return your result.",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      const finalSystemPrompt = appendToolCallBudgetSystemPrompt(leafSystemPrompt, undefined, {
+        readonly: input.readonly === true,
+      });
+      const attributedPrompt = `[dispatched by bot:${liveBot.id}@${input.originServerId}] ${input.prompt}`;
+
+      const handle = await wsRef.agents.create({
+        config: {
+          provider: providerSpec,
+          ...(appliedMode ? { modeId: appliedMode } : {}),
+          ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
+          ...(finalSystemPrompt ? { systemPrompt: finalSystemPrompt } : {}),
+        },
+        prompt: attributedPrompt,
+        background: false,
+        labels: remoteLabels,
+        metadata: remoteMetadata,
+        ...(input.title ? { title: input.title } : {}),
+      });
+
+      const createdTurnId = extractHandleActiveTurnId(handle);
+      const dispatch = memoryStore?.createBotDispatch({
+        dispatchId,
+        sourceBotId: liveBot.id,
+        sourceThreadId: input.sourceThreadId ?? null,
+        targetAgentId: handle.id,
+        workspaceId: input.workspaceId,
+        targetServerId: input.serverId,
+        originServerId: input.originServerId,
+        action: "create",
+        notifyOnComplete: input.notifyOnComplete,
+        promptPreview: input.prompt,
+        taskId: input.taskId ?? null,
+        turnId: createdTurnId,
+        recipeId: input.recipeId ?? null,
+        recipeVersion: input.recipeVersion ?? null,
+        recipeDigest: input.recipeDigest ?? null,
+      });
+
+      recordDispatchAudit(usageLedger, liveBot, {
+        category: "workspace_lifecycle",
+        action: "bot.dispatch_agent.remote_create",
+        riskLevel: input.readonly === true ? "medium" : "high",
+        workspaceId: input.workspaceId,
+        agentId: handle.id,
+        summary: `Bot '${liveBot.id}' created remote agent ${handle.id} in workspace '${input.workspaceId}' on '${input.serverId}'`,
+        detail: JSON.stringify({
+          originServerId: input.originServerId,
+          targetServerId: input.serverId,
+          originMemberId: input.originMemberId,
+          workspaceId: input.workspaceId,
+          agentId: handle.id,
+          authzSource: probeRes.probe.authzSource,
+          confirmed: input.confirmed === true,
+          confirmServerId: input.confirmServerId ?? null,
+        }),
+      });
+
+      let taskRes: { taskId: string; autoCreated: boolean } | null = null;
+      if (botTaskService && dispatch) {
+        try {
+          taskRes = await botTaskService.ensureTaskForDispatch({
+            bot: liveBot,
+            dispatchId: dispatch.dispatchId,
+            promptPreview: input.prompt,
+            requestedTitle: input.taskTitle ?? input.title ?? null,
+            targetHostId: input.serverId,
+            paseo: input.paseo as never,
+          });
+        } catch (taskErr) {
+          console.warn(
+            `[TeamCollab] ensureTaskForDispatch failed after remote create '${dispatch.dispatchId}':`,
+            redactSecrets(taskErr instanceof Error ? taskErr.message : String(taskErr)),
+          );
+        }
+      }
+
+      if (dispatch) {
+        this.deps.onRemoteDispatchCreated?.(dispatch.dispatchId);
+      }
+
+      return {
+        text: `Created remote agent '${handle.id}' in workspace '${input.workspaceId}' on '${input.serverId}'${taskRes ? ` (taskId=${taskRes.taskId})` : ""}.`,
+        structuredContent: {
+          action: "create",
+          serverId: input.serverId,
+          originServerId: input.originServerId,
+          agentId: handle.id,
+          workspaceId: input.workspaceId,
+          authzSource: probeRes.probe.authzSource,
+          ...(dispatch
+            ? { dispatchId: dispatch.dispatchId, notifyOnComplete: dispatch.notifyOnComplete }
+            : {}),
+          ...(taskRes ? { taskId: taskRes.taskId, taskAutoCreated: taskRes.autoCreated } : {}),
+        },
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        text: `Failed to create remote agent on '${input.serverId}': ${redactSecrets(msg)}`,
+        isError: true,
+        structuredContent: {
+          ok: false,
+          errorCode: "remote_dispatch_failed",
+          serverId: input.serverId,
+        },
+      };
+    } finally {
+      const toDispose = remoteClient;
+      if (toDispose && typeof toDispose.dispose === "function") {
+        await Promise.resolve(toDispose.dispose()).catch(() => {});
+      }
+    }
   }
 }

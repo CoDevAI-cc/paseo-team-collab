@@ -705,6 +705,8 @@ export interface EnsureTaskForDispatchParams {
   /** Full prompt text (up to 1000 chars); `bot_dispatches.prompt_preview` is truncated to 240 chars. */
   promptPreview: string;
   requestedTitle?: string | null;
+  /** Target host ID when dispatching to a remote host; stamps agent/workspace link `host_id`. */
+  targetHostId?: string | null;
   paseo?: PaseoApi | null;
 }
 
@@ -6923,12 +6925,13 @@ export class BotTaskService {
       }
     }
 
+    const targetHostId = params.targetHostId?.trim() || this.getHostId();
     this.memoryStore.setBotDispatchTaskId(cleanDispatchId, taskRow.taskId);
     this.memoryStore.addTaskLink({
       taskId: taskRow.taskId,
       kind: "agent",
       targetId: targetAgentId,
-      hostId: this.getHostId(),
+      hostId: targetHostId,
       workspaceId,
       targetBotId: params.bot.id,
       relation: "executes",
@@ -6953,7 +6956,7 @@ export class BotTaskService {
         taskId: taskRow.taskId,
         kind: "workspace",
         targetId: workspaceId,
-        hostId: this.getHostId(),
+        hostId: targetHostId,
         workspaceId,
         relation: "observes",
         actorKind: "system",

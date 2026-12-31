@@ -68,6 +68,8 @@ import { RoutingQualityMonitor } from "./server/routing-quality-signal.js";
 import { ModelsDevPricingService } from "./server/models-dev-pricing.js";
 import { NamingManager } from "./server/naming-manager.js";
 import { readBotProgressReport } from "./server/progress-report.js";
+import { handleRemoteDispatchAuthzProbe } from "./server/remote-dispatch-authz.js";
+import { RemoteDispatchReconciler } from "./server/remote-dispatch-reconciler.js";
 import {
   cleanupResultOverflowDir,
   resolveResultOverflowDir,
@@ -220,6 +222,7 @@ import {
   teamCollabHandoffCrossHostStatusRpc,
   teamCollabHandoffCrossHostTransferStartRpc,
   teamCollabHandoffCrossHostUnlockRpc,
+  teamCollabDispatchRemoteAuthzProbeRpc,
   teamCollabHandoffDetailRpc,
   teamCollabHandoffResolveAnnotationRpc,
   teamCollabMemberRemoveRpc,
@@ -1317,6 +1320,16 @@ export default function contribute(
     routingKernel,
     settlementGuard,
     getHostModelRoutingSettings: () => cachedSettings.modelRouting,
+    getOriginSharedGroupId: (teamSlug) => {
+      if (!teamSlug) return null;
+      const entry = cachedSettings.teamMetadata?.[teamSlug.trim().toLowerCase()];
+      return typeof entry?.hubGroupId === "number" && entry.hubGroupId > 0
+        ? entry.hubGroupId
+        : null;
+    },
+    onRemoteDispatchCreated: (dispatchId) => {
+      remoteDispatchReconciler.notifyHint(dispatchId);
+    },
     getHostId: () => cachedHostId ?? "local",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     usageLedger,
@@ -2772,7 +2785,52 @@ export default function contribute(
     });
   });
 
+  const remoteDispatchReconciler = new RemoteDispatchReconciler({
+    memoryStore: botMemoryStore,
+    usageLedger,
+    getPaseo: () => resolveServicePaseo(),
+    evaluateTimelineForDispatch: (dsp, timelinePage, lastActivityAt) =>
+      botRuntime.evaluateRemoteDispatchTimeline(dsp, timelinePage, lastActivityAt),
+    isWithinClosedGrace: (dsp, lastActivityAt, nowMs) =>
+      botRuntime.isRemoteDispatchWithinClosedGrace(dsp, lastActivityAt, nowMs),
+    markDispatchPaused: (dispatchId) => botRuntime.markRemoteDispatchPaused(dispatchId),
+    clearDispatchPaused: (dispatchId) => botRuntime.clearRemoteDispatchPaused(dispatchId),
+    onVerifiedCompleted: async (params) => {
+      await botRuntime.handleDispatchedAgentTurnAfter({
+        agentId: params.dispatch.targetAgentId,
+        dispatchId: params.dispatch.dispatchId,
+        workspaceId: params.dispatch.workspaceId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: params.resultSummary,
+        prUrl: params.prUrl,
+        changedFiles: params.changedFiles,
+        turnId: params.turnId,
+        paseo: params.paseo,
+        nowMs: params.nowMs,
+      });
+    },
+    onVerifiedTerminal: async (params) => {
+      await botRuntime.settleRemoteDispatchTerminal(params);
+    },
+  });
+  remoteDispatchReconciler.start();
+
   // 4j. Cross-Host Handoff RPCs
+  server.handle(teamCollabDispatchRemoteAuthzProbeRpc, async (input, { paseo }) => {
+    await initialSettingsReady;
+    return handleRemoteDispatchAuthzProbe(input, resolveServicePaseo(paseo), {
+      getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
+      getTrustedRemoteSharedGroupId: ({ teamSlug }) => {
+        if (!teamSlug) return null;
+        const entry = cachedSettings.teamMetadata?.[teamSlug.trim().toLowerCase()];
+        return typeof entry?.hubGroupId === "number" && entry.hubGroupId > 0
+          ? entry.hubGroupId
+          : null;
+      },
+    });
+  });
   server.handle(teamCollabHandoffCrossHostProbeRpc, async (input, { paseo }) => {
     await initialSettingsReady;
     return crossHostHandoff.probe(input, resolveServicePaseo(paseo));
@@ -5221,6 +5279,7 @@ export default function contribute(
     botMemoryStore.deliveryGate.setOnStateChange(null);
     clearInterval(routingQualityTimer);
     botTaskCacheAbort.abort();
+    remoteDispatchReconciler.dispose();
     botRuntime.dispose();
     rpcReadCache.dispose();
     hostSnapshotService.dispose();

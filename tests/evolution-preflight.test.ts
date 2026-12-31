@@ -757,7 +757,7 @@ describe("evolution preflight & evidence-ranked queue", () => {
       const userVersion = (rawDb.prepare("PRAGMA user_version").get() as { user_version: number })
         .user_version;
       rawDb.close();
-      expect(userVersion).toBe(19);
+      expect(userVersion).toBe(20);
     });
 
     it("surfaces preflight/diffStats and sorts review queue in readBrain, bot_evolution_list, and listPendingEvolutionProposals", async () => {

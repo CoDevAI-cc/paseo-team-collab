@@ -4721,7 +4721,9 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     });
     expect(prompt).toContain("Prefer bot_dispatch_agent");
     expect(prompt).toContain('{ "team-collab.task-id": "<taskId>" }');
-    expect(prompt).toContain("thinkingOptionId, systemPrompt, and labels");
+    expect(prompt).toContain(
+      "thinkingOptionId, systemPrompt, labels, and optional allowlisted remote host placement (serverId",
+    );
     expect(prompt).toContain('scope="thread"');
     expect(prompt).toContain('scope="mine"');
     expect(prompt).toContain('scope="related"');
