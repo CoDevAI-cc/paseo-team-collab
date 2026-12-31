@@ -1902,17 +1902,20 @@ export class BotRuntime {
           );
         }
         if (params.reopenSoftArchived) {
-          await this.reopenThreadIfSoftArchived({
+          const reopenRes = await this.reopenThreadIfSoftArchived({
             threadIds: [archived.threadId],
             expectedBotId: bot.id,
             allowedReasons: ["tasks_completed", "user", "auto_stale"],
             mode: "explicit",
             paseo,
           });
-          return this.memoryStore.getThread(archived.threadId) ?? archived;
+          if (reopenRes.reopenedThreadIds.includes(archived.threadId)) {
+            return this.memoryStore.getThread(archived.threadId) ?? archived;
+          }
         }
       }
-      if (params.strictThreadId) {
+      const strictThreadId = params.strictThreadId ?? !params.allowArchivedFallback;
+      if (strictThreadId) {
         throw new Error(
           `Target thread '${requestedThreadId}' is archived or unavailable for bot '${bot.id}'; refusing to fall back to primary thread.`,
         );
