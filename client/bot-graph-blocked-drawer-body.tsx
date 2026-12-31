@@ -138,6 +138,14 @@ export function reconcileBlockedPendingRetries(
           next[key] = entry;
         }
       } else {
+        if (
+          !entry.observedPending &&
+          entry.createdAtGeneratedAt &&
+          !isNewerTopologySnapshot(params.topology.generatedAt, entry.createdAtGeneratedAt)
+        ) {
+          next[key] = entry;
+          continue;
+        }
         // Externally transitioned out of pending (in_progress / done / cancelled / blocked / etc.)
         changed = true;
       }

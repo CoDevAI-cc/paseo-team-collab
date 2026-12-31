@@ -1090,17 +1090,17 @@ export function BotGraphScreen({
       reconcileBlockedPendingRetries(prev, {
         hostId: resolvedHostId,
         actorMemberId: effectiveActorMemberId,
-        topology: activeDrawerTopology,
+        topology,
       }),
     );
     setDispatchedBlockedThreads((prev) =>
       reconcileDispatchedBlockedThreads(prev, {
         hostId: resolvedHostId,
         actorMemberId: effectiveActorMemberId,
-        topology: activeDrawerTopology,
+        topology,
       }),
     );
-  }, [resolvedHostId, effectiveActorMemberId, activeDrawerTopology]);
+  }, [resolvedHostId, effectiveActorMemberId, topology]);
 
   const activeActorPendingRetries = useMemo(() => {
     const actor = effectiveActorMemberId?.trim() ?? "";
@@ -1179,7 +1179,8 @@ export function BotGraphScreen({
       return fresh ? { kind: "bot_schedules", bot: fresh } : null;
     }
     if (selection.kind === "bot_blocked") {
-      const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
+      const botPool = topology?.bots ?? activeDrawerTopology.bots;
+      const fresh = botPool.find((b) => b.nodeKey === selection.bot.nodeKey);
       return fresh
         ? {
             kind: "bot_blocked",
@@ -1265,15 +1266,23 @@ export function BotGraphScreen({
     if (resolvedSelection?.kind !== "bot_blocked") return activeActorPendingRetries;
     const focusRoot = resolvedSelection.focusRootTaskId?.trim() || null;
     const botId = resolvedSelection.bot.botId;
-    return activeActorPendingRetries.filter((entry) => {
-      if (focusRoot && entry.rootTaskId === focusRoot) return false;
-      return (
+    const hasFocusedMatch = Boolean(
+      focusRoot &&
+      ((topology?.tasks ?? []).some(
+        (tk) => tk.rootTaskId === focusRoot && tk.status === "blocked",
+      ) ||
+        activeActorPendingRetries.some((entry) => entry.rootTaskId === focusRoot)),
+    );
+    if (hasFocusedMatch && focusRoot) {
+      return activeActorPendingRetries.filter((entry) => entry.rootTaskId !== focusRoot);
+    }
+    return activeActorPendingRetries.filter(
+      (entry) =>
         entry.drawerBotId !== botId &&
         entry.originalOwnerBotId !== botId &&
-        entry.targetOwnerBotId !== botId
-      );
-    });
-  }, [activeActorPendingRetries, resolvedSelection]);
+        entry.targetOwnerBotId !== botId,
+    );
+  }, [activeActorPendingRetries, resolvedSelection, topology?.tasks]);
 
   const wideDesktop = containerWidth >= 1100;
   const isNarrowTopBar = layout.compact || containerWidth < 920;
@@ -2130,7 +2139,7 @@ export function BotGraphScreen({
             accessibilityRole="button"
             onPress={() => {
               const first = hiddenActorPendingRetries[0]!;
-              const botPool = activeDrawerTopology?.bots ?? topology?.bots ?? [];
+              const botPool = topology?.bots ?? activeDrawerTopology?.bots ?? [];
               const targetBot =
                 botPool.find((b) => b.botId === first.drawerBotId) ??
                 botPool.find((b) => b.botId === first.targetOwnerBotId) ??
@@ -2425,7 +2434,11 @@ export function BotGraphScreen({
           selection={resolvedSelection}
           hostId={resolvedHostId}
           actorMemberId={effectiveActorMemberId}
-          topology={activeDrawerTopology}
+          topology={
+            resolvedSelection?.kind === "bot_blocked"
+              ? (topology ?? activeDrawerTopology)
+              : activeDrawerTopology
+          }
           flow={flow}
           wideDesktop={wideDesktop}
           theme={theme}

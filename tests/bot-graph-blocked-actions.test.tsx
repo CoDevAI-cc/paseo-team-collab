@@ -57,7 +57,10 @@ import {
 } from "../shared/contracts.js";
 import {
   buildBlockedDispatchPromptNote,
+  makeBlockedEntryKey,
+  reconcileBlockedPendingRetries,
   truncateUtf16Safe,
+  type PendingBlockedRetryEntry,
 } from "../client/bot-graph-blocked-drawer-body.js";
 import { computeP1ScrollHintInfo } from "../client/bot-graph-live-model.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
@@ -1240,6 +1243,219 @@ describe("bot-graph blocked actions", () => {
         note: "Please verify",
       });
       expect(note).toBe("Original blocked reason: Blocked on API\nUser note: Please verify");
+    });
+
+    it("guards pending retry reconciliation against stale snapshots and clears on newer non-pending states", () => {
+      const createdAt = "2026-12-31T02:00:00.000Z";
+      const key = makeBlockedEntryKey("blk-host", "alice", "tsk_blk_ops");
+      const baseEntry: PendingBlockedRetryEntry = {
+        hostId: "blk-host",
+        actorMemberId: "alice",
+        taskId: "tsk_blk_ops",
+        rootTaskId: "tsk_root_alpha",
+        title: "Rotate staging webhook secret",
+        originalOwnerBotId: "acme-ops",
+        targetOwnerBotId: "acme-ops",
+        retainedBlockedReason: "Waiting on staging token approval",
+        note: "Please retry",
+        errorMsg: "Unmet dependency",
+        parentTaskCompleted: false,
+        drawerBotId: "acme-ops",
+        observedPending: false,
+        createdAtGeneratedAt: createdAt,
+      };
+      const prev = { [key]: baseEntry };
+
+      // 1. Same or older snapshot still showing status="blocked" MUST NOT remove the newly created retry
+      const sameSnap = makeTopologyFixture({ generatedAt: createdAt });
+      expect(
+        reconcileBlockedPendingRetries(prev, {
+          hostId: "blk-host",
+          actorMemberId: "alice",
+          topology: sameSnap,
+        }),
+      ).toEqual(prev);
+      const olderSnap = makeTopologyFixture({ generatedAt: "2026-12-31T01:59:00.000Z" });
+      expect(
+        reconcileBlockedPendingRetries(prev, {
+          hostId: "blk-host",
+          actorMemberId: "alice",
+          topology: olderSnap,
+        }),
+      ).toEqual(prev);
+
+      // 2. Newer snapshot showing status="in_progress" or "done" MUST clear the retry entry
+      const newerInProgress = makeTopologyFixture({
+        generatedAt: "2026-12-31T02:01:00.000Z",
+        tasks: (makeTopologyFixture().tasks ?? []).map((tk) =>
+          tk.taskId === "tsk_blk_ops" ? { ...tk, status: "in_progress" as const } : tk,
+        ),
+      });
+      expect(
+        reconcileBlockedPendingRetries(prev, {
+          hostId: "blk-host",
+          actorMemberId: "alice",
+          topology: newerInProgress,
+        }),
+      ).toEqual({});
+
+      const newerDone = makeTopologyFixture({
+        generatedAt: "2026-12-31T02:02:00.000Z",
+        tasks: (makeTopologyFixture().tasks ?? []).map((tk) =>
+          tk.taskId === "tsk_blk_ops" ? { ...tk, status: "done" as const } : tk,
+        ),
+      });
+      expect(
+        reconcileBlockedPendingRetries(prev, {
+          hostId: "blk-host",
+          actorMemberId: "alice",
+          topology: newerDone,
+        }),
+      ).toEqual({});
+    });
+
+    it("keeps screen banner visible for same-bot pending retry under another root while drawer focuses a different root", async () => {
+      const base = makeTopologyFixture();
+      let currentTopo = makeTopologyFixture({
+        rootTaskChoices: [
+          ...base.rootTaskChoices,
+          {
+            rootTaskId: "tsk_root_beta",
+            title: "Billing webhook migration",
+            status: "blocked",
+            priority: "high",
+            ownerBotId: "acme-ops",
+            ownerBotName: "OPS",
+            totalTasks: 1,
+            activeTasks: 1,
+            blockedTasks: 1,
+            driftAlertTasks: 0,
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+        tasks: [
+          ...(base.tasks ?? []),
+          {
+            nodeKey: "task:tsk_blk_beta",
+            taskId: "tsk_blk_beta",
+            rootTaskId: "tsk_root_beta",
+            threadId: null,
+            ownerBotId: "acme-ops",
+            title: "Verify billing webhook signature",
+            status: "blocked",
+            driftState: "none",
+            executorKind: "self",
+            delegationDepth: 0,
+            delegationDepthLimitReached: false,
+            delegationRunCount: 0,
+            reopenCount: 0,
+            blockedReason: "Waiting on webhook cert",
+            isExpanded: true,
+          },
+        ],
+      });
+
+      const updateBotTask = vi.fn(async (input: Record<string, unknown>) => {
+        currentTopo = {
+          ...currentTopo,
+          tasks: (currentTopo.tasks ?? []).map((tk) =>
+            tk.taskId === input.taskId ? { ...tk, status: "pending" as const } : tk,
+          ),
+        };
+        return { ok: true, task: {} as never };
+      });
+      const dispatchBotTask = vi.fn(async () => {
+        throw new Error("Transient dispatch failure");
+      });
+
+      const reg = registerTeamCollabHost({
+        hostId: "blk-host",
+        assignWorkspace: vi.fn(async () => ({}) as never),
+        fetchSnapshot: vi.fn(async () => ({}) as never),
+        openUsageScreen: vi.fn(),
+        openSettingsScreen: vi.fn(),
+        getBotTopology: vi.fn(async () => currentTopo),
+        listBots: vi.fn(async () => ({
+          hostId: "blk-host",
+          bots: [{ bot: makeTeamBot("acme-ops", "OPS"), canEdit: true } as never],
+        })),
+        updateBotTask: updateBotTask as never,
+        dispatchBotTask: dispatchBotTask as never,
+      });
+
+      try {
+        let tree!: TestRenderer.ReactTestRenderer;
+        await act(async () => {
+          tree = TestRenderer.create(
+            <BotGraphScreen
+              theme={TEST_THEME}
+              host={{ id: "blk-host", label: "Acme Studio" } as never}
+              layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+              params={{ hostId: "blk-host", actorMemberId: "alice" }}
+            />,
+          );
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-screen").props as {
+              onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+            }
+          ).onLayout({ nativeEvent: { layout: { width: 1440, height: 900 } } });
+          await flush();
+        });
+
+        // Open root alpha drawer and create a pending retry for tsk_blk_ops (owner: acme-ops)
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-live-root-handle-blocked-tsk_root_alpha").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-btn-tsk_blk_ops").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-submit-tsk_blk_ops").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+
+        // Close drawer -> open root beta (same bot acme-ops, different rootTaskId)
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-drawer-close-btn").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-live-root-handle-blocked-tsk_root_beta").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+
+        // Root alpha's retry is NOT shown in root beta's focused drawer -> banner MUST remain visible
+        expect(findByTestIdUnique(tree.root, "bot-graph-pending-retries-banner")).toBeTruthy();
+
+        await act(async () => tree.unmount());
+      } finally {
+        reg.dispose();
+      }
     });
   });
 
