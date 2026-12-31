@@ -346,15 +346,20 @@ export function SettingsCard({ children }: { children: ReactNode }) {
 export function SettingsRow({
   label,
   hint,
+  error,
+  testID,
   children,
 }: {
   label: string;
   hint?: string;
+  error?: string | null;
+  testID?: string;
   children?: ReactNode;
 }) {
   const theme = getPreviewTheme();
   return (
     <View
+      testID={testID}
       style={{
         flexDirection: "row",
         alignItems: "center",
@@ -367,6 +372,14 @@ export function SettingsRow({
         <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>{label}</Text>
         {hint ? (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{hint}</Text>
+        ) : null}
+        {error ? (
+          <Text
+            testID={testID ? `${testID}-error` : undefined}
+            style={{ color: theme.colors.statusDanger, fontSize: 12 }}
+          >
+            {error}
+          </Text>
         ) : null}
       </View>
       {children}

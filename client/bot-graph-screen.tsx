@@ -16,6 +16,7 @@ import {
   computeTopologyNeedsReplySummary,
   getActiveTopologyTruncationKeys,
   isBotTaskActiveStatus,
+  shouldShowOpenInBrowserButton,
   teamCollabSettings,
   type BotGraphFutureViewMode,
   type BotGraphRootTaskChoice,
@@ -2069,11 +2070,16 @@ export function BotGraphScreen({
     selectedRootTaskIds,
     viewMode,
   ]);
-  const showOpenInBrowser =
-    Boolean(openInBrowserUrl) && (Platform.OS !== "web" || hasConfiguredWebBaseUrl);
+  const showOpenInBrowser = shouldShowOpenInBrowserButton({
+    platformOs: Platform.OS,
+    url: openInBrowserUrl,
+    hasConfiguredWebBaseUrl,
+  });
   const handleOpenInBrowser = useCallback(() => {
     if (!openInBrowserUrl) return;
-    void openExternalUrl(openInBrowserUrl).catch(() => {});
+    void openExternalUrl(openInBrowserUrl).catch((err: unknown) => {
+      console.warn("[team-collab] Failed to open bot graph URL in browser:", err);
+    });
   }, [openInBrowserUrl]);
 
   return (

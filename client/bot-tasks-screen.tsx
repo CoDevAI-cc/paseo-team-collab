@@ -18,6 +18,7 @@ import { Icon, Loading } from "@getpaseo/plugin/client/ui";
 import {
   buildPluginSurfaceWebUrl,
   partitionBotsByVisibility,
+  shouldShowOpenInBrowserButton,
   teamCollabSettings,
   type BotRuntimeSummary,
   type BotTaskListDirection,
@@ -516,11 +517,16 @@ export function BotTasksScreen({
     resolvedHostId,
     selectedBotId,
   ]);
-  const showOpenInBrowser =
-    Boolean(openInBrowserUrl) && (Platform.OS !== "web" || hasConfiguredWebBaseUrl);
+  const showOpenInBrowser = shouldShowOpenInBrowserButton({
+    platformOs: Platform.OS,
+    url: openInBrowserUrl,
+    hasConfiguredWebBaseUrl,
+  });
   const handleOpenInBrowser = useCallback(() => {
     if (!openInBrowserUrl) return;
-    void openExternalUrl(openInBrowserUrl).catch(() => {});
+    void openExternalUrl(openInBrowserUrl).catch((err: unknown) => {
+      console.warn("[team-collab] Failed to open bot tasks URL in browser:", err);
+    });
   }, [openInBrowserUrl]);
 
   return (

@@ -1,13 +1,15 @@
 // @vitest-environment node
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import enMessages from "../client/locales/en.json";
 import zhMessages from "../client/locales/zh-CN.json";
 import { teamCollabSettings, TeamCollabSettingsSchema } from "../shared/contracts.js";
 import {
   buildPluginSurfaceWebUrl,
   DEFAULT_PLUGIN_WEB_BASE_URL,
+  isDesktopAppShell,
   isValidPluginWebBaseUrl,
   normalizePluginWebBaseUrl,
+  shouldShowOpenInBrowserButton,
   validatePluginWebBaseUrl,
 } from "../shared/web-surface-url.js";
 
@@ -76,13 +78,37 @@ describe("shared/web-surface-url", () => {
       ok: false,
       error: "invalid_url",
     });
+    expect(validatePluginWebBaseUrl("https://example.com?")).toEqual({
+      ok: false,
+      error: "query_or_hash",
+    });
+    expect(validatePluginWebBaseUrl("https://example.com#")).toEqual({
+      ok: false,
+      error: "query_or_hash",
+    });
+    expect(validatePluginWebBaseUrl("https://example.com//evil.test")).toEqual({
+      ok: false,
+      error: "invalid_url",
+    });
+    expect(validatePluginWebBaseUrl("https://example.com/a/../b")).toEqual({
+      ok: false,
+      error: "invalid_url",
+    });
+    expect(validatePluginWebBaseUrl("https://example.com/a/./b")).toEqual({
+      ok: false,
+      error: "invalid_url",
+    });
+    expect(validatePluginWebBaseUrl("https://example.com/..")).toEqual({
+      ok: false,
+      error: "invalid_url",
+    });
   });
 
   it("builds encoded plugin surface URLs with param.* query parameters", () => {
     expect(
       buildPluginSurfaceWebUrl({
         baseUrl: "https://example.com/sub///",
-        serverId: "host alpha/1",
+        serverId: "host-alpha/1",
         surfaceId: "team-collab-bot-tasks",
         params: {
           hostId: "host alpha/1",
@@ -93,7 +119,7 @@ describe("shared/web-surface-url", () => {
         },
       }),
     ).toBe(
-      "https://example.com/sub/h/host%20alpha%2F1/plugin/team-collab/surface/team-collab-bot-tasks?param.hostId=host+alpha%2F1&param.botId=bot+1%262&param.direction=outbound",
+      "https://example.com/sub/h/host-alpha%2F1/plugin/team-collab/surface/team-collab-bot-tasks?param.hostId=host+alpha%2F1&param.botId=bot+1%262&param.direction=outbound",
     );
 
     expect(
@@ -133,6 +159,192 @@ describe("shared/web-surface-url", () => {
         surfaceId: "../evil",
       }),
     ).toBeNull();
+    expect(
+      buildPluginSurfaceWebUrl({
+        baseUrl: "https://example.com",
+        serverId: ".",
+        surfaceId: "team-collab-bot-tasks",
+      }),
+    ).toBeNull();
+    expect(
+      buildPluginSurfaceWebUrl({
+        baseUrl: "https://example.com",
+        serverId: "..",
+        surfaceId: "team-collab-bot-tasks",
+      }),
+    ).toBeNull();
+    expect(
+      buildPluginSurfaceWebUrl({
+        baseUrl: "https://example.com",
+        serverId: "srv\u0000id",
+        surfaceId: "team-collab-bot-tasks",
+      }),
+    ).toBeNull();
+    expect(
+      buildPluginSurfaceWebUrl({
+        baseUrl: "https://example.com",
+        serverId: "srv\\evil",
+        surfaceId: "team-collab-bot-tasks",
+      }),
+    ).toBeNull();
+    expect(
+      buildPluginSurfaceWebUrl({
+        baseUrl: "https://example.com",
+        serverId: "host alpha/1",
+        surfaceId: "team-collab-bot-tasks",
+      }),
+    ).toBeNull();
+  });
+
+  describe("isDesktopAppShell & shouldShowOpenInBrowserButton", () => {
+    const savedWindow = Reflect.get(globalThis, "window");
+    const savedNavigator = Reflect.get(globalThis, "navigator");
+    const savedLocation = Reflect.get(globalThis, "location");
+    const savedTauri = Reflect.get(globalThis, "__TAURI__");
+    const savedTauriInternals = Reflect.get(globalThis, "__TAURI_INTERNALS__");
+    const savedElectron = process.versions?.electron;
+
+    function restoreProp(target: object, key: PropertyKey, value: unknown) {
+      if (value === undefined) {
+        delete (target as Record<PropertyKey, unknown>)[key];
+      } else {
+        Object.defineProperty(target, key, {
+          value,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+
+    afterEach(() => {
+      restoreProp(globalThis, "window", savedWindow);
+      restoreProp(globalThis, "navigator", savedNavigator);
+      restoreProp(globalThis, "location", savedLocation);
+      restoreProp(globalThis, "__TAURI__", savedTauri);
+      restoreProp(globalThis, "__TAURI_INTERNALS__", savedTauriInternals);
+      if (process.versions) {
+        restoreProp(process.versions, "electron", savedElectron);
+      }
+    });
+
+    it("detects Tauri, Electron, and non-http(s) shells safely", () => {
+      expect(isDesktopAppShell()).toBe(false);
+
+      Object.defineProperty(globalThis, "__TAURI_INTERNALS__", {
+        value: {},
+        configurable: true,
+        writable: true,
+      });
+      expect(isDesktopAppShell()).toBe(true);
+      delete (globalThis as Record<string, unknown>).__TAURI_INTERNALS__;
+
+      Object.defineProperty(globalThis, "window", {
+        value: { __TAURI__: {} },
+        configurable: true,
+        writable: true,
+      });
+      expect(isDesktopAppShell()).toBe(true);
+      restoreProp(globalThis, "window", savedWindow);
+
+      Object.defineProperty(process.versions, "electron", {
+        value: "33.0.0",
+        configurable: true,
+        writable: true,
+      });
+      expect(isDesktopAppShell()).toBe(true);
+      restoreProp(process.versions, "electron", savedElectron);
+
+      Object.defineProperty(globalThis, "navigator", {
+        value: { userAgent: "Mozilla/5.0 Electron/33.0.0" },
+        configurable: true,
+        writable: true,
+      });
+      expect(isDesktopAppShell()).toBe(true);
+      restoreProp(globalThis, "navigator", savedNavigator);
+
+      Object.defineProperty(globalThis, "location", {
+        value: { protocol: "file:", origin: "null" },
+        configurable: true,
+        writable: true,
+      });
+      expect(isDesktopAppShell()).toBe(true);
+    });
+
+    it("applies visibility rules across mobile, desktop shells, and regular browsers", () => {
+      const targetUrl =
+        "http://127.0.0.1:6767/h/srv-01/plugin/team-collab/surface/team-collab-bot-graph";
+
+      // Missing URL always hides button
+      expect(
+        shouldShowOpenInBrowserButton({
+          platformOs: "ios",
+          url: null,
+          hasConfiguredWebBaseUrl: true,
+          isDesktopShell: true,
+        }),
+      ).toBe(false);
+
+      // Mobile native without config -> true
+      expect(
+        shouldShowOpenInBrowserButton({
+          platformOs: "ios",
+          url: targetUrl,
+          hasConfiguredWebBaseUrl: false,
+          isDesktopShell: false,
+        }),
+      ).toBe(true);
+      expect(
+        shouldShowOpenInBrowserButton({
+          platformOs: "android",
+          url: targetUrl,
+          hasConfiguredWebBaseUrl: false,
+          isDesktopShell: false,
+        }),
+      ).toBe(true);
+
+      // Desktop shells (Electron / Tauri / file:) without config -> true
+      expect(
+        shouldShowOpenInBrowserButton({
+          platformOs: "web",
+          url: targetUrl,
+          hasConfiguredWebBaseUrl: false,
+          isDesktopShell: true,
+        }),
+      ).toBe(true);
+
+      // Regular browser without config -> false
+      expect(
+        shouldShowOpenInBrowserButton({
+          platformOs: "web",
+          url: targetUrl,
+          hasConfiguredWebBaseUrl: false,
+          isDesktopShell: false,
+          currentOrigin: "http://127.0.0.1:4179",
+        }),
+      ).toBe(false);
+
+      // Regular browser with same-origin config -> false
+      expect(
+        shouldShowOpenInBrowserButton({
+          platformOs: "web",
+          url: targetUrl,
+          hasConfiguredWebBaseUrl: true,
+          isDesktopShell: false,
+          currentOrigin: "http://127.0.0.1:6767",
+        }),
+      ).toBe(false);
+
+      // Regular browser with cross-origin config -> true
+      expect(
+        shouldShowOpenInBrowserButton({
+          platformOs: "web",
+          url: targetUrl,
+          hasConfiguredWebBaseUrl: true,
+          isDesktopShell: false,
+          currentOrigin: "http://127.0.0.1:4179",
+        }),
+      ).toBe(true);
+    });
   });
 
   it("keeps TeamCollabSettingsSchema at v1 with safe optional webBaseUrl parsing", () => {

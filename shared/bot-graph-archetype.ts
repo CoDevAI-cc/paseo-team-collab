@@ -203,8 +203,10 @@ function detectDirectedCycle(adj: ReadonlyMap<string, ReadonlySet<string>>): boo
  *   multiple `teamSlug`, multiple hub bots, lateral edges not touching the single hub,
  *   peer-only collaboration without a hub, or directed cycles
  * - `flat`: >= 2 non-hidden bots in one scope/owner/team with zero bot-to-bot collab edges
- * - `hub_spoke`: exactly one hub (from `isPrimaryPersonalBot === true`, or when none is set,
- *   from real `delegation` out-degree >= 1) with all collab edges incident to that hub and no cycle
+ * - `hub_spoke`: exactly one hub (from `isPrimaryPersonalBot === true`—preserving `hub_spoke`
+ *   when `>= 2` visible bots share 1 explicit primary hub—or when none is set, from real
+ *   `delegation` out-degree >= 1) with all collab edges incident to that hub and no cycle;
+ *   multiple explicit `isPrimaryPersonalBot` bots classify as `hybrid`
  */
 export function inferOrgArchetype(input: {
   readonly bots: readonly BotGraphArchetypeBotInput[];

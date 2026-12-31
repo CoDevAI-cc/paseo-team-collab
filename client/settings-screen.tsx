@@ -1242,6 +1242,9 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         ...settings.values,
         ...patch,
       };
+      if ("webBaseUrl" in patch && patch.webBaseUrl === undefined) {
+        delete nextValues.webBaseUrl;
+      }
       const saved = await settings.save(nextValues, settings.revision);
       if (saved) {
         if (nextValues.soundAlerts) {
@@ -3189,28 +3192,33 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                   label={t("settings.saveBudgetAction")}
                   variant="secondary"
                   compactSize
-                  disabled={!policiesEditable}
+                  disabled={!policiesEditable || settings.saving}
                   theme={theme}
                   compactLayout={layout.compact}
                   onPress={() => {
-                    const trimmed = webBaseUrlDraft.trim();
-                    const checked = validatePluginWebBaseUrl(trimmed);
-                    if (!checked.ok) {
-                      let message = t("settings.validationWebBaseUrlInvalid");
-                      if (checked.error === "disallowed_protocol") {
-                        message = t("settings.validationWebBaseUrlProtocol");
-                      } else if (checked.error === "embedded_credentials") {
-                        message = t("settings.validationWebBaseUrlCredentials");
-                      } else if (checked.error === "query_or_hash") {
-                        message = t("settings.validationWebBaseUrlQueryOrHash");
+                    void (async () => {
+                      const trimmed = webBaseUrlDraft.trim();
+                      const checked = validatePluginWebBaseUrl(trimmed);
+                      if (!checked.ok) {
+                        let message = t("settings.validationWebBaseUrlInvalid");
+                        if (checked.error === "disallowed_protocol") {
+                          message = t("settings.validationWebBaseUrlProtocol");
+                        } else if (checked.error === "embedded_credentials") {
+                          message = t("settings.validationWebBaseUrlCredentials");
+                        } else if (checked.error === "query_or_hash") {
+                          message = t("settings.validationWebBaseUrlQueryOrHash");
+                        }
+                        setWebBaseUrlError(message);
+                        toast.error(message);
+                        return;
                       }
-                      setWebBaseUrlError(message);
-                      toast.error(message);
-                      return;
-                    }
-                    setWebBaseUrlError(null);
-                    setWebBaseUrlDraft(trimmed ? checked.value : "");
-                    void updatePolicy({ webBaseUrl: trimmed ? checked.value : undefined });
+                      setWebBaseUrlError(null);
+                      const nextValue = trimmed ? checked.value : undefined;
+                      const ok = await updatePolicy({ webBaseUrl: nextValue });
+                      if (ok) {
+                        setWebBaseUrlDraft(trimmed ? checked.value : "");
+                      }
+                    })();
                   }}
                 />
               </View>
