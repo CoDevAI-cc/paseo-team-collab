@@ -827,7 +827,7 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       en.liveStagePendingReview,
       en.liveStageBlocked,
       en.liveStageDone,
-    ]).toEqual(["Pending", "In Progress", "Review", "Blocked", "Done"]);
+    ]).toEqual(["Awaiting reply", "In Progress", "Review", "Blocked", "Done"]);
     expect(en.liveOutSummaryWsAgentsOne).toBe("{{ws}} ws · {{agents}} agent");
   });
 

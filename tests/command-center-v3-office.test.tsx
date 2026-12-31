@@ -377,15 +377,23 @@ describe("Command Center v3 PR-5 — Cartoon 3-Floor Digital Office & CMO Copy",
     expect(zhBg.ccBotIdle).toBe("空闲");
     expect(zhBg.ccBotRunning).toBe("进行中");
     expect(zhBg.ccBotReplyCount).toBe("待回复 {{count}}");
-    expect(zhBg.taskPanelGlobalSummary).toContain("主任务");
+    expect(zhBg.taskPanelGlobalSummary).toContain("根线程可归档");
+    expect(zhBg.taskPanelGlobalSummary).toContain("子任务");
+    expect(zhBg.taskPanelGlobalSummary).not.toContain("主任务");
     expect(zhBg.taskPanelGlobalSummary).not.toContain("根会话");
+    expect(zhBg.taskPanelRootSubCaption).toContain("执行");
+    expect(zhBg.taskPanelRootSubCaption).toContain("任务");
+    expect(zhBg.taskPanelRootSubCaption).not.toBe(zhBg.taskPanelGlobalSummary);
     expect(zhBg.liveP1Title).toBe("主任务进展");
 
-    // P1-2: Explicit dimensions in alert bar summary
-    expect(zhBg.alertSummaryBlockedAndReply).toContain("主任务");
-    expect(zhBg.alertSummaryBlockedAndReply).toContain("位助手待回复");
-    expect(zhBg.alertSummaryBlockedAndReply).toContain("条线程");
-    expect(zhBg.alertSummaryReplyOnly).toContain("位助手待回复");
+    // P1-2: Explicit dimensions in live composed alert summary keys (dead legacy keys removed)
+    expect(zhBg.alertSummaryBlockedAndReply).toBeUndefined();
+    expect(zhBg.alertSummaryBlockedOnly).toBeUndefined();
+    expect(zhBg.alertSummaryReplyOnly).toBeUndefined();
+    expect(zhBg.alertPartMainTasks).toContain("主任务");
+    expect(zhBg.alertPartAssistants).toContain("位助手待回复");
+    expect(zhBg.alertPartReplyThreads).toContain("条线程");
+    expect(zhBg.alertSummaryComposedReply).toContain("{{assistants}}");
 
     // P1-3: Remove awkward / abstract phrases
     expect(zhBg.ccGroupSettled).toBe("已停稳");
@@ -608,10 +616,11 @@ describe("Command Center v3 PR-5 — Cartoon 3-Floor Digital Office & CMO Copy",
     expect(blockedWorkers.length).toBeGreaterThanOrEqual(1);
     act(() => multiPrivTree.unmount());
 
-    // 4. alertSummaryBlockedOnly has no redundant 0-reply suffix (M3)
+    // 4. alertSummaryComposedBlocked has no redundant 0-reply suffix (legacy dead key removed)
     const zhBg = zhMessages.botGraph as Record<string, string>;
-    expect(zhBg.alertSummaryBlockedOnly).toBeDefined();
-    expect(zhBg.alertSummaryBlockedOnly).not.toContain("待回复");
+    expect(zhBg.alertSummaryBlockedOnly).toBeUndefined();
+    expect(zhBg.alertSummaryComposedBlocked).toBeDefined();
+    expect(zhBg.alertSummaryComposedBlocked).not.toContain("待回复");
 
     // 5. BotGraphBlockedDrawerBody fires onToast on reply-and-dispatch success (P1-4b)
     const onToast = vi.fn();

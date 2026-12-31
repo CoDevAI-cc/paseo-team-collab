@@ -892,41 +892,79 @@ export function BotCommandCenterTaskPanel({
                         </Pressable>
                       ) : null}
 
-                      {!isTerminal ? (
-                        <>
-                          <Pressable
-                            testID={`cc-task-accept-${choice.rootTaskId}`}
-                            accessibilityRole="button"
-                            hitSlop={actionHitSlop}
-                            disabled={isBusy}
-                            onPress={() =>
-                              void handleTaskAction({
-                                taskId: choice.rootTaskId,
-                                action: "accept",
-                                expectedUpdatedAt: choice.updatedAt,
-                              })
-                            }
+                      {stage === "pending_confirm" ? (
+                        <Pressable
+                          testID={`cc-task-reply-${choice.rootTaskId}`}
+                          accessibilityRole="button"
+                          hitSlop={actionHitSlop}
+                          onPress={() =>
+                            onOpenBlockedForRoot
+                              ? onOpenBlockedForRoot(choice)
+                              : onOpenRootTask(choice.rootTaskId)
+                          }
+                          style={[
+                            styles.actionBtn,
+                            compact && styles.actionBtnCompact,
+                            { backgroundColor: palette.warnSoft, borderColor: palette.warnBorder },
+                          ]}
+                        >
+                          <Text
+                            numberOfLines={1}
                             style={[
-                              styles.actionBtn,
-                              compact && styles.actionBtnCompact,
-                              {
-                                backgroundColor: palette.okSoft,
-                                borderColor: palette.okBorder,
-                                opacity: isBusy ? 0.6 : 1,
-                              },
+                              styles.actionBtnText,
+                              compact && styles.actionBtnTextCompact,
+                              { color: palette.warn },
                             ]}
                           >
-                            <Text
-                              numberOfLines={1}
+                            {t("botGraph.taskPanelReplyAction")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+
+                      {!isTerminal ? (
+                        <>
+                          {stage === "pending_review" || stage === "in_progress" ? (
+                            <Pressable
+                              testID={`cc-task-accept-${choice.rootTaskId}`}
+                              accessibilityRole="button"
+                              hitSlop={actionHitSlop}
+                              disabled={isBusy}
+                              onPress={() =>
+                                void handleTaskAction({
+                                  taskId: choice.rootTaskId,
+                                  action: "accept",
+                                  expectedUpdatedAt: choice.updatedAt,
+                                })
+                              }
                               style={[
-                                styles.actionBtnText,
-                                compact && styles.actionBtnTextCompact,
-                                { color: palette.ok },
+                                styles.actionBtn,
+                                compact && styles.actionBtnCompact,
+                                {
+                                  backgroundColor:
+                                    stage === "pending_review" ? palette.okSoft : palette.surface2,
+                                  borderColor:
+                                    stage === "pending_review" ? palette.okBorder : palette.border,
+                                  opacity: isBusy ? 0.6 : 1,
+                                },
                               ]}
                             >
-                              {t("botGraph.taskPanelAcceptAction")}
-                            </Text>
-                          </Pressable>
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  styles.actionBtnText,
+                                  compact && styles.actionBtnTextCompact,
+                                  {
+                                    color:
+                                      stage === "pending_review"
+                                        ? palette.ok
+                                        : palette.textSecondary,
+                                  },
+                                ]}
+                              >
+                                {t("botGraph.taskPanelAcceptAction")}
+                              </Text>
+                            </Pressable>
+                          ) : null}
 
                           <Pressable
                             testID={`cc-task-close-${choice.rootTaskId}`}
@@ -1083,7 +1121,7 @@ export function BotCommandCenterTaskPanel({
                             <View style={[styles.subtaskDot, { backgroundColor: dotColor }]} />
                             <Icon name={subIcon} size={11} color={palette.textMuted} />
                             <Text
-                              numberOfLines={1}
+                              numberOfLines={2}
                               style={[styles.subtaskTitle, { color: palette.text }]}
                             >
                               {sub.title}
@@ -1272,7 +1310,7 @@ const styles = StyleSheet.create({
   },
   cardTitleRow: {
     flexDirection: "row",
-    alignItems: "center",
+    alignItems: "flex-start",
     gap: 6,
   },
   taskIconBox: {

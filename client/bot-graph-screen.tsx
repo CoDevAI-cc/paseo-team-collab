@@ -1877,7 +1877,7 @@ export function BotGraphScreen({
             </Text>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={t("botGraph.closeDrawerA11y")}
+              accessibilityLabel={t("botGraph.closeActionA11y")}
               onPress={() => setShowFilterPopover(false)}
             >
               <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
@@ -2034,6 +2034,17 @@ export function BotGraphScreen({
     }
   }, [topology, liveP0Items]);
 
+  const upstreamWaitingBotCount = useMemo(
+    () =>
+      topology
+        ? topology.bots.filter(
+            (b) =>
+              !b.hidden &&
+              (b.status === "delegation_waiting" || (b.delegationWaitingCount ?? 0) > 0),
+          ).length
+        : 0,
+    [topology],
+  );
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const renderP0ActionStrip = (compact: boolean) => {
     if (liveP0Items.length === 0 && blockedTaskCount === 0 && needsReplyThreadCount === 0) {
@@ -2047,6 +2058,20 @@ export function BotGraphScreen({
           >
             {t("botGraph.p0Empty")}
           </Text>
+          {upstreamWaitingBotCount > 0 ? (
+            <Text
+              testID="bot-graph-p0-upstream-note"
+              numberOfLines={1}
+              style={{ fontSize: 11, color: theme.colors.foregroundMuted, flexShrink: 1 }}
+            >
+              {t(
+                upstreamWaitingBotCount === 1
+                  ? "botGraph.p0EmptyUpstreamNoteOne"
+                  : "botGraph.p0EmptyUpstreamNote",
+                { count: upstreamWaitingBotCount },
+              )}
+            </Text>
+          ) : null}
         </View>
       );
     }
@@ -2347,7 +2372,7 @@ export function BotGraphScreen({
           </Text>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={t("botGraph.closeDrawerA11y")}
+            accessibilityLabel={t("botGraph.closeActionA11y")}
             onPress={() => setShowTruncatedPopover(false)}
           >
             <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
@@ -3517,7 +3542,7 @@ export function BotGraphScreen({
         <Pressable
           testID="bot-graph-truncated-backdrop"
           accessibilityRole="button"
-          accessibilityLabel={t("botGraph.closeDrawerA11y")}
+          accessibilityLabel={t("botGraph.closeActionA11y")}
           onPress={() => {
             setShowTruncatedPopover(false);
             setShowFilterPopover(false);
@@ -3753,9 +3778,19 @@ export function BotGraphScreen({
                         const blockedSubtask = (topology.tasks ?? []).find(
                           (tk) => tk.rootTaskId === choice.rootTaskId && tk.status === "blocked",
                         );
+                        const replyThread = !blockedSubtask
+                          ? (topology.threads ?? []).find(
+                              (thr) =>
+                                (thr.needsReply || thr.runtimeStatus === "needs_input") &&
+                                (thr.relatedRootTaskIds ?? []).includes(choice.rootTaskId),
+                            )
+                          : undefined;
                         const targetBot =
                           (blockedSubtask
                             ? topology.bots.find((b) => b.botId === blockedSubtask.ownerBotId)
+                            : undefined) ??
+                          (replyThread
+                            ? topology.bots.find((b) => b.botId === replyThread.botId)
                             : undefined) ??
                           topology.bots.find((b) => b.botId === choice.ownerBotId) ??
                           topology.bots[0];
@@ -3963,7 +3998,7 @@ export function BotGraphScreen({
                 <Pressable
                   testID="cc-toast-close-btn"
                   accessibilityRole="button"
-                  accessibilityLabel={t("botGraph.closeDrawerA11y")}
+                  accessibilityLabel={t("botGraph.closeActionA11y")}
                   hitSlop={16}
                   onPress={() => setToastState(null)}
                 >

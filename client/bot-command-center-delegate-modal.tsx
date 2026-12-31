@@ -397,74 +397,83 @@ export function BotCommandCenterDelegateModal({
               />
             </View>
           ) : (
-            <ScrollView
-              nestedScrollEnabled
-              showsHorizontalScrollIndicator={false}
-              style={styles.workspaceScroll}
-              contentContainerStyle={styles.chipWrap}
-            >
-              <Pressable
-                testID="cc-delegate-ws-auto"
-                accessibilityRole="button"
-                accessibilityState={{ selected: workspaceId === null }}
-                disabled={submitting}
-                onPress={() => setWorkspaceId(null)}
-                style={[
-                  styles.smallChip,
-                  {
-                    backgroundColor: workspaceId === null ? palette.accentSoft : palette.surface2,
-                    borderColor: workspaceId === null ? palette.accent : palette.border,
-                  },
-                ]}
+            <View style={styles.workspaceScrollOuter}>
+              <ScrollView
+                nestedScrollEnabled
+                showsVerticalScrollIndicator
+                style={styles.workspaceScroll}
+                contentContainerStyle={[styles.chipWrap, styles.workspaceScrollContent]}
               >
-                <Text
+                <Pressable
+                  testID="cc-delegate-ws-auto"
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: workspaceId === null }}
+                  disabled={submitting}
+                  onPress={() => setWorkspaceId(null)}
                   style={[
-                    styles.smallChipText,
+                    styles.smallChip,
                     {
-                      color: workspaceId === null ? palette.accent : palette.text,
-                      fontWeight: workspaceId === null ? "600" : "400",
+                      backgroundColor: workspaceId === null ? palette.accentSoft : palette.surface2,
+                      borderColor: workspaceId === null ? palette.accent : palette.border,
                     },
                   ]}
                 >
-                  {t("botGraph.delegateWorkspaceAuto")}
-                </Text>
-              </Pressable>
-              {selectableWorkspaces.map((ws) => {
-                const wsId = ws.workspaceId!;
-                const selected = workspaceId === wsId;
-                const label = sanitizeLiveText(formatWorkspaceLabel(ws)) || wsId;
-                return (
-                  <Pressable
-                    key={wsId}
-                    testID={`cc-delegate-ws-${wsId}`}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected }}
-                    disabled={submitting}
-                    onPress={() => setWorkspaceId(wsId)}
+                  <Text
                     style={[
-                      styles.smallChip,
+                      styles.smallChipText,
                       {
-                        backgroundColor: selected ? palette.accentSoft : palette.surface2,
-                        borderColor: selected ? palette.accent : palette.border,
+                        color: workspaceId === null ? palette.accent : palette.text,
+                        fontWeight: workspaceId === null ? "600" : "400",
                       },
                     ]}
                   >
-                    <Text
-                      numberOfLines={1}
+                    {t("botGraph.delegateWorkspaceAuto")}
+                  </Text>
+                </Pressable>
+                {selectableWorkspaces.map((ws) => {
+                  const wsId = ws.workspaceId!;
+                  const selected = workspaceId === wsId;
+                  const label = sanitizeLiveText(formatWorkspaceLabel(ws)) || wsId;
+                  return (
+                    <Pressable
+                      key={wsId}
+                      testID={`cc-delegate-ws-${wsId}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      disabled={submitting}
+                      onPress={() => setWorkspaceId(wsId)}
                       style={[
-                        styles.smallChipText,
+                        styles.smallChip,
                         {
-                          color: selected ? palette.accent : palette.text,
-                          fontWeight: selected ? "600" : "400",
+                          backgroundColor: selected ? palette.accentSoft : palette.surface2,
+                          borderColor: selected ? palette.accent : palette.border,
                         },
                       ]}
                     >
-                      {label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.smallChipText,
+                          {
+                            color: selected ? palette.accent : palette.text,
+                            fontWeight: selected ? "600" : "400",
+                          },
+                        ]}
+                      >
+                        {label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+              {selectableWorkspaces.length > 4 ? (
+                <View
+                  testID="cc-delegate-workspace-scroll-fade"
+                  pointerEvents="none"
+                  style={[styles.workspaceScrollFade, { backgroundColor: palette.surface1 }]}
+                />
+              ) : null}
+            </View>
           )}
         </View>
       ) : null}
@@ -768,8 +777,22 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     gap: 8,
   },
+  workspaceScrollOuter: {
+    position: "relative",
+  },
   workspaceScroll: {
     maxHeight: 96,
+  },
+  workspaceScrollContent: {
+    paddingBottom: 14,
+  },
+  workspaceScrollFade: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 14,
+    opacity: 0.72,
   },
   workspaceStrip: {
     flexGrow: 0,
