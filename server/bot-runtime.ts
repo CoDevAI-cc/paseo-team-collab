@@ -11218,6 +11218,12 @@ export class BotRuntime {
             }),
           getGuardrailStatus: (targetBot, nowMs) =>
             this.getScheduler?.()?.getGuardrailStatus(targetBot, nowMs) ?? null,
+          isScheduledRunActive: () =>
+            this.isScheduledRunContext(
+              sourceThreadId ? this.memoryStore.getThread(sourceThreadId) : null,
+              sourceThreadId,
+              reqAgentId,
+            ),
           createHandoffThread: (handoffInput, paseoArg) =>
             this.createThread(
               {
