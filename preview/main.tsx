@@ -107,6 +107,9 @@ if (graphViewModeRaw === "indicator" || graphViewModeRaw === "office") {
 } else if (view === "office") {
   graphViewModeParam = "office";
 }
+const ecoViewRaw = search.get("ecoView")?.trim() || null;
+const ecoViewParam: "list" | "map" | null =
+  ecoViewRaw === "list" || ecoViewRaw === "map" ? ecoViewRaw : null;
 const graphRootTaskParam = search.get("rootTaskId")?.trim() || null;
 const graphRootTaskIdsRaw = search.get("rootTaskIds")?.trim() || "";
 const graphRootTaskIdsParam = graphRootTaskIdsRaw
@@ -246,6 +249,7 @@ function SingleView({
     hostId: string;
     tab?: string;
     viewMode?: string;
+    ecoView?: string;
     rootTaskId?: string;
     rootTaskIds?: string;
     taskId?: string;
@@ -419,6 +423,7 @@ function SingleView({
       hostId: "mac-studio-01",
       tab: activeView === "office" ? "topology" : graphTabParam,
       ...(graphViewModeParam ? { viewMode: graphViewModeParam } : {}),
+      ...(ecoViewParam ? { ecoView: ecoViewParam } : {}),
       ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),
       ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
       ...(graphTaskIdParam ? { taskId: graphTaskIdParam } : {}),

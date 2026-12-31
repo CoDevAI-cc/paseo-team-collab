@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import {
@@ -12,7 +12,11 @@ import {
 } from "../shared/contracts.js";
 import { isDarkSurface } from "../shared/identity-palette.js";
 import { withColorAlpha } from "./appearance.js";
-import { BotCommandCenterEcoView } from "./bot-command-center-eco-view.js";
+import {
+  BotCommandCenterEcoView,
+  ECO_NARROW_BREAKPOINT,
+  type EcoViewMode,
+} from "./bot-command-center-eco-view.js";
 import { BotCommandCenterFlowView } from "./bot-command-center-flow-view.js";
 import { buildCommandCenterGroups, type CommandCenterGroupBy } from "./bot-command-center-model.js";
 import { BotCommandCenterTaskPanel } from "./bot-command-center-task-panel.js";
@@ -41,6 +45,8 @@ export interface BotGraphLiveViewProps {
   hideRightRail?: boolean;
   isActive?: boolean;
   diagramMode?: CommandCenterDiagramMode;
+  ecoViewMode?: EcoViewMode;
+  onChangeEcoViewMode?(next: EcoViewMode): void;
   defaultGroupBy?: CommandCenterGroupBy;
   selectedKey: string | null;
   containerWidth: number;
@@ -77,6 +83,8 @@ export function BotGraphLiveView({
   showIdleBots,
   hideRightRail = false,
   diagramMode = "eco",
+  ecoViewMode,
+  onChangeEcoViewMode,
   defaultGroupBy = "status",
   selectedKey,
   containerWidth,
@@ -215,6 +223,36 @@ export function BotGraphLiveView({
   } else if (diagramMode === "eco") {
     modeHintKey = groupBy === "status" ? "botGraph.ccEcoHintStatus" : "botGraph.ccEcoHintProject";
   }
+
+  const ecoUsesHorizontalScroll = Platform.OS === "web" && graphPanelWidth >= ECO_NARROW_BREAKPOINT;
+
+  const ecoContent =
+    diagramMode === "eco" ? (
+      <ScrollView
+        style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
+        contentContainerStyle={styles.stageScrollVContent}
+      >
+        <BotCommandCenterEcoView
+          topology={topology}
+          extraEdges={show30dOverlay ? historyOverlayEdges : undefined}
+          visibleBots={visibleBots}
+          groups={groupedData.groups}
+          groupBy={groupBy}
+          show30dOverlay={show30dOverlay}
+          motionEnabled={motionEnabled}
+          ecoViewMode={ecoViewMode}
+          onChangeEcoViewMode={onChangeEcoViewMode}
+          selectedKey={selectedKey}
+          containerWidth={graphPanelWidth}
+          availableHeight={stageHeight}
+          palette={activePalette}
+          theme={theme}
+          onSelect={onSelect}
+          onOpenBotSchedules={onOpenBotSchedules}
+          onOpenBotBlockedTasks={onOpenBotBlockedTasks}
+        />
+      </ScrollView>
+    ) : null;
 
   const graphPanelContent = (
     <View
@@ -577,39 +615,19 @@ export function BotGraphLiveView({
             />
           </ScrollView>
         ) : null}
-        {diagramMode === "eco" ? (
+        {diagramMode === "eco" && !ecoUsesHorizontalScroll ? ecoContent : null}
+        {diagramMode === "eco" && ecoUsesHorizontalScroll ? (
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator
             style={[styles.stageScrollH, { backgroundColor: activePalette.bg }]}
             contentContainerStyle={styles.stageScrollHContent}
           >
-            <ScrollView
-              style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
-              contentContainerStyle={styles.stageScrollVContent}
-            >
-              <BotCommandCenterEcoView
-                topology={topology}
-                extraEdges={show30dOverlay ? historyOverlayEdges : undefined}
-                visibleBots={visibleBots}
-                groups={groupedData.groups}
-                groupBy={groupBy}
-                show30dOverlay={show30dOverlay}
-                motionEnabled={motionEnabled}
-                selectedKey={selectedKey}
-                containerWidth={graphPanelWidth}
-                availableHeight={stageHeight}
-                palette={activePalette}
-                theme={theme}
-                onSelect={onSelect}
-                onOpenBotSchedules={onOpenBotSchedules}
-                onOpenBotBlockedTasks={onOpenBotBlockedTasks}
-              />
-            </ScrollView>
+            {ecoContent}
           </ScrollView>
         ) : null}
 
-        {graphPanelWidth < 908 && diagramMode === "eco" ? (
+        {ecoUsesHorizontalScroll && graphPanelWidth < 908 && diagramMode === "eco" ? (
           <View
             testID="bot-live-canvas-scroll-fade"
             pointerEvents="none"
