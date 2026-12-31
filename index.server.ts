@@ -4972,8 +4972,8 @@ export default function contribute(
                 managedBot.ownerMemberId,
                 activeThreadId,
               );
-              botGraphServiceRef?.invalidateTopologyCache();
             }
+            botGraphServiceRef?.invalidateTopologyCache();
           } catch {
             // Ignore thread turn-start state update errors
           }

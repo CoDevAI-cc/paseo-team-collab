@@ -35,6 +35,7 @@ export interface BotAvatarProps {
   showHostDot?: boolean;
   unreadCount?: number;
   unreadMessageCount?: number;
+  blockedByCalleeCount?: number;
   evolutionCount?: number;
   pinned?: boolean;
   showBadges?: boolean;
@@ -52,6 +53,7 @@ export const BotAvatar = memo(function BotAvatar({
   showHostDot = false,
   unreadCount = 0,
   unreadMessageCount,
+  blockedByCalleeCount = 0,
   evolutionCount = 0,
   pinned = false,
   showBadges = true,
@@ -130,12 +132,18 @@ export const BotAvatar = memo(function BotAvatar({
     statusPillTextColor = pickReadableForeground(statusPillBg);
   } else if (status === "needs_input") {
     statusPillText = "?";
-    statusPillBg = theme.colors.statusWarning;
-    statusPillTextColor = pickReadableForeground(statusPillBg);
+    statusPillBg = theme.colors.surface1;
+    statusPillBorder = theme.colors.statusWarning;
+    statusPillTextColor = theme.colors.statusWarning;
   } else if (status === "error") {
     statusPillText = "!";
     statusPillBg = theme.colors.statusDanger;
     statusPillTextColor = pickReadableForeground(statusPillBg);
+  } else if (blockedByCalleeCount > 0) {
+    statusPillText = blockedByCalleeCount > 9 ? "9+" : String(blockedByCalleeCount);
+    statusPillBg = theme.colors.surface1;
+    statusPillBorder = theme.colors.statusWarning;
+    statusPillTextColor = theme.colors.statusWarning;
   } else if (effectiveUnreadMessages > 0 || (status === "unread" && effectiveEvolution === 0)) {
     const effectiveUnread = Math.max(1, effectiveUnreadMessages);
     statusPillText = effectiveUnread > 9 ? "9+" : String(effectiveUnread);

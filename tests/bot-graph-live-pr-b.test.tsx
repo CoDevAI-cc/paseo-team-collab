@@ -1340,6 +1340,20 @@ describe("PR-B Live Redesign", () => {
       kind: "downstream",
       count: 1,
     });
+    const permBot = {
+      ...calleeBot,
+      botId: "bot-perm",
+      nodeKey: "bot:bot-perm",
+      status: "waiting_permission" as const,
+      waitingPermissionCount: 1,
+      delegationWaitingCount: 0,
+      unreadThreadCount: 0,
+      threadSummaries: [],
+    };
+    expect(computeLiveBotCornerBadges({ bot: permBot, historyCount: 0 }).status).toEqual({
+      kind: "waiting_permission",
+      count: 1,
+    });
     expect(computeLiveBotCornerBadges({ bot: unreadBot, historyCount: 0 }).status).toEqual({
       kind: "unread",
       count: 2,

@@ -2400,6 +2400,7 @@ export class BotRuntime {
         actorMemberId,
         rawThreads,
         liveStates,
+        [],
       );
       activeThreadsByBot.set(bot.id, evaluated.threads);
       activeThreadIdSetByBot.set(bot.id, new Set(evaluated.threads.map((thr) => thr.threadId)));

@@ -441,6 +441,9 @@ function resolveRoomDisplayTitle(
   if (room.groupKey === "workspace:active-agents") {
     return t("botGraph.officeRoomActiveAgents");
   }
+  if (room.groupKey === "member:general") {
+    return t("botGraph.officeRoomGeneralWorkspace");
+  }
   if (room.isHubRoom) {
     const baseLabel = sanitizeOfficeLabel(room.label, "");
     const title =
@@ -555,14 +558,12 @@ function resolveStatusLabel(status: string | null | undefined, t: TeamCollabTran
 
 function resolveDeskStatusTone(
   status: string | null | undefined,
-): "blocked" | "pending" | "running" | "idle" {
+): "waiting_permission" | "blocked" | "pending" | "running" | "idle" {
   const normalized = (status ?? "idle").trim().toLowerCase();
-  if (
-    normalized === "blocked" ||
-    normalized === "error" ||
-    normalized === "waiting_permission" ||
-    normalized === "failed"
-  ) {
+  if (normalized === "waiting_permission") {
+    return "waiting_permission";
+  }
+  if (normalized === "blocked" || normalized === "error" || normalized === "failed") {
     return "blocked";
   }
   if (normalized === "needs_input") return "pending";
@@ -1185,7 +1186,9 @@ function OfficeIsometricSvg({
     let screenColor = palette.isDark ? "#475569" : "#a8bed6";
     if (tone === "running") screenColor = theme.colors.statusSuccess;
     else if (tone === "blocked") screenColor = theme.colors.statusDanger;
-    else if (tone === "pending") screenColor = theme.colors.statusWarning;
+    else if (tone === "waiting_permission" || tone === "pending") {
+      screenColor = theme.colors.statusWarning;
+    }
 
     const handleActivate = () => {
       if (slot.kind === "bot" && bot) {
@@ -1485,17 +1488,28 @@ function OfficeIsometricSvg({
           : badges.firstScheduleTime;
     }
 
-    // Status badge (priority 2): anchored cleanly above right shoulder
+    // Status badge (priority 2): bots above right shoulder; subagents centered left of monitor to avoid covering adjacent bot heads
     if (statusBadgeText) {
       const badgeW = Math.max(20, estimateTextWidth(statusBadgeText, 10) + 12);
       const badgeFg = pickReadableForeground(statusBadgeColor, theme.colors.accentForeground);
+      const badgeBaseX = isSubagent ? dxCenter - badgeW - 6 : dxCenter + 10;
+      const badgeBaseY = isSubagent ? dyCenter - 16 : dyCenter - 36;
       overlayItems.push({
         key: `${slot.slotId}:status`,
         priority: 2,
-        baseX: dxCenter + 10,
-        baseY: dyCenter - 36,
+        baseX: badgeBaseX,
+        baseY: badgeBaseY,
         width: badgeW,
         height: 17,
+        candidateOffsets: isSubagent
+          ? [
+              [0, 0],
+              [-14, 0],
+              [0, -14],
+              [-16, -14],
+              [0, 14],
+            ]
+          : undefined,
         element: (box) =>
           React.createElement(
             "g",
@@ -2476,8 +2490,9 @@ function OfficeFallbackList({
               }
               let dotColor = theme.colors.foregroundMuted;
               if (tone === "blocked") dotColor = theme.colors.statusDanger;
-              else if (tone === "pending") dotColor = theme.colors.statusWarning;
-              else if (tone === "running") dotColor = theme.colors.statusSuccess;
+              else if (tone === "waiting_permission" || tone === "pending") {
+                dotColor = theme.colors.statusWarning;
+              } else if (tone === "running") dotColor = theme.colors.statusSuccess;
 
               return (
                 <Pressable
@@ -2852,7 +2867,28 @@ export function BotDigitalOfficeView({
             <View style={styles.legendItem}>
               <View style={[styles.legendDot, { backgroundColor: theme.colors.statusWarning }]} />
               <Text style={[styles.legendText, { color: theme.colors.foregroundMuted }]}>
+                {t("botGraph.officeLegendWaitingPermission")}
+              </Text>
+            </View>
+            <View style={styles.legendItem}>
+              <View
+                style={[
+                  styles.legendDot,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderWidth: 1.5,
+                    borderColor: theme.colors.statusWarning,
+                  },
+                ]}
+              />
+              <Text style={[styles.legendText, { color: theme.colors.foregroundMuted }]}>
                 {t("botGraph.officeLegendPending")}
+              </Text>
+            </View>
+            <View style={styles.legendItem}>
+              <View style={[styles.legendDot, { backgroundColor: theme.colors.foregroundMuted }]} />
+              <Text style={[styles.legendText, { color: theme.colors.foregroundMuted }]}>
+                {t("botGraph.officeLegendDelegationWaiting")}
               </Text>
             </View>
             <View style={styles.legendItem}>

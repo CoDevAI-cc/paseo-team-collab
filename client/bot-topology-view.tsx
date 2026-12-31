@@ -2293,7 +2293,8 @@ export function BotTopologyView({
                           b.status !== "waiting_permission" &&
                           b.status !== "needs_input" &&
                           b.status !== "error" &&
-                          b.status !== "running"
+                          b.status !== "running" &&
+                          b.status !== "paused"
                             ? t("botGraph.blockedByCalleeCount", {
                                 count: b.blockedByCalleeCount ?? 0,
                               })
@@ -2886,7 +2887,8 @@ export function BotTopologyView({
                             b.status !== "waiting_permission" &&
                             b.status !== "needs_input" &&
                             b.status !== "error" &&
-                            b.status !== "running"
+                            b.status !== "running" &&
+                            b.status !== "paused"
                               ? t("botGraph.blockedByCalleeCount", {
                                   count: b.blockedByCalleeCount ?? 0,
                                 })

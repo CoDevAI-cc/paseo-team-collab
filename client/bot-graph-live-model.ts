@@ -64,7 +64,15 @@ export interface LiveP0Item {
 }
 
 export interface LiveBotStatusBadgeInfo {
-  readonly kind: "blocked" | "pending" | "downstream" | "upstream" | "unread" | "running" | "idle";
+  readonly kind:
+    | "waiting_permission"
+    | "blocked"
+    | "pending"
+    | "downstream"
+    | "upstream"
+    | "unread"
+    | "running"
+    | "idle";
   readonly count: number;
 }
 
@@ -803,15 +811,15 @@ export function computeLiveBotCornerBadges(params: {
     : null;
 
   let status: LiveBotStatusBadgeInfo;
-  if (
-    bot.waitingPermissionCount > 0 ||
-    bot.status === "waiting_permission" ||
-    bot.status === "error" ||
-    bot.driftAlertTaskCount > 0
-  ) {
+  if (bot.waitingPermissionCount > 0 || bot.status === "waiting_permission") {
+    status = {
+      kind: "waiting_permission",
+      count: Math.max(1, bot.waitingPermissionCount),
+    };
+  } else if (bot.status === "error" || bot.driftAlertTaskCount > 0) {
     status = {
       kind: "blocked",
-      count: Math.max(1, bot.waitingPermissionCount || bot.driftAlertTaskCount),
+      count: Math.max(1, bot.driftAlertTaskCount),
     };
   } else if ((bot.needsReplyThreadCount ?? 0) > 0 || bot.status === "needs_input") {
     status = {

@@ -77,10 +77,16 @@ export function deriveBotThreadRuntimeStatus(input: BotThreadStatusInput): BotTh
   const isAsksUser = Boolean(input.lastTurnAsksUser || input.lastTurnStopKind === "asks_user");
   const isFailedStop = input.lastTurnStopKind === "failed" || input.lastTurnStopKind === "quota";
   const isCompletedUnread = isIsoAfter(input.lastTurnCompletedAt ?? null, input.lastReadAt ?? null);
-  const isUnackedAsksUser =
-    isAsksUser && (input.lastTurnCompletedAt ? isCompletedUnread : !input.lastReadAt);
-  const hasInputSignal = isUnackedAsksUser || isAttentionQuestion;
   const isDelegation = input.threadKind === "delegation";
+  let isUnackedAsksUser = false;
+  if (isAsksUser) {
+    if (isDelegation) {
+      isUnackedAsksUser = true;
+    } else {
+      isUnackedAsksUser = input.lastTurnCompletedAt ? isCompletedUnread : !input.lastReadAt;
+    }
+  }
+  const hasInputSignal = isUnackedAsksUser || isAttentionQuestion;
 
   let runtimeStatus: BotRuntimeStatus = "idle";
   let needsReply = false;

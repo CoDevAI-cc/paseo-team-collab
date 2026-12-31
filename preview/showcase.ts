@@ -3434,7 +3434,7 @@ export const SHOWCASE_BOTS: BotRuntimeSummary[] = [
       maintainerMemberIds: ["carol"],
       primaryAgentId: "ag-bot-conductor",
       provider: "gemini",
-      model: "gemini-4-hydrogen",
+      model: "gemini-helium",
       memoryPolicy: {
         mode: "hybrid",
         externalMcpIds: ["mem0"],

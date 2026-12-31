@@ -751,7 +751,7 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect(en.sidebarView.statusWaitingPermission).toBe("Needs approval");
     expect(zhCN.filterSheet.statusWaitingPermission).toBe("待审批");
     expect(en.filterSheet.statusWaitingPermission).toBe("Needs approval");
-    expect(zhCN.sidebarRow.detailAgentWaitingPermission).toBe("等待审批");
+    expect(zhCN.sidebarRow.detailAgentWaitingPermission).toBe("待审批");
     expect(en.sidebarRow.detailAgentWaitingPermission).toBe("Waiting for approval");
     expect(zhCN.botGraph.officeStatusWaitingPermission).toBe("待审批");
     expect(en.botGraph.officeStatusWaitingPermission).toBe("Approval");
@@ -767,7 +767,7 @@ describe("sidebar UI i18n parity, import boundaries & cross-host assignment rout
     expect(en.sidebarView.statusNeedsInput).toBe("Needs your reply");
     expect(zhCN.filterSheet.statusNeedsInput).toBe("待你回复");
     expect(en.filterSheet.statusNeedsInput).toBe("Needs your reply");
-    expect(zhCN.sidebarRow.detailAgentNeedsInput).toBe("等待你回复");
+    expect(zhCN.sidebarRow.detailAgentNeedsInput).toBe("待你回复");
     expect(en.sidebarRow.detailAgentNeedsInput).toBe("Waiting for your reply");
     expect(zhCN.botGraph.officeStatusPending).toBe("待你回复");
     expect(zhCN.botGraph.officeLegendPending).toBe("待你回复");

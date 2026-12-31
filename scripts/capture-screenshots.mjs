@@ -425,7 +425,7 @@ const VERIFY_SHOTS = [
     height: 820,
   },
   {
-    query: "view=bot-graph&tab=topology&lang=zh-CN",
+    query: "view=bot-graph&tab=task_flow&lang=zh-CN",
     file: "bot-graph-topology-zh.png",
     width: 1280,
     height: 820,
@@ -433,6 +433,13 @@ const VERIFY_SHOTS = [
   {
     query: "view=bot-graph&tab=topology&viewMode=indicator&lang=zh-CN",
     file: "bot-graph-live-zh.png",
+    width: 1280,
+    height: 820,
+  },
+  {
+    query:
+      "view=bot-tasks&botId=release-conductor&tasksDirection=outbound&focusTaskId=tsk_legacy_stripe_audit&lang=zh-CN",
+    file: "bot-tasks-zh.png",
     width: 1280,
     height: 820,
   },

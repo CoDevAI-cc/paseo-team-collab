@@ -1466,6 +1466,21 @@ export function computeTopologyNeedsReplySummary(
   return { botCount, threadCount };
 }
 
+export function computeTopologyWaitingPermissionSummary(
+  topology: Pick<BotGraphTopologyPayload, "bots">,
+): { botCount: number; permissionCount: number } {
+  let botCount = 0;
+  let permissionCount = 0;
+  for (const b of topology.bots) {
+    const count = Math.max(0, b.waitingPermissionCount ?? 0);
+    if (count > 0 || b.status === "waiting_permission") {
+      botCount += 1;
+      permissionCount += Math.max(1, count);
+    }
+  }
+  return { botCount, permissionCount };
+}
+
 export type BotGraphTruncationKey = keyof BotGraphTopologyTruncated;
 
 const BOT_GRAPH_TRUNCATION_KEYS: readonly BotGraphTruncationKey[] = [

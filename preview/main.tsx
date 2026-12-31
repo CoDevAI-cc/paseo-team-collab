@@ -134,7 +134,10 @@ if (seedNavHistoryParam) {
   nav.back();
 }
 if (view === "sidebar") {
-  updateSidebarPreferences({ groupBy: groupByParam === "bot" ? "bot" : "owner" });
+  let nextGroupBy: "owner" | "bot" | "status" = "owner";
+  if (groupByParam === "bot") nextGroupBy = "bot";
+  else if (groupByParam === "status") nextGroupBy = "status";
+  updateSidebarPreferences({ groupBy: nextGroupBy });
   updateBotWorkbenchShowHiddenBots(showHiddenBotsParam);
 }
 if (activeBotParam) {

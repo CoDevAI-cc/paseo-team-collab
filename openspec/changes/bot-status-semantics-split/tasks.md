@@ -2,19 +2,19 @@
 
 ## PR-1：后端与共享层状态语义拆分 + 2 个已证实 Bug 修复（零 DB Schema 变更）
 
-- [ ] 创建 `openspec/changes/bot-status-semantics-split/` 四件套（`proposal.md`、`design.md`、`tasks.md`、`specs/bot-status-semantics/spec.md`）并通过 `openspec validate bot-status-semantics-split`。
-- [ ] 新建 `shared/bot-status.ts`，抽离单源纯函数：`resolveBotReaderKey`、`isIsoAfter`、`deriveBotThreadRuntimeStatus`（按 `kind === "delegation"` 分流并严格遵守 1a 规则）与 `aggregateBotRuntimeStatus`（`waiting_permission > running > needs_input > error > delegation_waiting > unread > idle`）。
-- [ ] 更新 `shared/bots.ts`：`BotRuntimeStatusSchema` 新增 `"delegation_waiting"`；`BotRuntimeSummarySchema` 新增可选 `delegationWaitingCount` / `blockedByCalleeCount`；更新 `computeBotDockAlertSummary`、`botUrgencyRank`、`threadQuickJumpRank` 使 `delegation_waiting` 不计入面向用户的干预或未读计数。
-- [ ] 更新 `shared/bot-graph-model.ts`：`BotGraphTopologyBotNodeSchema` 新增可选 `delegationWaitingCount`、`blockedByCalleeCount`、`unreadThreadCount`；`BotGraphMemberLifecycleSummarySchema` 及 `summarizeMemberBotLifecycle` 适配新状态；更新 `sortBotGraphThreadSummaries` / `sortBotGraphTopologyThreads` 优先级。
-- [ ] 更新 `server/bot-memory.ts`：新增只读批量查询 `getThreadReadMapForThreads(threadIds, memberId)`（复用现有 `idx_bot_thread_reads_member` 索引，零表结构变更）。
-- [ ] 更新 `server/bot-runtime.ts`：`evaluateThreadsAndRuntimeStatus` 接入 `shared/bot-status.ts`，委派线程输入等待分流为 `delegation_waiting`（不计入 `needsInputCount` / `unreadThreadCount`），汇总 `delegationWaitingCount` 与 `blockedByCalleeCount`；确认 `getBotInbox().needsInput` 仅包含面向用户干预项（保留 `waiting_permission` / `error`，排除 `delegation_waiting`）。
-- [ ] 更新 `server/bot-graph-service.ts`：
+- [x] 创建 `openspec/changes/bot-status-semantics-split/` 四件套（`proposal.md`、`design.md`、`tasks.md`、`specs/bot-status-semantics/spec.md`）并通过 `openspec validate bot-status-semantics-split`。
+- [x] 新建 `shared/bot-status.ts`，抽离单源纯函数：`resolveBotReaderKey`、`isIsoAfter`、`deriveBotThreadRuntimeStatus`（按 `kind === "delegation"` 分流并严格遵守 1a 规则）与 `aggregateBotRuntimeStatus`（`waiting_permission > running > needs_input > error > delegation_waiting > unread > idle`）。
+- [x] 更新 `shared/bots.ts`：`BotRuntimeStatusSchema` 新增 `"delegation_waiting"`；`BotRuntimeSummarySchema` 新增可选 `delegationWaitingCount` / `blockedByCalleeCount`；更新 `computeBotDockAlertSummary`、`botUrgencyRank`、`threadQuickJumpRank` 使 `delegation_waiting` 不计入面向用户的干预或未读计数。
+- [x] 更新 `shared/bot-graph-model.ts`：`BotGraphTopologyBotNodeSchema` 新增可选 `delegationWaitingCount`、`blockedByCalleeCount`、`unreadThreadCount`；`BotGraphMemberLifecycleSummarySchema` 及 `summarizeMemberBotLifecycle` 适配新状态；更新 `sortBotGraphThreadSummaries` / `sortBotGraphTopologyThreads` 优先级。
+- [x] 更新 `server/bot-memory.ts`：新增只读批量查询 `getThreadReadMapForThreads(threadIds, memberId)`（复用现有 `idx_bot_thread_reads_member` 索引，零表结构变更）。
+- [x] 更新 `server/bot-runtime.ts`：`evaluateThreadsAndRuntimeStatus` 接入 `shared/bot-status.ts`，委派线程输入等待分流为 `delegation_waiting`（不计入 `needsInputCount` / `unreadThreadCount`），汇总 `delegationWaitingCount` 与 `blockedByCalleeCount`；确认 `getBotInbox().needsInput` 仅包含面向用户干预项（保留 `waiting_permission` / `error`，排除 `delegation_waiting`）。
+- [x] 更新 `server/bot-graph-service.ts`：
   - 修复 Bug 1：接入 `getThreadReadMapForThreads` 与 `deriveBotThreadRuntimeStatus`，`evaluateBotNodeStatus` 与 `rawThreadSummaries` 正确输出 `"unread"`（已读即清、不永久卡住）。
   - 修复 Bug 2：`commandCenterSummary.rootThreads` 循环顶部跳过 `thr.kind === "delegation"`；`botNode.needsReplyThreadCount` 与 `buildRoomPresenceSummaries` 均排除委派线程；`buildRoomPresenceSummaries` 使用 `bot.ownerMemberId` 读取游标。
   - 计算并输出 callee `delegationWaitingCount`、caller 直接出边去重 `blockedByCalleeCount`（适配 `depth >= 1` 多跳委派）与 `unreadThreadCount`。
-- [ ] 更新 `index.server.ts`：在 `teamCollabBotsMarkReadRpc` 与 `agent.turn.before` 调用 `markThreadRead` 后执行 `botGraphServiceRef?.invalidateTopologyCache()`。
-- [ ] 更新 `client/bot-task-timeline-card.tsx` 与 `client/locales/{zh-CN,en}.json` 最小穷举键 `botGraph.runtimeStatusDelegationWaiting`，保证 PR-1 独立通过类型检查与 i18n 守卫。
-- [ ] 补齐并运行 PR-1 定向单测：`tests/bot-status.test.ts`（新建）、`tests/bot-graph-service.test.ts`、`tests/command-center-v3-backend.test.ts`、`tests/bots-runtime.test.ts`、`tests/bot-graph-model.test.ts`、`tests/bots-delegation.test.ts`，并通过 `npm run check:agent`。
+- [x] 更新 `index.server.ts`：在 `teamCollabBotsMarkReadRpc` 与 `agent.turn.before` 调用 `markThreadRead` 后执行 `botGraphServiceRef?.invalidateTopologyCache()`。
+- [x] 更新 `client/bot-task-timeline-card.tsx` 与 `client/locales/{zh-CN,en}.json` 最小穷举键 `botGraph.runtimeStatusDelegationWaiting`，保证 PR-1 独立通过类型检查与 i18n 守卫。
+- [x] 补齐并运行 PR-1 定向单测：`tests/bot-status.test.ts`（新建）、`tests/bot-graph-service.test.ts`、`tests/command-center-v3-backend.test.ts`、`tests/bots-runtime.test.ts`、`tests/bot-graph-model.test.ts`、`tests/bots-delegation.test.ts`，并通过 `npm run check:agent`。
 
 ## PR-2：前端视图、侧栏审批拆分、5 套文案统一与预览验收
 

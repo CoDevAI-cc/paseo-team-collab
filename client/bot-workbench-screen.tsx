@@ -2102,6 +2102,8 @@ export function BotWorkbenchScreen({
   let compactAvatarStatusColor = theme.colors.foregroundMuted;
   if (summary.status === "running") {
     compactAvatarStatusColor = theme.colors.accent;
+  } else if (summary.status === "error") {
+    compactAvatarStatusColor = theme.colors.statusDanger;
   } else if (
     summary.status === "waiting_permission" ||
     summary.status === "needs_input" ||
@@ -2111,7 +2113,7 @@ export function BotWorkbenchScreen({
     compactAvatarStatusColor = theme.colors.statusWarning;
   } else if (summary.status === "delegation_waiting") {
     compactAvatarStatusColor = theme.colors.foregroundMuted;
-  } else if (summary.status === "error" || summary.status === "unread") {
+  } else if (summary.status === "unread") {
     compactAvatarStatusColor = theme.colors.statusDanger;
   }
   let activePolicyLabel = t("bots.writePolicyAuto");

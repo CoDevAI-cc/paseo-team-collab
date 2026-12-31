@@ -1569,7 +1569,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       expect(avatarText).not.toContain("Me");
       expect(avatarText).not.toContain("T");
 
-      // I1: 5 tiles inside bot-dock-tiles-row (4 bots + +2 ghost tile), uniform height 80 / width 46, no ScrollView
+      // I1: Adaptive 4-col wrapping grid inside bot-dock-tiles-row (6 bots + inline New tile, width 61 at 280px, height 80, no ScrollView)
       const getHeightTiles = (targetHeight: number) => {
         const row = renderer!.root.findAll((n) => n.props?.testID === "bot-dock-tiles-row")[0]!;
         expect(row.findAll((n) => n.type === RNScrollView)).toEqual([]);
@@ -1582,26 +1582,24 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
         });
       };
       const tileBoxesNarrow = getHeightTiles(80);
-      expect(tileBoxesNarrow).toHaveLength(5);
+      expect(tileBoxesNarrow).toHaveLength(7);
       for (const box of tileBoxesNarrow) {
         const flatTile = StyleSheet.flatten(box.props.style) as { width?: number; height?: number };
-        expect(flatTile.width).toBe(46);
+        expect(flatTile.width).toBe(61);
         expect(flatTile.height).toBe(80);
       }
-      expect(collectLocalText(renderer!.root)).toContain("bots.inboxOverflowMore");
-      expect(collectLocalText(renderer!.root)).toContain("bots.inboxOverflowSubLabel");
 
-      // Wide sidebar (>= 300px) bumps tile width to 50px while keeping 80px height
+      // Wide sidebar (>= 320px) bumps tile width to 64px while keeping 80px height
       await act(async () => {
         dockRootWithLayout!.props.onLayout({
           nativeEvent: { layout: { width: 320, height: 112 } },
         });
       });
       const tileBoxesWide = getHeightTiles(80);
-      expect(tileBoxesWide).toHaveLength(5);
+      expect(tileBoxesWide).toHaveLength(7);
       for (const box of tileBoxesWide) {
         const flatTile = StyleSheet.flatten(box.props.style) as { width?: number; height?: number };
-        expect(flatTile.width).toBe(50);
+        expect(flatTile.width).toBe(64);
         expect(flatTile.height).toBe(80);
       }
       await act(async () => {
@@ -1672,7 +1670,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
           n.props?.accessibilityLabel === "bots.tileActionsA11y" &&
           n.parent?.props?.accessibilityLabel !== "bots.tileActionsA11y",
       );
-      expect(menuBtns.length).toBe(4);
+      expect(menuBtns.length).toBe(6);
       await act(async () => {
         menuBtns[1]!.props.onPress();
       });

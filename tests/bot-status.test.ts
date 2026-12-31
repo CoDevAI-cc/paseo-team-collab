@@ -179,6 +179,20 @@ describe("shared/bot-status", () => {
     });
     expect(delPerm.runtimeStatus).toBe("waiting_permission");
     expect(delPerm.needsReply).toBe(false);
+
+    const delReadByHuman = deriveBotThreadRuntimeStatus({
+      threadKind: "delegation",
+      pendingPermissions: 0,
+      isLiveRunning: false,
+      isLiveError: false,
+      lastTurnCompletedAt: "2026-12-31T10:00:00.000Z",
+      lastTurnStopKind: "asks_user",
+      lastTurnAsksUser: true,
+      lastReadAt: "2026-12-31T10:05:00.000Z",
+    });
+    expect(delReadByHuman.runtimeStatus).toBe("delegation_waiting");
+    expect(delReadByHuman.needsReply).toBe(false);
+    expect(delReadByHuman.countsAsUnread).toBe(false);
   });
 
   it("handles legacy asks_user without lastTurnCompletedAt and live attention signals", () => {

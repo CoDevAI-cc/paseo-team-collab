@@ -46,6 +46,7 @@ import { publishPrimaryBotPreference } from "./member-prefs-sync.js";
 import {
   isWebDocumentHidden,
   readLocalHostIds,
+  setWebElementTitle,
   subscribeWebVisibilityChange,
   updateBotDockOrder,
   updateBotWorkbenchShowHiddenBots,
@@ -222,11 +223,15 @@ function resolveBotDockStatusMeta(
       (item.delegatedRunningCount ?? 0) > 0
         ? t("bots.dockStatusDelegated")
         : t("bots.statusRunning");
+    const hasNeedsInput = (item.needsInputCount ?? 0) > 0;
     const hasUnreadMsg = alerts.unreadMessageCount > 0;
     const hasEvolutionOnly = !hasUnreadMsg && alerts.evolutionCount > 0;
     let pillText: string | null = null;
     let pillBg: string | null = null;
-    if (hasUnreadMsg) {
+    if (hasNeedsInput) {
+      pillText = "?";
+      pillBg = theme.colors.statusWarning;
+    } else if (hasUnreadMsg) {
       pillText = formatUnreadPillCount(alerts.unreadMessageCount);
       pillBg = theme.colors.statusDanger;
     } else if (hasEvolutionOnly) {
@@ -410,6 +415,7 @@ function BotDockTile({
       ) : null}
 
       <Pressable
+        ref={(node) => setWebElementTitle(node, `${item.bot.name} · ${statusMeta.label}`)}
         accessibilityRole="button"
         accessibilityLabel={item.bot.name}
         accessibilityHint={statusMeta.label}
@@ -427,6 +433,7 @@ function BotDockTile({
           showHostDot={isMultiHost}
           unreadCount={item.unreadCount}
           unreadMessageCount={itemAlerts.unreadMessageCount}
+          blockedByCalleeCount={item.status === "running" ? 0 : item.blockedByCalleeCount}
           evolutionCount={itemAlerts.evolutionCount}
           pinned={isPinned}
           theme={theme}
@@ -1033,18 +1040,19 @@ export function BotDock({ theme, actorMemberId, isCompactOrTouch, onOpenBot }: B
 
   const effectiveWidth = dockWidth > 0 ? dockWidth : 280;
   const availableWidth = Math.max(0, effectiveWidth - 24);
-  const isWideDock = availableWidth >= 266;
-  const tileWidth = isWideDock ? 50 : 46;
+  const isWideDock = availableWidth >= 296;
+  const tileWidth = isWideDock ? 64 : 61;
   const tileGap = 4;
   const slotCount = Math.max(1, Math.floor((availableWidth + tileGap) / (tileWidth + tileGap)));
-  const hasExpandedOverflow = visibleScopeBots.length > slotCount;
+  const maxVisibleSlots = slotCount * 2;
+  const hasExpandedOverflow = visibleScopeBots.length > maxVisibleSlots;
   const visibleExpandedBots = hasExpandedOverflow
-    ? visibleScopeBots.slice(0, Math.max(0, slotCount - 1))
+    ? visibleScopeBots.slice(0, Math.max(0, maxVisibleSlots - 1))
     : visibleScopeBots;
   const expandedOverflowCount = hasExpandedOverflow
     ? visibleScopeBots.length - visibleExpandedBots.length
     : 0;
-  const showInlineNewTile = !hasExpandedOverflow && visibleScopeBots.length < slotCount;
+  const showInlineNewTile = !hasExpandedOverflow && visibleScopeBots.length < maxVisibleSlots;
 
   const alertPillCount =
     (alertSummary.interventionCount > 0 ? 1 : 0) +
@@ -2546,6 +2554,7 @@ const styles = StyleSheet.create({
   },
   tilesRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "stretch",
   },
   botTileWrap: {
@@ -2635,9 +2644,9 @@ const styles = StyleSheet.create({
   },
   botTileName: {
     width: "100%",
-    fontSize: 11,
+    fontSize: 10,
     fontWeight: "600",
-    lineHeight: 14,
+    lineHeight: 13,
     textAlign: "center",
   },
   botTileNameShrink: {
