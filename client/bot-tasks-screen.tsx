@@ -163,7 +163,7 @@ export function BotTasksScreen({
 
   const activeHostEntry = useMemo(
     () => (resolvedHostId ? getTeamCollabHostEntry(resolvedHostId) : null),
-    [resolvedHostId],
+    [hosts, resolvedHostId],
   );
 
   const resolvedHostIdRef = useRef(resolvedHostId);
@@ -765,10 +765,15 @@ export function BotTasksScreen({
               targetHostSummary?.label?.trim() ||
               (host?.id === resolvedHostId ? host.label?.trim() : undefined) ||
               resolvedHostId;
+            const isHostUnreachable =
+              targetHostSummary?.status === "offline" || targetHostSummary?.status === "error";
+            const hasPendingHostRegistration = hosts.some((h) => h.hostId === null);
             const isHostConnecting = Boolean(
               resolvedHostId &&
-              targetHostSummary &&
-              (targetHostSummary.status === "connecting" || targetHostSummary.status === "idle"),
+              !isHostUnreachable &&
+              (targetHostSummary?.status === "connecting" ||
+                targetHostSummary?.status === "idle" ||
+                hasPendingHostRegistration),
             );
             if (isHostConnecting) {
               return (

@@ -365,7 +365,7 @@ export function BotGraphScreen({
 
   const activeHostEntry = useMemo(
     () => (resolvedHostId ? getTeamCollabHostEntry(resolvedHostId) : null),
-    [resolvedHostId],
+    [hosts, resolvedHostId],
   );
 
   const viewerHostId = useMemo(() => host?.id?.trim() || null, [host?.id]);
@@ -2087,127 +2087,205 @@ export function BotGraphScreen({
             </View>
           ) : null}
 
-          {viewMode === "topology" && loadingTopo && !topology ? <Loading /> : null}
-          {viewMode === "topology" && futureViewMode === "office" && topology ? (
-            <BotDigitalOfficeView
-              topology={topology}
-              selectedKey={selectedKey}
-              containerWidth={
-                wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+          {(() => {
+            if (!activeHostEntry) {
+              const targetHostSummary = resolvedHostId
+                ? (paseoHosts.find((p) => p.serverId === resolvedHostId) ?? null)
+                : null;
+              const resolvedHostDisplayName =
+                targetHostSummary?.label?.trim() ||
+                (host?.id === resolvedHostId ? host.label?.trim() : undefined) ||
+                resolvedHostId;
+              const isHostUnreachable =
+                targetHostSummary?.status === "offline" || targetHostSummary?.status === "error";
+              const hasPendingHostRegistration = hosts.some((h) => h.hostId === null);
+              const isHostConnecting = Boolean(
+                resolvedHostId &&
+                !isHostUnreachable &&
+                (targetHostSummary?.status === "connecting" ||
+                  targetHostSummary?.status === "idle" ||
+                  hasPendingHostRegistration),
+              );
+              if (isHostConnecting) {
+                return (
+                  <View
+                    testID="bot-graph-screen-host-connecting"
+                    style={[
+                      styles.emptyHostCard,
+                      { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                    ]}
+                  >
+                    <Loading />
+                    <Text style={{ fontSize: 13, color: theme.colors.foregroundMuted }}>
+                      {t("bots.tasksScreenHostConnecting", { host: resolvedHostDisplayName })}
+                    </Text>
+                  </View>
+                );
               }
-              theme={theme}
-              onSelect={(nextSel) => setSelection(nextSel)}
-              onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
-              onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
-            />
-          ) : null}
-          {viewMode === "topology" && topology ? (
-            <View
-              style={
-                futureViewMode === "office"
-                  ? styles.hiddenPreservedView
-                  : styles.visibleLiveViewWrap
+              if (resolvedHostId) {
+                return (
+                  <View
+                    testID="bot-graph-screen-host-offline"
+                    style={[
+                      styles.emptyHostCard,
+                      { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                    ]}
+                  >
+                    <Icon name="AlertTriangle" size={16} color={theme.colors.statusWarning} />
+                    <Text style={{ fontSize: 13, color: theme.colors.foregroundMuted }}>
+                      {t("bots.tasksScreenHostOffline", { host: resolvedHostDisplayName })}
+                    </Text>
+                  </View>
+                );
               }
-            >
-              <BotGraphLiveView
-                topology={topology}
-                historyOverlayEdges={historyOverlayEdges}
-                show30dOverlay={show30dOverlay}
-                showIdleBots={showIdleBots}
-                hideRightRail={Boolean(resolvedSelection) && containerWidth < 1720}
-                isActive={futureViewMode !== "office"}
-                selectedKey={selectedKey}
-                containerWidth={
-                  wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
-                }
-                theme={theme}
-                onToggle30dOverlay={handleToggle30dOverlay}
-                onToggleIdleBots={() => setShowIdleBots((prev) => !prev)}
-                onClearSelection={() => setSelection(null)}
-                onSelect={(nextSel) => setSelection(nextSel)}
-                onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
-                onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
-                onOpenRootTask={(rootTaskId) => handleOpenTaskFlow(rootTaskId)}
-                onJumpToTriggers={() => {
-                  setViewMode("triggers");
-                  setSelection(null);
-                }}
-                onJumpToArchivedWorkspaces={() => {
-                  setHistorySubTab("archived");
-                  setViewMode("history");
-                  setSelection(null);
-                }}
-              />
-            </View>
-          ) : null}
+              return (
+                <View
+                  testID="bot-graph-screen-no-host"
+                  style={[
+                    styles.emptyHostCard,
+                    { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <Icon name="GitMerge" size={16} color={theme.colors.foregroundMuted} />
+                  <Text style={{ fontSize: 13, color: theme.colors.foregroundMuted }}>
+                    {t("bots.tasksScreenNoHost")}
+                  </Text>
+                </View>
+              );
+            }
+            return (
+              <>
+                {viewMode === "topology" && loadingTopo && !topology ? <Loading /> : null}
+                {viewMode === "topology" && futureViewMode === "office" && topology ? (
+                  <BotDigitalOfficeView
+                    topology={topology}
+                    selectedKey={selectedKey}
+                    containerWidth={
+                      wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+                    }
+                    theme={theme}
+                    onSelect={(nextSel) => setSelection(nextSel)}
+                    onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
+                    onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
+                  />
+                ) : null}
+                {viewMode === "topology" && topology ? (
+                  <View
+                    style={
+                      futureViewMode === "office"
+                        ? styles.hiddenPreservedView
+                        : styles.visibleLiveViewWrap
+                    }
+                  >
+                    <BotGraphLiveView
+                      topology={topology}
+                      historyOverlayEdges={historyOverlayEdges}
+                      show30dOverlay={show30dOverlay}
+                      showIdleBots={showIdleBots}
+                      hideRightRail={Boolean(resolvedSelection) && containerWidth < 1720}
+                      isActive={futureViewMode !== "office"}
+                      selectedKey={selectedKey}
+                      containerWidth={
+                        wideDesktop && resolvedSelection
+                          ? containerWidth - 396
+                          : containerWidth - 24
+                      }
+                      theme={theme}
+                      onToggle30dOverlay={handleToggle30dOverlay}
+                      onToggleIdleBots={() => setShowIdleBots((prev) => !prev)}
+                      onClearSelection={() => setSelection(null)}
+                      onSelect={(nextSel) => setSelection(nextSel)}
+                      onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
+                      onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
+                      onOpenRootTask={(rootTaskId) => handleOpenTaskFlow(rootTaskId)}
+                      onJumpToTriggers={() => {
+                        setViewMode("triggers");
+                        setSelection(null);
+                      }}
+                      onJumpToArchivedWorkspaces={() => {
+                        setHistorySubTab("archived");
+                        setViewMode("history");
+                        setSelection(null);
+                      }}
+                    />
+                  </View>
+                ) : null}
 
-          {viewMode === "task_flow" ? (
-            <BotTaskFlowView
-              rootTaskChoices={topology?.rootTaskChoices ?? []}
-              selectedRootTaskIds={selectedRootTaskIds}
-              maxRootsHintVisible={maxRootsHintVisible}
-              flow={flow}
-              workspaceGroups={topology?.workspaceGroups}
-              topologyTruncated={topology?.truncated}
-              loading={loadingFlow}
-              layoutMode={layoutMode}
-              selectedTaskId={selectedKey ?? pendingHighlightTaskId}
-              containerWidth={
-                wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
-              }
-              compactLayout={layout.compact}
-              theme={theme}
-              onToggleRootTask={handleToggleRootTask}
-              onRemoveRootTask={handleRemoveRootTask}
-              onChangeLayoutMode={setLayoutMode}
-              onSelectTask={(task) => setSelection({ kind: "task_node", task })}
-              onLocateInTopology={handleLocateInTopology}
-              onSelectAgent={(ag) => setSelection({ kind: "agent", agent: ag })}
-            />
-          ) : null}
+                {viewMode === "task_flow" ? (
+                  <BotTaskFlowView
+                    rootTaskChoices={topology?.rootTaskChoices ?? []}
+                    selectedRootTaskIds={selectedRootTaskIds}
+                    maxRootsHintVisible={maxRootsHintVisible}
+                    flow={flow}
+                    workspaceGroups={topology?.workspaceGroups}
+                    topologyTruncated={topology?.truncated}
+                    loading={loadingFlow}
+                    layoutMode={layoutMode}
+                    selectedTaskId={selectedKey ?? pendingHighlightTaskId}
+                    containerWidth={
+                      wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+                    }
+                    compactLayout={layout.compact}
+                    theme={theme}
+                    onToggleRootTask={handleToggleRootTask}
+                    onRemoveRootTask={handleRemoveRootTask}
+                    onChangeLayoutMode={setLayoutMode}
+                    onSelectTask={(task) => setSelection({ kind: "task_node", task })}
+                    onLocateInTopology={handleLocateInTopology}
+                    onSelectAgent={(ag) => setSelection({ kind: "agent", agent: ag })}
+                  />
+                ) : null}
 
-          {viewMode === "triggers" ? (
-            <BotTriggersTabView
-              topology={triggersTopology}
-              loading={loadingTab}
-              errorMsg={tabErrorMsg}
-              containerWidth={
-                wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
-              }
-              theme={theme}
-              onRetry={() => void loadTabTopology("triggers", { force: true })}
-              onSelectTrigger={(trigger) => setSelection({ kind: "trigger", trigger })}
-            />
-          ) : null}
+                {viewMode === "triggers" ? (
+                  <BotTriggersTabView
+                    topology={triggersTopology}
+                    loading={loadingTab}
+                    errorMsg={tabErrorMsg}
+                    containerWidth={
+                      wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+                    }
+                    theme={theme}
+                    onRetry={() => void loadTabTopology("triggers", { force: true })}
+                    onSelectTrigger={(trigger) => setSelection({ kind: "trigger", trigger })}
+                  />
+                ) : null}
 
-          {viewMode === "history" ? (
-            <BotHistoryTabView
-              subTab={historySubTab}
-              eventFilter={historyEventFilter}
-              eventsTopology={historyEventsTopology}
-              archivedTopology={archivedTopology}
-              loading={loadingTab}
-              errorMsg={tabErrorMsg}
-              containerWidth={
-                wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
-              }
-              theme={theme}
-              onChangeSubTab={(next) => {
-                setHistorySubTab(next);
-                setSelection(null);
-              }}
-              onChangeEventFilter={setHistoryEventFilter}
-              onRetry={() =>
-                void loadTabTopology(historySubTab === "archived" ? "archived" : "history_30d", {
-                  force: true,
-                })
-              }
-              onSelectEdge={(edge) => setSelection({ kind: "edge", edge })}
-              onSelectTrigger={(trigger) => setSelection({ kind: "trigger", trigger })}
-              onSelectAgent={(agent) => setSelection({ kind: "agent", agent })}
-              onSelectWorkspace={(workspace) => setSelection({ kind: "workspace", workspace })}
-            />
-          ) : null}
+                {viewMode === "history" ? (
+                  <BotHistoryTabView
+                    subTab={historySubTab}
+                    eventFilter={historyEventFilter}
+                    eventsTopology={historyEventsTopology}
+                    archivedTopology={archivedTopology}
+                    loading={loadingTab}
+                    errorMsg={tabErrorMsg}
+                    containerWidth={
+                      wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+                    }
+                    theme={theme}
+                    onChangeSubTab={(next) => {
+                      setHistorySubTab(next);
+                      setSelection(null);
+                    }}
+                    onChangeEventFilter={setHistoryEventFilter}
+                    onRetry={() =>
+                      void loadTabTopology(
+                        historySubTab === "archived" ? "archived" : "history_30d",
+                        {
+                          force: true,
+                        },
+                      )
+                    }
+                    onSelectEdge={(edge) => setSelection({ kind: "edge", edge })}
+                    onSelectTrigger={(trigger) => setSelection({ kind: "trigger", trigger })}
+                    onSelectAgent={(agent) => setSelection({ kind: "agent", agent })}
+                    onSelectWorkspace={(workspace) =>
+                      setSelection({ kind: "workspace", workspace })
+                    }
+                  />
+                ) : null}
+              </>
+            );
+          })()}
         </View>
 
         <BotGraphDetailDrawer
@@ -2652,5 +2730,14 @@ const styles = StyleSheet.create({
     padding: 12,
     minWidth: 0,
     maxWidth: "100%",
+  },
+  emptyHostCard: {
+    margin: 4,
+    padding: 16,
+    borderRadius: 10,
+    borderWidth: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
   },
 });
