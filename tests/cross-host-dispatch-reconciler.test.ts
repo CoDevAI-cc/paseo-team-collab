@@ -335,4 +335,235 @@ describe("RemoteDispatchReconciler & local orphan sweep isolation", () => {
     memoryStore.close();
     usageLedger.close();
   });
+
+  it("R2 reconciler regressions: idle timeline failure -> [remote_state_unknown], explicit errorMessage -> failed, per-dispatch isolation, and exact dispatchId SCORE attribution", async () => {
+    const { memoryStore, runtime, usageLedger, task } = setupHarness();
+
+    // 6. idle with missing/failing timeline.refetch -> handleTransientFailure -> [remote_state_unknown]
+    const dspNoTl = memoryStore.createBotDispatch({
+      dispatchId: "dsp_idle_no_tl",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag_no_tl",
+      targetServerId: "ez-dev1",
+      originServerId: "m4",
+      action: "create",
+      notifyOnComplete: false,
+      createdAt: "2026-12-30T00:00:00.000Z",
+    });
+    const noTlPaseo = {
+      hosts: {
+        client: async () => ({
+          agents: {
+            ref: () => ({
+              refresh: async () => ({ id: "ag_no_tl", status: "idle", activeTurn: null }),
+              timeline: {
+                refetch: async () => {
+                  throw new Error("timeline RPC failed");
+                },
+              },
+            }),
+          },
+          dispose: async () => {},
+        }),
+      },
+    } as never;
+    const recNoTl = new RemoteDispatchReconciler({
+      memoryStore,
+      usageLedger,
+      getPaseo: () => noTlPaseo,
+      evaluateTimelineForDispatch: (d, page, last) =>
+        runtime.evaluateRemoteDispatchTimeline(d, page, last),
+      isWithinClosedGrace: (d, last, now) =>
+        runtime.isRemoteDispatchWithinClosedGrace(d, last, now),
+      markDispatchPaused: (id) => runtime.markRemoteDispatchPaused(id),
+      clearDispatchPaused: (id) => runtime.clearRemoteDispatchPaused(id),
+      onVerifiedCompleted: async () => {
+        throw new Error("must not complete");
+      },
+      onVerifiedTerminal: async (p) => runtime.settleRemoteDispatchTerminal(p),
+      maxConsecutiveFailures: 2,
+    });
+    const t0 = Date.parse("2026-12-30T00:05:00.000Z");
+    await recNoTl.reconcileOnce(noTlPaseo, t0);
+    expect(memoryStore.getBotDispatch(dspNoTl.dispatchId)?.status).toBe("running");
+    await recNoTl.reconcileOnce(noTlPaseo, t0 + 60_000);
+    expect(memoryStore.getBotDispatch(dspNoTl.dispatchId)?.status).toBe("failed");
+    expect(
+      memoryStore
+        .getBotDispatch(dspNoTl.dispatchId)
+        ?.resultSummary?.startsWith(REMOTE_STATE_UNKNOWN_PREFIX),
+    ).toBe(true);
+    recNoTl.dispose();
+
+    // 7. idle timeline with explicit errorMessage -> failed
+    const dspErrTurn = memoryStore.createBotDispatch({
+      dispatchId: "dsp_idle_err_turn",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag_err_turn",
+      targetServerId: "ez-dev1",
+      originServerId: "m4",
+      action: "create",
+      notifyOnComplete: false,
+      createdAt: "2026-12-30T00:00:00.000Z",
+    });
+    const errTurnPaseo = {
+      hosts: {
+        client: async () => ({
+          agents: {
+            ref: () => ({
+              refresh: async () => ({ id: "ag_err_turn", status: "idle", activeTurn: null }),
+              timeline: {
+                refetch: async () => ({
+                  entries: [
+                    { type: "user_message", turnId: "t1", text: "run job" },
+                    { type: "error", turnId: "t1", message: "provider crashed hard" },
+                  ],
+                }),
+              },
+            }),
+          },
+          dispose: async () => {},
+        }),
+      },
+    } as never;
+    const recErrTurn = new RemoteDispatchReconciler({
+      memoryStore,
+      usageLedger,
+      getPaseo: () => errTurnPaseo,
+      evaluateTimelineForDispatch: (d, page, last) =>
+        runtime.evaluateRemoteDispatchTimeline(d, page, last),
+      isWithinClosedGrace: (d, last, now) =>
+        runtime.isRemoteDispatchWithinClosedGrace(d, last, now),
+      markDispatchPaused: (id) => runtime.markRemoteDispatchPaused(id),
+      clearDispatchPaused: (id) => runtime.clearRemoteDispatchPaused(id),
+      onVerifiedCompleted: async () => {
+        throw new Error("must not complete on error turn");
+      },
+      onVerifiedTerminal: async (p) => runtime.settleRemoteDispatchTerminal(p),
+    });
+    const errRes = await recErrTurn.reconcileOnce(errTurnPaseo, t0);
+    expect(errRes.failed).toBe(1);
+    expect(memoryStore.getBotDispatch(dspErrTurn.dispatchId)?.status).toBe("failed");
+    expect(memoryStore.getBotDispatch(dspErrTurn.dispatchId)?.resultSummary).toContain(
+      "provider crashed hard",
+    );
+    recErrTurn.dispose();
+
+    // 8 & 10. Two same-task same-recipe dispatches on one host: first completes with exact SCORE; second throws and does NOT affect first
+    const dspFirst = memoryStore.createBotDispatch({
+      dispatchId: "dsp_batch_1",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag_batch_1",
+      targetServerId: "ez-dev1",
+      originServerId: "m4",
+      action: "create",
+      taskId: task.taskId,
+      recipeId: "code-review",
+      recipeVersion: "v2",
+      notifyOnComplete: false,
+      createdAt: "2026-12-30T00:00:01.000Z",
+    });
+    const dspSecond = memoryStore.createBotDispatch({
+      dispatchId: "dsp_batch_2",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag_batch_2",
+      targetServerId: "ez-dev1",
+      originServerId: "m4",
+      action: "create",
+      taskId: task.taskId,
+      recipeId: "code-review",
+      recipeVersion: "v2",
+      notifyOnComplete: false,
+      createdAt: "2026-12-30T00:00:02.000Z",
+    });
+
+    const onCompletedSpy = vi.fn(async (params) => {
+      await runtime.handleDispatchedAgentTurnAfter({
+        agentId: params.dispatch.targetAgentId,
+        dispatchId: params.dispatch.dispatchId,
+        workspaceId: params.dispatch.workspaceId,
+        outcomeKind: "completed",
+        stopKind: "completed",
+        asksUser: false,
+        resultSummary: params.resultSummary,
+        prUrl: params.prUrl,
+        changedFiles: params.changedFiles,
+        turnId: params.turnId,
+        paseo: params.paseo,
+        nowMs: params.nowMs,
+      });
+    });
+
+    const batchPaseo = {
+      hosts: {
+        client: async () => ({
+          agents: {
+            ref: (id: string) => {
+              if (id === "ag_batch_2") {
+                throw new Error("unexpected boom on sibling 2");
+              }
+              return {
+                refresh: async () => ({
+                  id,
+                  status: "idle",
+                  activeTurn: null,
+                  lastActivityAt: "2026-12-30T00:01:00.000Z",
+                }),
+                timeline: {
+                  refetch: async () => ({
+                    entries: [
+                      {
+                        type: "user_message",
+                        turnId: "t_b1",
+                        text: "review",
+                        timestamp: "2026-12-30T00:00:10.000Z",
+                      },
+                      {
+                        type: "assistant_message",
+                        turnId: "t_b1",
+                        text: "Done.\nSCORE: code-review@v2 | pass | 88 | miss=none",
+                        timestamp: "2026-12-30T00:01:00.000Z",
+                      },
+                    ],
+                  }),
+                },
+              };
+            },
+          },
+          dispose: async () => {},
+        }),
+      },
+    } as never;
+
+    const recBatch = new RemoteDispatchReconciler({
+      memoryStore,
+      usageLedger,
+      getPaseo: () => batchPaseo,
+      evaluateTimelineForDispatch: (d, page, last) =>
+        runtime.evaluateRemoteDispatchTimeline(d, page, last),
+      isWithinClosedGrace: (d, last, now) =>
+        runtime.isRemoteDispatchWithinClosedGrace(d, last, now),
+      markDispatchPaused: (id) => runtime.markRemoteDispatchPaused(id),
+      clearDispatchPaused: (id) => runtime.clearRemoteDispatchPaused(id),
+      onVerifiedCompleted: onCompletedSpy,
+      onVerifiedTerminal: async (p) => runtime.settleRemoteDispatchTerminal(p),
+      maxConsecutiveFailures: 2,
+    });
+    const batchRes = await recBatch.reconcileOnce(
+      batchPaseo,
+      Date.parse("2026-12-30T00:02:00.000Z"),
+    );
+    expect(batchRes.completed).toBe(1);
+    expect(batchRes.backoff).toBe(1);
+    expect(onCompletedSpy).toHaveBeenCalledTimes(1);
+    expect(memoryStore.getBotDispatch(dspFirst.dispatchId)?.status).toBe("completed");
+    expect(memoryStore.getBotDispatch(dspFirst.dispatchId)?.reviewScore).toBe(88);
+    expect(memoryStore.getBotDispatch(dspSecond.dispatchId)?.status).toBe("running");
+    expect(memoryStore.getBotDispatch(dspSecond.dispatchId)?.reviewScore).toBeNull();
+
+    recBatch.dispose();
+    runtime.dispose();
+    memoryStore.close();
+    usageLedger.close();
+  });
 });

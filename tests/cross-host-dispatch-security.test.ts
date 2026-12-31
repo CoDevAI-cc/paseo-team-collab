@@ -13,6 +13,7 @@ import {
   parseRemoteProjectAllowlistEntry,
   REMOTE_DISPATCH_AUTHZ_PROBE_RPC,
   scanRemoteDispatchPayloadForSecrets,
+  SYSTEM_BOT_MEMBER_ID,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
@@ -495,6 +496,336 @@ describe("bot_dispatch_agent cross-host gates and guaranteed dispose", () => {
     const audits = usageLedger.queryAuditEvents({ limit: 50 }).events;
     expect(audits.some((e) => e.action === "bot.dispatch_agent.remote_create")).toBe(true);
     expect(audits.some((e) => e.action === "bot.dispatch_agent.remote_secret_blocked")).toBe(true);
+
+    memoryStore.close();
+    usageLedger.close();
+  });
+
+  it("R2 security regressions: spoofed send workspaceId, non-readonly send confirm, secret redaction, env rejection, unknown/system identity, dispose on throw, and post-create task failure isolation", async () => {
+    // 1. action="send" with forged workspaceId differing from real agent workspaceId -> remote_authz_denied
+    const spoofedSendRes = await handleRemoteDispatchAuthzProbe(
+      {
+        action: "send",
+        agentId: "ag_victim",
+        workspaceId: "ws_attacker_allowed",
+        originServerId: "m4",
+        originMemberId: "alice",
+      },
+      {
+        agents: {
+          ref: () => ({
+            refresh: async () => ({ id: "ag_victim", workspaceId: "ws_victim_private" }),
+            current: () => null,
+          }),
+        },
+        workspaces: {
+          ref: () => ({
+            refresh: async () => ({
+              id: "ws_attacker_allowed",
+              projectName: "core-api",
+              metadata: {},
+            }),
+            current: () => null,
+          }),
+        },
+      } as never,
+      {
+        getRosterMembers: () => [
+          {
+            id: "alice",
+            name: "Alice",
+            email: "alice@example.com",
+            teams: ["platform"],
+            enabled: true,
+          },
+        ],
+        getTrustedRemoteSharedGroupId: () => null,
+      },
+    );
+    expect(spoofedSendRes.authorized).toBe(false);
+    expect(spoofedSendRes.errorCode).toBe("remote_authz_denied");
+
+    // 5. originMemberId "unknown" / SYSTEM_BOT_MEMBER_ID rejected on remote probe
+    for (const badMemberId of ["unknown", "UNKNOWN", SYSTEM_BOT_MEMBER_ID]) {
+      const badRes = await handleRemoteDispatchAuthzProbe(
+        {
+          action: "create",
+          workspaceId: "ws_remote",
+          originServerId: "m4",
+          originMemberId: badMemberId,
+        },
+        {
+          workspaces: {
+            ref: () => ({
+              refresh: async () => ({ id: "ws_remote", projectName: "core-api", metadata: {} }),
+              current: () => null,
+            }),
+          },
+        } as never,
+        {
+          getRosterMembers: () => [
+            {
+              id: badMemberId,
+              name: "Bad",
+              email: "bad@example.com",
+              teams: [],
+              enabled: true,
+            },
+          ],
+          getTrustedRemoteSharedGroupId: () => null,
+        },
+      );
+      expect(badRes.authorized).toBe(false);
+      expect(badRes.errorCode).toBe("remote_authz_denied");
+    }
+
+    // 3. Bearer phrasing allowed, /tmp/paseo.sock & provider/modeId/thinkingOptionId secrets blocked, label key redacted
+    expect(
+      scanRemoteDispatchPayloadForSecrets({ prompt: "Fix Bearer auth header handling" }),
+    ).toEqual({ ok: true });
+    expect(
+      scanRemoteDispatchPayloadForSecrets({ prompt: "connect /tmp/paseo.sock" }),
+    ).toMatchObject({
+      ok: false,
+      errorCode: "remote_secret_blocked",
+      reason: "local_credential_socket_path",
+    });
+    expect(
+      scanRemoteDispatchPayloadForSecrets({ provider: "sk-1234567890abcdef1234" }),
+    ).toMatchObject({ ok: false, field: "provider" });
+    expect(
+      scanRemoteDispatchPayloadForSecrets({ modeId: "ghp_1234567890abcdef1234" }),
+    ).toMatchObject({ ok: false, field: "modeId" });
+    expect(
+      scanRemoteDispatchPayloadForSecrets({ thinkingOptionId: "glpat_1234567890abcdef1234" }),
+    ).toMatchObject({ ok: false, field: "thinkingOptionId" });
+
+    const { memoryStore, usageLedger, botTaskService, dispatchTool } = setupTool({
+      writePolicy: "safe-auto",
+    });
+    const secretKey = "sk-SUPERSECRETKEY999999999";
+    const localPaseo = {
+      hosts: {
+        list: async () => ({
+          self: { serverId: "m4" },
+          hosts: [{ serverId: "ez-dev1", status: "online" }],
+        }),
+        client: vi.fn(),
+      },
+    } as never;
+
+    const labelKeySecretRes = await dispatchTool.execute(
+      {
+        action: "create",
+        serverId: "ez-dev1",
+        workspaceId: "ws_remote",
+        prompt: "Clean prompt",
+        labels: { [secretKey]: "val" },
+        confirmed: true,
+        confirmServerId: "ez-dev1",
+        notifyOnComplete: true,
+      },
+      { paseo: localPaseo } as never,
+    );
+    expect(labelKeySecretRes.isError).toBe(true);
+    expect(labelKeySecretRes.structuredContent).toMatchObject({
+      errorCode: "remote_secret_blocked",
+      field: "labels.<redacted_key>",
+    });
+    expect(labelKeySecretRes.text).not.toContain(secretKey);
+
+    const envRes = await dispatchTool.execute(
+      {
+        action: "create",
+        serverId: "ez-dev1",
+        workspaceId: "ws_remote",
+        prompt: "Clean prompt",
+        env: { FOO: "bar" },
+        confirmed: true,
+        confirmServerId: "ez-dev1",
+        notifyOnComplete: true,
+      },
+      { paseo: localPaseo } as never,
+    );
+    expect(envRes.isError).toBe(true);
+    expect(envRes.structuredContent).toMatchObject({ errorCode: "remote_param_forbidden" });
+
+    // 2. action="send" with readonly=true on non-readonly remote agent -> still triggers confirmationRequired & high risk audit when confirmed
+    const sendDispose = vi.fn(async () => {});
+    const remoteSend = vi.fn(async () => ({}));
+    const sendInvoke = vi.fn(async () => ({
+      ok: true,
+      authorized: true,
+      authzSource: "roster_member",
+      workspaceId: "ws_remote",
+      projectCandidates: ["ws_remote", "core-api"],
+      isManagedBot: false,
+    }));
+    (localPaseo as { hosts: { client: ReturnType<typeof vi.fn> } }).hosts.client.mockResolvedValue({
+      plugins: { invoke: sendInvoke },
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            id: "ag_rw",
+            workspaceId: "ws_remote",
+            labels: {},
+            metadata: {},
+          }),
+          current: () => null,
+          send: remoteSend,
+        }),
+      },
+      dispose: sendDispose,
+    });
+    const unconfirmedSend = await dispatchTool.execute(
+      {
+        action: "send",
+        serverId: "ez-dev1",
+        agentId: "ag_rw",
+        prompt: "Attempt readonly bypass",
+        readonly: true,
+        confirmed: false,
+        notifyOnComplete: true,
+      },
+      { paseo: localPaseo } as never,
+    );
+    expect(unconfirmedSend.structuredContent).toMatchObject({
+      confirmationRequired: true,
+      targetServerId: "ez-dev1",
+      action: "send",
+    });
+    expect(remoteSend).not.toHaveBeenCalled();
+    expect(sendDispose).toHaveBeenCalledTimes(1);
+
+    const confirmedSend = await dispatchTool.execute(
+      {
+        action: "send",
+        serverId: "ez-dev1",
+        agentId: "ag_rw",
+        prompt: "Confirmed send",
+        readonly: true,
+        confirmed: true,
+        confirmServerId: "ez-dev1",
+        notifyOnComplete: true,
+      },
+      { paseo: localPaseo } as never,
+    );
+    expect(confirmedSend.isError).toBeUndefined();
+    expect(remoteSend).toHaveBeenCalledTimes(1);
+    const auditsAfterSend = usageLedger.queryAuditEvents({ limit: 50 }).events;
+    const sendAudit = auditsAfterSend.find((e) => e.action === "bot.dispatch_agent.remote_send");
+    expect(sendAudit?.riskLevel).toBe("high");
+    expect(
+      auditsAfterSend
+        .filter((e) => e.action === "bot.dispatch_agent.remote_secret_blocked")
+        .every((e) => !e.summary.includes(secretKey) && !(e.detail ?? "").includes(secretKey)),
+    ).toBe(true);
+
+    // 4 & 9. remoteClient.dispose() called even on create error, and ensureTaskForDispatch throw does not fail remote_create
+    const throwDispose = vi.fn(async () => {});
+    const onRemoteDispatchCreated = vi.fn();
+    (localPaseo as { hosts: { client: ReturnType<typeof vi.fn> } }).hosts.client.mockResolvedValue({
+      plugins: { invoke: sendInvoke },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({
+            id: "ws_remote",
+            projectName: "core-api",
+            metadata: {},
+          }),
+          current: () => null,
+          agents: {
+            create: async () => ({ id: "ag_created_ok", current: () => null }),
+          },
+        }),
+      },
+      providers: { snapshot: async () => ({ entries: [] }) },
+      dispose: throwDispose,
+    });
+    const ensureSpy = vi
+      .spyOn(botTaskService, "ensureTaskForDispatch")
+      .mockRejectedValueOnce(new Error("sqlite busy"));
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const isolatedTools = createBotBuiltinTools({
+      bot: makeBotDefinition({
+        id: "bot-iso",
+        ownerMemberId: "alice",
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 120,
+          writePolicy: "safe-auto",
+          allowedProjectKeys: [],
+          allowedRemoteProjectKeys: ["ez-dev1:core-api"],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+      }),
+      hostId: "m4",
+      memoryStore,
+      usageLedger,
+      botTaskService,
+      triggeredByMemberId: "alice",
+      onRemoteDispatchCreated,
+    });
+    const isoTool = isolatedTools.find((t) => t.name === "bot_dispatch_agent")!;
+    const okDespiteTaskErr = await isoTool.execute(
+      {
+        action: "create",
+        serverId: "ez-dev1",
+        workspaceId: "ws_remote",
+        prompt: "Create succeeds even if task link fails",
+        provider: "codex/gpt-5",
+        confirmed: true,
+        confirmServerId: "ez-dev1",
+        notifyOnComplete: true,
+      },
+      { paseo: localPaseo } as never,
+    );
+    expect(okDespiteTaskErr.isError).toBeUndefined();
+    expect(onRemoteDispatchCreated).toHaveBeenCalledTimes(1);
+    expect(throwDispose).toHaveBeenCalledTimes(1);
+    ensureSpy.mockRestore();
+    warnSpy.mockRestore();
+
+    // 5b. Origin side also rejects SYSTEM_BOT_MEMBER_ID / unknown
+    const sysTools = createBotBuiltinTools({
+      bot: makeBotDefinition({
+        id: "bot-sys",
+        ownerMemberId: SYSTEM_BOT_MEMBER_ID,
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 120,
+          writePolicy: "safe-auto",
+          allowedProjectKeys: [],
+          allowedRemoteProjectKeys: ["ez-dev1:core-api"],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+      }),
+      hostId: "m4",
+      memoryStore,
+      usageLedger,
+    });
+    const sysRes = await sysTools
+      .find((t) => t.name === "bot_dispatch_agent")!
+      .execute(
+        {
+          action: "create",
+          serverId: "ez-dev1",
+          workspaceId: "ws_remote",
+          prompt: "Should reject system caller",
+          confirmed: true,
+          confirmServerId: "ez-dev1",
+          notifyOnComplete: true,
+        },
+        { paseo: localPaseo } as never,
+      );
+    expect(sysRes.isError).toBe(true);
+    expect(sysRes.structuredContent).toMatchObject({ errorCode: "remote_authz_denied" });
 
     memoryStore.close();
     usageLedger.close();
