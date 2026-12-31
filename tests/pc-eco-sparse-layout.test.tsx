@@ -752,15 +752,27 @@ describe("PC Ecosystem sparse layout & collision guards", () => {
             width: 1260,
             height: groupBy === "project" ? 780 : 784,
           });
-          lay.edges
-            .filter((e) => e.sourceEdges.length > 0 && e.d.trim().length > 0)
-            .forEach((e) => {
-              const dist = distanceToQuadratic(e.midX, e.midY, e.d);
+          const capEdges = lay.edges.filter(
+            (e) => e.sourceEdges.length > 0 && e.d.trim().length > 0,
+          );
+          capEdges.forEach((e) => {
+            const dist = distanceToQuadratic(e.midX, e.midY, e.d);
+            expect(
+              dist,
+              `${scale} ${groupBy} 30d:${show30d} edge ${e.edgeKey} detached (${dist.toFixed(1)}px)`,
+            ).toBeLessThanOrEqual(16);
+          });
+          for (let i = 0; i < capEdges.length; i += 1) {
+            for (let j = i + 1; j < capEdges.length; j += 1) {
+              const a = capEdges[i]!;
+              const b = capEdges[j]!;
+              const centerDist = Math.hypot(a.midX - b.midX, a.midY - b.midY);
               expect(
-                dist,
-                `${scale} ${groupBy} 30d:${show30d} edge ${e.edgeKey} detached (${dist.toFixed(1)}px)`,
-              ).toBeLessThanOrEqual(16);
-            });
+                centerDist,
+                `${scale} ${groupBy} 30d:${show30d} cap ${a.edgeKey} vs ${b.edgeKey} (${centerDist.toFixed(1)}px)`,
+              ).toBeGreaterThanOrEqual(20);
+            }
+          }
         });
       });
     });
