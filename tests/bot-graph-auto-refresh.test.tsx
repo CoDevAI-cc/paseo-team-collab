@@ -555,7 +555,7 @@ describe("BotGraphScreen auto-refresh lifecycle and draft preservation", () => {
             `bot-graph-blocked-handoff-target-${blockedTask.taskId}-${altBot.botId}`,
           ).props.style,
         )?.borderColor,
-      ).toBe(TEST_THEME.colors.accent);
+      ).toBe("#58a6ff");
       expect(
         findByTestIdUnique(tree.root, `bot-graph-blocked-handoff-note-${blockedTask.taskId}`).props
           .value,

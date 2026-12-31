@@ -333,10 +333,12 @@ interface BrowserWindowLike {
   };
 }
 
-function resolvePreviewBotGraphDensity(): "default" | "prod" {
+function resolvePreviewBotGraphDensity(): "default" | "prod" | "cc_v3" {
   const search = getBrowserWindow()?.location?.search;
-  if (search && new URLSearchParams(search).get("density") === "prod") {
-    return "prod";
+  if (!search) return "default";
+  const raw = new URLSearchParams(search).get("density");
+  if (raw === "prod" || raw === "cc_v3") {
+    return raw;
   }
   return "default";
 }
@@ -2634,10 +2636,265 @@ export function initShowcaseHostRegistry(): void {
           }
           return nextNode;
         });
+        const ccTaskOverrides = (
+          globalThis as {
+            __ccPreviewTaskOverrides?: Map<
+              string,
+              { status?: "done" | "cancelled"; ownerBotId?: string; updatedAt?: string }
+            >;
+          }
+        ).__ccPreviewTaskOverrides;
+        const ccExtraRoots = (
+          globalThis as {
+            __ccPreviewExtraRoots?: ReturnType<typeof buildShowcaseBotTopology>["rootTaskChoices"];
+          }
+        ).__ccPreviewExtraRoots;
+        const ccExtraTasks = (
+          globalThis as {
+            __ccPreviewExtraTasks?: NonNullable<
+              ReturnType<typeof buildShowcaseBotTopology>["tasks"]
+            >;
+          }
+        ).__ccPreviewExtraTasks;
+        const ccSettledThreads = (
+          globalThis as {
+            __ccPreviewSettledThreads?: Set<string>;
+          }
+        ).__ccPreviewSettledThreads;
+
+        const patchedRoots = [
+          ...(ccExtraRoots ?? []),
+          ...localized.rootTaskChoices.map((rc) => {
+            const ov = ccTaskOverrides?.get(rc.rootTaskId);
+            if (!ov) return rc;
+            const isTerminal = ov.status === "done" || ov.status === "cancelled";
+            return {
+              ...rc,
+              ...(ov.status ? { status: ov.status, blockedTasks: 0, activeTasks: 0 } : {}),
+              ...(ov.ownerBotId ? { ownerBotId: ov.ownerBotId } : {}),
+              ...(ov.updatedAt ? { updatedAt: ov.updatedAt } : {}),
+              ...(isTerminal && rc.progress?.subtree
+                ? {
+                    progress: {
+                      ...rc.progress,
+                      subtree: {
+                        ...rc.progress.subtree,
+                        blocked: 0,
+                        stuck: false,
+                        settled: true,
+                        ...(ov.status === "done" ? { done: rc.progress.subtree.total } : {}),
+                      },
+                    },
+                  }
+                : {}),
+            };
+          }),
+        ];
+        const patchedTasks = [
+          ...(ccExtraTasks ?? []),
+          ...(localized.tasks ?? []).map((tk) => {
+            const ov = ccTaskOverrides?.get(tk.taskId);
+            const rootOv = ccTaskOverrides?.get(tk.rootTaskId);
+            if (ov) {
+              return {
+                ...tk,
+                ...(ov.status ? { status: ov.status } : {}),
+                ...(ov.ownerBotId ? { ownerBotId: ov.ownerBotId } : {}),
+              };
+            }
+            if (
+              rootOv &&
+              (rootOv.status === "done" || rootOv.status === "cancelled") &&
+              tk.status === "blocked"
+            ) {
+              return { ...tk, status: rootOv.status };
+            }
+            return tk;
+          }),
+        ];
+        const patchedThreads = (localized.threads ?? []).map((thr) =>
+          ccSettledThreads?.has(thr.threadId)
+            ? { ...thr, needsReply: false, runtimeStatus: "idle" as const }
+            : thr,
+        );
+
         return {
           ...localized,
           bots: mergedBots,
+          rootTaskChoices: patchedRoots,
+          tasks: patchedTasks,
+          threads: patchedThreads,
           roomPresence: sharePresenceSummary ? localized.roomPresence : [],
+        };
+      },
+      directDelegate: async (input) => {
+        const taskId = `tsk_cc_new_${Date.now().toString(36)}`;
+        const now = new Date().toISOString();
+        const g = globalThis as {
+          __ccPreviewExtraRoots?: ReturnType<typeof buildShowcaseBotTopology>["rootTaskChoices"];
+          __ccPreviewExtraTasks?: NonNullable<ReturnType<typeof buildShowcaseBotTopology>["tasks"]>;
+        };
+        g.__ccPreviewExtraRoots = [
+          {
+            rootTaskId: taskId,
+            title: input.title,
+            status: "in_progress",
+            priority: input.priority ?? "normal",
+            ownerBotId: input.targetBotId,
+            ownerBotName: input.targetBotId,
+            totalTasks: 1,
+            activeTasks: 1,
+            blockedTasks: 0,
+            driftAlertTasks: 0,
+            updatedAt: now,
+            progress: {
+              self: { acceptanceTotal: 1, acceptanceDone: 0, lastNote: null },
+              subtree: {
+                total: 1,
+                pending: 0,
+                inProgress: 1,
+                waiting: 0,
+                blocked: 0,
+                done: 0,
+                cancelled: 0,
+                failed: 0,
+                effectiveTotal: 1,
+                blockedReasons: [],
+                settled: false,
+                stuck: false,
+              },
+              execution: {
+                agentActive: 1,
+                agentTerminal: 0,
+                agentFailed: 0,
+                delegationActive: 1,
+                delegationSettled: 0,
+                delegationFailed: 0,
+                handoffActive: 0,
+                handoffSettled: 0,
+                pendingPermissions: 0,
+              },
+            },
+          },
+          ...(g.__ccPreviewExtraRoots ?? []),
+        ];
+        g.__ccPreviewExtraTasks = [
+          {
+            nodeKey: `task:${taskId}`,
+            taskId,
+            rootTaskId: taskId,
+            threadId: null,
+            ownerBotId: input.targetBotId,
+            title: input.title,
+            status: "in_progress",
+            driftState: "none",
+            executorKind: "bot",
+            delegationDepth: 0,
+            delegationDepthLimitReached: false,
+            delegationRunCount: 1,
+            reopenCount: 0,
+            iconKey: input.iconKey ?? null,
+            isExpanded: true,
+          },
+          ...(g.__ccPreviewExtraTasks ?? []),
+        ];
+        notifyBotTasksChanged();
+        return {
+          ok: true,
+          taskId,
+          delegationId: `del_${taskId}`,
+          targetBotId: input.targetBotId,
+          threadId: `thr_${taskId}`,
+          agentId: `ag_${taskId}`,
+          iconKey: input.iconKey ?? null,
+          replayed: false,
+          task: {
+            taskId,
+            rootTaskId: taskId,
+            parentTaskId: null,
+            title: input.title,
+            summary: input.summary ?? "",
+            status: "in_progress",
+            priority: input.priority ?? "normal",
+            ownerBotId: input.targetBotId,
+            creatorMemberId: input.actorMemberId,
+            createdByBotId: null,
+            triggerSource: "user",
+            executorKind: "bot",
+            driftState: "none",
+            driftReason: null,
+            delegationDepth: 0,
+            delegationRunCount: 1,
+            reopenCount: 0,
+            iconKey: input.iconKey ?? null,
+            blockedReason: null,
+            acceptanceCriteria: null,
+            lastProgressNote: null,
+            lastProgressAt: null,
+            version: 1,
+            createdAt: now,
+            updatedAt: now,
+          } as never,
+        };
+      },
+      taskAction: async (input) => {
+        const now = new Date().toISOString();
+        const g = globalThis as {
+          __ccPreviewTaskOverrides?: Map<
+            string,
+            { status?: "done" | "cancelled"; ownerBotId?: string; updatedAt?: string }
+          >;
+        };
+        g.__ccPreviewTaskOverrides = g.__ccPreviewTaskOverrides ?? new Map();
+        let nextStatus: "done" | "cancelled" | undefined;
+        if (input.action === "accept") {
+          nextStatus = "done";
+        } else if (input.action === "close") {
+          nextStatus = "cancelled";
+        }
+        g.__ccPreviewTaskOverrides.set(input.taskId, {
+          ...(nextStatus ? { status: nextStatus } : {}),
+          ...(input.action === "transfer" && input.targetBotId
+            ? { ownerBotId: input.targetBotId }
+            : {}),
+          updatedAt: now,
+        });
+        notifyBotTasksChanged();
+        return {
+          ok: true,
+          action: input.action,
+          previousStatus: "in_progress",
+          previousOwnerBotId: input.targetBotId ?? "acme-coo",
+          eventId: `evt_${Date.now().toString(36)}`,
+          replayed: false,
+          task: {
+            taskId: input.taskId,
+            rootTaskId: input.taskId,
+            status: nextStatus ?? "in_progress",
+            ownerBotId: input.targetBotId ?? "acme-coo",
+            updatedAt: now,
+          } as never,
+        };
+      },
+      threadReplyAndDispatch: async (input) => {
+        const now = new Date().toISOString();
+        const g = globalThis as {
+          __ccPreviewSettledThreads?: Set<string>;
+        };
+        g.__ccPreviewSettledThreads = g.__ccPreviewSettledThreads ?? new Set();
+        g.__ccPreviewSettledThreads.add(input.threadId);
+        notifyBotTasksChanged();
+        return {
+          ok: true,
+          threadId: input.threadId,
+          sourceBotId: "acme-ops",
+          targetBotId: input.targetBotId,
+          taskId: `tsk_reply_${Date.now().toString(36)}`,
+          delegationId: `del_reply_${Date.now().toString(36)}`,
+          targetThreadId: `thr_reply_${Date.now().toString(36)}`,
+          settledAt: now,
+          iconKey: input.iconKey ?? null,
+          replayed: false,
         };
       },
       getBotTaskFlow: async (input) => {

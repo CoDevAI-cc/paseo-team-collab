@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { type LayoutChangeEvent, Pressable, StyleSheet, Text, View } from "react-native";
+import React, { useEffect, useMemo, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import {
@@ -12,15 +12,21 @@ import {
   type BotGraphTopologyWorkspaceGroup,
 } from "../shared/contracts.js";
 import { ensureContrastColor, withColorAlpha } from "./appearance.js";
+import { BotAvatar } from "./bot-avatars.js";
+import { BotCommandCenterTaskPanel } from "./bot-command-center-task-panel.js";
+import {
+  buildCommandCenterPalette,
+  resolveOwnerCenterRingTokens,
+  type CommandCenterPalette,
+} from "./bot-command-center-theme.js";
 import type { BotGraphSelection } from "./bot-graph-detail-drawer.js";
+import { isDarkSurface } from "../shared/identity-palette.js";
 import {
   computeHistoryCountsByBot,
   computeLiveBotCornerBadges,
   computeLiveChainHighlight,
   computeLiveGraphLayout,
-  computeLiveRunningAgentCount,
   computeLiveWorkspaceStatus,
-  computeP1ScrollHintInfo,
   filterLiveWorkspaces,
   formatOutgoingSummaryLabel,
   getBotDisplayShortLabel,
@@ -28,8 +34,6 @@ import {
   resolveOutgoingSummaryKind,
   sanitizeLiveText,
   shouldShowBotSubtitle,
-  sortRootTasksByUrgency,
-  type LiveBusinessStage,
   type LiveEdgeSemantic,
   type LiveGraphEdgePath,
 } from "./bot-graph-live-model.js";
@@ -51,6 +55,9 @@ export interface BotGraphLiveViewProps {
   selectedKey: string | null;
   containerWidth: number;
   theme: PluginHostProps["theme"];
+  hostId?: string;
+  actorMemberId?: string | null;
+  palette?: CommandCenterPalette;
   onToggle30dOverlay(): void;
   onToggleIdleBots(): void;
   onClearSelection?(): void;
@@ -61,56 +68,9 @@ export interface BotGraphLiveViewProps {
   onOpenRootTask(rootTaskId: string): void;
   onJumpToTriggers(): void;
   onJumpToArchivedWorkspaces(): void;
-}
-
-function getStageMeta(
-  stage: LiveBusinessStage,
-  t: TeamCollabTranslateFn,
-  theme: PluginHostProps["theme"],
-): {
-  label: string;
-  color: string;
-  softBg: string;
-  borderColor: string;
-} {
-  if (stage === "blocked") {
-    return {
-      label: t("botGraph.liveStageBlocked"),
-      color: theme.colors.statusDanger,
-      softBg: withColorAlpha(theme.colors.statusDanger, 0.12),
-      borderColor: withColorAlpha(theme.colors.statusDanger, 0.38),
-    };
-  }
-  if (stage === "pending_confirm") {
-    return {
-      label: t("botGraph.liveStagePendingConfirm"),
-      color: theme.colors.statusWarning,
-      softBg: withColorAlpha(theme.colors.statusWarning, 0.12),
-      borderColor: withColorAlpha(theme.colors.statusWarning, 0.38),
-    };
-  }
-  if (stage === "pending_review") {
-    return {
-      label: t("botGraph.liveStagePendingReview"),
-      color: theme.colors.foreground,
-      softBg: theme.colors.surface2,
-      borderColor: withColorAlpha(theme.colors.foreground, 0.35),
-    };
-  }
-  if (stage === "done") {
-    return {
-      label: t("botGraph.liveStageDone"),
-      color: theme.colors.statusSuccess,
-      softBg: withColorAlpha(theme.colors.statusSuccess, 0.12),
-      borderColor: withColorAlpha(theme.colors.statusSuccess, 0.38),
-    };
-  }
-  return {
-    label: t("botGraph.liveStageInProgress"),
-    color: theme.colors.accent,
-    softBg: withColorAlpha(theme.colors.accent, 0.12),
-    borderColor: withColorAlpha(theme.colors.accent, 0.38),
-  };
+  onOpenEmptyWorkspaces?(): void;
+  onTaskMutated?(): void;
+  onToast?(toast: { tone: "ok" | "warn" | "bad"; message: string }): void;
 }
 
 function getArchetypeLabel(archetype: BotGraphOrgArchetype, t: TeamCollabTranslateFn): string {
@@ -278,6 +238,9 @@ export function BotGraphLiveView({
   selectedKey,
   containerWidth,
   theme,
+  hostId,
+  actorMemberId = null,
+  palette,
   onToggle30dOverlay,
   onToggleIdleBots,
   onClearSelection,
@@ -288,8 +251,19 @@ export function BotGraphLiveView({
   onOpenRootTask,
   onJumpToTriggers,
   onJumpToArchivedWorkspaces,
+  onOpenEmptyWorkspaces,
+  onTaskMutated,
+  onToast,
 }: BotGraphLiveViewProps) {
   const { t } = useTeamCollabTranslation();
+  const activePalette = useMemo(
+    () => palette ?? buildCommandCenterPalette(isDarkSurface(theme.colors.surface0)),
+    [palette, theme.colors.surface0],
+  );
+  const ownerRingTokens = useMemo(
+    () => resolveOwnerCenterRingTokens(activePalette),
+    [activePalette],
+  );
   const fallbackBotLabel = t("botGraph.liveFallbackBot");
   const fallbackWorkspaceLabel = t("botGraph.liveFallbackWorkspace");
   const readableAccentOnSurface1 = useMemo(
@@ -323,20 +297,6 @@ export function BotGraphLiveView({
   );
   const [hoveredEdgeKey, setHoveredEdgeKey] = useState<string | null>(null);
   const [hoveredNodeKey, setHoveredNodeKey] = useState<string | null>(null);
-  const [p1ViewportHeight, setP1ViewportHeight] = useState(0);
-  const [p1ContentHeight, setP1ContentHeight] = useState(0);
-  const [p1NoteHeight, setP1NoteHeight] = useState(0);
-  const [p1CardHeights, setP1CardHeights] = useState<Record<string, number>>({});
-  const p1CardHeightsRef = useRef<Record<string, number>>({});
-
-  const recordP1CardHeight = useCallback((rootTaskId: string, rawHeight: number) => {
-    const h = Math.round(rawHeight);
-    if (h <= 0) return;
-    const prev = p1CardHeightsRef.current[rootTaskId];
-    if (prev !== undefined && Math.abs(prev - h) < 1) return;
-    p1CardHeightsRef.current = { ...p1CardHeightsRef.current, [rootTaskId]: h };
-    setP1CardHeights(p1CardHeightsRef.current);
-  }, []);
 
   useEffect(() => {
     if (!isActive) {
@@ -348,7 +308,7 @@ export function BotGraphLiveView({
   const isWideSplit = containerWidth >= 1020 && !hideRightRail;
   const isCompactHeader = containerWidth < 760;
   const rightRailWidth = isWideSplit
-    ? Math.min(400, Math.max(320, Math.round(containerWidth * 0.35)))
+    ? Math.min(400, Math.max(320, Math.min(372, Math.round(containerWidth * 0.34))))
     : containerWidth;
   const graphPanelWidth = isWideSplit
     ? Math.max(580, containerWidth - rightRailWidth - 12)
@@ -357,11 +317,6 @@ export function BotGraphLiveView({
   const { visible: visibleWorkspaces, omittedCount: locallyDroppedWs } = useMemo(
     () => filterLiveWorkspaces(topology.workspaceGroups),
     [topology.workspaceGroups],
-  );
-
-  const runningAgentCount = useMemo(
-    () => computeLiveRunningAgentCount(visibleWorkspaces),
-    [visibleWorkspaces],
   );
 
   const silentIdleBots = useMemo(
@@ -381,49 +336,6 @@ export function BotGraphLiveView({
     () => computeHistoryCountsByBot(topology, show30dOverlay ? historyOverlayEdges : undefined),
     [topology, historyOverlayEdges, show30dOverlay],
   );
-
-  const sortedRootTasks = useMemo(
-    () => sortRootTasksByUrgency(topology.rootTaskChoices),
-    [topology.rootTaskChoices],
-  );
-
-  useEffect(() => {
-    const activeIds = new Set(sortedRootTasks.map((item) => item.choice.rootTaskId));
-    const cur = p1CardHeightsRef.current;
-    let pruned = false;
-    const next: Record<string, number> = {};
-    for (const [id, h] of Object.entries(cur)) {
-      if (activeIds.has(id)) {
-        next[id] = h;
-      } else {
-        pruned = true;
-      }
-    }
-    if (pruned) {
-      p1CardHeightsRef.current = next;
-      setP1CardHeights(next);
-    }
-  }, [sortedRootTasks]);
-
-  const stoppedMismatchCount = useMemo(
-    () => sortedRootTasks.filter((item) => item.progress.isRunsStoppedWithOpenTasks).length,
-    [sortedRootTasks],
-  );
-  const p1ScrollHint = useMemo(() => {
-    const measuredCardHeights = sortedRootTasks.map(
-      (item) => p1CardHeights[item.choice.rootTaskId] ?? 0,
-    );
-    const hasMeasuredCard = measuredCardHeights.some((h) => h > 0);
-    const headerHeight = p1NoteHeight > 0 ? 10 + p1NoteHeight + 8 : 10;
-    return computeP1ScrollHintInfo({
-      total: sortedRootTasks.length,
-      containerHeight: p1ViewportHeight,
-      contentHeight: p1ContentHeight,
-      headerHeight,
-      cardGap: 8,
-      ...(hasMeasuredCard ? { measuredCardHeights } : {}),
-    });
-  }, [sortedRootTasks, p1ViewportHeight, p1ContentHeight, p1NoteHeight, p1CardHeights]);
 
   const graphLayoutWidth = isWideSplit
     ? Math.max(760, graphPanelWidth - 2)
@@ -540,7 +452,6 @@ export function BotGraphLiveView({
     locallyDroppedWs,
   );
   const omittedIdleBotsCount = silentIdleBots.length;
-  const totalWorkspaceCount = visibleWorkspaces.length + omittedEmptyWorkspaces;
   const showFooter = omittedTriggers > 0 || omittedEmptyWorkspaces > 0 || omittedIdleBotsCount > 0;
 
   const ownerNameFallback = sanitizeLiveText(topology.hostName) || "";
@@ -592,235 +503,6 @@ export function BotGraphLiveView({
       return t("botGraph.liveColSubagents", { count: visibleWorkspaces.length });
     }
     return t("botGraph.liveColWorkspaces", { count: visibleWorkspaces.length });
-  };
-
-  const renderRootTaskCard = (
-    choice: BotGraphRootTaskChoice,
-    stage: LiveBusinessStage,
-    progress: ReturnType<typeof sortRootTasksByUrgency>[number]["progress"],
-  ) => {
-    const meta = getStageMeta(stage, t, theme);
-    const title = sanitizeLiveText(choice.title) || t("botGraph.liveP1TitleClean");
-    let runsLabel = t("botGraph.liveRunsEmpty");
-    if (progress.hasRunCounts) {
-      runsLabel =
-        progress.runsActive > 0
-          ? t("botGraph.liveRunsActive", { done: progress.runsDone, total: progress.runsTotal })
-          : t("botGraph.liveRunsStopped", { done: progress.runsDone, total: progress.runsTotal });
-    }
-    const tasksLabel = progress.hasTaskCounts
-      ? t("botGraph.liveTasksProgress", { done: progress.tasksDone, total: progress.tasksTotal })
-      : t("botGraph.liveTasksEmpty");
-
-    const isWarningCard = stage === "pending_confirm" || stage === "pending_review";
-    let barColor = theme.colors.accent;
-    if (stage === "blocked") {
-      barColor = theme.colors.statusDanger;
-    } else if (isWarningCard) {
-      barColor = theme.colors.statusWarning;
-    } else if (stage === "done") {
-      barColor = theme.colors.statusSuccess;
-    }
-
-    const cardContent = (
-      <>
-        <View style={styles.itemTop}>
-          <Text numberOfLines={1} style={[styles.itemTitle, { color: theme.colors.foreground }]}>
-            {title}
-          </Text>
-          <View
-            testID={`bot-live-root-stage-${choice.rootTaskId}`}
-            style={[
-              styles.stagePill,
-              { backgroundColor: meta.softBg, borderColor: meta.borderColor },
-            ]}
-          >
-            <Text style={[styles.stagePillText, { color: meta.color }]}>{meta.label}</Text>
-          </View>
-        </View>
-        <View style={styles.itemMetaRow}>
-          <Text
-            testID={`bot-live-root-runs-${choice.rootTaskId}`}
-            numberOfLines={1}
-            style={[styles.itemMetaText, { color: theme.colors.foregroundMuted }]}
-          >
-            {runsLabel}
-          </Text>
-          <Text
-            testID={`bot-live-root-tasks-${choice.rootTaskId}`}
-            numberOfLines={1}
-            style={[
-              styles.itemMetaText,
-              styles.tabular,
-              { color: theme.colors.foreground, fontWeight: "500" },
-            ]}
-          >
-            {tasksLabel}
-          </Text>
-        </View>
-        <View style={[styles.progressTrack, { backgroundColor: theme.colors.surface2 }]}>
-          <View
-            style={[
-              styles.progressFill,
-              { width: `${progress.taskPct}%`, backgroundColor: barColor },
-            ]}
-          />
-        </View>
-      </>
-    );
-
-    const handleCardLayout = (ev: LayoutChangeEvent) => {
-      recordP1CardHeight(choice.rootTaskId, ev.nativeEvent.layout.height);
-    };
-
-    if (stage === "blocked" && onOpenBlockedForRoot) {
-      return (
-        <View
-          key={choice.rootTaskId}
-          onLayout={handleCardLayout}
-          style={[
-            styles.itemCard,
-            {
-              backgroundColor: theme.colors.surface0,
-              borderColor: withColorAlpha(theme.colors.statusDanger, 0.35),
-            },
-          ]}
-        >
-          <Pressable
-            testID={`bot-live-root-card-${choice.rootTaskId}`}
-            accessibilityRole="button"
-            onPress={() => onOpenRootTask(choice.rootTaskId)}
-            style={({ pressed }) => [styles.itemCardBodyPress, pressed && { opacity: 0.8 }]}
-          >
-            {cardContent}
-          </Pressable>
-          <View style={styles.itemFooterActionRow}>
-            <Pressable
-              testID={`bot-live-root-handle-blocked-${choice.rootTaskId}`}
-              accessibilityRole="button"
-              onPress={() => onOpenBlockedForRoot(choice)}
-              style={({ pressed }) => [
-                styles.handleBlockedBtn,
-                {
-                  borderColor: withColorAlpha(theme.colors.statusDanger, 0.45),
-                  backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08),
-                },
-                pressed && { backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.16) },
-              ]}
-            >
-              <Icon name="AlertTriangle" size={11} color={theme.colors.statusDanger} />
-              <Text style={[styles.handleBlockedBtnText, { color: theme.colors.statusDanger }]}>
-                {t("botGraph.liveBlockedHandleAction")}
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-      );
-    }
-
-    return (
-      <Pressable
-        key={choice.rootTaskId}
-        testID={`bot-live-root-card-${choice.rootTaskId}`}
-        accessibilityRole="button"
-        onLayout={handleCardLayout}
-        onPress={() => onOpenRootTask(choice.rootTaskId)}
-        style={({ pressed }) => [
-          styles.itemCard,
-          {
-            backgroundColor: isWarningCard
-              ? withColorAlpha(theme.colors.statusWarning, 0.05)
-              : theme.colors.surface0,
-            borderColor: isWarningCard
-              ? withColorAlpha(theme.colors.statusWarning, 0.35)
-              : theme.colors.border,
-          },
-          pressed && { backgroundColor: theme.colors.surface2 },
-        ]}
-      >
-        {cardContent}
-      </Pressable>
-    );
-  };
-
-  const renderWorkspaceListCard = (wg: BotGraphTopologyWorkspaceGroup) => {
-    const wsStatus = computeLiveWorkspaceStatus(wg);
-    const { fullLabel } = formatWorkspaceParts(wg, fallbackWorkspaceLabel);
-    const ownerName = sanitizeLiveText(wg.ownerName);
-
-    let statusText = t("botGraph.liveStatusSettled");
-    let statusColor = theme.colors.foregroundMuted;
-    let statusBg = theme.colors.surface2;
-    let agentSummary = translateCount(
-      t,
-      wsStatus.totalAgents,
-      "botGraph.liveWsAgentsAllIdleOne",
-      "botGraph.liveWsAgentsAllIdle",
-    );
-    if (wsStatus.state === "attention") {
-      statusText = t("botGraph.liveStatusAttention");
-      statusColor = theme.colors.statusDanger;
-      statusBg = withColorAlpha(theme.colors.statusDanger, 0.12);
-      agentSummary = translateCount(
-        t,
-        wsStatus.totalAgents,
-        "botGraph.liveWsAgentsAttentionOne",
-        "botGraph.liveWsAgentsAttention",
-      );
-    } else if (wsStatus.state === "running") {
-      statusText = t("botGraph.liveStatusRunning");
-      statusColor = theme.colors.statusSuccess;
-      statusBg = withColorAlpha(theme.colors.statusSuccess, 0.12);
-      agentSummary = t("botGraph.liveWsAgentsRunning", {
-        running: wsStatus.runningCount,
-        total: wsStatus.totalAgents,
-      });
-    }
-
-    return (
-      <Pressable
-        key={wg.nodeKey}
-        testID={`bot-live-ws-card-${wg.workspaceId ?? wg.nodeKey}`}
-        accessibilityRole="button"
-        onPress={() => onSelect({ kind: "workspace", workspace: wg })}
-        style={({ pressed }) => [
-          styles.itemCard,
-          { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-          pressed && { backgroundColor: theme.colors.surface2 },
-        ]}
-      >
-        <View style={styles.itemTop}>
-          <Text
-            numberOfLines={1}
-            style={[styles.itemTitle, styles.wsMonoTitle, { color: theme.colors.foreground }]}
-          >
-            {fullLabel}
-          </Text>
-          <View
-            style={[
-              styles.stagePill,
-              { backgroundColor: statusBg, borderColor: withColorAlpha(statusColor, 0.3) },
-            ]}
-          >
-            <Text style={[styles.stagePillText, { color: statusColor }]}>{statusText}</Text>
-          </View>
-        </View>
-        <View style={styles.itemMetaRow}>
-          <Text
-            numberOfLines={1}
-            style={[styles.itemMetaText, { color: theme.colors.foregroundMuted }]}
-          >
-            {ownerName ? t("botGraph.liveWsOwnerPrefix", { owner: ownerName }) : "—"}
-          </Text>
-          <Text
-            numberOfLines={1}
-            style={[styles.itemMetaText, styles.tabular, { color: theme.colors.foregroundMuted }]}
-          >
-            {agentSummary}
-          </Text>
-        </View>
-      </Pressable>
-    );
   };
 
   const idleBotNames = silentIdleBots
@@ -1256,24 +938,43 @@ export function BotGraphLiveView({
                       style={[
                         styles.nodeCard,
                         {
-                          backgroundColor: theme.colors.surface1,
+                          backgroundColor: ownerRingTokens.innerBackgroundColor,
                           borderColor:
-                            isSelected || inChain ? theme.colors.accent : theme.colors.border,
+                            isSelected || inChain
+                              ? activePalette.accent
+                              : ownerRingTokens.outerBorderColor,
+                          borderWidth: ownerRingTokens.outerBorderWidth,
                         },
                       ]}
                     >
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.nodeTitle, { color: theme.colors.foreground }]}
-                      >
-                        {sanitizeLiveText(m.name) || m.memberId}
-                      </Text>
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
-                      >
-                        {t("botGraph.liveOwnerRole")}
-                      </Text>
+                      <View style={styles.ownerNodeRow}>
+                        <View
+                          testID={`owner-center-ring-${m.memberId}`}
+                          style={[
+                            styles.ownerAvatarRing,
+                            {
+                              borderColor: ownerRingTokens.outerBorderColor,
+                              backgroundColor: ownerRingTokens.outerBackgroundColor,
+                            },
+                          ]}
+                        >
+                          <Icon name="User" size={13} color={ownerRingTokens.innerBorderColor} />
+                        </View>
+                        <View style={styles.ownerNodeTextWrap}>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.nodeTitle, { color: ownerRingTokens.textColor }]}
+                          >
+                            {sanitizeLiveText(m.name) || m.memberId}
+                          </Text>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
+                          >
+                            {t("botGraph.liveOwnerRole")}
+                          </Text>
+                        </View>
+                      </View>
                     </Pressable>
                   </View>
                 );
@@ -1374,21 +1075,33 @@ export function BotGraphLiveView({
                         },
                       ]}
                     >
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.nodeTitle, { color: theme.colors.foreground }]}
-                      >
-                        {botShortLabel}
-                      </Text>
-                      {showBotSub ? (
-                        <Text
-                          testID={`bot-node-sub-${bot.botId}`}
-                          numberOfLines={1}
-                          style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
-                        >
-                          {botFullName}
-                        </Text>
-                      ) : null}
+                      <View style={styles.botNodeRow}>
+                        <BotAvatar
+                          avatar={bot.avatar}
+                          avatarDataUri={bot.avatarDataUri}
+                          size={22}
+                          status={bot.status}
+                          showBadges={false}
+                          theme={theme}
+                        />
+                        <View style={styles.botNodeTextWrap}>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.nodeTitle, { color: theme.colors.foreground }]}
+                          >
+                            {botShortLabel}
+                          </Text>
+                          {showBotSub ? (
+                            <Text
+                              testID={`bot-node-sub-${bot.botId}`}
+                              numberOfLines={1}
+                              style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
+                            >
+                              {botFullName}
+                            </Text>
+                          ) : null}
+                        </View>
+                      </View>
                     </Pressable>
 
                     {/* Top-Left Corner Badge: IN (upcoming schedule) */}
@@ -1568,6 +1281,9 @@ export function BotGraphLiveView({
                     <Pressable
                       testID={`graph-node-${wg.nodeKey}`}
                       accessibilityRole="button"
+                      accessibilityLabel={
+                        formatWorkspaceParts(wg, fallbackWorkspaceLabel).fullLabel
+                      }
                       onPress={() => onSelect({ kind: "workspace", workspace: wg })}
                       onHoverIn={() => setHoveredNodeKey(wg.nodeKey)}
                       onHoverOut={() =>
@@ -1755,7 +1471,13 @@ export function BotGraphLiveView({
             <Pressable
               testID="bot-live-footer-empty-ws"
               accessibilityRole="button"
-              onPress={onJumpToArchivedWorkspaces}
+              onPress={() => {
+                if (onOpenEmptyWorkspaces) {
+                  onOpenEmptyWorkspaces();
+                } else {
+                  onJumpToArchivedWorkspaces();
+                }
+              }}
               style={[
                 styles.foldPill,
                 { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
@@ -1802,138 +1524,18 @@ export function BotGraphLiveView({
   );
 
   const rightRailContent = (
-    <View
-      testID="bot-live-right-rail"
-      style={[styles.sideStack, isWideSplit && { width: rightRailWidth }]}
-    >
-      {/* Card 1: P1 Root Task Progress */}
-      <View
-        testID="bot-live-p1-panel"
-        style={[
-          styles.panel,
-          styles.sideCardFlex,
-          { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-        ]}
-      >
-        <View style={[styles.panelHead, { borderBottomColor: theme.colors.border }]}>
-          <Text style={[styles.panelTitle, { color: theme.colors.foreground }]}>
-            {t("botGraph.liveP1TitleRankedClean")}
-          </Text>
-          <View style={[styles.countBadge, { backgroundColor: theme.colors.surface2 }]}>
-            <Text style={[styles.countBadgeText, { color: theme.colors.foregroundMuted }]}>
-              {sortedRootTasks.length}
-            </Text>
-          </View>
-        </View>
-        <ScrollView
-          style={styles.sideScroll}
-          contentContainerStyle={styles.sideScrollContent}
-          onLayout={(ev) => {
-            const h = Math.round(ev.nativeEvent.layout.height);
-            if (h > 0) setP1ViewportHeight(h);
-          }}
-          onContentSizeChange={(_, h) => {
-            const rounded = Math.round(h);
-            if (rounded > 0) setP1ContentHeight(rounded);
-          }}
-        >
-          <View
-            testID="bot-live-p1-note"
-            onLayout={(ev) => {
-              const h = Math.round(ev.nativeEvent.layout.height);
-              if (h > 0 && Math.abs(h - p1NoteHeight) >= 1) {
-                setP1NoteHeight(h);
-              }
-            }}
-            style={[
-              styles.stageNote,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
-          >
-            <Text style={[styles.stageNoteText, { color: theme.colors.foregroundMuted }]}>
-              {`${t(
-                runningAgentCount === 1
-                  ? "botGraph.liveP1NoteActiveOne"
-                  : "botGraph.liveP1NoteActive",
-                { running: runningAgentCount },
-              )} ${
-                stoppedMismatchCount > 0
-                  ? translateCount(
-                      t,
-                      stoppedMismatchCount,
-                      "botGraph.liveP1NoteStoppedMismatchOne",
-                      "botGraph.liveP1NoteStoppedMismatch",
-                    )
-                  : t("botGraph.liveP1NoteAllClear")
-              }`}
-            </Text>
-          </View>
-          {sortedRootTasks.length === 0 ? (
-            <Text style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}>
-              {t("botGraph.liveP1Empty")}
-            </Text>
-          ) : (
-            sortedRootTasks.map((item) =>
-              renderRootTaskCard(item.choice, item.stage, item.progress),
-            )
-          )}
-        </ScrollView>
-        {p1ScrollHint ? (
-          <View
-            testID="bot-live-p1-scroll-hint"
-            style={[
-              styles.p1ScrollHintBar,
-              { borderTopColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-            ]}
-          >
-            <Text style={[styles.p1ScrollHintText, { color: theme.colors.foregroundMuted }]}>
-              {t("botGraph.liveP1ScrollHint", {
-                shown: p1ScrollHint.shown,
-                total: p1ScrollHint.total,
-              })}
-            </Text>
-            <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
-          </View>
-        ) : null}
-      </View>
-
-      {/* Card 2: Active / Settled Workspaces */}
-      <View
-        testID="bot-live-workspaces-panel"
-        style={[
-          styles.panel,
-          styles.sideCardFlex,
-          { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
-        ]}
-      >
-        <View style={[styles.panelHead, { borderBottomColor: theme.colors.border }]}>
-          <View style={styles.wsHeadTextWrap}>
-            <Text style={[styles.panelTitle, { color: theme.colors.foreground }]}>
-              {t("botGraph.liveWsPanelTitle")}
-            </Text>
-            <Text style={[styles.panelSub, { color: theme.colors.foregroundMuted }]}>
-              {runningAgentCount > 0
-                ? t("botGraph.liveWsPanelSubRunning", { count: runningAgentCount })
-                : t("botGraph.liveWsPanelSubIdle")}
-            </Text>
-          </View>
-          <View style={[styles.countBadge, { backgroundColor: theme.colors.surface2 }]}>
-            <Text style={[styles.countBadgeText, { color: theme.colors.foregroundMuted }]}>
-              {`${visibleWorkspaces.length} / ${totalWorkspaceCount}`}
-            </Text>
-          </View>
-        </View>
-        <ScrollView style={styles.sideScroll} contentContainerStyle={styles.sideScrollContent}>
-          {visibleWorkspaces.length === 0 ? (
-            <Text style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}>
-              {t("botGraph.liveWsEmpty")}
-            </Text>
-          ) : (
-            visibleWorkspaces.map(renderWorkspaceListCard)
-          )}
-        </ScrollView>
-      </View>
-    </View>
+    <BotCommandCenterTaskPanel
+      topology={topology}
+      hostId={hostId ?? topology.hostId}
+      actorMemberId={actorMemberId}
+      palette={activePalette}
+      theme={theme}
+      width={isWideSplit ? rightRailWidth : undefined}
+      onOpenRootTask={onOpenRootTask}
+      onOpenBlockedForRoot={onOpenBlockedForRoot}
+      onTaskMutated={() => onTaskMutated?.()}
+      onToast={onToast}
+    />
   );
 
   if (!isWideSplit) {
@@ -2195,14 +1797,14 @@ const styles = StyleSheet.create({
   },
   stageScrollHContent: {
     flexGrow: 1,
-    justifyContent: "center",
+    justifyContent: "flex-start",
   },
   stageScrollV: {
     flex: 1,
   },
   stageScrollVContent: {
     flexGrow: 1,
-    justifyContent: "center",
+    justifyContent: "flex-start",
   },
   stage: {
     position: "relative",
@@ -2212,6 +1814,7 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: 12,
     alignItems: "center",
+    paddingHorizontal: 4,
   },
   colHeaderText: {
     fontSize: 11,
@@ -2246,6 +1849,35 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     gap: 2,
   },
+  ownerNodeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  ownerAvatarRing: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    borderWidth: 2,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  ownerNodeTextWrap: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
+  },
+  botNodeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  botNodeTextWrap: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
+  },
   nodeTitle: {
     fontSize: 12,
     fontWeight: "600",
@@ -2274,12 +1906,12 @@ const styles = StyleSheet.create({
     maxWidth: 168,
   },
   portTopLeft: {
-    top: -11,
-    left: -6,
+    top: -13,
+    left: 2,
   },
   portTopRight: {
-    top: -11,
-    right: -6,
+    top: -13,
+    right: 2,
   },
   portBottomLeft: {
     bottom: -11,

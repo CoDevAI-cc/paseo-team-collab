@@ -943,9 +943,9 @@ export function computeLiveGraphLayout(params: {
   const topY = archetype === "hybrid" ? 56 : 44;
   const bottomPad = archetype === "hybrid" ? 40 : 32;
 
-  const ownerW = Math.min(124, Math.max(100, Math.round(totalWidth * 0.13)));
-  const wsW = Math.min(220, Math.max(182, Math.round(totalWidth * 0.25)));
-  const botW = Math.min(164, Math.max(138, Math.round(totalWidth * 0.18)));
+  const ownerW = Math.min(136, Math.max(112, Math.round(totalWidth * 0.14)));
+  const wsW = Math.min(220, Math.max(182, Math.round(totalWidth * 0.24)));
+  const botW = Math.min(196, Math.max(168, Math.round(totalWidth * 0.2)));
 
   const columns: LiveGraphColumnHeader[] = [];
   let ownerX = padX;
@@ -994,11 +994,11 @@ export function computeLiveGraphLayout(params: {
   const ownerH = 66;
   const botH = 74;
   const wsH = 76;
-  const gapY = archetype === "hybrid" ? 58 : 36;
-  const hybridGroupGap = 64;
+  const gapY = archetype === "hybrid" ? 42 : 28;
+  const hybridGroupGap = 40;
   // Reserve headroom inside each hybrid band: 6px pad + 18px label + 20px gap + 12px top port badge overhang = 56px.
   const hybridBandTopPad = 56;
-  const hybridBandBottomPad = 28;
+  const hybridBandBottomPad = 24;
 
   // Estimate vertical stage height from largest column
   const ownerCount = Math.max(1, topology.members.length);
@@ -1049,8 +1049,15 @@ export function computeLiveGraphLayout(params: {
   const distributeColumn = (count: number, itemH: number, extraTopOffset = 0): number[] => {
     if (count <= 0) return [];
     const totalItemsH = colHeight(count, itemH);
+    // Keep columns near the top of the viewport when the workspace column is tall (>540px)
+    // so Owner & all active Bots stay visible above the fold on 1280x800 / 1440x900 / 1920x1080.
+    const centeredOffset = Math.max(0, Math.round((contentHeight - totalItemsH) / 2));
+    const maxViewportAnchor = Math.max(
+      0,
+      Math.round((Math.min(contentHeight, 540) - totalItemsH) / 2),
+    );
     const startY =
-      topY + extraTopOffset + Math.max(0, Math.round((contentHeight - totalItemsH) / 2));
+      topY + extraTopOffset + (contentHeight > 620 ? maxViewportAnchor : centeredOffset);
     return Array.from({ length: count }, (_, idx) => startY + idx * (itemH + gapY));
   };
 

@@ -150,6 +150,12 @@ import type {
   TeamCollabBotsTaskUpdateOutput,
   TeamCollabBotsTopologyInput,
   TeamCollabBotsTopologyOutput,
+  TeamCollabBotsThreadReplyAndDispatchInput,
+  TeamCollabBotsThreadReplyAndDispatchOutput,
+  TeamCollabBotsTaskActionInput,
+  TeamCollabBotsTaskActionOutput,
+  TeamCollabBotsDirectDelegateInput,
+  TeamCollabBotsDirectDelegateOutput,
   TeamCollabBotsUpdateInput,
   TeamCollabBotsUpdateOutput,
   TeamCollabBotsWebhookTestInput,
@@ -502,6 +508,13 @@ export interface TeamCollabHostEntry {
   }): void;
   getBotTopology?(input?: TeamCollabBotsTopologyInput): Promise<TeamCollabBotsTopologyOutput>;
   getBotTaskFlow?(input: TeamCollabBotsTaskFlowInput): Promise<TeamCollabBotsTaskFlowOutput>;
+  threadReplyAndDispatch?(
+    input: TeamCollabBotsThreadReplyAndDispatchInput,
+  ): Promise<TeamCollabBotsThreadReplyAndDispatchOutput>;
+  taskAction?(input: TeamCollabBotsTaskActionInput): Promise<TeamCollabBotsTaskActionOutput>;
+  directDelegate?(
+    input: TeamCollabBotsDirectDelegateInput,
+  ): Promise<TeamCollabBotsDirectDelegateOutput>;
   listBotTasks?(
     input?: Partial<TeamCollabBotsTasksListInput>,
   ): Promise<TeamCollabBotsTasksListOutput>;
@@ -791,6 +804,13 @@ export interface RegisterTeamCollabHostInput {
   }): void;
   getBotTopology?(input?: TeamCollabBotsTopologyInput): Promise<TeamCollabBotsTopologyOutput>;
   getBotTaskFlow?(input: TeamCollabBotsTaskFlowInput): Promise<TeamCollabBotsTaskFlowOutput>;
+  threadReplyAndDispatch?(
+    input: TeamCollabBotsThreadReplyAndDispatchInput,
+  ): Promise<TeamCollabBotsThreadReplyAndDispatchOutput>;
+  taskAction?(input: TeamCollabBotsTaskActionInput): Promise<TeamCollabBotsTaskActionOutput>;
+  directDelegate?(
+    input: TeamCollabBotsDirectDelegateInput,
+  ): Promise<TeamCollabBotsDirectDelegateOutput>;
   listBotTasks?(
     input?: Partial<TeamCollabBotsTasksListInput>,
   ): Promise<TeamCollabBotsTasksListOutput>;
@@ -1248,6 +1268,11 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.openBotTasks ? { openBotTasks: entry.openBotTasks } : {}),
     ...(entry.getBotTopology ? { getBotTopology: entry.getBotTopology } : {}),
     ...(entry.getBotTaskFlow ? { getBotTaskFlow: entry.getBotTaskFlow } : {}),
+    ...(entry.threadReplyAndDispatch
+      ? { threadReplyAndDispatch: entry.threadReplyAndDispatch }
+      : {}),
+    ...(entry.taskAction ? { taskAction: entry.taskAction } : {}),
+    ...(entry.directDelegate ? { directDelegate: entry.directDelegate } : {}),
     ...(entry.listBotTasks ? { listBotTasks: entry.listBotTasks } : {}),
     ...(entry.getBotTask ? { getBotTask: entry.getBotTask } : {}),
     ...(entry.fetchBotDelegation ? { fetchBotDelegation: entry.fetchBotDelegation } : {}),
@@ -1825,6 +1850,11 @@ export function registerTeamCollabHost(
     ...(input.openBotTasks ? { openBotTasks: (p) => input.openBotTasks!(p) } : {}),
     ...(input.getBotTopology ? { getBotTopology: (i) => input.getBotTopology!(i) } : {}),
     ...(input.getBotTaskFlow ? { getBotTaskFlow: (i) => input.getBotTaskFlow!(i) } : {}),
+    ...(input.threadReplyAndDispatch
+      ? { threadReplyAndDispatch: (i) => input.threadReplyAndDispatch!(i) }
+      : {}),
+    ...(input.taskAction ? { taskAction: (i) => input.taskAction!(i) } : {}),
+    ...(input.directDelegate ? { directDelegate: (i) => input.directDelegate!(i) } : {}),
     ...(input.listBotTasks ? { listBotTasks: (i) => input.listBotTasks!(i) } : {}),
     ...(input.getBotTask ? { getBotTask: (i) => input.getBotTask!(i) } : {}),
     ...(input.fetchBotDelegation

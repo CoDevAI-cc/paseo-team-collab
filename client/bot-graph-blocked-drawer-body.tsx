@@ -7,7 +7,13 @@ import type {
   BotGraphTopologyPayload,
   BotGraphTopologyTaskNode,
 } from "../shared/contracts.js";
-import { pickReadableForeground, withColorAlpha } from "./appearance.js";
+import { ensureContrastColor, pickReadableForeground, withColorAlpha } from "./appearance.js";
+import { BotAvatar } from "./bot-avatars.js";
+import {
+  createCommandCenterIdempotencyKey,
+  extractCommandCenterErrorCode,
+  resolveCommandCenterErrorMessageKey,
+} from "./bot-command-center-theme.js";
 import { getBotTaskStatusLabelKey } from "./bot-task-timeline-card.js";
 import { getTeamCollabHostEntry, openHostBotWorkbench } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
@@ -269,6 +275,13 @@ export function BotGraphBlockedDrawerBody({
   const [handoffNote, setHandoffNote] = useState("");
   const [blockedMutatingTaskId, setBlockedMutatingTaskId] = useState<string | null>(null);
   const [blockedInlineErrors, setBlockedInlineErrors] = useState<Record<string, string>>({});
+  const [replyDraftByThreadId, setReplyDraftByThreadId] = useState<Record<string, string>>({});
+  const [replyTargetByThreadId, setReplyTargetByThreadId] = useState<Record<string, string>>({});
+  const [replyBusyByThreadId, setReplyBusyByThreadId] = useState<Record<string, boolean>>({});
+  const [replyErrorByThreadId, setReplyErrorByThreadId] = useState<Record<string, string>>({});
+  const [settledThreadIds, setSettledThreadIds] = useState<Record<string, boolean>>({});
+  const inFlightReplyThreadsRef = useRef<Set<string>>(new Set());
+  const replyIdempRef = useRef<Record<string, { sig: string; key: string }>>({});
 
   const mountedRef = useRef(true);
   const blockedBotsSeqRef = useRef(0);
@@ -293,6 +306,13 @@ export function BotGraphBlockedDrawerBody({
       setHandoffTargetBotId("");
       setHandoffNote("");
       setBlockedInlineErrors({});
+      setReplyDraftByThreadId({});
+      setReplyTargetByThreadId({});
+      setReplyBusyByThreadId({});
+      setReplyErrorByThreadId({});
+      setSettledThreadIds({});
+      inFlightReplyThreadsRef.current.clear();
+      replyIdempRef.current = {};
     }
     if (prevContextKeyRef.current !== blockedContextKey) {
       prevContextKeyRef.current = blockedContextKey;
@@ -913,11 +933,120 @@ export function BotGraphBlockedDrawerBody({
     </View>
   );
 
+  const needsReplyThreads = (topology?.threads ?? []).filter(
+    (thr) =>
+      (thr.needsReply || thr.runtimeStatus === "needs_input") && !settledThreadIds[thr.threadId],
+  );
+  const botNeedsReplyThreads = needsReplyThreads.filter((thr) => thr.botId === bot.botId);
+  const displayedReplyThreads =
+    botNeedsReplyThreads.length > 0 ? botNeedsReplyThreads : needsReplyThreads;
+
+  const handleReplyAndDispatch = async (threadId: string, sourceBotId: string) => {
+    if (inFlightReplyThreadsRef.current.has(threadId)) {
+      return;
+    }
+    const actorKeyAtStart = blockedActorKeyRef.current;
+    const draft = (replyDraftByThreadId[threadId] ?? "").trim();
+    const targetBotId = (replyTargetByThreadId[threadId] ?? sourceBotId ?? bot.botId).trim();
+    if (!draft) {
+      setReplyErrorByThreadId((prev) => ({
+        ...prev,
+        [threadId]: t("botGraph.drawerFeedbackErrEmpty"),
+      }));
+      return;
+    }
+    if (!activeActor) {
+      setReplyErrorByThreadId((prev) => ({
+        ...prev,
+        [threadId]: t("botGraph.errPermissionDenied"),
+      }));
+      return;
+    }
+    if (!activeHostEntry?.threadReplyAndDispatch) {
+      setReplyErrorByThreadId((prev) => ({
+        ...prev,
+        [threadId]: t("botGraph.drawerFeedbackErrUnavailable"),
+      }));
+      return;
+    }
+    const sig = `${hostId}\0${activeActor}\0${threadId}\0${targetBotId}\0${draft}`;
+    const existing = replyIdempRef.current[threadId];
+    const idempotencyKey =
+      existing && existing.sig === sig
+        ? existing.key
+        : createCommandCenterIdempotencyKey("cc_reply");
+    replyIdempRef.current[threadId] = { sig, key: idempotencyKey };
+
+    inFlightReplyThreadsRef.current.add(threadId);
+    setReplyBusyByThreadId((prev) => ({ ...prev, [threadId]: true }));
+    setReplyErrorByThreadId((prev) => {
+      const next = { ...prev };
+      delete next[threadId];
+      return next;
+    });
+    try {
+      await activeHostEntry.threadReplyAndDispatch({
+        actorMemberId: activeActor,
+        threadId,
+        decisionText: draft,
+        targetBotId,
+        idempotencyKey,
+      });
+      if (!mountedRef.current || blockedActorKeyRef.current !== actorKeyAtStart) return;
+      setSettledThreadIds((prev) => ({ ...prev, [threadId]: true }));
+      setReplyDraftByThreadId((prev) => {
+        const next = { ...prev };
+        delete next[threadId];
+        return next;
+      });
+      delete replyIdempRef.current[threadId];
+      const targetName = resolveBotName(targetBotId) ?? targetBotId;
+      toast.show(t("botGraph.drawerFeedbackSuccessToast", { name: targetName }), {
+        variant: "success",
+      });
+      onTaskMutated();
+    } catch (err) {
+      const errCode = extractCommandCenterErrorCode(err);
+      if (!mountedRef.current || blockedActorKeyRef.current !== actorKeyAtStart) return;
+      if (errCode === "CONFLICT_IDEMPOTENCY_MISMATCH") {
+        delete replyIdempRef.current[threadId];
+      }
+      if (errCode === "CONFLICT_ALREADY_SETTLED") {
+        delete replyIdempRef.current[threadId];
+        setSettledThreadIds((prev) => ({ ...prev, [threadId]: true }));
+        onTaskMutated();
+      }
+      const codeKey = resolveCommandCenterErrorMessageKey(err);
+      let message: string;
+      if (codeKey) {
+        message = t(codeKey as Parameters<typeof t>[0]);
+      } else if (err instanceof Error) {
+        message = err.message;
+      } else {
+        message = t("botGraph.drawerFeedbackErrGeneric");
+      }
+      setReplyErrorByThreadId((prev) => ({ ...prev, [threadId]: message }));
+    } finally {
+      if (blockedActorKeyRef.current === actorKeyAtStart) {
+        inFlightReplyThreadsRef.current.delete(threadId);
+      }
+      if (mountedRef.current && blockedActorKeyRef.current === actorKeyAtStart) {
+        setReplyBusyByThreadId((prev) => {
+          if (!prev[threadId]) return prev;
+          const next = { ...prev };
+          delete next[threadId];
+          return next;
+        });
+      }
+    }
+  };
+
   const hasAnyVisibleCard =
     displayedTasks.length > 0 ||
     activeRetries.length > 0 ||
     activeDispatched.length > 0 ||
-    blockedRoots.length > 0;
+    blockedRoots.length > 0 ||
+    displayedReplyThreads.length > 0;
 
   return (
     <View testID={`bot-graph-blocked-drawer-${bot.botId}`} style={styles.bodyStack}>
@@ -953,6 +1082,206 @@ export function BotGraphBlockedDrawerBody({
           {t("botGraph.liveBlockedDrawerEmpty")}
         </Text>
       ) : null}
+
+      {displayedReplyThreads.map((thr) => {
+        const selectedTarget = replyTargetByThreadId[thr.threadId] ?? thr.botId;
+        const draftValue = replyDraftByThreadId[thr.threadId] ?? "";
+        const isDraftEmpty = draftValue.trim().length === 0;
+        const isBusy = Boolean(replyBusyByThreadId[thr.threadId]);
+        const replyErr = replyErrorByThreadId[thr.threadId];
+        const sourceBotNode = (topology?.bots ?? []).find((b) => b.botId === thr.botId);
+        const visibleTopoBots = (topology?.bots ?? []).filter((b) => !b.hidden);
+        const dispatchCandidates =
+          visibleTopoBots.length > 0
+            ? visibleTopoBots.map((b) => ({
+                botId: b.botId,
+                label: b.shortName?.trim() || b.name,
+              }))
+            : activeHostBots.map((opt) => ({
+                botId: opt.botId,
+                label: opt.shortName?.trim() || opt.name,
+              }));
+
+        return (
+          <View
+            key={`reply-thread:${thr.threadId}`}
+            testID={`cc-feedback-thread-${thr.threadId}`}
+            style={[
+              styles.itemCard,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: withColorAlpha(theme.colors.statusWarning, 0.55),
+              },
+            ]}
+          >
+            <View style={styles.rowBetween}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+                {sourceBotNode ? (
+                  <BotAvatar
+                    avatar={sourceBotNode.avatar}
+                    avatarDataUri={sourceBotNode.avatarDataUri}
+                    size={18}
+                    showBadges={false}
+                    theme={theme}
+                  />
+                ) : null}
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 12,
+                    fontWeight: "600",
+                    color: theme.colors.foreground,
+                    flex: 1,
+                  }}
+                >
+                  {thr.title || thr.threadId}
+                </Text>
+              </View>
+              <View
+                style={[
+                  styles.pill,
+                  {
+                    borderColor: withColorAlpha(theme.colors.statusWarning, 0.55),
+                    backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.12),
+                  },
+                ]}
+              >
+                <Text
+                  style={{ fontSize: 10, fontWeight: "600", color: theme.colors.statusWarning }}
+                >
+                  {t("botGraph.runtimeStatusNeedsInput")}
+                </Text>
+              </View>
+            </View>
+
+            <TextInput
+              testID={`cc-feedback-input-${thr.threadId}`}
+              value={draftValue}
+              onChangeText={(next: string) => {
+                setReplyDraftByThreadId((prev) => ({ ...prev, [thr.threadId]: next }));
+                if (replyErr) {
+                  setReplyErrorByThreadId((prev) => {
+                    const copy = { ...prev };
+                    delete copy[thr.threadId];
+                    return copy;
+                  });
+                }
+              }}
+              maxLength={4000}
+              multiline
+              editable={!isBusy}
+              placeholder={t("botGraph.drawerFeedbackInputPlaceholder")}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              accessibilityLabel={t("botGraph.drawerFeedbackInputPlaceholder")}
+              style={[
+                styles.noteInput,
+                {
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.border,
+                  minHeight: 54,
+                },
+              ]}
+            />
+
+            <View style={styles.metaChips}>
+              {dispatchCandidates.map((opt) => {
+                const selected = selectedTarget === opt.botId;
+                return (
+                  <Pressable
+                    key={opt.botId}
+                    testID={`cc-feedback-target-${thr.threadId}-${opt.botId}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    disabled={isBusy}
+                    onPress={() =>
+                      setReplyTargetByThreadId((prev) => ({ ...prev, [thr.threadId]: opt.botId }))
+                    }
+                    style={[
+                      styles.pill,
+                      {
+                        borderColor: selected ? theme.colors.accent : theme.colors.border,
+                        backgroundColor: selected
+                          ? withColorAlpha(theme.colors.accent, 0.12)
+                          : theme.colors.surface1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight: selected ? "600" : "400",
+                        color: selected ? theme.colors.accent : theme.colors.foreground,
+                      }}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {replyErr ? renderInlineError(replyErr, `cc-feedback-error-${thr.threadId}`) : null}
+
+            <View style={styles.rowBetween}>
+              <Pressable
+                testID={`cc-feedback-open-thread-${thr.threadId}`}
+                accessibilityRole="button"
+                onPress={() =>
+                  openHostBotWorkbench({
+                    hostId,
+                    botId: thr.botId,
+                    ...(sourceBotNode?.name ? { botName: sourceBotNode.name } : {}),
+                    threadId: thr.threadId,
+                    ...(activeActor ? { actorMemberId: activeActor } : {}),
+                  })
+                }
+                style={[
+                  styles.smallBtn,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                ]}
+              >
+                <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
+                <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+                  {t("botGraph.openThreadAction")}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                testID={`cc-feedback-submit-${thr.threadId}`}
+                accessibilityRole="button"
+                disabled={isBusy || isDraftEmpty}
+                onPress={() => void handleReplyAndDispatch(thr.threadId, thr.botId)}
+                style={[
+                  styles.smallBtn,
+                  {
+                    borderColor: isDraftEmpty ? theme.colors.border : theme.colors.accent,
+                    backgroundColor: isDraftEmpty ? theme.colors.surface1 : theme.colors.accent,
+                    opacity: isBusy ? 0.6 : 1,
+                  },
+                ]}
+              >
+                <Icon
+                  name="Send"
+                  size={11}
+                  color={isDraftEmpty ? theme.colors.foregroundMuted : accentFg}
+                />
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: "600",
+                    color: isDraftEmpty ? theme.colors.foregroundMuted : accentFg,
+                  }}
+                >
+                  {isBusy
+                    ? t("botGraph.drawerFeedbackSubmitting")
+                    : t("botGraph.drawerFeedbackDispatchAction")}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        );
+      })}
 
       {activeDispatched.map((entry) => (
         <View
@@ -1071,7 +1400,14 @@ export function BotGraphBlockedDrawerBody({
               ) : (
                 <Text
                   testID={`bot-graph-blocked-retry-readonly-${entry.taskId}`}
-                  style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                  style={{
+                    fontSize: 11,
+                    color: ensureContrastColor(
+                      theme.colors.foregroundMuted,
+                      theme.colors.surface0,
+                      4.5,
+                    ),
+                  }}
                 >
                   {t("botGraph.liveBlockedReadonlyHint")}
                 </Text>
@@ -1116,7 +1452,14 @@ export function BotGraphBlockedDrawerBody({
           taskActionFooter = (
             <Text
               testID={`bot-graph-blocked-readonly-${tk.taskId}`}
-              style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+              style={{
+                fontSize: 11,
+                color: ensureContrastColor(
+                  theme.colors.foregroundMuted,
+                  theme.colors.surface0,
+                  4.5,
+                ),
+              }}
             >
               {t("botGraph.liveBlockedReadonlyHint")}
             </Text>
