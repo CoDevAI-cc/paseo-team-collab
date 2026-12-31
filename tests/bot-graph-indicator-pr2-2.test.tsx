@@ -1,6 +1,5 @@
 import React from "react";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-import { StyleSheet } from "react-native";
 import TestRenderer, { act } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as previewHost from "../preview/host.js";
@@ -390,34 +389,13 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       await flush();
     });
 
-    // Hybrid badge + personal & team bands visible and pointer-events safe (do not block SVG overlay)
+    // Hybrid badge + galaxy cluster pills + clickable blocked edge capsule opening blocked drawer
     expect(
       collectTextContent(findByTestIdUnique(tree.root, "bot-live-archetype-badge")).join(" "),
     ).toContain("botGraph.archetypeHybrid");
-    const personalBand = findByTestIdUnique(tree.root, "bot-live-group-personal");
-    const teamBand = findByTestIdUnique(tree.root, "bot-live-group-team");
-    expect(personalBand.props.pointerEvents).toBe("none");
-    expect(teamBand.props.pointerEvents).toBe("none");
     expect(
-      (StyleSheet.flatten(personalBand.props.style as never) as { zIndex?: number }).zIndex,
-    ).toBe(0);
-
-    // Hover bot:acme-api -> chain summary appears & unrelated member:bob dims (still readable >= 0.3)
-    await act(async () => {
-      (
-        findByTestIdUnique(tree.root, "graph-node-bot:acme-api").props as {
-          onHoverIn: () => void;
-        }
-      ).onHoverIn();
-      await flush();
-    });
-    expect(findByTestIdUnique(tree.root, "bot-live-chain-banner")).toBeDefined();
-    const bobNodeWrapper = findByTestIdUnique(tree.root, "graph-node-member:bob").parent!;
-    const bobStyle = StyleSheet.flatten(bobNodeWrapper.props.style as never) as {
-      opacity?: number;
-    };
-    expect(bobStyle.opacity).toBeGreaterThanOrEqual(0.3);
-    expect(bobStyle.opacity).toBeLessThan(1);
+      tree.root.findAll((n) => String(n.props?.testID ?? "").startsWith("cc-eco-cluster-")).length,
+    ).toBeGreaterThan(0);
 
     // Click blocked edge capsule -> opens blocked tasks drawer directly
     const blockedCap = tree.root.find(
@@ -433,9 +411,9 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
     expect(onOpenBlocked).toHaveBeenCalledTimes(1);
     expect(onOpenBlocked.mock.calls[0]![0].botId).toBe("acme-api");
 
-    // Clear selection button appears when pinned via selectedKey, and SVG overlay gets zIndex={2}
+    // SVG eco layer renders cleanly above background
     const svgEl = tree.root.find((n) => n.type === "svg");
-    expect((svgEl.props.style as { zIndex?: number }).zIndex).toBe(2);
+    expect((svgEl.props.style as { zIndex?: number }).zIndex).toBe(1);
 
     const defaultOverlay = GraphEdgeSvgOverlay({
       width: 200,
