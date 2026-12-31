@@ -1250,12 +1250,15 @@ export function computeEcosystemGalaxyLayout(params: {
         }
       : baseTrimmed;
 
-    // Curve left-side Bot edges gracefully around the command orbit so lines stay off Curator/CMO/OPS text
+    // Curve left-side Bot edges gracefully around the command orbit so lines stay off Curator/CMO/OPS text.
+    // Blocked links in project mode (e.g. OPS -> feat/blueprint-sync) bend wider to clear the Owner / COO gap.
     let bend = idx % 2 === 0 ? 0.14 : -0.14;
     if (toBot) {
       bend = idx % 2 === 0 ? 0.28 : -0.28;
     } else if (isLeftDownwardSweep) {
       bend = 0.46;
+    } else if (isProjectMode && be.isBlocked && toWs) {
+      bend = rawTy >= fromBot.cy ? -0.44 : 0.44;
     } else if (fromBot.cx < orbitCenterX - 30 && rawTx > orbitCenterX + 120) {
       bend = rawTy >= orbitCenterY ? -0.3 : 0.3;
     }

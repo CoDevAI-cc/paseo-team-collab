@@ -792,7 +792,7 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       zh.liveStagePendingReview,
       zh.liveStageBlocked,
       zh.liveStageDone,
-    ]).toEqual(["待确认", "进行中", "待验收", "已阻塞", "已完成"]);
+    ]).toEqual(["待回复", "进行中", "待验收", "阻塞", "已停稳"]);
     expect([
       en.liveStagePendingConfirm,
       en.liveStageInProgress,

@@ -423,7 +423,7 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     expect(enBg.officeRoomDutyLoungeFoldedOne).toBe("1 assistant folded");
     expect(enBg.officeRoomDutyLoungeFolded).toBe("{{count}} assistants folded");
     expect(enBg.officeRoomPantry).toBe("Shared Pantry · Idle");
-    expect(zhBg.officeRoomPantry).toBe("公共茶水间 · 空闲待命");
+    expect(zhBg.officeRoomPantry).toBe("公共茶水间 · 空闲");
     expect(enBg.officeRoomPrivateSubtitle).toBe("Busy status only; details hidden");
     expect(zhBg.officeFallbackHint).toContain("精简列表视图");
     expect(zhBg.officeFallbackHint).not.toContain("非网页列表视图");

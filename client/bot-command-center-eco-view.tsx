@@ -530,6 +530,28 @@ export function BotCommandCenterEcoView({
           isDark={palette.isDark}
         />
 
+        {/* Top-right short edge count legend note (P2 CMO clarity) */}
+        <View
+          testID="cc-eco-edge-count-note"
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            right: 16,
+            top: 10,
+            zIndex: 8,
+            paddingHorizontal: 8,
+            paddingVertical: 3,
+            borderRadius: 999,
+            borderWidth: 1,
+            borderColor: palette.border,
+            backgroundColor: palette.surface1,
+          }}
+        >
+          <Text style={{ fontSize: 10, color: palette.textMuted }}>
+            {t("botGraph.ccEdgeCountNote")}
+          </Text>
+        </View>
+
         {/* Cluster pill headers + sub-cluster project captions */}
         {ecoLayout.clusters.map((c) => {
           const accentColor = resolveBucketColor(c.bucket, palette);

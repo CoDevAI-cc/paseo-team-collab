@@ -1868,16 +1868,26 @@ export function BotGraphScreen({
     </View>
   );
 
-  const blockedTaskCount = useMemo(
-    () => (topology?.tasks ?? []).filter((tk) => tk.status === "blocked").length,
+  const blockedTasks = useMemo(
+    () => (topology?.tasks ?? []).filter((tk) => tk.status === "blocked"),
     [topology?.tasks],
   );
-  const needsReplyThreadCount = useMemo(
+  const blockedTaskCount = blockedTasks.length;
+  const blockedRootTaskCount = useMemo(
+    () => new Set(blockedTasks.map((tk) => tk.rootTaskId || tk.taskId)).size,
+    [blockedTasks],
+  );
+  const needsReplyThreads = useMemo(
     () =>
       (topology?.threads ?? []).filter(
         (thr) => thr.needsReply || thr.runtimeStatus === "needs_input",
-      ).length,
+      ),
     [topology?.threads],
+  );
+  const needsReplyThreadCount = needsReplyThreads.length;
+  const needsReplyBotCount = useMemo(
+    () => new Set(needsReplyThreads.map((thr) => thr.botId)).size,
+    [needsReplyThreads],
   );
   const alertPrimaryActionLabel =
     blockedTaskCount > 0
@@ -1985,10 +1995,13 @@ export function BotGraphScreen({
     if (blockedTaskCount > 0) {
       alertSummaryText = t("botGraph.alertSummaryBlockedAndReply", {
         blocked: blockedTaskCount,
+        blockedRoots: Math.max(1, blockedRootTaskCount),
+        replyBots: needsReplyBotCount,
         replies: needsReplyThreadCount,
       });
     } else if (needsReplyThreadCount > 0) {
       alertSummaryText = t("botGraph.alertSummaryReplyOnly", {
+        replyBots: Math.max(1, needsReplyBotCount),
         replies: needsReplyThreadCount,
       });
     }
