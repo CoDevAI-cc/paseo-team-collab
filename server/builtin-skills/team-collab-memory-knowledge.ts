@@ -34,7 +34,7 @@ when_to_use: 当需要写入记忆、读取/维护知识文档、修改 SOUL.md/
 | :--- | :--- | :--- |
 | 检索已知事实或历史决定 | 优先按 \`bot -> member -> team -> host\` 读取 | 重名歧义时显式传 \`scope\` 与 \`teamSlug\` |
 | 记录一次性排障流水 | 写入 \`memory/daily/\` | 避免把临时日志塞进 \`MEMORY.md\` |
-| 确认长期稳定规则/偏好 | 精炼写入 \`MEMORY.md\` | 控制体积，替换过时条目 |
+| 确认长期稳定规则/偏好 | 精炼写入 \`MEMORY.md\` | 局部修改优先 \`mode="str_replace"\`（精准单次字面量匹配，0/多次命中拒绝）；覆写已有文件前自动保存版本快照至独立目录 \`.memory-snapshots/\`（不进 FTS、不占预算） |
 | 发现 \`SOUL.md\` 或 \`AGENTS.md\` 有缺陷 | 调用 \`bot_propose_evolution\` | 提交完整替换稿与理由，等待人工审批 |
 | 执行 Hub \`apply_blueprint\` | 先预览 diff + 等用户确认 | 展示变更范围、冲突项与覆盖影响 |
 | 执行 Hub \`promote_skill\` | 先预检 + 展示 diff + 等用户确认 | 通过密钥与 PII 预检，绝不跳过拦截 |

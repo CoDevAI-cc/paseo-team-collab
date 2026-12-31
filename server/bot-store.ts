@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -290,6 +291,11 @@ function detectImageFormatFromBytes(
 export const ARCHIVE_CORE_MEMORY_WRITE_ERROR =
   'Use target="core" to write root MEMORY.md (cannot write archive copy at memory/MEMORY.md).';
 
+export const BOT_MEMORY_SNAPSHOT_DIR_NAME = ".memory-snapshots";
+export const BOT_MEMORY_SNAPSHOT_MAX_PER_FILE = 10;
+
+let memorySnapshotSeq = 0;
+
 export function assertSoulMaxBytes(
   markdown: string,
   maxBytes: number = BOT_SOUL_MAX_BYTES,
@@ -309,13 +315,43 @@ export function isReservedCoreMemoryArchivePath(normalizedRelPath: string): bool
 }
 
 export function normalizeArchiveMemoryRelPath(rawRelPath: string): string {
-  const cleaned = rawRelPath.replace(/\\/g, "/").trim().replace(/^\/+/, "").replace(/^\.\//, "");
+  if (typeof rawRelPath !== "string") {
+    throw new Error(`Invalid archive memory path: ${String(rawRelPath)}`);
+  }
+  if (rawRelPath.includes("\0") || rawRelPath.includes("\\")) {
+    throw new Error(`Invalid archive memory path: ${rawRelPath}`);
+  }
+  const trimmed = rawRelPath.trim();
+  if (!trimmed || trimmed.startsWith("/") || /^[a-zA-Z]:/.test(trimmed)) {
+    throw new Error(`Invalid archive memory path: ${rawRelPath}`);
+  }
+  const cleaned = trimmed.replace(/^\.\//, "");
   if (!cleaned || cleaned.includes("..") || cleaned.includes("\0")) {
     throw new Error(`Invalid archive memory path: ${rawRelPath}`);
   }
   const withPrefix = cleaned.startsWith("memory/") ? cleaned : `memory/${cleaned}`;
   const withExt = withPrefix.endsWith(".md") ? withPrefix : `${withPrefix}.md`;
   if (!/^memory\/[a-zA-Z0-9._/-]+\.md$/.test(withExt)) {
+    throw new Error(`Invalid archive memory filename: ${rawRelPath}`);
+  }
+  // Keep reserved core-memory aliases (e.g. memory/./MEMORY.md, memory//MEMORY.md)
+  // canonicalized so write guards return ARCHIVE_CORE_MEMORY_WRITE_ERROR.
+  if (isReservedCoreMemoryArchivePath(withExt)) {
+    return path.posix.normalize(withExt);
+  }
+  if (cleaned.endsWith("/") || withExt.includes("//")) {
+    throw new Error(`Invalid archive memory path: ${rawRelPath}`);
+  }
+  for (const seg of withExt.split("/")) {
+    if (!seg || seg === "." || seg === ".." || seg === ".md") {
+      throw new Error(`Invalid archive memory path: ${rawRelPath}`);
+    }
+  }
+  if (
+    !/^memory\/(?:[a-zA-Z0-9._-]+\/)*[a-zA-Z0-9._-]+\.md$/.test(withExt) ||
+    path.posix.normalize(withExt) !== withExt ||
+    !withExt.startsWith("memory/")
+  ) {
     throw new Error(`Invalid archive memory filename: ${rawRelPath}`);
   }
   return withExt;
@@ -549,6 +585,145 @@ export class BotStore {
   resolveBotMemoryDir(botId: string): string {
     const botDir = this.resolveBotDir(botId);
     return assertSubpathInside(botDir, path.join(botDir, "memory"));
+  }
+
+  resolveBotMemorySnapshotsDir(botId: string): string {
+    const botDir = this.resolveBotDir(botId);
+    return assertSubpathInside(botDir, path.join(botDir, BOT_MEMORY_SNAPSHOT_DIR_NAME));
+  }
+
+  private resolveMemorySnapshotBucket(
+    botId: string,
+    relPath: string,
+  ): {
+    botDir: string;
+    snapshotsDir: string;
+    bucketDir: string;
+    canonicalRelPath: string;
+  } {
+    if (typeof relPath !== "string" || !relPath.trim()) {
+      throw new Error(`Invalid memory snapshot path: ${String(relPath)}`);
+    }
+    if (relPath.includes("\0") || relPath.includes("\\")) {
+      throw new Error(`Invalid memory snapshot path: ${relPath}`);
+    }
+    let canonicalRelPath: string;
+    if (relPath === "MEMORY.md") {
+      canonicalRelPath = "MEMORY.md";
+    } else {
+      const normalized = normalizeArchiveMemoryRelPath(relPath);
+      if (isReservedCoreMemoryArchivePath(normalized)) {
+        throw new Error(ARCHIVE_CORE_MEMORY_WRITE_ERROR);
+      }
+      canonicalRelPath = path.posix.normalize(normalized);
+      if (!canonicalRelPath.startsWith("memory/") || canonicalRelPath.includes("..")) {
+        throw new Error(`Invalid memory snapshot path: ${relPath}`);
+      }
+    }
+
+    const botDir = this.resolveBotDir(botId);
+    const snapshotsDir = this.resolveBotMemorySnapshotsDir(botId);
+    assertRealpathInside(botDir, snapshotsDir);
+
+    const hashHex = crypto
+      .createHash("sha256")
+      .update(canonicalRelPath, "utf8")
+      .digest("hex")
+      .slice(0, 16);
+    const slug =
+      canonicalRelPath
+        .replace(/[^a-zA-Z0-9._-]+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .slice(0, 40) || "doc";
+    const bucketKey = `${slug}--${hashHex}`;
+
+    const classified = classifyMemoryRelPath(canonicalRelPath);
+    let bucketDir: string;
+    if (classified.scope === "private") {
+      const ownerId = classified.ownerMemberId ?? "";
+      if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(ownerId) || ownerId === "." || ownerId === "..") {
+        throw new Error(`Invalid private memory owner segment in path: ${relPath}`);
+      }
+      bucketDir = path.join(snapshotsDir, "private", ownerId, bucketKey);
+    } else {
+      bucketDir = path.join(snapshotsDir, "shared", bucketKey);
+    }
+
+    const verifiedBucketDir = assertRealpathInside(
+      botDir,
+      assertRealpathInside(snapshotsDir, bucketDir),
+    );
+    return { botDir, snapshotsDir, bucketDir: verifiedBucketDir, canonicalRelPath };
+  }
+
+  saveMemorySnapshot(
+    botId: string,
+    relPath: string,
+    previousContent: string,
+    options?: { maxSnapshots?: number },
+  ): { snapshotPath: string; relPath: string; bytes: number; createdAt: string } {
+    const { botDir, snapshotsDir, bucketDir, canonicalRelPath } = this.resolveMemorySnapshotBucket(
+      botId,
+      relPath,
+    );
+    const maxSnapshots = Math.max(
+      1,
+      Math.floor(options?.maxSnapshots ?? BOT_MEMORY_SNAPSHOT_MAX_PER_FILE),
+    );
+
+    ensurePrivateDirTreeNoSymlink(botDir, bucketDir);
+    assertRealpathInside(botDir, snapshotsDir);
+    assertRealpathInside(snapshotsDir, bucketDir);
+
+    const nowMs = Date.now();
+    memorySnapshotSeq = (memorySnapshotSeq + 1) % 0x1000000;
+    const seqHex = memorySnapshotSeq.toString(16).padStart(6, "0");
+    const randHex = crypto.randomBytes(3).toString("hex");
+    const filename = `${String(nowMs).padStart(15, "0")}-${seqHex}-${randHex}.md`;
+    const snapshotPath = assertRealpathInside(snapshotsDir, path.join(bucketDir, filename));
+
+    writeFileAtomicSecure(snapshotPath, previousContent, 0o600);
+
+    // Re-verify post-write containment and regular-file type.
+    const verifiedPath = assertRealpathInside(
+      botDir,
+      assertRealpathInside(snapshotsDir, snapshotPath),
+    );
+    const writtenStat = fs.lstatSync(verifiedPath);
+    if (writtenStat.isSymbolicLink() || !writtenStat.isFile()) {
+      throw new Error(`Refusing non-regular or symlink memory snapshot file: ${verifiedPath}`);
+    }
+
+    // Best-effort rolling prune inside this file's bucket directory.
+    try {
+      const entries = fs
+        .readdirSync(bucketDir, { withFileTypes: true })
+        .filter((entry) => !entry.isSymbolicLink() && entry.isFile() && entry.name.endsWith(".md"))
+        .map((entry) => entry.name)
+        .sort((a, b) => b.localeCompare(a));
+      for (const staleName of entries.slice(maxSnapshots)) {
+        const stalePath = assertRealpathInside(bucketDir, path.join(bucketDir, staleName));
+        try {
+          const st = fs.lstatSync(stalePath);
+          if (!st.isSymbolicLink() && st.isFile()) {
+            fs.unlinkSync(stalePath);
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            throw err;
+          }
+        }
+      }
+    } catch {
+      // Snapshot is already persisted; keep write succeeding if stale-prune hits transient error.
+    }
+
+    return {
+      snapshotPath: verifiedPath,
+      relPath: canonicalRelPath,
+      bytes: Buffer.byteLength(previousContent, "utf8"),
+      createdAt: new Date(nowMs).toISOString(),
+    };
   }
 
   resolveBotKnowledgeDir(botId: string): string {
@@ -1025,20 +1200,38 @@ export class BotStore {
     return this.writeProfile("team", teamSlug, markdown);
   }
 
-  readCoreMemory(botId: string): { content: string; bytes: number; updatedAt: string } {
+  readCoreMemoryWithMeta(
+    botId: string,
+    options?: { rejectSymlink?: boolean },
+  ): { content: string; bytes: number; updatedAt: string; exists: boolean } {
     const botDir = this.resolveBotDir(botId);
-    const memoryPath = path.join(botDir, "MEMORY.md");
+    const memoryPath = assertRealpathInside(botDir, path.join(botDir, "MEMORY.md"));
     try {
-      const stat = fs.statSync(memoryPath);
+      const stat = fs.lstatSync(memoryPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        if (options?.rejectSymlink) {
+          throw new Error(`Refusing non-regular or symlink MEMORY.md file: ${memoryPath}`);
+        }
+        return { content: "", bytes: 0, updatedAt: new Date(0).toISOString(), exists: false };
+      }
       const content = fs.readFileSync(memoryPath, "utf8");
       return {
         content,
         bytes: Buffer.byteLength(content, "utf8"),
         updatedAt: stat.mtime.toISOString(),
+        exists: true,
       };
-    } catch {
-      return { content: "", bytes: 0, updatedAt: new Date(0).toISOString() };
+    } catch (err) {
+      if (options?.rejectSymlink && (err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw err;
+      }
+      return { content: "", bytes: 0, updatedAt: new Date(0).toISOString(), exists: false };
     }
+  }
+
+  readCoreMemory(botId: string): { content: string; bytes: number; updatedAt: string } {
+    const { content, bytes, updatedAt } = this.readCoreMemoryWithMeta(botId);
+    return { content, bytes, updatedAt };
   }
 
   writeCoreMemory(
@@ -1050,10 +1243,25 @@ export class BotStore {
     if (bytes > maxBytes) {
       throw new Error(`MEMORY.md exceeds maxBytes (${bytes} > ${maxBytes})`);
     }
+    const existingBotDir = this.resolveBotDir(botId);
+    const existingMemoryPath = assertRealpathInside(
+      existingBotDir,
+      path.join(existingBotDir, "MEMORY.md"),
+    );
+    if (isRegularFileOrMissing(existingMemoryPath) === "other") {
+      throw new Error(`Refusing non-regular MEMORY.md path: ${existingMemoryPath}`);
+    }
     const botDir = this.ensureBotDir(botId);
-    const memoryPath = path.join(botDir, "MEMORY.md");
+    const memoryPath = assertRealpathInside(botDir, path.join(botDir, "MEMORY.md"));
+    if (isRegularFileOrMissing(memoryPath) === "other") {
+      throw new Error(`Refusing non-regular MEMORY.md path: ${memoryPath}`);
+    }
     writeFileAtomicSecure(memoryPath, markdown, 0o600);
-    const stat = fs.statSync(memoryPath);
+    const verifiedPath = assertRealpathInside(botDir, memoryPath);
+    const stat = fs.lstatSync(verifiedPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error(`Refusing non-regular or symlink MEMORY.md path: ${verifiedPath}`);
+    }
     return { bytes, updatedAt: stat.mtime.toISOString() };
   }
 
@@ -1698,8 +1906,15 @@ export class BotStore {
       assertSubpathInside(memoryDir, path.join(botDir, normalized)),
     );
     ensurePrivateDirTreeNoSymlink(botDir, path.dirname(target));
+    if (isRegularFileOrMissing(target) === "other") {
+      throw new Error(`Refusing non-regular archive memory path: ${target}`);
+    }
     writeFileAtomicSecure(target, markdown, 0o600);
-    const stat = fs.statSync(target);
+    const verifiedTarget = assertRealpathInside(botDir, assertSubpathInside(memoryDir, target));
+    const stat = fs.lstatSync(verifiedTarget);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error(`Refusing non-regular or symlink archive memory file: ${verifiedTarget}`);
+    }
     return {
       relPath: normalized,
       bytes: Buffer.byteLength(markdown, "utf8"),
