@@ -3990,6 +3990,8 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   mobileTabsRow: {
+    flexDirection: "row",
+    alignItems: "center",
     width: "100%",
     maxWidth: "100%",
     minWidth: 0,
@@ -4004,6 +4006,7 @@ const styles = StyleSheet.create({
   mobileTabsStretchWrap: {
     flex: 1,
     minWidth: 0,
+    alignSelf: "stretch",
   },
   mobileStatusBar: {
     flexDirection: "row",
@@ -4078,11 +4081,11 @@ const styles = StyleSheet.create({
   mobileMenuChipGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 6,
+    gap: 4,
   },
   mobileMenuChip: {
     minHeight: 36,
-    paddingHorizontal: 8,
+    paddingHorizontal: 6,
     justifyContent: "center",
   },
   mobileMenuActionBtn: {

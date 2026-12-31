@@ -217,8 +217,22 @@ describe("PR-M2 mobile IA reorg, drawers, modals, and touch targets", () => {
       expect(findAllByTestId(tree.root, "bot-graph-mobile-title-row")).toHaveLength(0);
       expect(findAllByTestId(tree.root, "bot-graph-compact-nav-back-btn")).toHaveLength(0);
 
-      // Layer 2: full-width 4 tabs; Layer 3: merged status bar + ⋯ menu with truncation dot
-      expect(findByTestId(tree.root, "bot-graph-controls-row")).toBeDefined();
+      // Layer 2: full-width 4 tabs (flexDirection: row so tabs never shrink-wrap); Layer 3: merged status bar + ⋯ menu with truncation dot
+      const controlsRowForLayout = findByTestId(tree.root, "bot-graph-controls-row");
+      expect(controlsRowForLayout).toBeDefined();
+      const controlsRowLayoutStyle = StyleSheet.flatten(controlsRowForLayout.props.style) as {
+        flexDirection?: string;
+        width?: string;
+      };
+      expect(controlsRowLayoutStyle.flexDirection).toBe("row");
+      expect(controlsRowLayoutStyle.width).toBe("100%");
+      const tabsStretchWrap = controlsRowForLayout.findAll(
+        (n) =>
+          StyleSheet.flatten(n.props?.style)?.flex === 1 &&
+          StyleSheet.flatten(n.props?.style)?.minWidth === 0 &&
+          StyleSheet.flatten(n.props?.style)?.alignSelf === "stretch",
+      )[0];
+      expect(tabsStretchWrap).toBeDefined();
       expect(findByTestId(tree.root, "bot-graph-mobile-status-bar")).toBeDefined();
       const menuBtn = findByTestId(tree.root, "bot-graph-mobile-menu-btn");
       expect(findByTestId(menuBtn, "bot-graph-mobile-menu-badge")).toBeDefined();
@@ -373,8 +387,20 @@ describe("PR-M2 mobile IA reorg, drawers, modals, and touch targets", () => {
       expect(Array.from(titleActionIds)).toEqual(["cc-delegate-open-btn"]);
       const webPlus = findByTestId(titleRow, "cc-delegate-open-btn");
       expect(webPlus.props.hitSlop).toBe(4);
-      // Short tab labels on mobile compact ("Tasks" instead of "Task Flow")
+      // Short tab labels on mobile compact ("Tasks" instead of "Task Flow") and row layout stretches full width
       const controlsRow = findByTestId(webCompactTree.root, "bot-graph-controls-row");
+      const webControlsStyle = StyleSheet.flatten(controlsRow.props.style) as {
+        flexDirection?: string;
+        width?: string;
+      };
+      expect(webControlsStyle.flexDirection).toBe("row");
+      expect(webControlsStyle.width).toBe("100%");
+      const webStretchWrap = controlsRow.findAll(
+        (n) =>
+          StyleSheet.flatten(n.props?.style)?.flex === 1 &&
+          StyleSheet.flatten(n.props?.style)?.minWidth === 0,
+      )[0];
+      expect(webStretchWrap).toBeDefined();
       expect(
         controlsRow.findAll(
           (n) =>
