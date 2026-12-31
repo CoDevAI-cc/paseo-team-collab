@@ -635,4 +635,66 @@ describe("PC Ecosystem sparse layout & collision guards", () => {
     expect(k2).toBeTruthy();
     expect(k1).not.toBe(k2);
   });
+
+  it("keeps dense project-mode edge count capsules clear of all bot upper and lower pills (>= 4px)", () => {
+    const palette = buildCommandCenterPalette(true);
+    const denseTopo = buildShowcaseBotTopology("mac-studio-01", {
+      graphScale: "dense",
+      mode: "live",
+    });
+    const denseWs = filterLiveWorkspaces(denseTopo.workspaceGroups).visible;
+    const denseGrouped = buildCommandCenterGroups({
+      topology: denseTopo,
+      visibleBots: denseTopo.bots,
+      visibleWorkspaces: denseWs,
+      groupBy: "project",
+    });
+    [false, true].forEach((show30d) => {
+      const lay = computeEcosystemGalaxyLayout({
+        topology: denseTopo,
+        visibleBots: denseTopo.bots,
+        groups: denseGrouped.groups,
+        show30dOverlay: show30d,
+        palette,
+        width: 1260,
+        height: 780,
+      });
+      const capEdges = lay.edges.filter((e) => e.sourceEdges.length > 0 && e.d.trim().length > 0);
+      expect(capEdges.length).toBeGreaterThan(0);
+
+      for (const edge of capEdges) {
+        const capBox = {
+          left: edge.midX - 11,
+          right: edge.midX + 11,
+          top: edge.midY - 9,
+          bottom: edge.midY + 9,
+        };
+        for (const bn of lay.bots) {
+          const isUpper = bn.cy < lay.orbitCenterY - 12;
+          const hasSched = (bn.bot.upcomingSchedules?.length ?? 0) > 0;
+          let topPad = 12;
+          if (isUpper) {
+            topPad = hasSched ? 58 : 34;
+          } else if (hasSched) {
+            topPad = 34;
+          }
+          if (isUpper && show30d) topPad += 24;
+          let bottomPad = isUpper ? 42 : 68;
+          if (!isUpper && show30d) bottomPad += 24;
+          const botBox = {
+            left: bn.cx - 82,
+            right: bn.cx + 82,
+            top: bn.cy - bn.r - topPad,
+            bottom: bn.cy + bn.r + bottomPad,
+          };
+          const xGap = Math.max(capBox.left - botBox.right, botBox.left - capBox.right);
+          const yGap = Math.max(capBox.top - botBox.bottom, botBox.top - capBox.bottom);
+          expect(
+            Math.max(xGap, yGap),
+            `dense 30d:${show30d} edge ${edge.edgeKey} vs bot ${bn.shortLabel}`,
+          ).toBeGreaterThanOrEqual(4);
+        }
+      }
+    });
+  });
 });

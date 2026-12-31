@@ -94,9 +94,9 @@ export function computeEcoFitScale({
   if (platformOs !== "web") {
     return 1;
   }
-  const isNarrowWeb = Number.isFinite(containerWidth) && containerWidth < ECO_NARROW_BREAKPOINT;
   const rawContainerW =
     Number.isFinite(containerWidth) && containerWidth > 0 ? containerWidth : 1260;
+  const isNarrowWeb = rawContainerW < ECO_NARROW_BREAKPOINT;
   const safeContainerW = Math.max(isNarrowWeb ? 240 : 320, rawContainerW - 6);
   const safeCanvasW = Number.isFinite(canvasWidth) && canvasWidth > 0 ? canvasWidth : 1;
   const safeCanvasH = Number.isFinite(canvasHeight) && canvasHeight > 0 ? canvasHeight : 1;

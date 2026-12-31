@@ -708,14 +708,14 @@ function pickSafeEdgeCapsulePoint(params: {
 
   const candidatePts = preferredTs.map((t) => evalQuadraticBezier(sx, sy, cx, cy, ex, ey, t));
   const perfect = candidatePts.find(
-    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11) && isClearOfCaps(pt.x, pt.y),
+    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 18) && isClearOfCaps(pt.x, pt.y),
   );
   if (perfect) {
     return perfect;
   }
 
   candidatePts.forEach((pt) => {
-    const inside = isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11);
+    const inside = isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 18);
     const minCapDist = placedCapsules.reduce(
       (min, p) => Math.min(min, Math.hypot(pt.x - p.x, pt.y - p.y)),
       100,
@@ -729,7 +729,7 @@ function pickSafeEdgeCapsulePoint(params: {
 
   // If still inside an exclusion box (or colliding with another capsule), search outward along
   // perpendicular normals and midpoint candidates until strictly outside all exclusion boxes.
-  if (isInsideAnyBox(fallbackPt.x, fallbackPt.y, exclusionBoxes, 11)) {
+  if (isInsideAnyBox(fallbackPt.x, fallbackPt.y, exclusionBoxes, 18)) {
     const dx = ex - sx;
     const dy = ey - sy;
     const len = Math.hypot(dx, dy) || 1;
@@ -744,13 +744,13 @@ function pickSafeEdgeCapsulePoint(params: {
     ];
     const clearPt = baseCandidates
       .flatMap((base) => offsets.map((off) => ({ x: base.x + nx * off, y: base.y + ny * off })))
-      .find((pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11) && isClearOfCaps(pt.x, pt.y));
+      .find((pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 18) && isClearOfCaps(pt.x, pt.y));
     if (clearPt) {
       return clearPt;
     }
     const nonOverlappingPt = baseCandidates
       .flatMap((base) => offsets.map((off) => ({ x: base.x + nx * off, y: base.y + ny * off })))
-      .find((pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11));
+      .find((pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 18));
     if (nonOverlappingPt) {
       return nonOverlappingPt;
     }
@@ -870,7 +870,7 @@ export function computeEcosystemGalaxyLayout(params: {
   } else {
     orbitCenterX = totalBots <= 4 ? 232 : 240;
   }
-  const orbitCenterY = isProjectMode ? Math.round(height * 0.5) : Math.round(height * 0.48);
+  let orbitCenterY = isProjectMode ? Math.round(height * 0.5) : Math.round(height * 0.48);
 
   const primaryMember = topology.members[0] ?? null;
   let ownerNode: EcoOwnerNode | null = primaryMember
@@ -1185,6 +1185,7 @@ export function computeEcosystemGalaxyLayout(params: {
         pc.cy += shiftY;
       }
       orbitCenterX += shiftX;
+      orbitCenterY += shiftY;
       if (ownerNode) {
         ownerNode = { ...ownerNode, cx: ownerNode.cx + shiftX, cy: ownerNode.cy + shiftY };
       }
@@ -1430,11 +1431,27 @@ export function computeEcosystemGalaxyLayout(params: {
     });
   }
   botNodes.forEach((bn) => {
+    const isUpper = bn.cy < orbitCenterY - 12;
+    const hasSched = (bn.bot.upcomingSchedules?.length ?? 0) > 0;
+    let topPad = 12;
+    if (isUpper) {
+      topPad = hasSched ? 58 : 34;
+    } else if (hasSched) {
+      topPad = 34;
+    }
+    if (isUpper && show30dOverlay) {
+      topPad += 24;
+    }
+    let bottomPad = isUpper ? 42 : 68;
+    if (!isUpper && show30dOverlay) {
+      bottomPad += 24;
+    }
+    // Full bot box covering orb + upper/lower pills (schedule, outLabel, caption, 30d) + clearance
     exclusionBoxes.push({
-      minX: bn.cx - 56,
-      maxX: bn.cx + 56,
-      minY: bn.cy - bn.r - 20,
-      maxY: bn.cy + bn.r + 42,
+      minX: bn.cx - 82,
+      maxX: bn.cx + 82,
+      minY: bn.cy - bn.r - topPad,
+      maxY: bn.cy + bn.r + bottomPad,
     });
   });
   workspaceNodes.forEach((wn) => {
@@ -1524,9 +1541,7 @@ export function computeEcosystemGalaxyLayout(params: {
         ey: trimmed.ey,
         exclusionBoxes,
         placedCapsules,
-        preferredTs: toBot
-          ? [0.5, 0.38, 0.62, 0.28, 0.72]
-          : [0.46, 0.56, 0.38, 0.66, 0.3, 0.74, 0.24],
+        preferredTs: [0.5, 0.36, 0.64, 0.28, 0.72, 0.22, 0.78],
       });
       midX = safePt.x;
       midY = safePt.y;
