@@ -323,7 +323,7 @@ export function BotGraphLiveView({
         { backgroundColor: activePalette.surface1, borderColor: activePalette.border },
       ]}
     >
-      {/* Compact single-row canvas toolbar: hidden in list modes & mobile compact (moved to ⋯ drawer) */}
+      {/* Compact single-row canvas toolbar: hidden only in mobile compact (moved to ⋯ drawer) */}
       {!hideCanvasToolbar ? (
         <View
           testID="bot-live-canvas-header"
