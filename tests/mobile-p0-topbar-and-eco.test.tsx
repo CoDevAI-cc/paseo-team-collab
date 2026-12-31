@@ -308,21 +308,50 @@ describe("PR-M1 mobile P0 topbar & Ecosystem fixes", () => {
     act(() => schedBtn.props.onPress());
     expect(onOpenBotSchedules).toHaveBeenCalledWith(opsBot);
 
-    const blockedBtn = findAllByTestId(tree.root, `cc-eco-list-bot-blocked-${opsBot.botId}`)[0];
-    if ((opsBot.outgoingSummary?.blockedCount ?? 0) > 0) {
-      expect(blockedBtn).toBeDefined();
-      act(() => blockedBtn!.props.onPress());
-      expect(onOpenBotBlockedTasks).toHaveBeenCalledWith(opsBot);
-    }
+    expect(opsBot.outgoingSummary?.blockedCount ?? 0).toBeGreaterThan(0);
+    const blockedBtn = findByTestId(tree.root, `cc-eco-list-bot-blocked-${opsBot.botId}`);
+    expect(blockedBtn).toBeDefined();
+    act(() => blockedBtn.props.onPress());
+    expect(onOpenBotBlockedTasks).toHaveBeenCalledWith(opsBot);
 
-    // ChevronRight sits inside the clickable main Pressable on non-blocked bot rows
+    // Blocked OPS row still shows right-aligned ChevronRight to the right of the red blocked badge
+    const opsOrder = botCard.findAll(
+      (n) =>
+        n.props?.testID === `cc-eco-list-bot-blocked-${opsBot.botId}` ||
+        n.props?.testID === `cc-eco-list-bot-chevron-${opsBot.botId}`,
+    );
+    const opsBlockedIdx = opsOrder.findIndex(
+      (n) => n.props?.testID === `cc-eco-list-bot-blocked-${opsBot.botId}`,
+    );
+    const opsChevronIdx = opsOrder.findIndex(
+      (n) => n.props?.testID === `cc-eco-list-bot-chevron-${opsBot.botId}`,
+    );
+    expect(opsBlockedIdx).toBeGreaterThanOrEqual(0);
+    expect(opsChevronIdx).toBeGreaterThan(opsBlockedIdx);
+
+    // ChevronRight sits to the right of the schedule pill on non-blocked bot rows (never nested)
     const nonBlockedBot = visibleBots.find((b) => (b.outgoingSummary?.blockedCount ?? 0) === 0)!;
     expect(nonBlockedBot).toBeDefined();
     const nonBlockedCard = findByTestId(tree.root, `cc-eco-list-bot-${nonBlockedBot.botId}`);
-    const nonBlockedMainPress = nonBlockedCard.findAll(
-      (n) => typeof n.props?.onPress === "function",
-    )[0]!;
-    expect(findAllByTestId(nonBlockedMainPress, "icon-ChevronRight")).toHaveLength(1);
+    const chevronPress = findByTestId(tree.root, `cc-eco-list-bot-chevron-${nonBlockedBot.botId}`);
+    expect(findAllByTestId(chevronPress, "icon-ChevronRight")).toHaveLength(1);
+    act(() => chevronPress.props.onPress());
+    expect(onSelect).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "bot", bot: nonBlockedBot }),
+    );
+    const childIds = nonBlockedCard.findAll(
+      (n) =>
+        n.props?.testID === `cc-eco-list-bot-schedule-${nonBlockedBot.botId}` ||
+        n.props?.testID === `cc-eco-list-bot-chevron-${nonBlockedBot.botId}`,
+    );
+    const schedIdx = childIds.findIndex(
+      (n) => n.props?.testID === `cc-eco-list-bot-schedule-${nonBlockedBot.botId}`,
+    );
+    const chevIdx = childIds.findIndex(
+      (n) => n.props?.testID === `cc-eco-list-bot-chevron-${nonBlockedBot.botId}`,
+    );
+    expect(schedIdx).toBeGreaterThanOrEqual(0);
+    expect(chevIdx).toBeGreaterThan(schedIdx);
 
     // Workspace & agent click
     const firstWs = groups[0]!.workspaces[0]!;
@@ -663,36 +692,24 @@ describe("PR-M1 mobile P0 topbar & Ecosystem fixes", () => {
         await flush();
       });
 
-      // Native compact hides plugin's duplicate back button
+      // Native compact hides plugin's duplicate back button and removes external link icon from header
       expect(findAllByTestId(tree.root, "bot-graph-compact-nav-back-btn")).toHaveLength(0);
-      // Native compact removes external link icon from row 1
       expect(findAllByTestId(tree.root, "bot-graph-open-browser-btn")).toHaveLength(0);
 
-      // Truncated pill renders compact "3" with hitSlop and closes filter popover on press
+      // PR-M2: 3-layer header shows ⋯ menu button with truncation badge dot
+      const menuBtn = findByTestId(tree.root, "bot-graph-mobile-menu-btn");
+      expect(findByTestId(menuBtn, "bot-graph-mobile-menu-badge")).toBeDefined();
+
+      // Open ⋯ menu drawer -> truncation pill (with hitSlop), details, and Open in browser action
+      await act(async () => {
+        menuBtn.props.onPress();
+        await flush();
+      });
       const truncPill = findByTestId(tree.root, "bot-graph-truncated-pill");
-      expect(collectText(truncPill).join("").trim()).toBe("3");
       expect(truncPill.props.accessibilityLabel).toContain("3 history caps reached");
       expect(truncPill.props.hitSlop).toEqual({ top: 9, bottom: 9, left: 4, right: 4 });
-
-      // Open filter popover first, then tap truncated pill -> mutually exclusive
-      await act(async () => {
-        findByTestId(tree.root, "bot-graph-filter-btn").props.onPress();
-        await flush();
-      });
-      expect(findByTestId(tree.root, "bot-graph-filter-popover")).toBeDefined();
-
-      await act(async () => {
-        truncPill.props.onPress();
-        await flush();
-      });
-      expect(findAllByTestId(tree.root, "bot-graph-filter-popover")).toHaveLength(0);
       expect(findByTestId(tree.root, "bot-graph-truncated-popover")).toBeDefined();
 
-      // Opening filter popover reveals reachable Open in browser action
-      await act(async () => {
-        findByTestId(tree.root, "bot-graph-filter-btn").props.onPress();
-        await flush();
-      });
       const popoverBrowserBtn = findByTestId(tree.root, "bot-graph-open-browser-btn");
       expect(popoverBrowserBtn).toBeDefined();
       await act(async () => {
@@ -701,27 +718,21 @@ describe("PR-M1 mobile P0 topbar & Ecosystem fixes", () => {
       });
       expect(openExternalUrlMock).toHaveBeenCalledTimes(1);
 
-      // Narrow status pills container wraps cleanly instead of hard-clipping
-      const statusWrapStyle = StyleSheet.flatten(
-        findByTestId(tree.root, "bot-graph-narrow-status-pills").props.style,
-      ) as { flexWrap?: string };
-      expect(statusWrapStyle.flexWrap).toBe("wrap");
-
-      // Native compact Ecosystem view renders grouped card list directly
+      // Native compact Ecosystem view renders grouped card list directly (ecoView="list")
       expect(findByTestId(tree.root, "cc-eco-list-view")).toBeDefined();
       expect(findAllByTestId(tree.root, "bot-live-canvas")).toHaveLength(0);
 
-      // Switching to non-topology tab keeps external link reachable on row 1
+      // Switching to Tasks tab keeps ⋯ menu reachable (short mobile label "Tasks")
       const taskFlowTab = tree.root.find(
         (n) =>
           typeof n.props?.accessibilityLabel === "string" &&
-          n.props.accessibilityLabel.startsWith("Task Flow"),
+          n.props.accessibilityLabel.startsWith("Tasks"),
       );
       await act(async () => {
         taskFlowTab.props.onPress();
         await flush();
       });
-      expect(findByTestId(tree.root, "bot-graph-open-browser-btn")).toBeDefined();
+      expect(findByTestId(tree.root, "bot-graph-mobile-menu-btn")).toBeDefined();
 
       await act(async () => tree.unmount());
     } finally {

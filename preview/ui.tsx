@@ -144,8 +144,15 @@ function PreviewModalRoot({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Close"
+                  hitSlop={4}
                   onPress={() => onOpenChange(false)}
-                  style={{ padding: 4 }}
+                  style={{
+                    minWidth: 36,
+                    minHeight: 36,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    borderRadius: 6,
+                  }}
                 >
                   <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
                 </Pressable>
@@ -180,7 +187,11 @@ function PreviewModalContent({
       </RNScrollView>
     );
   }
-  return <View style={[style as never, contentContainerStyle as never]}>{children}</View>;
+  return (
+    <View style={[{ flexShrink: 1, minHeight: 0 }, style as never, contentContainerStyle as never]}>
+      {children}
+    </View>
+  );
 }
 
 export const Modal = Object.assign(PreviewModalRoot, {

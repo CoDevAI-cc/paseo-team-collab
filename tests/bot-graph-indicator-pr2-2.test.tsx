@@ -958,9 +958,13 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
         );
         await flush();
       });
-      expect(findByTestIdUnique(narrowTree.root, "bot-graph-p0-compact-stack")).toBeDefined();
-      const tabsFade = findByTestIdUnique(narrowTree.root, "bot-graph-tabs-scroll-fade");
-      expect(tabsFade.props.pointerEvents).toBe("none");
+      // PR-M2: 390px compact uses 3-layer header with stretched tabs (no scroll fade) and Tasks-first Live view
+      expect(findByTestIdUnique(narrowTree.root, "bot-graph-mobile-status-bar")).toBeDefined();
+      expect(findByTestIdUnique(narrowTree.root, "bot-graph-mobile-menu-btn")).toBeDefined();
+      expect(findByTestIdUnique(narrowTree.root, "cc-mobile-live-pane-tasks")).toBeDefined();
+      expect(
+        narrowTree.root.findAll((n) => n.props?.testID === "bot-graph-tabs-scroll-fade"),
+      ).toHaveLength(0);
       await act(async () => narrowTree.unmount());
     } finally {
       reg.dispose();

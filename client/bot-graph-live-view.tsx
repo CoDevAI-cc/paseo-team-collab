@@ -24,7 +24,7 @@ import {
   buildCommandCenterPalette,
   type CommandCenterPalette,
 } from "./bot-command-center-theme.js";
-import { BotDigitalOfficeView } from "./bot-digital-office-view.js";
+import { BotDigitalOfficeView, OFFICE_NARROW_BREAKPOINT } from "./bot-digital-office-view.js";
 import type { BotGraphSelection } from "./bot-graph-detail-drawer.js";
 import {
   buildTopologyNodeToBotResolver,
@@ -36,6 +36,7 @@ import { useTeamCollabTranslation, type TeamCollabTranslateFn } from "./messages
 import { prefersReducedMotionWeb, subscribePrefersReducedMotionWeb } from "./web.js";
 
 export type CommandCenterDiagramMode = "eco" | "flow" | "office";
+export type MobileLivePane = "tasks" | "eco" | "flow" | "office";
 
 export interface BotGraphLiveViewProps {
   topology: BotGraphTopologyPayload;
@@ -44,6 +45,15 @@ export interface BotGraphLiveViewProps {
   showIdleBots: boolean;
   hideRightRail?: boolean;
   isActive?: boolean;
+  mobileCompact?: boolean;
+  mobileLivePane?: MobileLivePane;
+  onChangeMobileLivePane?(next: MobileLivePane): void;
+  groupBy?: CommandCenterGroupBy;
+  onChangeGroupBy?(next: CommandCenterGroupBy): void;
+  showLegend?: boolean;
+  onToggleLegend?(): void;
+  motionEnabled?: boolean;
+  onToggleMotion?(): void;
   diagramMode?: CommandCenterDiagramMode;
   ecoViewMode?: EcoViewMode;
   onChangeEcoViewMode?(next: EcoViewMode): void;
@@ -82,6 +92,15 @@ export function BotGraphLiveView({
   show30dOverlay,
   showIdleBots,
   hideRightRail = false,
+  mobileCompact = false,
+  mobileLivePane,
+  onChangeMobileLivePane,
+  groupBy: groupByProp,
+  onChangeGroupBy,
+  showLegend: showLegendProp,
+  onToggleLegend,
+  motionEnabled: motionEnabledProp,
+  onToggleMotion,
   diagramMode = "eco",
   ecoViewMode,
   onChangeEcoViewMode,
@@ -114,13 +133,32 @@ export function BotGraphLiveView({
   const fallbackBotLabel = t("botGraph.liveFallbackBot");
   const fallbackWorkspaceLabel = t("botGraph.liveFallbackWorkspace");
 
-  const [groupBy, setGroupBy] = useState<CommandCenterGroupBy>(defaultGroupBy);
-  const [showLegend, setShowLegend] = useState(false);
+  const [internalGroupBy, setInternalGroupBy] = useState<CommandCenterGroupBy>(defaultGroupBy);
+  const [internalShowLegend, setInternalShowLegend] = useState(false);
+  const [internalMobilePane, setInternalMobilePane] = useState<MobileLivePane>("tasks");
   const [stageHeight, setStageHeight] = useState<number>(0);
   const [systemReducedMotion, setSystemReducedMotion] = useState<boolean>(() =>
     prefersReducedMotionWeb(),
   );
   const [userMotionOverride, setUserMotionOverride] = useState<boolean | null>(null);
+
+  const groupBy = groupByProp ?? internalGroupBy;
+  const setGroupBy = (next: CommandCenterGroupBy) => {
+    setInternalGroupBy(next);
+    onChangeGroupBy?.(next);
+  };
+  const showLegend = showLegendProp ?? internalShowLegend;
+  const handleToggleLegend = () => {
+    if (onToggleLegend) onToggleLegend();
+    else setInternalShowLegend((cur) => !cur);
+  };
+  const activeMobilePane: MobileLivePane = mobileLivePane ?? internalMobilePane;
+  const handleChangeMobilePane = (next: MobileLivePane) => {
+    setInternalMobilePane(next);
+    onChangeMobileLivePane?.(next);
+  };
+  const effectiveDiagramMode: CommandCenterDiagramMode =
+    mobileCompact && activeMobilePane !== "tasks" ? activeMobilePane : diagramMode;
 
   // Respect OS `prefers-reduced-motion` on mount and live changes, with guaranteed unmount cleanup
   useEffect(() => {
@@ -133,7 +171,11 @@ export function BotGraphLiveView({
     });
   }, []);
 
-  const motionEnabled = userMotionOverride ?? !systemReducedMotion;
+  const motionEnabled = motionEnabledProp ?? userMotionOverride ?? !systemReducedMotion;
+  const handleToggleMotion = () => {
+    if (onToggleMotion) onToggleMotion();
+    else setUserMotionOverride(!motionEnabled);
+  };
 
   const isWideSplit = containerWidth >= 1020 && !hideRightRail;
   const isCompactHeader = containerWidth < 760;
@@ -218,41 +260,59 @@ export function BotGraphLiveView({
     | "botGraph.ccEcoHintStatus"
     | "botGraph.ccEcoHintProject"
     | null = null;
-  if (diagramMode === "flow") {
+  if (effectiveDiagramMode === "flow") {
     modeHintKey = groupBy === "status" ? "botGraph.ccFlowHintStatus" : "botGraph.ccFlowHintProject";
-  } else if (diagramMode === "eco") {
+  } else if (effectiveDiagramMode === "eco") {
     modeHintKey = groupBy === "status" ? "botGraph.ccEcoHintStatus" : "botGraph.ccEcoHintProject";
   }
 
+  const isEcoListMode =
+    effectiveDiagramMode === "eco" &&
+    (Platform.OS !== "web" ||
+      (graphPanelWidth < ECO_NARROW_BREAKPOINT && (ecoViewMode ?? "list") === "list"));
+  const isOfficeFallbackList =
+    effectiveDiagramMode === "office" &&
+    (Platform.OS !== "web" || graphPanelWidth <= OFFICE_NARROW_BREAKPOINT);
+  const isVisualCanvasMode = !isEcoListMode && !isOfficeFallbackList;
+  const hideCanvasToolbar = mobileCompact;
+
   const ecoUsesHorizontalScroll = Platform.OS === "web" && graphPanelWidth >= ECO_NARROW_BREAKPOINT;
 
-  const ecoContent =
-    diagramMode === "eco" ? (
+  const ecoInner = (
+    <BotCommandCenterEcoView
+      topology={topology}
+      extraEdges={show30dOverlay ? historyOverlayEdges : undefined}
+      visibleBots={visibleBots}
+      groups={groupedData.groups}
+      groupBy={groupBy}
+      show30dOverlay={show30dOverlay}
+      motionEnabled={motionEnabled}
+      ecoViewMode={ecoViewMode}
+      onChangeEcoViewMode={onChangeEcoViewMode}
+      selectedKey={selectedKey}
+      containerWidth={graphPanelWidth}
+      availableHeight={stageHeight}
+      palette={activePalette}
+      theme={theme}
+      onSelect={onSelect}
+      onOpenBotSchedules={onOpenBotSchedules}
+      onOpenBotBlockedTasks={onOpenBotBlockedTasks}
+    />
+  );
+
+  let ecoContent: React.ReactNode = null;
+  if (effectiveDiagramMode === "eco") {
+    ecoContent = mobileCompact ? (
+      ecoInner
+    ) : (
       <ScrollView
         style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
         contentContainerStyle={styles.stageScrollVContent}
       >
-        <BotCommandCenterEcoView
-          topology={topology}
-          extraEdges={show30dOverlay ? historyOverlayEdges : undefined}
-          visibleBots={visibleBots}
-          groups={groupedData.groups}
-          groupBy={groupBy}
-          show30dOverlay={show30dOverlay}
-          motionEnabled={motionEnabled}
-          ecoViewMode={ecoViewMode}
-          onChangeEcoViewMode={onChangeEcoViewMode}
-          selectedKey={selectedKey}
-          containerWidth={graphPanelWidth}
-          availableHeight={stageHeight}
-          palette={activePalette}
-          theme={theme}
-          onSelect={onSelect}
-          onOpenBotSchedules={onOpenBotSchedules}
-          onOpenBotBlockedTasks={onOpenBotBlockedTasks}
-        />
+        {ecoInner}
       </ScrollView>
-    ) : null;
+    );
+  }
 
   const graphPanelContent = (
     <View
@@ -263,188 +323,175 @@ export function BotGraphLiveView({
         { backgroundColor: activePalette.surface1, borderColor: activePalette.border },
       ]}
     >
-      {/* Compact single-row canvas toolbar: grouping + legend + motion toggle + 30d/idle */}
-      <View
-        testID="bot-live-canvas-header"
-        style={[
-          isCompactHeader ? styles.panelHeadStacked : styles.panelHead,
-          {
-            borderBottomColor: activePalette.border,
-            backgroundColor: activePalette.surface1,
-          },
-        ]}
-      >
-        <View style={styles.toolbarLeft}>
-          {/* Dual grouping switcher: 按状态 / 按项目 */}
-          <View
-            testID="cc-groupby-toggle"
-            style={[
-              styles.segmentedWrap,
-              {
-                backgroundColor: activePalette.surface2,
-                borderColor: activePalette.border,
-              },
-            ]}
-          >
-            <Text style={[styles.segmentedPrefix, { color: activePalette.textMuted }]}>
-              {t("botGraph.ccGroupByLabel")}
-            </Text>
-            <Pressable
-              testID="cc-groupby-status"
-              accessibilityRole="button"
-              accessibilityState={{ selected: groupBy === "status" }}
-              onPress={() => setGroupBy("status")}
-              style={[
-                styles.segmentedBtn,
-                groupBy === "status" && {
-                  backgroundColor: activePalette.surface1,
-                  borderColor: activePalette.borderStrong,
-                  borderWidth: 1,
-                },
-              ]}
-            >
-              <Text
-                numberOfLines={1}
-                style={[
-                  styles.segmentedText,
-                  {
-                    color: groupBy === "status" ? activePalette.text : activePalette.textMuted,
-                    fontWeight: groupBy === "status" ? "600" : "500",
-                  },
-                ]}
-              >
-                {t("botGraph.ccGroupByStatus")}
-              </Text>
-            </Pressable>
-            <Pressable
-              testID="cc-groupby-project"
-              accessibilityRole="button"
-              accessibilityState={{ selected: groupBy === "project" }}
-              onPress={() => setGroupBy("project")}
-              style={[
-                styles.segmentedBtn,
-                groupBy === "project" && {
-                  backgroundColor: activePalette.surface1,
-                  borderColor: activePalette.borderStrong,
-                  borderWidth: 1,
-                },
-              ]}
-            >
-              <Text
-                numberOfLines={1}
-                style={[
-                  styles.segmentedText,
-                  {
-                    color: groupBy === "project" ? activePalette.text : activePalette.textMuted,
-                    fontWeight: groupBy === "project" ? "600" : "500",
-                  },
-                ]}
-              >
-                {t("botGraph.ccGroupByProject")}
-              </Text>
-            </Pressable>
-          </View>
-
-          {/* 4-color legend toggle */}
-          <Pressable
-            testID="cc-legend-toggle"
-            accessibilityRole="button"
-            accessibilityState={{ expanded: showLegend }}
-            onPress={() => setShowLegend((cur) => !cur)}
-            style={[
-              styles.headBtn,
-              {
-                backgroundColor: showLegend ? activePalette.accentSoft : activePalette.surface2,
-                borderColor: showLegend ? activePalette.accentBorder : activePalette.border,
-              },
-            ]}
-          >
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.headBtnText,
-                { color: showLegend ? activePalette.accent : activePalette.textSecondary },
-              ]}
-            >
-              {t("botGraph.ccLegendAction")}
-            </Text>
-          </Pressable>
-
-          {/* Motion toggle (eco + office views, respects prefers-reduced-motion) */}
-          {diagramMode === "eco" || diagramMode === "office" ? (
-            <Pressable
-              testID="cc-motion-toggle"
-              accessibilityRole="button"
-              accessibilityState={{ selected: motionEnabled }}
-              onPress={() => setUserMotionOverride(!motionEnabled)}
-              style={[
-                styles.headBtn,
-                {
-                  backgroundColor: motionEnabled
-                    ? activePalette.accentSoft
-                    : activePalette.surface2,
-                  borderColor: motionEnabled ? activePalette.accentBorder : activePalette.border,
-                },
-              ]}
-            >
-              <Text
-                numberOfLines={1}
-                style={[
-                  styles.headBtnText,
-                  {
-                    color: motionEnabled ? activePalette.accent : activePalette.textSecondary,
-                    fontWeight: motionEnabled ? "600" : "500",
-                  },
-                ]}
-              >
-                {motionEnabled ? t("botGraph.ccMotionOn") : t("botGraph.ccMotionOff")}
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {selectedKey && onClearSelection ? (
-            <Pressable
-              testID="bot-live-chain-clear-btn"
-              accessibilityRole="button"
-              onPress={onClearSelection}
-              style={[
-                styles.headBtn,
-                {
-                  backgroundColor: activePalette.accentSoft,
-                  borderColor: activePalette.accentBorder,
-                },
-              ]}
-            >
-              <Text numberOfLines={1} style={[styles.headBtnText, { color: activePalette.accent }]}>
-                {t("botGraph.liveChainClearAction")}
-              </Text>
-            </Pressable>
-          ) : null}
-
-          <View
-            testID="bot-live-archetype-badge"
-            style={[
-              styles.archetypePill,
-              {
-                backgroundColor: activePalette.surface2,
-                borderColor: activePalette.border,
-              },
-            ]}
-          >
-            <Text
-              numberOfLines={1}
-              style={[styles.archetypePillText, { color: activePalette.textMuted }]}
-            >
-              {getArchetypeLabel(archetypeInfo.archetype, t)}
-            </Text>
-          </View>
-        </View>
-
-        <View style={styles.toolbarRight}>
-          {!isCompactHeader && modeHintKey ? (
+      {/* Compact single-row canvas toolbar: hidden in list modes & mobile compact (moved to ⋯ drawer) */}
+      {!hideCanvasToolbar ? (
+        <View
+          testID="bot-live-canvas-header"
+          style={[
+            isCompactHeader ? styles.panelHeadStacked : styles.panelHead,
+            {
+              borderBottomColor: activePalette.border,
+              backgroundColor: activePalette.surface1,
+            },
+          ]}
+        >
+          <View style={styles.toolbarLeft}>
+            {/* Dual grouping switcher: 按状态 / 按项目 */}
             <View
+              testID="cc-groupby-toggle"
               style={[
-                styles.modeHintPill,
+                styles.segmentedWrap,
+                {
+                  backgroundColor: activePalette.surface2,
+                  borderColor: activePalette.border,
+                },
+              ]}
+            >
+              <Text style={[styles.segmentedPrefix, { color: activePalette.textMuted }]}>
+                {t("botGraph.ccGroupByLabel")}
+              </Text>
+              <Pressable
+                testID="cc-groupby-status"
+                accessibilityRole="button"
+                accessibilityState={{ selected: groupBy === "status" }}
+                onPress={() => setGroupBy("status")}
+                style={[
+                  styles.segmentedBtn,
+                  groupBy === "status" && {
+                    backgroundColor: activePalette.surface1,
+                    borderColor: activePalette.borderStrong,
+                    borderWidth: 1,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.segmentedText,
+                    {
+                      color: groupBy === "status" ? activePalette.text : activePalette.textMuted,
+                      fontWeight: groupBy === "status" ? "600" : "500",
+                    },
+                  ]}
+                >
+                  {t("botGraph.ccGroupByStatus")}
+                </Text>
+              </Pressable>
+              <Pressable
+                testID="cc-groupby-project"
+                accessibilityRole="button"
+                accessibilityState={{ selected: groupBy === "project" }}
+                onPress={() => setGroupBy("project")}
+                style={[
+                  styles.segmentedBtn,
+                  groupBy === "project" && {
+                    backgroundColor: activePalette.surface1,
+                    borderColor: activePalette.borderStrong,
+                    borderWidth: 1,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.segmentedText,
+                    {
+                      color: groupBy === "project" ? activePalette.text : activePalette.textMuted,
+                      fontWeight: groupBy === "project" ? "600" : "500",
+                    },
+                  ]}
+                >
+                  {t("botGraph.ccGroupByProject")}
+                </Text>
+              </Pressable>
+            </View>
+
+            {/* 4-color legend toggle (visual canvas modes only) */}
+            {isVisualCanvasMode ? (
+              <Pressable
+                testID="cc-legend-toggle"
+                accessibilityRole="button"
+                accessibilityState={{ expanded: showLegend }}
+                onPress={handleToggleLegend}
+                style={[
+                  styles.headBtn,
+                  {
+                    backgroundColor: showLegend ? activePalette.accentSoft : activePalette.surface2,
+                    borderColor: showLegend ? activePalette.accentBorder : activePalette.border,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.headBtnText,
+                    { color: showLegend ? activePalette.accent : activePalette.textSecondary },
+                  ]}
+                >
+                  {t("botGraph.ccLegendAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {/* Motion toggle (visual canvas eco + office views, respects prefers-reduced-motion) */}
+            {isVisualCanvasMode &&
+            (effectiveDiagramMode === "eco" || effectiveDiagramMode === "office") ? (
+              <Pressable
+                testID="cc-motion-toggle"
+                accessibilityRole="button"
+                accessibilityState={{ selected: motionEnabled }}
+                onPress={handleToggleMotion}
+                style={[
+                  styles.headBtn,
+                  {
+                    backgroundColor: motionEnabled
+                      ? activePalette.accentSoft
+                      : activePalette.surface2,
+                    borderColor: motionEnabled ? activePalette.accentBorder : activePalette.border,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.headBtnText,
+                    {
+                      color: motionEnabled ? activePalette.accent : activePalette.textSecondary,
+                      fontWeight: motionEnabled ? "600" : "500",
+                    },
+                  ]}
+                >
+                  {motionEnabled ? t("botGraph.ccMotionOn") : t("botGraph.ccMotionOff")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {selectedKey && onClearSelection ? (
+              <Pressable
+                testID="bot-live-chain-clear-btn"
+                accessibilityRole="button"
+                onPress={onClearSelection}
+                style={[
+                  styles.headBtn,
+                  {
+                    backgroundColor: activePalette.accentSoft,
+                    borderColor: activePalette.accentBorder,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[styles.headBtnText, { color: activePalette.accent }]}
+                >
+                  {t("botGraph.liveChainClearAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <View
+              testID="bot-live-archetype-badge"
+              style={[
+                styles.archetypePill,
                 {
                   backgroundColor: activePalette.surface2,
                   borderColor: activePalette.border,
@@ -453,51 +500,45 @@ export function BotGraphLiveView({
             >
               <Text
                 numberOfLines={1}
-                style={[styles.modeHintText, { color: activePalette.textMuted }]}
+                style={[styles.archetypePillText, { color: activePalette.textMuted }]}
               >
-                {t(modeHintKey)}
+                {getArchetypeLabel(archetypeInfo.archetype, t)}
               </Text>
             </View>
-          ) : null}
+          </View>
 
-          <Pressable
-            testID="bot-live-overlay-30d-toggle"
-            accessibilityRole="button"
-            accessibilityState={{ selected: show30dOverlay }}
-            onPress={onToggle30dOverlay}
-            style={[
-              styles.headBtn,
-              {
-                backgroundColor: show30dOverlay ? activePalette.accentSoft : activePalette.surface2,
-                borderColor: show30dOverlay ? activePalette.accentBorder : activePalette.border,
-              },
-            ]}
-          >
-            <Text
-              numberOfLines={1}
-              style={[
-                styles.headBtnText,
-                {
-                  color: show30dOverlay ? activePalette.accent : activePalette.textSecondary,
-                  fontWeight: show30dOverlay ? "600" : "500",
-                },
-              ]}
-            >
-              {t("botGraph.liveOverlay30d")}
-            </Text>
-          </Pressable>
+          <View style={styles.toolbarRight}>
+            {!isCompactHeader && isVisualCanvasMode && modeHintKey ? (
+              <View
+                style={[
+                  styles.modeHintPill,
+                  {
+                    backgroundColor: activePalette.surface2,
+                    borderColor: activePalette.border,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[styles.modeHintText, { color: activePalette.textMuted }]}
+                >
+                  {t(modeHintKey)}
+                </Text>
+              </View>
+            ) : null}
 
-          {omittedIdleBotsCount > 0 ? (
             <Pressable
-              testID="bot-live-idle-bots-toggle"
+              testID="bot-live-overlay-30d-toggle"
               accessibilityRole="button"
-              accessibilityState={{ selected: showIdleBots }}
-              onPress={onToggleIdleBots}
+              accessibilityState={{ selected: show30dOverlay }}
+              onPress={onToggle30dOverlay}
               style={[
                 styles.headBtn,
                 {
-                  backgroundColor: showIdleBots ? activePalette.accentSoft : activePalette.surface2,
-                  borderColor: showIdleBots ? activePalette.accentBorder : activePalette.border,
+                  backgroundColor: show30dOverlay
+                    ? activePalette.accentSoft
+                    : activePalette.surface2,
+                  borderColor: show30dOverlay ? activePalette.accentBorder : activePalette.border,
                 },
               ]}
             >
@@ -506,22 +547,53 @@ export function BotGraphLiveView({
                 style={[
                   styles.headBtnText,
                   {
-                    color: showIdleBots ? activePalette.accent : activePalette.textSecondary,
-                    fontWeight: showIdleBots ? "600" : "500",
+                    color: show30dOverlay ? activePalette.accent : activePalette.textSecondary,
+                    fontWeight: show30dOverlay ? "600" : "500",
                   },
                 ]}
               >
-                {showIdleBots
-                  ? t("botGraph.liveHideIdleBots", { count: omittedIdleBotsCount })
-                  : t("botGraph.liveShowIdleBots", { count: omittedIdleBotsCount })}
+                {t("botGraph.liveOverlay30d")}
               </Text>
             </Pressable>
-          ) : null}
+
+            {omittedIdleBotsCount > 0 ? (
+              <Pressable
+                testID="bot-live-idle-bots-toggle"
+                accessibilityRole="button"
+                accessibilityState={{ selected: showIdleBots }}
+                onPress={onToggleIdleBots}
+                style={[
+                  styles.headBtn,
+                  {
+                    backgroundColor: showIdleBots
+                      ? activePalette.accentSoft
+                      : activePalette.surface2,
+                    borderColor: showIdleBots ? activePalette.accentBorder : activePalette.border,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.headBtnText,
+                    {
+                      color: showIdleBots ? activePalette.accent : activePalette.textSecondary,
+                      fontWeight: showIdleBots ? "600" : "500",
+                    },
+                  ]}
+                >
+                  {showIdleBots
+                    ? t("botGraph.liveHideIdleBots", { count: omittedIdleBotsCount })
+                    : t("botGraph.liveShowIdleBots", { count: omittedIdleBotsCount })}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
         </View>
-      </View>
+      ) : null}
 
       {/* Expandable 4-color legend strip (strictly aligned with #218 semantics) */}
-      {showLegend || diagramMode === "flow" ? (
+      {showLegend || (effectiveDiagramMode === "flow" && !mobileCompact) ? (
         <View
           testID="cc-legend-popover"
           style={[
@@ -556,7 +628,7 @@ export function BotGraphLiveView({
               {t("botGraph.ccBucketBlocked")}
             </Text>
           </View>
-          {diagramMode === "eco" && systemReducedMotion ? (
+          {effectiveDiagramMode === "eco" && systemReducedMotion ? (
             <Text
               testID="cc-reduced-motion-hint"
               style={[styles.reducedMotionHint, { color: activePalette.textMuted }]}
@@ -577,7 +649,21 @@ export function BotGraphLiveView({
           }
         }}
       >
-        {diagramMode === "office" ? (
+        {effectiveDiagramMode === "office" && mobileCompact ? (
+          <BotDigitalOfficeView
+            topology={topology}
+            selectedKey={selectedKey}
+            containerWidth={graphPanelWidth}
+            theme={theme}
+            palette={activePalette}
+            motionEnabled={motionEnabled}
+            embeddedInLiveView
+            onSelect={onSelect}
+            onOpenBotSchedules={onOpenBotSchedules}
+            onOpenBotBlockedTasks={onOpenBotBlockedTasks}
+          />
+        ) : null}
+        {effectiveDiagramMode === "office" && !mobileCompact ? (
           <ScrollView
             style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
             contentContainerStyle={styles.stageScrollVContent}
@@ -596,7 +682,21 @@ export function BotGraphLiveView({
             />
           </ScrollView>
         ) : null}
-        {diagramMode === "flow" ? (
+        {effectiveDiagramMode === "flow" && mobileCompact ? (
+          <BotCommandCenterFlowView
+            topology={topology}
+            visibleBots={visibleBots}
+            groups={groupedData.groups}
+            groupBy={groupBy}
+            selectedKey={selectedKey}
+            containerWidth={graphPanelWidth}
+            palette={activePalette}
+            theme={theme}
+            onSelect={onSelect}
+            onOpenBotBlockedTasks={onOpenBotBlockedTasks}
+          />
+        ) : null}
+        {effectiveDiagramMode === "flow" && !mobileCompact ? (
           <ScrollView
             style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
             contentContainerStyle={styles.stageScrollVContent}
@@ -615,8 +715,8 @@ export function BotGraphLiveView({
             />
           </ScrollView>
         ) : null}
-        {diagramMode === "eco" && !ecoUsesHorizontalScroll ? ecoContent : null}
-        {diagramMode === "eco" && ecoUsesHorizontalScroll ? (
+        {effectiveDiagramMode === "eco" && !ecoUsesHorizontalScroll ? ecoContent : null}
+        {effectiveDiagramMode === "eco" && ecoUsesHorizontalScroll ? (
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator
@@ -627,7 +727,7 @@ export function BotGraphLiveView({
           </ScrollView>
         ) : null}
 
-        {ecoUsesHorizontalScroll && graphPanelWidth < 908 && diagramMode === "eco" ? (
+        {ecoUsesHorizontalScroll && graphPanelWidth < 908 && effectiveDiagramMode === "eco" ? (
           <View
             testID="bot-live-canvas-scroll-fade"
             pointerEvents="none"
@@ -738,12 +838,76 @@ export function BotGraphLiveView({
       palette={activePalette}
       theme={theme}
       width={isWideSplit ? rightRailWidth : undefined}
+      compact={mobileCompact}
       onOpenRootTask={onOpenRootTask}
       onOpenBlockedForRoot={onOpenBlockedForRoot}
       onTaskMutated={() => onTaskMutated?.()}
       onToast={onToast}
     />
   );
+
+  if (mobileCompact) {
+    const mobilePaneOptions: { key: MobileLivePane; label: string }[] = [
+      { key: "tasks", label: t("botGraph.mobileLivePaneTasks") },
+      { key: "eco", label: t("botGraph.mobileLivePaneEco") },
+      { key: "flow", label: t("botGraph.mobileLivePaneFlow") },
+      { key: "office", label: t("botGraph.mobileLivePaneOffice") },
+    ];
+    return (
+      <ScrollView
+        testID="bot-live-view"
+        style={styles.rootScroll}
+        contentContainerStyle={[styles.stackedContent, styles.stackedContentCompact]}
+      >
+        <View
+          testID="cc-mobile-live-pane-toggle"
+          style={[
+            styles.mobilePaneTrack,
+            {
+              backgroundColor: activePalette.surface1,
+              borderColor: activePalette.border,
+            },
+          ]}
+        >
+          {mobilePaneOptions.map((opt) => {
+            const active = activeMobilePane === opt.key;
+            return (
+              <Pressable
+                key={opt.key}
+                testID={`cc-mobile-live-pane-${opt.key}`}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
+                onPress={() => handleChangeMobilePane(opt.key)}
+                style={[
+                  styles.mobilePaneBtn,
+                  active && {
+                    backgroundColor: activePalette.surface2,
+                    borderColor: activePalette.borderStrong,
+                    borderWidth: 1,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.mobilePaneBtnText,
+                    {
+                      color: active ? activePalette.text : activePalette.textMuted,
+                      fontWeight: active ? "600" : "500",
+                    },
+                  ]}
+                >
+                  {opt.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        {activeMobilePane === "tasks" ? rightRailContent : graphPanelContent}
+      </ScrollView>
+    );
+  }
 
   if (!isWideSplit) {
     if (hideRightRail) {
@@ -792,6 +956,29 @@ const styles = StyleSheet.create({
     paddingBottom: 20,
     minWidth: 0,
     maxWidth: "100%",
+  },
+  stackedContentCompact: {
+    gap: 8,
+    paddingBottom: 24,
+  },
+  mobilePaneTrack: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 3,
+    gap: 3,
+  },
+  mobilePaneBtn: {
+    flex: 1,
+    minHeight: 36,
+    borderRadius: 7,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 6,
+  },
+  mobilePaneBtnText: {
+    fontSize: 12,
   },
   panel: {
     borderWidth: 1,

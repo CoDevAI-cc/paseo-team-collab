@@ -128,6 +128,7 @@ export function BotCommandCenterFlowView({
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
   const ownerRing = useMemo(() => resolveOwnerCenterRingTokens(palette), [palette]);
   const isCompact = containerWidth < 780;
+  const isNarrowMobile = containerWidth < 640;
 
   const totalCounts = useMemo(() => {
     let ok = 0;
@@ -233,6 +234,7 @@ export function BotCommandCenterFlowView({
         testID={`cc-flow-ws-${wg.workspaceId ?? wg.nodeKey}`}
         style={[
           styles.wsCard,
+          isNarrowMobile && styles.wsCardMobileCompact,
           {
             backgroundColor: palette.surface1,
             borderColor: (() => {
@@ -363,6 +365,7 @@ export function BotCommandCenterFlowView({
       style={[
         styles.matrixRoot,
         isCompact && styles.matrixRootCompact,
+        isNarrowMobile && styles.matrixRootMobileCompact,
         { backgroundColor: palette.bg },
       ]}
     >
@@ -372,6 +375,7 @@ export function BotCommandCenterFlowView({
         style={[
           styles.ledgerCol,
           isCompact && styles.ledgerColCompact,
+          isNarrowMobile && styles.ledgerColMobileCompact,
           {
             backgroundColor: palette.surface1,
             borderColor: palette.border,
@@ -568,6 +572,7 @@ export function BotCommandCenterFlowView({
               testID={`cc-flow-group-${group.groupKey}`}
               style={[
                 styles.groupCard,
+                isNarrowMobile && styles.groupCardMobileCompact,
                 {
                   backgroundColor: palette.surface1,
                   borderColor: resolveBucketBorderColor(group.dominantBucket, palette),
@@ -611,6 +616,7 @@ export function BotCommandCenterFlowView({
                       testID={`cc-flow-subproj-${group.groupKey}-${sub.projectKey}`}
                       style={[
                         styles.projectSubBox,
+                        isNarrowMobile && styles.projectSubBoxMobileCompact,
                         {
                           borderColor: palette.border,
                           backgroundColor: palette.surface2,
@@ -659,6 +665,12 @@ const styles = StyleSheet.create({
     flexDirection: "column",
     gap: 12,
   },
+  matrixRootMobileCompact: {
+    paddingHorizontal: 4,
+    paddingVertical: 8,
+    paddingBottom: 24,
+    gap: 8,
+  },
   ledgerCol: {
     width: 268,
     borderWidth: 1,
@@ -669,6 +681,9 @@ const styles = StyleSheet.create({
   },
   ledgerColCompact: {
     width: "100%",
+  },
+  ledgerColMobileCompact: {
+    padding: 6,
   },
   connectorRail: {
     width: 32,
@@ -771,6 +786,9 @@ const styles = StyleSheet.create({
     padding: 12,
     gap: 8,
   },
+  groupCardMobileCompact: {
+    padding: 6,
+  },
   groupHead: {
     flexDirection: "row",
     alignItems: "center",
@@ -807,6 +825,9 @@ const styles = StyleSheet.create({
     padding: 8,
     gap: 6,
   },
+  projectSubBoxMobileCompact: {
+    padding: 4,
+  },
   subProjHead: {
     flexDirection: "row",
     alignItems: "center",
@@ -833,6 +854,11 @@ const styles = StyleSheet.create({
     borderRadius: 9,
     padding: 9,
     gap: 6,
+  },
+  wsCardMobileCompact: {
+    padding: 6,
+    minWidth: 0,
+    flexBasis: "100%",
   },
   wsCardHead: {
     flexDirection: "row",

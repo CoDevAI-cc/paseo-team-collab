@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   openExternalUrl,
   type PluginHostProps,
@@ -923,8 +923,12 @@ export function BotGraphDetailDrawer({
                               toast.show(t("botGraph.copiedRefToast"), { variant: "success" });
                             }
                           }}
+                          hitSlop={
+                            !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
+                          }
                           style={[
                             styles.smallBtn,
+                            !wideDesktop && styles.compactTouchBtn,
                             {
                               borderColor: theme.colors.border,
                               backgroundColor: theme.colors.surface0,
@@ -1159,8 +1163,10 @@ export function BotGraphDetailDrawer({
                 testID="bot-graph-drawer-open-triggers-btn"
                 accessibilityRole="button"
                 onPress={onOpenTriggersTab}
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
+                  !wideDesktop && styles.compactTouchBtn,
                   { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                 ]}
               >
@@ -1184,6 +1190,7 @@ export function BotGraphDetailDrawer({
           actorMemberId={actorMemberId}
           topology={topology}
           theme={theme}
+          compactTouch={!wideDesktop}
           pendingBlockedRetries={pendingBlockedRetries}
           onChangePendingBlockedRetries={setPendingBlockedRetries}
           dispatchedBlockedThreads={dispatchedBlockedThreads}
@@ -1390,8 +1397,10 @@ export function BotGraphDetailDrawer({
                   ...(actorMemberId ? { actorMemberId } : {}),
                 })
               }
+              hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.btn,
+                !wideDesktop && styles.compactTouchBtn,
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >
@@ -1412,8 +1421,10 @@ export function BotGraphDetailDrawer({
                   ...(actorMemberId ? { actorMemberId } : {}),
                 })
               }
+              hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.btn,
+                !wideDesktop && styles.compactTouchBtn,
                 { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
               ]}
             >
@@ -1432,8 +1443,10 @@ export function BotGraphDetailDrawer({
                     ...(b.name?.trim() ? { label: b.name.trim() } : {}),
                   })
                 }
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
+                  !wideDesktop && styles.compactTouchBtn,
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
                 ]}
               >
@@ -1585,6 +1598,7 @@ export function BotGraphDetailDrawer({
                             }
                             style={[
                               styles.smallBtn,
+                              !wideDesktop && styles.compactTouchBtn,
                               {
                                 borderColor: theme.colors.border,
                                 backgroundColor: theme.colors.surface1,
@@ -1645,8 +1659,10 @@ export function BotGraphDetailDrawer({
                       testID={`bot-graph-drawer-flow-btn-${rc.rootTaskId}`}
                       accessibilityRole="button"
                       onPress={() => onOpenTaskFlow(rc.rootTaskId, rc.rootTaskId)}
+                      hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                       style={[
                         styles.smallBtn,
+                        !wideDesktop && styles.compactTouchBtn,
                         {
                           borderColor: theme.colors.accent,
                           backgroundColor: theme.colors.surface1,
@@ -1714,8 +1730,10 @@ export function BotGraphDetailDrawer({
                     ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
                   })
                 }
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
+                  !wideDesktop && styles.compactTouchBtn,
                   { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                 ]}
               >
@@ -1738,8 +1756,10 @@ export function BotGraphDetailDrawer({
                     ...(wsName ? { label: wsName } : {}),
                   });
                 }}
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
+                  !wideDesktop && styles.compactTouchBtn,
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
                 ]}
               >
@@ -1753,8 +1773,10 @@ export function BotGraphDetailDrawer({
               <Pressable
                 accessibilityRole="button"
                 onPress={() => onOpenTaskFlow(ag.relatedTaskIds[0]!, ag.relatedTaskIds[0]!)}
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
+                  !wideDesktop && styles.compactTouchBtn,
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
                 ]}
               >
@@ -1826,8 +1848,10 @@ export function BotGraphDetailDrawer({
                           ...(wg.name?.trim() ? { label: wg.name.trim() } : {}),
                         })
                       }
+                      hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                       style={[
                         styles.smallBtn,
+                        !wideDesktop && styles.compactTouchBtn,
                         {
                           borderColor: theme.colors.border,
                           backgroundColor: theme.colors.surface1,
@@ -1867,8 +1891,10 @@ export function BotGraphDetailDrawer({
                     ...(wg.name?.trim() ? { label: wg.name.trim() } : {}),
                   })
                 }
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
+                  !wideDesktop && styles.compactTouchBtn,
                   { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
                 ]}
               >
@@ -1910,8 +1936,12 @@ export function BotGraphDetailDrawer({
                             ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
                           })
                         }
+                        hitSlop={
+                          !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
+                        }
                         style={[
                           styles.smallBtn,
+                          !wideDesktop && styles.compactTouchBtn,
                           {
                             borderColor: theme.colors.border,
                             backgroundColor: theme.colors.surface1,
@@ -1969,8 +1999,12 @@ export function BotGraphDetailDrawer({
                             ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
                           })
                         }
+                        hitSlop={
+                          !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
+                        }
                         style={[
                           styles.smallBtn,
+                          !wideDesktop && styles.compactTouchBtn,
                           {
                             borderColor: theme.colors.border,
                             backgroundColor: theme.colors.surface1,
@@ -2103,8 +2137,10 @@ export function BotGraphDetailDrawer({
                   ...(actorMemberId ? { actorMemberId } : {}),
                 });
               }}
+              hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.btn,
+                !wideDesktop && styles.compactTouchBtn,
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >
@@ -2123,8 +2159,10 @@ export function BotGraphDetailDrawer({
                     ...(thr.title?.trim() ? { label: thr.title.trim() } : {}),
                   })
                 }
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
+                  !wideDesktop && styles.compactTouchBtn,
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
                 ]}
               >
@@ -2160,8 +2198,10 @@ export function BotGraphDetailDrawer({
                       testID={`bot-graph-drawer-thread-task-flow-${tk.taskId}`}
                       accessibilityRole="button"
                       onPress={() => onOpenTaskFlow(tk.rootTaskId, tk.taskId)}
+                      hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                       style={[
                         styles.smallBtn,
+                        !wideDesktop && styles.compactTouchBtn,
                         {
                           borderColor: theme.colors.accent,
                           backgroundColor: theme.colors.surface1,
@@ -2396,8 +2436,10 @@ export function BotGraphDetailDrawer({
               testID="bot-graph-drawer-topology-task-flow-btn"
               accessibilityRole="button"
               onPress={() => onOpenTaskFlow(task.rootTaskId, task.taskId)}
+              hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.btn,
+                !wideDesktop && styles.compactTouchBtn,
                 { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
               ]}
             >
@@ -2420,8 +2462,10 @@ export function BotGraphDetailDrawer({
                   ...(actorMemberId ? { actorMemberId } : {}),
                 });
               }}
+              hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.btn,
+                !wideDesktop && styles.compactTouchBtn,
                 { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
               ]}
             >
@@ -2444,8 +2488,10 @@ export function BotGraphDetailDrawer({
                     ...(actorMemberId ? { actorMemberId } : {}),
                   });
                 }}
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
+                  !wideDesktop && styles.compactTouchBtn,
                   { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
                 ]}
               >
@@ -2580,8 +2626,12 @@ export function BotGraphDetailDrawer({
                         testID={`bot-graph-drawer-handoff-flow-${item.rootTaskId}`}
                         accessibilityRole="button"
                         onPress={() => onOpenTaskFlow(item.rootTaskId!, null)}
+                        hitSlop={
+                          !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
+                        }
                         style={[
                           styles.smallBtn,
+                          !wideDesktop && styles.compactTouchBtn,
                           {
                             borderColor: theme.colors.accent,
                             backgroundColor: theme.colors.surface1,
@@ -2625,8 +2675,10 @@ export function BotGraphDetailDrawer({
                     <Pressable
                       accessibilityRole="button"
                       onPress={() => onOpenTaskFlow(rc.rootTaskId, rc.rootTaskId)}
+                      hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                       style={[
                         styles.smallBtn,
+                        !wideDesktop && styles.compactTouchBtn,
                         {
                           borderColor: theme.colors.accent,
                           backgroundColor: theme.colors.surface1,
@@ -2685,8 +2737,12 @@ export function BotGraphDetailDrawer({
                             ...(wg.name?.trim() ? { label: wg.name.trim() } : {}),
                           })
                         }
+                        hitSlop={
+                          !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
+                        }
                         style={[
                           styles.smallBtn,
+                          !wideDesktop && styles.compactTouchBtn,
                           {
                             borderColor: theme.colors.border,
                             backgroundColor: theme.colors.surface1,
@@ -2738,8 +2794,10 @@ export function BotGraphDetailDrawer({
                       onPress={() =>
                         onOpenTaskFlow(item.rootTaskId!, item.kind === "task" ? item.id : null)
                       }
+                      hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                       style={[
                         styles.smallBtn,
+                        !wideDesktop && styles.compactTouchBtn,
                         {
                           borderColor: theme.colors.accent,
                           backgroundColor: theme.colors.surface1,
@@ -3132,8 +3190,10 @@ export function BotGraphDetailDrawer({
                 nodeKey: `bot:${task.ownerBotId}`,
               })
             }
+            hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
             style={[
               styles.btn,
+              !wideDesktop && styles.compactTouchBtn,
               { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
             ]}
           >
@@ -3158,8 +3218,10 @@ export function BotGraphDetailDrawer({
                 ...(actorMemberId ? { actorMemberId } : {}),
               });
             }}
+            hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
             style={[
               styles.btn,
+              !wideDesktop && styles.compactTouchBtn,
               { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
             ]}
           >
@@ -3256,7 +3318,7 @@ export function BotGraphDetailDrawer({
                     <Pressable
                       testID={`bot-graph-drawer-open-thread-${thr.threadId}`}
                       accessibilityRole="button"
-                      hitSlop={4}
+                      hitSlop={wideDesktop ? 4 : { top: 6, bottom: 6, left: 4, right: 4 }}
                       onPress={() => {
                         const resolvedName = resolveBotName(thr.botId);
                         openHostBotWorkbench({
@@ -3269,6 +3331,7 @@ export function BotGraphDetailDrawer({
                       }}
                       style={[
                         styles.smallBtn,
+                        !wideDesktop && styles.compactTouchBtn,
                         {
                           borderColor: theme.colors.border,
                           backgroundColor: theme.colors.surface1,
@@ -3321,8 +3384,10 @@ export function BotGraphDetailDrawer({
                           ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
                         })
                       }
+                      hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                       style={[
                         styles.smallBtn,
+                        !wideDesktop && styles.compactTouchBtn,
                         {
                           borderColor: theme.colors.border,
                           backgroundColor: theme.colors.surface1,
@@ -3355,8 +3420,18 @@ export function BotGraphDetailDrawer({
         title={headerTitle}
         icon={<Icon name="Layers" size={16} color={theme.colors.accent} />}
       >
-        <Modal.Content>
-          <ScrollView style={{ maxHeight: 480 }}>{renderBody()}</ScrollView>
+        <Modal.Content scrollable={false} style={styles.mobileModalContent}>
+          <KeyboardAvoidingView
+            behavior={Platform.OS === "ios" ? "padding" : undefined}
+            style={styles.mobileModalAvoiding}
+          >
+            <ScrollView
+              style={styles.mobileModalScroll}
+              contentContainerStyle={styles.mobileModalScrollContent}
+            >
+              {renderBody()}
+            </ScrollView>
+          </KeyboardAvoidingView>
         </Modal.Content>
       </Modal>
     );
@@ -3388,7 +3463,7 @@ export function BotGraphDetailDrawer({
           accessibilityRole="button"
           accessibilityLabel={t("botGraph.closeDrawerA11y")}
           onPress={onClose}
-          hitSlop={6}
+          hitSlop={4}
           style={styles.closeBtn}
         >
           <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
@@ -3416,8 +3491,32 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
   },
   closeBtn: {
-    padding: 4,
+    minWidth: 36,
+    minHeight: 36,
+    alignItems: "center",
+    justifyContent: "center",
     borderRadius: 6,
+  },
+  mobileModalContent: {
+    flexShrink: 1,
+    minHeight: 0,
+    padding: 0,
+  },
+  mobileModalAvoiding: {
+    flexShrink: 1,
+    minHeight: 0,
+  },
+  mobileModalScroll: {
+    flexShrink: 1,
+    minHeight: 0,
+  },
+  mobileModalScrollContent: {
+    padding: 12,
+    paddingBottom: 20,
+  },
+  compactTouchBtn: {
+    minHeight: 36,
+    paddingHorizontal: 10,
   },
   drawerScroll: {
     flex: 1,

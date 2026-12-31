@@ -42,7 +42,7 @@ import {
 } from "./messages.js";
 import { prefersReducedMotionWeb, subscribePrefersReducedMotionWeb } from "./web.js";
 
-const OFFICE_NARROW_BREAKPOINT = 390;
+export const OFFICE_NARROW_BREAKPOINT = 390;
 const BARE_OFFICE_ID_RE = /^(?:wks|bot|srv|thr|ag|mem)[-_][0-9a-zA-Z_-]{3,}$/i;
 
 export interface BotDigitalOfficeViewProps {
@@ -247,6 +247,7 @@ function OfficeFallbackList({
   botById,
   agentById,
   selectedKey,
+  compactPadding = false,
   theme,
   t,
   onSelectBot,
@@ -258,6 +259,7 @@ function OfficeFallbackList({
   botById: ReadonlyMap<string, BotGraphTopologyBotNode>;
   agentById: ReadonlyMap<string, BotGraphTopologyAgentSummary>;
   selectedKey: string | null;
+  compactPadding?: boolean;
   theme: PluginHostProps["theme"];
   t: TeamCollabTranslateFn;
   onSelectBot(bot: BotGraphTopologyBotNode): void;
@@ -373,6 +375,7 @@ function OfficeFallbackList({
             aria-disabled={true}
             style={[
               styles.roomCard,
+              compactPadding && styles.roomCardCompact,
               styles.roomCardFrosted,
               {
                 backgroundColor: withColorAlpha(theme.colors.surface2, isDark ? 0.8 : 0.72),
@@ -405,6 +408,7 @@ function OfficeFallbackList({
           testID={`office-room-card-${room.roomId}`}
           style={[
             styles.roomCard,
+            compactPadding && styles.roomCardCompact,
             {
               backgroundColor: theme.colors.surface1,
               borderColor: theme.colors.border,
@@ -484,6 +488,7 @@ function OfficeFallbackList({
                   }}
                   style={[
                     styles.fallbackSlotRow,
+                    compactPadding && styles.fallbackSlotRowCompact,
                     {
                       backgroundColor: isSelected ? theme.colors.surface2 : theme.colors.surface0,
                       borderColor: isSelected ? theme.colors.accent : theme.colors.border,
@@ -705,6 +710,7 @@ export function BotDigitalOfficeView({
   };
 
   const useFallbackList = Platform.OS !== "web" || containerWidth <= OFFICE_NARROW_BREAKPOINT;
+  const isCompactPadding = containerWidth < 640;
   const availableDims = officeLayout.groupBy.available;
   const isEmpty = officeLayout.rooms.length === 0;
 
@@ -835,10 +841,13 @@ export function BotDigitalOfficeView({
           </Text>
         </View>
       ) : null}
-      {!isEmpty && useFallbackList ? (
-        <ScrollView
-          style={styles.fallbackScroll}
-          contentContainerStyle={styles.fallbackScrollContent}
+      {!isEmpty && useFallbackList && embeddedInLiveView ? (
+        <View
+          testID="office-fallback-inline"
+          style={[
+            styles.fallbackScrollContent,
+            isCompactPadding && styles.fallbackScrollContentCompact,
+          ]}
         >
           <Text
             testID="office-fallback-hint"
@@ -852,6 +861,36 @@ export function BotDigitalOfficeView({
             botById={botById}
             agentById={agentById}
             selectedKey={selectedKey}
+            compactPadding={isCompactPadding}
+            theme={theme}
+            t={t}
+            onSelectBot={(bot) => onSelect({ kind: "bot", bot })}
+            onSelectAgent={(agent) => onSelect({ kind: "agent", agent })}
+            onSelectOverflow={handleSelectOverflow}
+          />
+        </View>
+      ) : null}
+      {!isEmpty && useFallbackList && !embeddedInLiveView ? (
+        <ScrollView
+          style={styles.fallbackScroll}
+          contentContainerStyle={[
+            styles.fallbackScrollContent,
+            isCompactPadding && styles.fallbackScrollContentCompact,
+          ]}
+        >
+          <Text
+            testID="office-fallback-hint"
+            style={[styles.fallbackHintBar, { color: activePalette.textMuted }]}
+          >
+            {t("botGraph.officeFallbackHint")}
+          </Text>
+          <OfficeFallbackList
+            layout={officeLayout}
+            resolvedArchetype={resolvedArchetype}
+            botById={botById}
+            agentById={agentById}
+            selectedKey={selectedKey}
+            compactPadding={isCompactPadding}
             theme={theme}
             t={t}
             onSelectBot={(bot) => onSelect({ kind: "bot", bot })}
@@ -1081,6 +1120,9 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingBottom: 12,
   },
+  fallbackScrollContentCompact: {
+    paddingBottom: 24,
+  },
   fallbackList: {
     gap: 10,
   },
@@ -1089,6 +1131,10 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     padding: 12,
     gap: 8,
+  },
+  roomCardCompact: {
+    paddingHorizontal: 6,
+    paddingVertical: 8,
   },
   roomCardFrosted: {
     borderStyle: "dashed",
@@ -1142,6 +1188,10 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     paddingHorizontal: 10,
     paddingVertical: 8,
+  },
+  fallbackSlotRowCompact: {
+    paddingHorizontal: 6,
+    minHeight: 40,
   },
   fallbackSlotLeft: {
     flexDirection: "row",

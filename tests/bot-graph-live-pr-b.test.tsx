@@ -613,6 +613,21 @@ describe("PR-B Live Redesign", () => {
         ).onPress();
         await flush();
       });
+      // Tablet width (700px) stacks canvas header cleanly without overlapping flex:1 row
+      await act(async () => {
+        (
+          findByTestIdUnique(tree.root, "bot-graph-screen").props as {
+            onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+          }
+        ).onLayout({ nativeEvent: { layout: { width: 700, height: 844 } } });
+        await flush();
+      });
+      const narrowHeaderStyle = StyleSheet.flatten(
+        findByTestIdUnique(tree.root, "bot-live-canvas-header").props.style as never,
+      ) as { flexDirection?: string };
+      expect(narrowHeaderStyle.flexDirection).toBe("column");
+
+      // Phone width (390px) switches to PR-M2 mobile compact layout and hides canvas toolbar
       await act(async () => {
         (
           findByTestIdUnique(tree.root, "bot-graph-screen").props as {
@@ -621,10 +636,10 @@ describe("PR-B Live Redesign", () => {
         ).onLayout({ nativeEvent: { layout: { width: 390, height: 844 } } });
         await flush();
       });
-      const narrowHeaderStyle = StyleSheet.flatten(
-        findByTestIdUnique(tree.root, "bot-live-canvas-header").props.style as never,
-      ) as { flexDirection?: string };
-      expect(narrowHeaderStyle.flexDirection).toBe("column");
+      expect(findByTestIdUnique(tree.root, "bot-graph-mobile-menu-btn")).toBeDefined();
+      expect(tree.root.findAll((n) => n.props?.testID === "bot-live-canvas-header")).toHaveLength(
+        0,
+      );
 
       await act(async () => tree.unmount());
     } finally {

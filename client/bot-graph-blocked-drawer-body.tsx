@@ -218,6 +218,7 @@ export interface BotGraphBlockedDrawerBodyProps {
   actorMemberId: string | null;
   topology: BotGraphTopologyPayload | null;
   theme: PluginHostProps["theme"];
+  compactTouch?: boolean;
   pendingBlockedRetries: Record<string, PendingBlockedRetryEntry>;
   onChangePendingBlockedRetries: React.Dispatch<
     React.SetStateAction<Record<string, PendingBlockedRetryEntry>>
@@ -239,6 +240,7 @@ export function BotGraphBlockedDrawerBody({
   actorMemberId,
   topology,
   theme,
+  compactTouch = false,
   pendingBlockedRetries,
   onChangePendingBlockedRetries,
   dispatchedBlockedThreads,
@@ -883,8 +885,10 @@ export function BotGraphBlockedDrawerBody({
       testID={`bot-graph-blocked-task-flow-${taskId}`}
       accessibilityRole="button"
       onPress={() => onOpenTaskFlow(rootTaskId, taskId)}
+      hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
       style={[
         styles.smallBtn,
+        compactTouch && styles.compactTouchBtn,
         {
           borderColor: emphasize ? theme.colors.accent : theme.colors.border,
           backgroundColor: theme.colors.surface1,
@@ -1068,8 +1072,10 @@ export function BotGraphBlockedDrawerBody({
             testID="bot-graph-blocked-show-all-btn"
             accessibilityRole="button"
             onPress={() => setBlockedShowAllForBot(true)}
+            hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
             style={[
               styles.smallBtn,
+              compactTouch && styles.compactTouchBtn,
               { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
             ]}
           >
@@ -1239,8 +1245,10 @@ export function BotGraphBlockedDrawerBody({
                     ...(activeActor ? { actorMemberId: activeActor } : {}),
                   })
                 }
+                hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.smallBtn,
+                  compactTouch && styles.compactTouchBtn,
                   { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
                 ]}
               >
@@ -1255,8 +1263,10 @@ export function BotGraphBlockedDrawerBody({
                 accessibilityRole="button"
                 disabled={isBusy || isDraftEmpty}
                 onPress={() => void handleReplyAndDispatch(thr.threadId, thr.botId)}
+                hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.smallBtn,
+                  compactTouch && styles.compactTouchBtn,
                   {
                     borderColor: isDraftEmpty ? theme.colors.border : theme.colors.accent,
                     backgroundColor: isDraftEmpty ? theme.colors.surface1 : theme.colors.accent,
@@ -1317,8 +1327,10 @@ export function BotGraphBlockedDrawerBody({
                   ...(activeActor ? { actorMemberId: activeActor } : {}),
                 })
               }
+              hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.smallBtn,
+                compactTouch && styles.compactTouchBtn,
                 { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface1 },
               ]}
             >
@@ -1386,8 +1398,10 @@ export function BotGraphBlockedDrawerBody({
                   accessibilityRole="button"
                   disabled={isBusy}
                   onPress={() => void handleBlockedRetryDispatch(entry)}
+                  hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                   style={[
                     styles.smallBtn,
+                    compactTouch && styles.compactTouchBtn,
                     {
                       borderColor: theme.colors.accent,
                       backgroundColor: theme.colors.accent,
@@ -1420,8 +1434,10 @@ export function BotGraphBlockedDrawerBody({
                 accessibilityRole="button"
                 disabled={isBusy}
                 onPress={() => handleDismissRetry(entry)}
+                hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.smallBtn,
+                  compactTouch && styles.compactTouchBtn,
                   { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
                 ]}
               >
@@ -1488,8 +1504,10 @@ export function BotGraphBlockedDrawerBody({
                   accessibilityRole="button"
                   disabled={isBusy}
                   onPress={() => void handleBlockedSetStatus(tk, "cancelled")}
+                  hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                   style={[
                     styles.smallBtn,
+                    compactTouch && styles.compactTouchBtn,
                     {
                       borderColor: theme.colors.statusDanger,
                       backgroundColor: theme.colors.statusDanger,
@@ -1506,8 +1524,10 @@ export function BotGraphBlockedDrawerBody({
                   accessibilityRole="button"
                   disabled={isBusy}
                   onPress={() => setBlockedActionPanel(null)}
+                  hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                   style={[
                     styles.smallBtn,
+                    compactTouch && styles.compactTouchBtn,
                     {
                       borderColor: theme.colors.border,
                       backgroundColor: theme.colors.surface0,
@@ -1599,8 +1619,10 @@ export function BotGraphBlockedDrawerBody({
                   accessibilityRole="button"
                   disabled={isBusy || !canSubmitHandoff}
                   onPress={() => void handleBlockedHandoffSubmit(tk)}
+                  hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                   style={[
                     styles.smallBtn,
+                    compactTouch && styles.compactTouchBtn,
                     {
                       borderColor: theme.colors.accent,
                       backgroundColor: theme.colors.accent,
@@ -1620,8 +1642,10 @@ export function BotGraphBlockedDrawerBody({
                     setBlockedActionPanel(null);
                     setHandoffNote("");
                   }}
+                  hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                   style={[
                     styles.smallBtn,
+                    compactTouch && styles.compactTouchBtn,
                     {
                       borderColor: theme.colors.border,
                       backgroundColor: theme.colors.surface0,
@@ -1648,8 +1672,10 @@ export function BotGraphBlockedDrawerBody({
                     setHandoffTargetBotId(tk.ownerBotId);
                     setHandoffNote("");
                   }}
+                  hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                   style={[
                     styles.smallBtn,
+                    compactTouch && styles.compactTouchBtn,
                     {
                       borderColor: theme.colors.accent,
                       backgroundColor: theme.colors.surface1,
@@ -1667,8 +1693,10 @@ export function BotGraphBlockedDrawerBody({
                 accessibilityRole="button"
                 disabled={isBusy}
                 onPress={() => void handleBlockedSetStatus(tk, "done")}
+                hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.smallBtn,
+                  compactTouch && styles.compactTouchBtn,
                   {
                     borderColor: theme.colors.border,
                     backgroundColor: theme.colors.surface1,
@@ -1685,8 +1713,10 @@ export function BotGraphBlockedDrawerBody({
                 accessibilityRole="button"
                 disabled={isBusy}
                 onPress={() => setBlockedActionPanel({ taskId: tk.taskId, mode: "confirm_cancel" })}
+                hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.smallBtn,
+                  compactTouch && styles.compactTouchBtn,
                   {
                     borderColor: theme.colors.border,
                     backgroundColor: theme.colors.surface1,
@@ -1778,8 +1808,10 @@ export function BotGraphBlockedDrawerBody({
               testID={`bot-graph-blocked-root-flow-${rc.rootTaskId}`}
               accessibilityRole="button"
               onPress={() => onOpenTaskFlow(rc.rootTaskId, rc.rootTaskId)}
+              hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.smallBtn,
+                compactTouch && styles.compactTouchBtn,
                 {
                   borderColor: theme.colors.accent,
                   backgroundColor: theme.colors.surface1,
@@ -1808,8 +1840,10 @@ export function BotGraphBlockedDrawerBody({
               ...(activeActor ? { actorMemberId: activeActor } : {}),
             })
           }
+          hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
           style={[
             styles.btn,
+            compactTouch && styles.compactTouchBtn,
             { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
           ]}
         >
@@ -1864,6 +1898,10 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     paddingHorizontal: 7,
     paddingVertical: 4,
+  },
+  compactTouchBtn: {
+    minHeight: 36,
+    paddingHorizontal: 10,
   },
   itemCard: {
     borderWidth: 1,
