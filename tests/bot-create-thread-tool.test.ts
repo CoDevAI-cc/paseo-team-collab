@@ -820,10 +820,13 @@ describe("bot_create_thread MCP tool", () => {
     }
 
     const emptyOwnerFx = setupFixture({
-      bot: { ownerMemberId: "   " },
       triggeredByMemberId: "   ",
     });
     try {
+      vi.spyOn(emptyOwnerFx.botStore, "getBot").mockReturnValue({
+        ...emptyOwnerFx.bot,
+        ownerMemberId: "   ",
+      });
       const res = await emptyOwnerFx.tool.execute(
         { title: "Blank Owner", handoffSummary: "Nope." },
         emptyOwnerFx.context,
