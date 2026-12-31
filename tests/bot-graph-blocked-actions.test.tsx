@@ -55,6 +55,10 @@ import {
   type BotGraphTopologyPayload,
   type TeamMemberProfile,
 } from "../shared/contracts.js";
+import {
+  buildBlockedDispatchPromptNote,
+  truncateUtf16Safe,
+} from "../client/bot-graph-blocked-drawer-body.js";
 import { computeP1ScrollHintInfo } from "../client/bot-graph-live-model.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
 import { registerTeamCollabHost } from "../client/host-registry.js";
@@ -71,6 +75,21 @@ async function flush() {
   for (let i = 0; i < 6; i += 1) {
     await Promise.resolve();
   }
+}
+
+async function triggerRefresh(root: TestRenderer.ReactTestInstance) {
+  const btns = root.findAll(
+    (n) =>
+      n.props?.accessibilityLabel === "botGraph.refreshAction" &&
+      typeof n.props?.onPress === "function",
+  );
+  if (btns.length === 0) {
+    throw new Error("Refresh button not found");
+  }
+  await act(async () => {
+    (btns[0]!.props as { onPress: () => void }).onPress();
+    await flush();
+  });
 }
 
 function makeTeamBot(id: string, name: string, ownerMemberId = "alice"): BotDefinition {
@@ -461,7 +480,7 @@ describe("bot-graph blocked actions", () => {
           taskId: "tsk_blk_ops",
           ignoreDependencies: false,
           promptNote:
-            "Original blocked reason: Waiting on staging token approval\nNote: Check token rotation PR",
+            "Original blocked reason: Waiting on staging token approval\nUser note: Check token rotation PR",
         });
 
         // Partial failure card MUST survive topology refresh with retained reason, note, error, and Retry button
@@ -489,7 +508,7 @@ describe("bot-graph blocked actions", () => {
           taskId: "tsk_blk_ops",
           ignoreDependencies: false,
           promptNote:
-            "Original blocked reason: Waiting on staging token approval\nNote: Check token rotation PR",
+            "Original blocked reason: Waiting on staging token approval\nUser note: Check token rotation PR",
         });
         expect(
           findByTestIdUnique(tree.root, "bot-graph-blocked-open-thread-tsk_blk_ops"),
@@ -652,6 +671,576 @@ describe("bot-graph blocked actions", () => {
         regEdit.dispose();
       }
     });
+
+    it("invalidates dispatched card when task becomes blocked again on a newer snapshot", async () => {
+      const t0 = "2026-12-31T01:00:00.000Z";
+      const t1 = "2026-12-31T01:05:00.000Z";
+      let currentTopo = makeTopologyFixture({ generatedAt: t0 });
+      const updateBotTask = vi.fn(async () => ({ ok: true, task: {} as never }));
+      const dispatchBotTask = vi.fn(async () => ({
+        ok: true,
+        task: {} as never,
+        threadId: "thr_reblock",
+        agentId: "ag_reblock",
+      }));
+
+      const reg = registerTeamCollabHost({
+        hostId: "blk-host",
+        assignWorkspace: vi.fn(async () => ({}) as never),
+        fetchSnapshot: vi.fn(async () => ({}) as never),
+        openUsageScreen: vi.fn(),
+        openSettingsScreen: vi.fn(),
+        getBotTopology: vi.fn(async () => currentTopo),
+        listBots: vi.fn(async () => ({
+          hostId: "blk-host",
+          bots: [{ bot: makeTeamBot("acme-ops", "OPS"), canEdit: true } as never],
+        })),
+        updateBotTask: updateBotTask as never,
+        dispatchBotTask: dispatchBotTask as never,
+      });
+
+      try {
+        let tree!: TestRenderer.ReactTestRenderer;
+        await act(async () => {
+          tree = TestRenderer.create(
+            <BotGraphScreen
+              theme={TEST_THEME}
+              host={{ id: "blk-host", label: "Acme Studio" } as never}
+              layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+              params={{ hostId: "blk-host", actorMemberId: "alice" }}
+            />,
+          );
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-screen").props as {
+              onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+            }
+          ).onLayout({ nativeEvent: { layout: { width: 1440, height: 900 } } });
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-live-root-handle-blocked-tsk_root_alpha").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-btn-tsk_blk_ops").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-submit-tsk_blk_ops").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        expect(
+          findByTestIdUnique(tree.root, "bot-graph-blocked-dispatched-card-tsk_blk_ops"),
+        ).toBeTruthy();
+
+        // Simulate same task re-entering blocked status on a newer topology snapshot with new reason
+        currentTopo = makeTopologyFixture({
+          generatedAt: t1,
+          tasks: (currentTopo.tasks ?? []).map((tk) =>
+            tk.taskId === "tsk_blk_ops"
+              ? { ...tk, status: "blocked" as const, blockedReason: "New upstream outage" }
+              : tk,
+          ),
+        });
+        await triggerRefresh(tree.root);
+
+        expect(
+          tree.root.findAll(
+            (n) => n.props?.testID === "bot-graph-blocked-dispatched-card-tsk_blk_ops",
+          ),
+        ).toHaveLength(0);
+        const reblockedReason = collectTextContent(
+          findByTestIdUnique(tree.root, "bot-graph-blocked-reason-tsk_blk_ops"),
+        ).join(" ");
+        expect(reblockedReason).toContain("New upstream outage");
+
+        await act(async () => tree.unmount());
+      } finally {
+        reg.dispose();
+      }
+    });
+
+    it("waits for listBots before sampling getBotTask per unique ownerBotId, handles 16+ tasks, and keeps readonly team/fallback bots disabled", async () => {
+      let resolveListBots!: (val: { hostId: string; bots: never[] }) => void;
+      const listBotsPromise = new Promise<{ hostId: string; bots: never[] }>((res) => {
+        resolveListBots = res;
+      });
+      const manyTasks = [
+        ...Array.from({ length: 15 }, (_, idx) => ({
+          nodeKey: `task:tsk_many_${idx}`,
+          taskId: `tsk_many_${idx}`,
+          rootTaskId: "tsk_root_alpha",
+          threadId: null,
+          ownerBotId: "acme-ops",
+          title: `OPS blocker ${idx}`,
+          status: "blocked" as const,
+          driftState: "none" as const,
+          executorKind: "self" as const,
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 0,
+          reopenCount: 0,
+          blockedReason: `Reason ${idx}`,
+          isExpanded: true,
+        })),
+        {
+          nodeKey: "task:tsk_16_cross",
+          taskId: "tsk_16_cross",
+          rootTaskId: "tsk_root_alpha",
+          threadId: null,
+          ownerBotId: "acme-eng",
+          title: "Cross-bot 16th blocker",
+          status: "blocked" as const,
+          driftState: "none" as const,
+          executorKind: "self" as const,
+          delegationDepth: 0,
+          delegationDepthLimitReached: false,
+          delegationRunCount: 0,
+          reopenCount: 0,
+          blockedReason: "Sixteenth task reason",
+          isExpanded: true,
+        },
+      ];
+      const topo = makeTopologyFixture({ tasks: manyTasks });
+      const getBotTask = vi.fn(async ({ taskId }: { taskId: string }) => ({
+        found: true,
+        canEdit: taskId === "tsk_16_cross",
+        detail: null,
+      }));
+      const reg = registerTeamCollabHost({
+        hostId: "blk-host",
+        assignWorkspace: vi.fn(async () => ({}) as never),
+        fetchSnapshot: vi.fn(async () => ({}) as never),
+        openUsageScreen: vi.fn(),
+        openSettingsScreen: vi.fn(),
+        getBotTopology: vi.fn(async () => topo),
+        listBots: vi.fn(() => listBotsPromise),
+        getBotTask: getBotTask as never,
+        updateBotTask: vi.fn(async () => ({ ok: true, task: {} as never })) as never,
+        dispatchBotTask: vi.fn(async () => ({
+          ok: true,
+          task: {} as never,
+          threadId: "thr_16",
+          agentId: "ag_16",
+        })) as never,
+      });
+
+      try {
+        let tree!: TestRenderer.ReactTestRenderer;
+        await act(async () => {
+          tree = TestRenderer.create(
+            <BotGraphScreen
+              theme={TEST_THEME}
+              host={{ id: "blk-host", label: "Acme Studio" } as never}
+              layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+              params={{ hostId: "blk-host", actorMemberId: "alice" }}
+            />,
+          );
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-screen").props as {
+              onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+            }
+          ).onLayout({ nativeEvent: { layout: { width: 1440, height: 900 } } });
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-live-root-handle-blocked-tsk_root_alpha").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+
+        // Must NOT fire getBotTask while listBots is still pending (eliminates double-prefetch race)
+        expect(getBotTask).not.toHaveBeenCalled();
+
+        // Settle listBots: acme-ops writable, acme-ro-team is a readonly team bot (no tasks), acme-eng sampled via getBotTask
+        await act(async () => {
+          resolveListBots({
+            hostId: "blk-host",
+            bots: [
+              { bot: makeTeamBot("acme-ops", "OPS"), canEdit: true } as never,
+              { bot: makeTeamBot("acme-ro-team", "RO Team"), canEdit: false } as never,
+              { bot: makeTeamBot("acme-eng", "Engineering"), canEdit: false } as never,
+            ],
+          });
+          await flush();
+        });
+
+        // Only 1 sampled getBotTask for unconfirmed ownerBotId "acme-eng" (NOT 15+!)
+        expect(getBotTask).toHaveBeenCalledTimes(1);
+        expect(getBotTask).toHaveBeenCalledWith({
+          actorMemberId: "alice",
+          taskId: "tsk_16_cross",
+        });
+
+        // 16th task MUST reflect canEdit=true via sampled ownerBotId
+        expect(
+          findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-btn-tsk_16_cross"),
+        ).toBeTruthy();
+
+        // Open handoff picker on tsk_16_cross -> readonly team bot MUST be disabled
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-btn-tsk_16_cross").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        expect(
+          (
+            findByTestIdUnique(
+              tree.root,
+              "bot-graph-blocked-handoff-target-tsk_16_cross-acme-ro-team",
+            ).props as { disabled?: boolean }
+          ).disabled,
+        ).toBe(true);
+
+        // TextInput has maxLength=1000
+        expect(
+          (
+            findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-note-tsk_16_cross").props as {
+              maxLength?: number;
+            }
+          ).maxLength,
+        ).toBe(1000);
+
+        await act(async () => tree.unmount());
+      } finally {
+        reg.dispose();
+      }
+    });
+
+    it("fails closed on listBots error fallback in target selector", async () => {
+      const topo = makeTopologyFixture();
+      const reg = registerTeamCollabHost({
+        hostId: "blk-host",
+        assignWorkspace: vi.fn(async () => ({}) as never),
+        fetchSnapshot: vi.fn(async () => ({}) as never),
+        openUsageScreen: vi.fn(),
+        openSettingsScreen: vi.fn(),
+        getBotTopology: vi.fn(async () => topo),
+        listBots: vi.fn(async () => {
+          throw new Error("listBots unavailable");
+        }),
+        getBotTask: vi.fn(async ({ taskId }: { taskId: string }) => ({
+          found: true,
+          canEdit: taskId === "tsk_blk_ops",
+          detail: null,
+        })) as never,
+        updateBotTask: vi.fn(async () => ({ ok: true, task: {} as never })) as never,
+        dispatchBotTask: vi.fn(async () => ({
+          ok: true,
+          task: {} as never,
+          threadId: "thr_fb",
+          agentId: "ag_fb",
+        })) as never,
+      });
+
+      try {
+        let tree!: TestRenderer.ReactTestRenderer;
+        await act(async () => {
+          tree = TestRenderer.create(
+            <BotGraphScreen
+              theme={TEST_THEME}
+              host={{ id: "blk-host", label: "Acme Studio" } as never}
+              layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+              params={{ hostId: "blk-host", actorMemberId: "alice" }}
+            />,
+          );
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-screen").props as {
+              onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+            }
+          ).onLayout({ nativeEvent: { layout: { width: 1440, height: 900 } } });
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-live-root-handle-blocked-tsk_root_alpha").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-btn-tsk_blk_ops").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+
+        // Confirmed via getBotTask: acme-ops writable; unconfirmed/readonly fallback acme-eng disabled
+        expect(
+          (
+            findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-target-tsk_blk_ops-acme-ops")
+              .props as { disabled?: boolean }
+          ).disabled,
+        ).toBe(false);
+        expect(
+          (
+            findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-target-tsk_blk_ops-acme-eng")
+              .props as { disabled?: boolean }
+          ).disabled,
+        ).toBe(true);
+
+        await act(async () => tree.unmount());
+      } finally {
+        reg.dispose();
+      }
+    });
+
+    it("isolates pending retries by actorMemberId, shows screen banner when drawer closes, converges on external transition, and aborts in-flight handoff on actor switch", async () => {
+      let currentTopo = makeTopologyFixture();
+      let resolveUpdate!: (val: { ok: boolean; task: never }) => void;
+      let updateDeferred = false;
+      const updateBotTask = vi.fn(async (input: Record<string, unknown>) => {
+        if (updateDeferred) {
+          return new Promise<{ ok: boolean; task: never }>((res) => {
+            resolveUpdate = res;
+          });
+        }
+        currentTopo = {
+          ...currentTopo,
+          tasks: (currentTopo.tasks ?? []).map((tk) =>
+            tk.taskId === input.taskId ? { ...tk, status: "pending" as const } : tk,
+          ),
+        };
+        return { ok: true, task: {} as never };
+      });
+      const dispatchBotTask = vi.fn(async () => {
+        throw new Error("Dependency not satisfied");
+      });
+
+      const reg = registerTeamCollabHost({
+        hostId: "blk-host",
+        assignWorkspace: vi.fn(async () => ({}) as never),
+        fetchSnapshot: vi.fn(async () => ({}) as never),
+        openUsageScreen: vi.fn(),
+        openSettingsScreen: vi.fn(),
+        getBotTopology: vi.fn(async () => currentTopo),
+        listBots: vi.fn(async () => ({
+          hostId: "blk-host",
+          bots: [{ bot: makeTeamBot("acme-ops", "OPS"), canEdit: true } as never],
+        })),
+        updateBotTask: updateBotTask as never,
+        dispatchBotTask: dispatchBotTask as never,
+      });
+
+      try {
+        let tree!: TestRenderer.ReactTestRenderer;
+        await act(async () => {
+          tree = TestRenderer.create(
+            <BotGraphScreen
+              theme={TEST_THEME}
+              host={{ id: "blk-host", label: "Acme Studio" } as never}
+              layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+              params={{ hostId: "blk-host", actorMemberId: "alice" }}
+            />,
+          );
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-screen").props as {
+              onLayout: (e: { nativeEvent: { layout: { width: number; height: number } } }) => void;
+            }
+          ).onLayout({ nativeEvent: { layout: { width: 1440, height: 900 } } });
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-live-root-handle-blocked-tsk_root_alpha").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+
+        // Create a pending retry for alice
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-btn-tsk_blk_ops").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-submit-tsk_blk_ops").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        expect(
+          findByTestIdUnique(tree.root, "bot-graph-blocked-retry-card-tsk_blk_ops"),
+        ).toBeTruthy();
+
+        // Close drawer -> screen-level re-entry banner MUST appear and reopen the retry card
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-drawer-close-btn").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        expect(findByTestIdUnique(tree.root, "bot-graph-pending-retries-banner")).toBeTruthy();
+
+        // Switch actorMemberId to "bob" -> alice's banner MUST disappear (strict actor isolation)
+        await act(async () => {
+          tree.update(
+            <BotGraphScreen
+              theme={TEST_THEME}
+              host={{ id: "blk-host", label: "Acme Studio" } as never}
+              layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+              params={{ hostId: "blk-host", actorMemberId: "bob" }}
+            />,
+          );
+          await flush();
+        });
+        expect(
+          tree.root.findAll((n) => n.props?.testID === "bot-graph-pending-retries-banner"),
+        ).toHaveLength(0);
+
+        // Switch back to "alice" -> reopen via banner
+        await act(async () => {
+          tree.update(
+            <BotGraphScreen
+              theme={TEST_THEME}
+              host={{ id: "blk-host", label: "Acme Studio" } as never}
+              layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+              params={{ hostId: "blk-host", actorMemberId: "alice" }}
+            />,
+          );
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-pending-retries-open-btn").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        expect(
+          findByTestIdUnique(tree.root, "bot-graph-blocked-retry-card-tsk_blk_ops"),
+        ).toBeTruthy();
+
+        // External refresh moves tsk_blk_ops to in_progress -> retry card auto-clears
+        currentTopo = makeTopologyFixture({
+          tasks: (currentTopo.tasks ?? []).map((tk) =>
+            tk.taskId === "tsk_blk_ops" ? { ...tk, status: "in_progress" as const } : tk,
+          ),
+        });
+        await triggerRefresh(tree.root);
+        expect(
+          tree.root.findAll((n) => n.props?.testID === "bot-graph-blocked-retry-card-tsk_blk_ops"),
+        ).toHaveLength(0);
+
+        // Close drawer so right rail is visible at 1440px before reopening the fresh blocked task
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-drawer-close-btn").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+
+        // In-flight handoff race guard: switch actor while updateBotTask is pending -> must NOT call dispatchBotTask
+        currentTopo = makeTopologyFixture();
+        updateDeferred = true;
+        dispatchBotTask.mockClear();
+        await triggerRefresh(tree.root);
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-live-root-handle-blocked-tsk_root_alpha").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-btn-tsk_blk_ops").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        await act(async () => {
+          (
+            findByTestIdUnique(tree.root, "bot-graph-blocked-handoff-submit-tsk_blk_ops").props as {
+              onPress: () => void;
+            }
+          ).onPress();
+          await flush();
+        });
+        // Switch actor to bob while updateBotTask is still unresolved
+        await act(async () => {
+          tree.update(
+            <BotGraphScreen
+              theme={TEST_THEME}
+              host={{ id: "blk-host", label: "Acme Studio" } as never}
+              layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
+              params={{ hostId: "blk-host", actorMemberId: "bob" }}
+            />,
+          );
+          await flush();
+        });
+        await act(async () => {
+          resolveUpdate({ ok: true, task: {} as never });
+          await flush();
+        });
+        expect(dispatchBotTask).not.toHaveBeenCalled();
+
+        await act(async () => tree.unmount());
+      } finally {
+        reg.dispose();
+      }
+    });
+
+    it("truncates notes safely by UTF-16 length and uses 'User note:' prefix", () => {
+      const emojiText = "🚀".repeat(1200); // 2400 UTF-16 units
+      const cut = truncateUtf16Safe(emojiText, 2000);
+      expect(cut.length).toBeLessThanOrEqual(2000);
+      expect(cut).not.toMatch(
+        /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
+      );
+      const note = buildBlockedDispatchPromptNote({
+        blockedReason: "Blocked on API",
+        note: "Please verify",
+      });
+      expect(note).toBe("Original blocked reason: Blocked on API\nUser note: Please verify");
+    });
   });
 
   describe("i18n hygiene for new blocked action keys", () => {
@@ -685,6 +1274,10 @@ describe("bot-graph blocked actions", () => {
         "liveBlockedDoneToast",
         "liveBlockedCancelledToast",
         "liveBlockedReadonlyHint",
+        "liveBlockedDismissAction",
+        "liveBlockedPendingRetriesBannerOne",
+        "liveBlockedPendingRetriesBanner",
+        "liveBlockedViewRetriesAction",
       ];
       for (const key of addedKeys) {
         const zh = zhKeys[key];

@@ -358,6 +358,24 @@ export function BotGraphLiveView({
     [topology.rootTaskChoices],
   );
 
+  useEffect(() => {
+    const activeIds = new Set(sortedRootTasks.map((item) => item.choice.rootTaskId));
+    const cur = p1CardHeightsRef.current;
+    let pruned = false;
+    const next: Record<string, number> = {};
+    for (const [id, h] of Object.entries(cur)) {
+      if (activeIds.has(id)) {
+        next[id] = h;
+      } else {
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      p1CardHeightsRef.current = next;
+      setP1CardHeights(next);
+    }
+  }, [sortedRootTasks]);
+
   const stoppedMismatchCount = useMemo(
     () => sortedRootTasks.filter((item) => item.progress.isRunsStoppedWithOpenTasks).length,
     [sortedRootTasks],
