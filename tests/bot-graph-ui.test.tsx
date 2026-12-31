@@ -3506,6 +3506,11 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
         await flush();
       });
 
+      // PR-M2: host pills live inside the ⋯ mobile menu drawer
+      await act(async () => {
+        findByTestIdUnique(screenTree.root, "bot-graph-mobile-menu-btn").props.onPress();
+        await flush();
+      });
       const hostRow = findByTestIdUnique(screenTree.root, "bot-graph-compact-host-row");
       expect(hostRow).toBeDefined();
       expect(
@@ -4321,6 +4326,16 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       expect(compactControlsStyle.flexShrink).toBe(1);
       expect(compactControlsStyle.flexWrap).toBe("wrap");
 
+      // PR-M2: open ⋯ mobile menu drawer to access refresh, host pills, and 30d toggle (preserving exact hitSlop contracts)
+      await act(async () => {
+        (
+          findByTestIdUnique(compactGraph.root, "bot-graph-mobile-menu-btn").props as {
+            onPress: () => void;
+          }
+        ).onPress();
+        await flush();
+      });
+
       const compactRefreshBtn = compactGraph.root.find(
         (n) => n.type === Pressable && n.props?.accessibilityLabel === "botGraph.refreshAction",
       );
@@ -4328,14 +4343,6 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       expect(
         findByTestIdUnique(compactGraph.root, "bot-graph-host-pill-mac-studio-01").props.hitSlop,
       ).toEqual({ top: 10, bottom: 10, left: 4, right: 4 });
-      await act(async () => {
-        (
-          findByTestIdUnique(compactGraph.root, "bot-graph-filter-btn").props as {
-            onPress: () => void;
-          }
-        ).onPress();
-        await flush();
-      });
       expect(
         findByTestIdUnique(compactGraph.root, "bot-graph-overlay-30d-toggle").props.hitSlop,
       ).toEqual({ top: 9, bottom: 9, left: 4, right: 4 });
