@@ -4635,8 +4635,8 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
       // Workspace displayLabel disambiguates duplicate main branches; zero trigger nodes in Live
       const liveView = findByTestIdUnique(tree.root, "bot-live-view");
       const liveViewText = collectTextContent(liveView).join(" ");
-      expect(liveViewText).toContain("storefront / main · pay001");
-      expect(liveViewText).toContain("storefront / main · ops002");
+      expect(liveViewText).toContain("main · pay001");
+      expect(liveViewText).toContain("main · ops002");
       const liveCanvas = findByTestIdUnique(tree.root, "bot-live-canvas");
       const canvasText = collectTextContent(liveCanvas).join(" ");
       expect(canvasText).not.toContain("turn.pr_created");

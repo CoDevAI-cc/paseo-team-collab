@@ -115,6 +115,7 @@ describe("PR-B Live Redesign", () => {
       ...prodLive,
       needsReplyBotCount: 0,
       needsReplyThreadCount: 0,
+      tasks: (prodLive.tasks ?? []).map((tk) => ({ ...tk, status: "done" as const })),
       bots: prodLive.bots.map((b) => ({
         ...b,
         status: "idle" as const,
@@ -550,11 +551,9 @@ describe("PR-B Live Redesign", () => {
       const tasksText = collectTextContent(
         findByTestIdUnique(tree.root, "bot-live-root-tasks-tsk_acme_batch_a2a"),
       ).join(" ");
-      expect(runsText).toContain("liveRunsStopped");
+      expect(runsText).toContain("taskPanelRootSubCaption");
       expect(runsText).toContain("24");
-      expect(tasksText).toContain("liveTasksProgress");
-      expect(tasksText).toContain("12");
-      expect(tasksText).toContain("15");
+      expect(tasksText).toContain("80%");
 
       // Footer hiddenSummary pills: expand idle bots -> CMO & Curator appear
       expect(findByTestIdUnique(tree.root, "bot-live-footer-triggers")).toBeDefined();
@@ -1230,14 +1229,14 @@ describe("PR-B Live Redesign", () => {
       ).join(" ");
       expect(wsStatusBadgeTokens).toContain("liveStatusSettled");
 
-      // Truncated pill uses quiet neutral border (not bright amber statusWarning)
+      // Truncated pill uses quiet neutral border from Command Center dual-theme palette
       const truncStyle = StyleSheet.flatten(
         findByTestIdUnique(tree.root, "bot-graph-truncated-pill").props.style as never,
       ) as { borderColor?: string };
-      expect(truncStyle.borderColor).toBe(TEST_THEME.colors.border);
+      expect(truncStyle.borderColor).toBe("#2a3342");
 
-      // P1 overflow scroll hint visible for 5 root tasks
-      expect(findByTestIdUnique(tree.root, "bot-live-p1-scroll-hint")).toBeDefined();
+      // PR-3 replaced split P1 + duplicate workspace panel with full-height task panel
+      expect(findByTestIdUnique(tree.root, "cc-task-panel-list")).toBeDefined();
 
       // Clicking OPS's blocked badge opens the dedicated blocked drawer with blocked task
       await act(async () => {
