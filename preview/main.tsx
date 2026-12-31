@@ -706,6 +706,7 @@ function PreviewApp() {
     hostId: string;
     tab?: string;
     viewMode?: string;
+    ecoView?: string;
     rootTaskId?: string;
     rootTaskIds?: string;
     taskId?: string;
@@ -714,6 +715,7 @@ function PreviewApp() {
     hostId: "mac-studio-01",
     tab: view === "office" ? "topology" : graphTabParam,
     ...(initialGraphViewMode ? { viewMode: initialGraphViewMode } : {}),
+    ...(ecoViewParam ? { ecoView: ecoViewParam } : {}),
     ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),
     ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
     ...(graphTaskIdParam ? { taskId: graphTaskIdParam } : {}),

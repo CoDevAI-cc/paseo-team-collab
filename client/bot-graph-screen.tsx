@@ -324,9 +324,11 @@ export function BotGraphScreen({
   const [futureViewMode, setFutureViewMode] = useState<BotGraphFutureViewMode>(() =>
     BotGraphFutureViewModeSchema.catch("indicator").parse(params.viewMode),
   );
-  const [ecoViewMode, setEcoViewMode] = useState<"map" | "list">(() =>
-    params.ecoView === "list" ? "list" : "map",
-  );
+  const [ecoViewMode, setEcoViewMode] = useState<"map" | "list" | undefined>(() => {
+    if (params.ecoView === "map") return "map";
+    if (params.ecoView === "list") return "list";
+    return undefined;
+  });
   // Clear lingering toast when switching between Eco / Flow / Office views
   useEffect(() => {
     if (toastTimerRef.current !== null) {
@@ -2353,7 +2355,11 @@ export function BotGraphScreen({
           accessibilityRole="button"
           accessibilityLabel={baseLabel}
           accessibilityState={{ expanded: showTruncatedPopover }}
-          onPress={() => setShowTruncatedPopover((prev) => !prev)}
+          hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
+          onPress={() => {
+            setShowFilterPopover(false);
+            setShowTruncatedPopover((prev) => !prev);
+          }}
           style={[
             styles.summaryPill,
             compact && styles.summaryPillCompactBadge,
@@ -2489,7 +2495,7 @@ export function BotGraphScreen({
               <View style={styles.compactHeaderActions}>
                 {viewMode === "topology" ? renderTruncatedPill(true) : null}
                 {viewMode === "topology" ? renderFilterPopoverButton(true, isNativeCompact) : null}
-                {showOpenInBrowser && !isNativeCompact ? (
+                {showOpenInBrowser && !(isNativeCompact && viewMode === "topology") ? (
                   <ActionButton
                     testID="bot-graph-open-browser-btn"
                     accessibilityLabel={t("botGraph.openInBrowserAction")}

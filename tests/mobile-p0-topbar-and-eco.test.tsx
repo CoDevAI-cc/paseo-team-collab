@@ -13,7 +13,10 @@ import {
   ECO_MOBILE_MIN_SCALE,
   ECO_NARROW_BREAKPOINT,
 } from "../client/bot-command-center-eco-view.js";
-import { buildCommandCenterGroups } from "../client/bot-command-center-model.js";
+import {
+  buildCommandCenterGroups,
+  computeEcosystemGalaxyLayout,
+} from "../client/bot-command-center-model.js";
 import { buildCommandCenterPalette } from "../client/bot-command-center-theme.js";
 import { filterLiveWorkspaces } from "../client/bot-graph-live-model.js";
 import { BotGraphLiveView } from "../client/bot-graph-live-view.js";
@@ -300,17 +303,26 @@ describe("PR-M1 mobile P0 topbar & Ecosystem fixes", () => {
     act(() => botMainPress.props.onPress());
     expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ kind: "bot", bot: opsBot }));
 
-    const schedBtn = findAllByTestId(tree.root, `cc-eco-list-bot-schedule-${opsBot.botId}`)[0];
-    if (schedBtn) {
-      act(() => schedBtn.props.onPress());
-      expect(onOpenBotSchedules).toHaveBeenCalledWith(opsBot);
-    }
+    const schedBtn = findByTestId(tree.root, `cc-eco-list-bot-schedule-${opsBot.botId}`);
+    expect(schedBtn).toBeDefined();
+    act(() => schedBtn.props.onPress());
+    expect(onOpenBotSchedules).toHaveBeenCalledWith(opsBot);
 
     const blockedBtn = findAllByTestId(tree.root, `cc-eco-list-bot-blocked-${opsBot.botId}`)[0];
-    if (blockedBtn) {
-      act(() => blockedBtn.props.onPress());
+    if ((opsBot.outgoingSummary?.blockedCount ?? 0) > 0) {
+      expect(blockedBtn).toBeDefined();
+      act(() => blockedBtn!.props.onPress());
       expect(onOpenBotBlockedTasks).toHaveBeenCalledWith(opsBot);
     }
+
+    // ChevronRight sits inside the clickable main Pressable on non-blocked bot rows
+    const nonBlockedBot = visibleBots.find((b) => (b.outgoingSummary?.blockedCount ?? 0) === 0)!;
+    expect(nonBlockedBot).toBeDefined();
+    const nonBlockedCard = findByTestId(tree.root, `cc-eco-list-bot-${nonBlockedBot.botId}`);
+    const nonBlockedMainPress = nonBlockedCard.findAll(
+      (n) => typeof n.props?.onPress === "function",
+    )[0]!;
+    expect(findAllByTestId(nonBlockedMainPress, "icon-ChevronRight")).toHaveLength(1);
 
     // Workspace & agent click
     const firstWs = groups[0]!.workspaces[0]!;
@@ -324,16 +336,39 @@ describe("PR-M1 mobile P0 topbar & Ecosystem fixes", () => {
       expect.objectContaining({ kind: "workspace", workspace: firstWs.workspace }),
     );
 
-    const firstAgent = firstWs.agents[0];
-    if (firstAgent) {
-      const agBtn = findByTestId(tree.root, `cc-eco-list-agent-${firstAgent.agent.agentId}`);
-      act(() => agBtn.props.onPress());
-      expect(onSelect).toHaveBeenCalledWith(
-        expect.objectContaining({ kind: "agent", agent: firstAgent.agent }),
-      );
-    }
+    const firstAgent = firstWs.agents[0]!;
+    expect(firstAgent).toBeDefined();
+    const agBtn = findByTestId(tree.root, `cc-eco-list-agent-${firstAgent.agent.agentId}`);
+    act(() => agBtn.props.onPress());
+    expect(onSelect).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "agent", agent: firstAgent.agent }),
+    );
 
     await act(async () => tree.unmount());
+
+    // show30dOverlay surfaces 30d history pills inside CommandCenterEcoListView
+    let histListTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      histListTree = TestRenderer.create(
+        <CommandCenterEcoListView
+          topology={topology}
+          visibleBots={visibleBots}
+          groups={groups}
+          groupBy="status"
+          show30dOverlay
+          historyCountsByBot={new Map([[opsBot.botId, 7]])}
+          selectedKey={null}
+          palette={palette}
+          theme={DARK_THEME}
+          onSelect={vi.fn()}
+          onOpenBotSchedules={vi.fn()}
+        />,
+      );
+      await flush();
+    });
+    const histBadge = findByTestId(histListTree.root, `cc-eco-list-bot-hist-${opsBot.botId}`);
+    expect(collectText(histBadge).join(" ")).toContain("7");
+    await act(async () => histListTree.unmount());
 
     // Standalone CommandCenterEcoListView empty state check
     let emptyTree!: TestRenderer.ReactTestRenderer;
@@ -357,11 +392,12 @@ describe("PR-M1 mobile P0 topbar & Ecosystem fixes", () => {
     await act(async () => emptyTree.unmount());
   });
 
-  it("shows List/Map switcher on narrow Web (<640), scales canvas cleanly, and hides switcher on desktop (>=640)", async () => {
+  it("defaults narrow Web (<640) to List, supports explicit Map mode with clean scaling, and enforces desktop clearance", async () => {
     setPlatformOs("web");
     const { topology, visibleBots, groups } = buildEcoFixture();
     const palette = buildCommandCenterPalette(true);
 
+    // Narrow Web (<640) defaults to List mode
     let narrowTree!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       narrowTree = TestRenderer.create(
@@ -386,29 +422,49 @@ describe("PR-M1 mobile P0 topbar & Ecosystem fixes", () => {
       await flush();
     });
 
-    // Narrow web shows toggle and scales outerFrame cleanly inside 390px
     expect(findByTestId(narrowTree.root, "cc-eco-view-mode-toggle")).toBeDefined();
-    const canvasFrame = findByTestId(narrowTree.root, "bot-live-canvas");
-    const frameStyle = StyleSheet.flatten(canvasFrame.props.style) as { width?: number };
-    expect(frameStyle.width).toBeLessThanOrEqual(390);
-    // No horizontal scroll fade on narrow Web where the whole map fits
-    expect(findAllByTestId(narrowTree.root, "bot-live-canvas-scroll-fade")).toHaveLength(0);
-
-    // Switch to List mode
-    await act(async () => {
-      findByTestId(narrowTree.root, "cc-eco-view-mode-list").props.onPress();
-      await flush();
-    });
     expect(findByTestId(narrowTree.root, "cc-eco-list-view")).toBeDefined();
     expect(findAllByTestId(narrowTree.root, "bot-live-canvas")).toHaveLength(0);
+    expect(findAllByTestId(narrowTree.root, "bot-live-canvas-scroll-fade")).toHaveLength(0);
 
-    // Switch back to Map mode
+    // Switch to Map mode -> scaled canvas fits cleanly inside 390px
     await act(async () => {
       findByTestId(narrowTree.root, "cc-eco-view-mode-map").props.onPress();
       await flush();
     });
-    expect(findByTestId(narrowTree.root, "bot-live-canvas")).toBeDefined();
+    const canvasFrame = findByTestId(narrowTree.root, "bot-live-canvas");
+    const frameStyle = StyleSheet.flatten(canvasFrame.props.style) as { width?: number };
+    expect(frameStyle.width).toBeLessThanOrEqual(390);
+    expect(findAllByTestId(narrowTree.root, "bot-live-canvas-scroll-fade")).toHaveLength(0);
     await act(async () => narrowTree.unmount());
+
+    // Explicit ecoViewMode="map" on narrow Web opens Map immediately
+    let explicitMapTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      explicitMapTree = TestRenderer.create(
+        <BotGraphLiveView
+          topology={topology}
+          show30dOverlay={false}
+          showIdleBots={false}
+          diagramMode="eco"
+          ecoViewMode="map"
+          selectedKey={null}
+          containerWidth={390}
+          theme={DARK_THEME}
+          palette={palette}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(findByTestId(explicitMapTree.root, "bot-live-canvas")).toBeDefined();
+    await act(async () => explicitMapTree.unmount());
 
     // Desktop (>=640): no List/Map switcher button and owner/badges satisfy clearance geometry
     let deskTree!: TestRenderer.ReactTestRenderer;
@@ -440,43 +496,120 @@ describe("PR-M1 mobile P0 topbar & Ecosystem fixes", () => {
       height?: number;
       borderRadius?: number;
     };
-    expect(ownerStyle.width).toBeGreaterThanOrEqual(84);
-    expect(ownerStyle.height).toBeGreaterThanOrEqual(84);
+    expect(ownerStyle.width).toBe(84);
+    expect(ownerStyle.height).toBe(84);
 
-    // Verify OPS blocked corner sits outside top-right of the 52px ring
-    const opsBlocked = findAllByTestId(deskTree.root, "bot-badge-out-acme-ops")[0];
-    if (opsBlocked) {
-      const blockedStyle = StyleSheet.flatten(opsBlocked.props.style) as {
-        top?: number;
-        left?: number;
-      };
-      expect(blockedStyle.top).toBeLessThanOrEqual(-4);
-      expect(blockedStyle.left).toBeGreaterThanOrEqual(48);
-    }
+    // Verify OPS blocked corner sits cleanly outside top-right of the 52px ring
+    const opsBlocked = findByTestId(deskTree.root, "bot-badge-out-acme-ops");
+    const blockedStyle = StyleSheet.flatten(opsBlocked.props.style) as {
+      top?: number;
+      left?: number;
+    };
+    expect(blockedStyle.top).toBe(-2);
+    expect(blockedStyle.left).toBe(54);
 
     // Verify schedule pill wrapper sits strictly above ring top with wide non-truncating width
-    const opsSchedWrap = findAllByTestId(deskTree.root, "bot-schedule-wrap-acme-ops")[0];
-    expect(opsSchedWrap).toBeDefined();
-    if (opsSchedWrap) {
-      const schedWrapStyle = StyleSheet.flatten(opsSchedWrap.props.style) as {
-        top?: number;
-        width?: number;
-      };
-      expect(schedWrapStyle.top).toBeLessThanOrEqual(-24);
-      expect(schedWrapStyle.width).toBeGreaterThanOrEqual(136);
-    }
+    const opsSchedWrap = findByTestId(deskTree.root, "bot-schedule-wrap-acme-ops");
+    const schedWrapStyle = StyleSheet.flatten(opsSchedWrap.props.style) as {
+      top?: number;
+      width?: number;
+    };
+    expect(schedWrapStyle.top).toBe(-29);
+    expect(schedWrapStyle.width).toBeGreaterThanOrEqual(136);
 
     // Verify bot caption wrapper is wide enough for "Awaiting upstream"
     const anyCaptionWrap = deskTree.root.findAll((n) =>
       String(n.props?.testID ?? "").startsWith("bot-caption-wrap-"),
-    )[0];
+    )[0]!;
     expect(anyCaptionWrap).toBeDefined();
-    if (anyCaptionWrap) {
-      const captionStyle = StyleSheet.flatten(anyCaptionWrap.props.style) as { width?: number };
-      expect(captionStyle.width).toBeGreaterThanOrEqual(148);
-    }
+    const captionStyle = StyleSheet.flatten(anyCaptionWrap.props.style) as { width?: number };
+    expect(captionStyle.width).toBeGreaterThanOrEqual(148);
 
     await act(async () => deskTree.unmount());
+
+    // show30dOverlay with 5 bots: top-center bot places history pill strictly above the orb
+    const fiveBots = visibleBots.slice(0, 5);
+    const topEco = computeEcosystemGalaxyLayout({
+      topology,
+      visibleBots: fiveBots,
+      groups,
+      show30dOverlay: true,
+      palette,
+      width: 1260,
+      height: 784,
+    });
+    const topBot = topEco.bots.find(
+      (b) => Math.abs(b.cx - topEco.orbitCenterX) < 30 && b.cy < topEco.orbitCenterY,
+    )!;
+    expect(topBot).toBeDefined();
+    let overlayTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      overlayTree = TestRenderer.create(
+        <BotCommandCenterEcoView
+          topology={topology}
+          visibleBots={fiveBots}
+          groups={groups}
+          groupBy="status"
+          show30dOverlay
+          motionEnabled={false}
+          selectedKey={null}
+          containerWidth={1440}
+          palette={palette}
+          theme={DARK_THEME}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenBotBlockedTasks={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const topHistWrap = findByTestId(overlayTree.root, `bot-hist-wrap-${topBot.bot.botId}`);
+    const topHistStyle = StyleSheet.flatten(topHistWrap.props.style) as { top?: number };
+    expect(topHistStyle.top).toBeLessThanOrEqual(-29);
+    await act(async () => overlayTree.unmount());
+
+    // Geometry check: owner.r synced to 42, status clusters separated >= 8px and inside 784px,
+    // workspace orbs >= 52px diameter ("3 agents" fits), and CTO/OPS non-overlapping in 4-bot orbit.
+    const statusLayout = computeEcosystemGalaxyLayout({
+      topology,
+      visibleBots: visibleBots.slice(0, 4),
+      groups,
+      show30dOverlay: false,
+      palette,
+      width: 1260,
+      height: 784,
+    });
+    expect(statusLayout.owner?.r).toBe(42);
+    for (const wn of statusLayout.workspaceNodes) {
+      expect(wn.r).toBeGreaterThanOrEqual(26);
+    }
+    for (let i = 0; i < statusLayout.clusters.length - 1; i += 1) {
+      const cur = statusLayout.clusters[i]!;
+      const next = statusLayout.clusters[i + 1]!;
+      const curBottom = cur.cy + cur.ry;
+      const nextHeaderTop = Math.max(8, next.cy - next.ry - 11);
+      expect(nextHeaderTop - curBottom).toBeGreaterThanOrEqual(8);
+    }
+    const lastCluster = statusLayout.clusters[statusLayout.clusters.length - 1]!;
+    expect(lastCluster.cy + lastCluster.ry).toBeLessThanOrEqual(784);
+
+    // Every pair of bot bounding boxes (orb + schedule above + caption below) in 4-bot orbit clears >= 8px
+    const botBoxes = statusLayout.bots.map((b) => ({
+      id: b.bot.botId,
+      left: b.cx - 70,
+      right: b.cx + 70,
+      top: b.cy - b.r - 29,
+      bottom: b.cy + b.r + 53,
+    }));
+    for (let i = 0; i < botBoxes.length; i += 1) {
+      for (let j = i + 1; j < botBoxes.length; j += 1) {
+        const a = botBoxes[i]!;
+        const b = botBoxes[j]!;
+        const xGap = Math.max(a.left - b.right, b.left - a.right);
+        const yGap = Math.max(a.top - b.bottom, b.top - a.bottom);
+        expect(Math.max(xGap, yGap)).toBeGreaterThanOrEqual(8);
+      }
+    }
   });
 
   it("hides duplicate back button and row-1 browser link on compact native topbar, compacts truncated pill to numeric badge, and moves browser link into filter popover", async () => {
@@ -535,16 +668,24 @@ describe("PR-M1 mobile P0 topbar & Ecosystem fixes", () => {
       // Native compact removes external link icon from row 1
       expect(findAllByTestId(tree.root, "bot-graph-open-browser-btn")).toHaveLength(0);
 
-      // Truncated pill renders compact "3" instead of long "3 history caps reached"
+      // Truncated pill renders compact "3" with hitSlop and closes filter popover on press
       const truncPill = findByTestId(tree.root, "bot-graph-truncated-pill");
       expect(collectText(truncPill).join("").trim()).toBe("3");
       expect(truncPill.props.accessibilityLabel).toContain("3 history caps reached");
+      expect(truncPill.props.hitSlop).toEqual({ top: 9, bottom: 9, left: 4, right: 4 });
 
-      // Clicking compact badge still opens full truncated detail popover
+      // Open filter popover first, then tap truncated pill -> mutually exclusive
+      await act(async () => {
+        findByTestId(tree.root, "bot-graph-filter-btn").props.onPress();
+        await flush();
+      });
+      expect(findByTestId(tree.root, "bot-graph-filter-popover")).toBeDefined();
+
       await act(async () => {
         truncPill.props.onPress();
         await flush();
       });
+      expect(findAllByTestId(tree.root, "bot-graph-filter-popover")).toHaveLength(0);
       expect(findByTestId(tree.root, "bot-graph-truncated-popover")).toBeDefined();
 
       // Opening filter popover reveals reachable Open in browser action
@@ -569,6 +710,18 @@ describe("PR-M1 mobile P0 topbar & Ecosystem fixes", () => {
       // Native compact Ecosystem view renders grouped card list directly
       expect(findByTestId(tree.root, "cc-eco-list-view")).toBeDefined();
       expect(findAllByTestId(tree.root, "bot-live-canvas")).toHaveLength(0);
+
+      // Switching to non-topology tab keeps external link reachable on row 1
+      const taskFlowTab = tree.root.find(
+        (n) =>
+          typeof n.props?.accessibilityLabel === "string" &&
+          n.props.accessibilityLabel.startsWith("Task Flow"),
+      );
+      await act(async () => {
+        taskFlowTab.props.onPress();
+        await flush();
+      });
+      expect(findByTestId(tree.root, "bot-graph-open-browser-btn")).toBeDefined();
 
       await act(async () => tree.unmount());
     } finally {
