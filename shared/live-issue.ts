@@ -38,6 +38,71 @@ const SCHEDULE_OR_WAIT_TOOL_NAMES = new Set([
   "timer",
 ]);
 
+const READ_TOOL_NAMES = new Set(["read", "read_file", "view_file", "view", "get_file"]);
+
+const READ_PATH_FIELDS = ["filePath", "file_path", "Path", "path", "AbsolutePath"] as const;
+
+const READ_PAGINATION_FIELDS = [
+  "StartLine",
+  "EndLine",
+  "startLine",
+  "endLine",
+  "start_line",
+  "end_line",
+  "offset",
+  "limit",
+  "ByteOffset",
+  "byteOffset",
+] as const;
+
+function isReadToolCall(name: string, detailType: string): boolean {
+  if (detailType === "read") return true;
+  if (READ_TOOL_NAMES.has(name)) return true;
+  const segments = name.split(/[.:/]|__/);
+  const last = segments[segments.length - 1] ?? name;
+  return READ_TOOL_NAMES.has(last);
+}
+
+function formatPaginationValue(value: unknown): string | null {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  if (typeof value === "string" && value.trim()) {
+    return value.trim();
+  }
+  return null;
+}
+
+function extractReadPaginationKey(
+  detail: Record<string, unknown>,
+  inputObj: Record<string, unknown> | null,
+): string {
+  const parts: string[] = [];
+  for (const field of READ_PAGINATION_FIELDS) {
+    const val = formatPaginationValue(detail[field]) ?? formatPaginationValue(inputObj?.[field]);
+    if (val !== null) {
+      parts.push(`${field}=${val}`);
+    }
+  }
+  return parts.join("&");
+}
+
+function hasRepeatedNonEmptyTarget(calls: readonly ParsedToolCall[]): boolean {
+  const seen = new Set<string>();
+  for (const call of calls) {
+    if (!call.target) continue;
+    if (seen.has(call.target)) {
+      return true;
+    }
+    seen.add(call.target);
+  }
+  return false;
+}
+
+function hasAllFailedCommands(calls: readonly ParsedToolCall[]): boolean {
+  return calls.length > 0 && calls.every((c) => Boolean(c.command) && c.status === "failed");
+}
+
 function isScheduleOrWaitToolName(name: string | null | undefined): boolean {
   if (!name) return false;
   const lower = name.trim().toLowerCase();
@@ -127,21 +192,47 @@ function extractToolCall(raw: unknown): ParsedToolCall | null {
       : null;
   const detailType = typeof detail?.type === "string" ? detail.type : "";
   const command = typeof detail?.command === "string" ? detail.command.trim() : null;
+  const detailInput =
+    detail?.input && typeof detail.input === "object" && !Array.isArray(detail.input)
+      ? (detail.input as Record<string, unknown>)
+      : null;
 
   let target = "";
   if (command) {
     target = command.replace(/\s+/g, " ");
   } else if (typeof detail?.filePath === "string") {
     target = detail.filePath.trim();
+    if (detail && isReadToolCall(name, detailType)) {
+      const rangeKey = extractReadPaginationKey(detail, detailInput);
+      if (rangeKey) {
+        target = `${target}#${rangeKey}`;
+      }
+    }
   } else if (typeof detail?.query === "string") {
     target = detail.query.trim();
   } else if (typeof detail?.url === "string") {
     target = detail.url.trim();
   } else if (detail && "input" in detail) {
-    try {
-      target = JSON.stringify(detail.input).slice(0, 160);
-    } catch {
-      target = "";
+    if (detailInput && isReadToolCall(name, detailType)) {
+      let inputPath = "";
+      for (const field of READ_PATH_FIELDS) {
+        const rawPath = detailInput[field];
+        if (typeof rawPath === "string" && rawPath.trim()) {
+          inputPath = rawPath.trim();
+          break;
+        }
+      }
+      if (inputPath) {
+        const rangeKey = extractReadPaginationKey(detail, detailInput);
+        target = rangeKey ? `${inputPath}#${rangeKey}` : inputPath;
+      }
+    }
+    if (!target) {
+      try {
+        target = JSON.stringify(detail.input).slice(0, 160);
+      } catch {
+        target = "";
+      }
     }
   }
 
@@ -294,7 +385,13 @@ export function detectLiveIssue(input: DetectLiveIssueInput): LiveIssue | null {
           aCommands.every((c) => c.status !== "failed" && isLongWaitOrPollingCommand(c.command))) ||
         (bCommands.length === 3 &&
           bCommands.every((c) => c.status !== "failed" && isLongWaitOrPollingCommand(c.command)));
-      if (!hasScheduleOrWaitTool && !hasOnlyPollingCommands) {
+      const aCalls = [tail6[0], tail6[2], tail6[4]];
+      const bCalls = [tail6[1], tail6[3], tail6[5]];
+      const isRepeatedOrFailing =
+        (hasRepeatedNonEmptyTarget(aCalls) && hasRepeatedNonEmptyTarget(bCalls)) ||
+        hasAllFailedCommands(aCalls) ||
+        hasAllFailedCommands(bCalls);
+      if (!hasScheduleOrWaitTool && !hasOnlyPollingCommands && isRepeatedOrFailing) {
         const pairKey = a < b ? `${a}+${b}` : `${b}+${a}`;
         return {
           kind: "looping",

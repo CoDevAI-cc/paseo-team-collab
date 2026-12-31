@@ -183,6 +183,40 @@ describe("shared/recipe-score parser and redaction", () => {
     }
   });
 
+  it("allows ordinary identifiers containing sk- while still blocking real sk- API key patterns", () => {
+    const allowedTags = [
+      "task-hygiene-sweep",
+      "disk-cleanup-job-v1",
+      "mask-secret-values-now",
+      "risk-mitigation-check",
+    ];
+    const allowedRes = parseRecipeScoreLine(
+      `SCORE: ops-hygiene@v1 | pass | 95 | miss=${allowedTags.join(", ")}`,
+    );
+    expect(allowedRes.ok).toBe(true);
+    if (allowedRes.ok) {
+      expect(allowedRes.score.missTags).toEqual(allowedTags);
+      expect(allowedRes.score.droppedUnsafeTagCount).toBe(0);
+    }
+
+    const secretSamples = [
+      `sk-proj-${"AbCdEf0123456789xyz"}`,
+      `sk-ant-${"api03_0123456789abcdef"}`,
+      `sk-live-${"0123456789abcdef"}`,
+      `sk-test-${"0123456789abcdef"}`,
+      `sk-${"0123456789abcdef"}`,
+      `key=sk-proj-${"AbCdEf0123456789xyz"}`,
+    ];
+    const blockedRes = parseRecipeScoreLine(
+      `SCORE: ops-hygiene@v1 | rework | 60 | miss=task-hygiene-sweep, ${secretSamples.join(", ")}`,
+    );
+    expect(blockedRes.ok).toBe(true);
+    if (blockedRes.ok) {
+      expect(blockedRes.score.missTags).toEqual(["task-hygiene-sweep"]);
+      expect(blockedRes.score.droppedUnsafeTagCount).toBe(secretSamples.length);
+    }
+  });
+
   it("extracts the last valid SCORE line across multi-line text", () => {
     const text = [
       "Summary notes",
