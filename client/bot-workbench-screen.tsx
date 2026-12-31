@@ -670,7 +670,6 @@ export function BotWorkbenchScreen({
     const runLoadIteration = async (): Promise<"continue" | "stop"> => {
       loadDirtyRef.current = false;
       const seq = ++loadSeqRef.current;
-      const liveRequestedThreadId = requestedThreadIdRef.current;
       const iterHostEntry = hostEntryRef.current;
       if (
         !iterHostEntry?.getBot ||
@@ -783,6 +782,7 @@ export function BotWorkbenchScreen({
         pendingSwitchThreadIdRef.current = null;
       }
       const prevViewingArchivedId = viewingArchivedThreadIdRef.current;
+      const liveRequestedThreadId = requestedThreadIdRef.current;
       const hasUnconsumedReqThread = Boolean(
         liveRequestedThreadId && appliedReqThreadRef.current !== liveRequestedThreadId,
       );
@@ -1270,6 +1270,8 @@ export function BotWorkbenchScreen({
             const inArchived =
               !inActive &&
               (Boolean(target.archived) || archivedThreads.some((thr) => thr.threadId === clean));
+            appliedReqThreadRef.current = requestedThreadIdRef.current;
+            settledMissingReqThreadRef.current = "";
             pendingSwitchThreadIdRef.current = clean;
             if (inArchived) {
               setViewingArchivedThreadId(clean);
