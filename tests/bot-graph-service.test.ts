@@ -3630,6 +3630,7 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       taskService,
       getHostId: () => currentHostId,
       getRosterMembers: () => currentRoster,
+      topologyCacheTtlMs: 0,
       listWorkspaces: async () => {
         listWorkspacesCalls += 1;
         await gate;

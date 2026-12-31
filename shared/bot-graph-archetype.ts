@@ -46,6 +46,65 @@ export interface BotGraphArchetypeEdgeInput {
   readonly layer?: string | null;
 }
 
+export interface BotGraphArchetypeThreadOwnerInput {
+  readonly nodeKey?: string | null;
+  readonly threadId?: string | null;
+  readonly botId: string;
+}
+
+export interface BotGraphArchetypeTaskOwnerInput {
+  readonly nodeKey?: string | null;
+  readonly taskId?: string | null;
+  readonly ownerBotId: string;
+}
+
+export type BotGraphArchetypeNodeResolver = (nodeKey: string) => string | null | undefined;
+
+function buildNodeToBotResolver(params: {
+  readonly bots: readonly BotGraphArchetypeBotInput[];
+  readonly threads?: readonly BotGraphArchetypeThreadOwnerInput[];
+  readonly tasks?: readonly BotGraphArchetypeTaskOwnerInput[];
+  readonly resolveNodeToBotKey?: BotGraphArchetypeNodeResolver;
+}): BotGraphArchetypeNodeResolver {
+  const ownerMap = new Map<string, string>();
+  for (const bot of params.bots) {
+    const key = bot.nodeKey.trim();
+    if (key) ownerMap.set(key, key);
+  }
+  if (params.threads) {
+    for (const thr of params.threads) {
+      const botId = thr.botId.trim();
+      if (!botId) continue;
+      const botKey = botId.startsWith("bot:") ? botId : `bot:${botId}`;
+      const nodeKey = thr.nodeKey?.trim();
+      if (nodeKey) ownerMap.set(nodeKey, botKey);
+      const threadId = thr.threadId?.trim();
+      if (threadId) ownerMap.set(`thread:${threadId}`, botKey);
+    }
+  }
+  if (params.tasks) {
+    for (const task of params.tasks) {
+      const botId = task.ownerBotId.trim();
+      if (!botId) continue;
+      const botKey = botId.startsWith("bot:") ? botId : `bot:${botId}`;
+      const nodeKey = task.nodeKey?.trim();
+      if (nodeKey) ownerMap.set(nodeKey, botKey);
+      const taskId = task.taskId?.trim();
+      if (taskId) ownerMap.set(`task:${taskId}`, botKey);
+    }
+  }
+
+  return (rawKey: string): string | null => {
+    const key = rawKey.trim();
+    if (!key) return null;
+    if (params.resolveNodeToBotKey) {
+      const resolved = params.resolveNodeToBotKey(key)?.trim();
+      if (resolved) return resolved;
+    }
+    return ownerMap.get(key) ?? (key.startsWith("bot:") ? key : null);
+  };
+}
+
 export interface BotGraphArchetypeInferenceResult {
   readonly archetype: BotGraphOrgArchetype;
   readonly nonHiddenBotCount: number;
@@ -140,16 +199,18 @@ export function isStructuredCoordinatorCandidate(
     BotGraphArchetypeEdgeInput,
     "kind" | "fromNodeKey" | "toNodeKey" | "layer"
   >[],
+  resolveNodeToBotKey?: BotGraphArchetypeNodeResolver,
 ): boolean {
   if (bot.isPrimaryPersonalBot === true) return true;
   for (const edge of edges) {
-    if (
-      edge.layer !== "history_30d" &&
-      isBotToBotCollabEdgeKind(edge.kind) &&
-      edge.fromNodeKey === bot.nodeKey &&
-      edge.toNodeKey !== bot.nodeKey &&
-      visibleBotKeySet.has(edge.toNodeKey)
-    ) {
+    if (edge.layer === "history_30d" || !isBotToBotCollabEdgeKind(edge.kind)) {
+      continue;
+    }
+    const rawFrom = edge.fromNodeKey.trim();
+    const rawTo = edge.toNodeKey.trim();
+    const from = resolveNodeToBotKey?.(rawFrom)?.trim() || rawFrom;
+    const to = resolveNodeToBotKey?.(rawTo)?.trim() || rawTo;
+    if (from === bot.nodeKey && to !== bot.nodeKey && visibleBotKeySet.has(to)) {
       return true;
     }
   }
@@ -211,6 +272,9 @@ function detectDirectedCycle(adj: ReadonlyMap<string, ReadonlySet<string>>): boo
 export function inferOrgArchetype(input: {
   readonly bots: readonly BotGraphArchetypeBotInput[];
   readonly edges: readonly BotGraphArchetypeEdgeInput[];
+  readonly threads?: readonly BotGraphArchetypeThreadOwnerInput[];
+  readonly tasks?: readonly BotGraphArchetypeTaskOwnerInput[];
+  readonly resolveNodeToBotKey?: BotGraphArchetypeNodeResolver;
 }): BotGraphArchetypeInferenceResult {
   const visibleBotsByKey = new Map<string, { isPrimaryPersonalBot: boolean }>();
   const scopeSet = new Set<string>();
@@ -265,13 +329,26 @@ export function inferOrgArchetype(input: {
     directedAdj.set(key, new Set<string>());
   }
 
+  const resolveToBotKey = buildNodeToBotResolver({
+    bots: input.bots,
+    threads: input.threads,
+    tasks: input.tasks,
+    resolveNodeToBotKey: input.resolveNodeToBotKey,
+  });
+  const seenCollabPairKinds = new Set<string>();
+
   for (const edge of input.edges) {
     if (edge.layer === "history_30d") continue;
     if (!isBotToBotCollabEdgeKind(edge.kind)) continue;
-    const from = edge.fromNodeKey.trim();
-    const to = edge.toNodeKey.trim();
+    const rawFrom = edge.fromNodeKey.trim();
+    const rawTo = edge.toNodeKey.trim();
+    const from = resolveToBotKey(rawFrom) ?? rawFrom;
+    const to = resolveToBotKey(rawTo) ?? rawTo;
     if (!from || !to || from === to) continue;
     if (!visibleBotsByKey.has(from) || !visibleBotsByKey.has(to)) continue;
+    const dedupeKey = `${edge.kind}\0${from}\0${to}`;
+    if (seenCollabPairKinds.has(dedupeKey)) continue;
+    seenCollabPairKinds.add(dedupeKey);
 
     filteredEdges.push({ from, to, kind: edge.kind });
     directedAdj.get(from)!.add(to);

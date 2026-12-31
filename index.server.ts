@@ -438,10 +438,12 @@ export default function contribute(
   const hostSnapshotService = new HostSnapshotService();
   const botTaskCacheAbort = new AbortController();
 
+  let botGraphServiceRef: BotGraphService | null = null;
   const invalidateSnapshotCache = () => {
     snapshotGeneration += 1;
     snapshotCache = null;
     hostSnapshotService.invalidateWorkspaces();
+    botGraphServiceRef?.invalidateTopologyCache();
     invalidateRpcReadCache(SNAPSHOT_CACHE_BUCKETS);
   };
 
@@ -547,6 +549,7 @@ export default function contribute(
   const invalidateAgentLifecycleCaches = (isManaged: boolean, isTaskLinked: boolean): void => {
     if (isManaged || isTaskLinked) {
       botTaskService.invalidateTaskCountsCache();
+      botGraphServiceRef?.invalidateTopologyCache();
       invalidateRpcReadCache(
         isManaged ? PROFILE_AND_SNAPSHOT_CACHE_BUCKETS : BOT_AND_SNAPSHOT_CACHE_BUCKETS,
       );
@@ -557,6 +560,7 @@ export default function contribute(
 
   botTaskService.addSubscriber(() => {
     botTaskService.invalidateTaskCountsCache();
+    botGraphServiceRef?.invalidateTopologyCache();
     invalidateRpcReadCache(BOT_AND_SNAPSHOT_CACHE_BUCKETS);
   }, botTaskCacheAbort.signal);
   let serverDisposed = false;
@@ -1238,6 +1242,7 @@ export default function contribute(
     getPaseo: () => latestPaseo,
     hostSnapshotService,
   });
+  botGraphServiceRef = botGraphService;
   const circuitBreaker = new ProviderCircuitBreaker({
     getSettings: () => cachedSettings.modelRouting?.circuitBreaker,
   });

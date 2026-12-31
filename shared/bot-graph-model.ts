@@ -66,6 +66,74 @@ export const BotGraphTopologyTruncatedSchema = z.object({
 });
 export type BotGraphTopologyTruncated = z.infer<typeof BotGraphTopologyTruncatedSchema>;
 
+export const BotGraphTopologyDroppedCountsSchema = z.object({
+  tasks: z.number().int().nonnegative().default(0),
+  dispatches: z.number().int().nonnegative().default(0),
+  delegations: z.number().int().nonnegative().default(0),
+  triggerRuns: z.number().int().nonnegative().default(0),
+  taskEvents: z.number().int().nonnegative().default(0),
+  taskFlowTasks: z.number().int().nonnegative().optional(),
+});
+export type BotGraphTopologyDroppedCounts = z.infer<typeof BotGraphTopologyDroppedCountsSchema>;
+
+export const BotGraphTriggerRunFallbackReasonSchema = z.object({
+  reason: z.string().min(1),
+  count: z.number().int().positive(),
+});
+export type BotGraphTriggerRunFallbackReason = z.infer<
+  typeof BotGraphTriggerRunFallbackReasonSchema
+>;
+
+export const BotGraphTriggerRunSummarySchema = z.object({
+  total: z.number().int().nonnegative().default(0),
+  succeeded: z.number().int().nonnegative().default(0),
+  failed: z.number().int().nonnegative().default(0),
+  unsettled: z.number().int().nonnegative().default(0),
+  fallbackCount: z.number().int().nonnegative().default(0),
+  topFallbackReasons: z.array(BotGraphTriggerRunFallbackReasonSchema).default([]),
+});
+export type BotGraphTriggerRunSummary = z.infer<typeof BotGraphTriggerRunSummarySchema>;
+
+export const BotGraphCommandCenterThreadStatsSchema = z.object({
+  total: z.number().int().nonnegative().default(0),
+  settled: z.number().int().nonnegative().default(0),
+  active: z.number().int().nonnegative().default(0),
+  needsReply: z.number().int().nonnegative().default(0),
+});
+export type BotGraphCommandCenterThreadStats = z.infer<
+  typeof BotGraphCommandCenterThreadStatsSchema
+>;
+
+export const BotGraphCommandCenterTaskStatsSchema = z.object({
+  total: z.number().int().nonnegative().default(0),
+  done: z.number().int().nonnegative().default(0),
+  inProgress: z.number().int().nonnegative().default(0),
+  pendingConfirm: z.number().int().nonnegative().default(0),
+  blocked: z.number().int().nonnegative().default(0),
+  cancelled: z.number().int().nonnegative().default(0),
+});
+export type BotGraphCommandCenterTaskStats = z.infer<typeof BotGraphCommandCenterTaskStatsSchema>;
+
+export const BotGraphCommandCenterCrossBotOwnershipSchema = z.object({
+  ownerBotId: z.string().min(1),
+  totalSubtasks: z.number().int().nonnegative().default(0),
+  done: z.number().int().nonnegative().default(0),
+  inProgress: z.number().int().nonnegative().default(0),
+  pendingConfirm: z.number().int().nonnegative().default(0),
+  blocked: z.number().int().nonnegative().default(0),
+});
+export type BotGraphCommandCenterCrossBotOwnership = z.infer<
+  typeof BotGraphCommandCenterCrossBotOwnershipSchema
+>;
+
+export const BotGraphCommandCenterSummarySchema = z.object({
+  rootThreads: BotGraphCommandCenterThreadStatsSchema,
+  rootTasks: BotGraphCommandCenterTaskStatsSchema,
+  subtasks: BotGraphCommandCenterTaskStatsSchema,
+  crossBotOwnership: z.array(BotGraphCommandCenterCrossBotOwnershipSchema).default([]),
+});
+export type BotGraphCommandCenterSummary = z.infer<typeof BotGraphCommandCenterSummarySchema>;
+
 export const BotGraphOfficePresenceSummarySchema = z
   .object({
     roomKey: z.string().min(1),
@@ -566,6 +634,8 @@ export const BotGraphTopologyEdgeSchema = z.object({
   fromNodeKey: z.string().min(1),
   toNodeKey: z.string().min(1),
   count: z.number().int().positive().default(1),
+  dedupedTaskCount: z.number().int().nonnegative().optional(),
+  dedupedCount: z.number().int().nonnegative().optional(),
   severity: BotGraphSeveritySchema.catch("normal").default("normal"),
   rootTaskIds: z.array(z.string()).default([]),
   items: z.array(BotGraphEdgeItemSummarySchema).default([]),
@@ -600,6 +670,10 @@ export const BotGraphTopologyPayloadSchema = z.object({
   needsReplyBotCount: z.number().int().nonnegative().optional(),
   needsReplyThreadCount: z.number().int().nonnegative().optional(),
   truncated: BotGraphTopologyTruncatedSchema.optional(),
+  droppedCounts: BotGraphTopologyDroppedCountsSchema.optional(),
+  droppedActiveCount: z.number().int().nonnegative().optional(),
+  triggerRunSummary: BotGraphTriggerRunSummarySchema.optional(),
+  commandCenterSummary: BotGraphCommandCenterSummarySchema.optional(),
   members: z.array(BotGraphTopologyMemberNodeSchema).default([]),
   triggers: z.array(BotGraphTopologyTriggerNodeSchema).default([]),
   bots: z.array(BotGraphTopologyBotNodeSchema).default([]),
@@ -1090,6 +1164,91 @@ export function filterTopologyEdgesByKind(
   return edges.filter((e) => e.kind === filter);
 }
 
+export interface BotGraphCrossKindEdgeDedupeResult {
+  readonly items: readonly BotGraphEdgeItemSummary[];
+  readonly dedupedTaskIds: readonly string[];
+  readonly dedupedTaskCount: number;
+  readonly dedupedCount: number;
+}
+
+/**
+ * Deduplicate edge items across multiple semantic edge kinds.
+ *
+ * Rules:
+ * - Every `item.kind === "task"` contributes its `item.id` to `dedupedTaskIdSet` and `task:<id>` to `dedupedEntityKeySet`.
+ * - Child task items (`rootTaskId !== item.id`) suppress their parent `rootTaskId` from being double-counted via `edge.rootTaskIds`.
+ * - Non-`task` items (e.g. `delegation`) collapse to `task:<rootTaskId>` only when there is no child-task ambiguity
+ *   and no second distinct non-`task` item of the same kind sharing that `rootTaskId`; otherwise they keep `<kind>:<id>`.
+ */
+export function dedupeCrossKindEdgeItems(
+  edges: ReadonlyArray<Pick<BotGraphTopologyEdge, "items" | "rootTaskIds">>,
+): BotGraphCrossKindEdgeDedupeResult {
+  const dedupedTaskIdSet = new Set<string>();
+  const childTaskRootIds = new Set<string>();
+  const nonTaskIdsByKindAndRoot = new Map<string, Set<string>>();
+  const itemByKey = new Map<string, BotGraphEdgeItemSummary>();
+
+  for (const edge of edges) {
+    for (const item of edge.items) {
+      const itemKey = `${item.kind}:${item.id}`;
+      if (!itemByKey.has(itemKey)) {
+        itemByKey.set(itemKey, item);
+      }
+      const rootId = item.rootTaskId?.trim() || null;
+      if (item.kind === "task") {
+        dedupedTaskIdSet.add(item.id);
+        if (rootId && rootId !== item.id) {
+          childTaskRootIds.add(rootId);
+        }
+      } else if (rootId) {
+        const groupKey = `${item.kind}\0${rootId}`;
+        let idSet = nonTaskIdsByKindAndRoot.get(groupKey);
+        if (!idSet) {
+          idSet = new Set<string>();
+          nonTaskIdsByKindAndRoot.set(groupKey, idSet);
+        }
+        idSet.add(item.id);
+      }
+    }
+  }
+
+  for (const edge of edges) {
+    for (const rawRootId of edge.rootTaskIds) {
+      const rootId = rawRootId?.trim();
+      if (rootId && !childTaskRootIds.has(rootId)) {
+        dedupedTaskIdSet.add(rootId);
+      }
+    }
+  }
+
+  const dedupedEntityKeySet = new Set<string>();
+  for (const item of itemByKey.values()) {
+    if (item.kind === "task") {
+      dedupedEntityKeySet.add(`task:${item.id}`);
+      continue;
+    }
+    const rootId = item.rootTaskId?.trim() || null;
+    if (rootId) {
+      const siblings = nonTaskIdsByKindAndRoot.get(`${item.kind}\0${rootId}`)?.size ?? 1;
+      if (!childTaskRootIds.has(rootId) && siblings === 1) {
+        dedupedEntityKeySet.add(`task:${rootId}`);
+        continue;
+      }
+    }
+    dedupedEntityKeySet.add(`${item.kind}:${item.id}`);
+  }
+
+  const items = Array.from(itemByKey.values()).sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt),
+  );
+  return {
+    items,
+    dedupedTaskIds: Array.from(dedupedTaskIdSet).sort(),
+    dedupedTaskCount: dedupedTaskIdSet.size,
+    dedupedCount: dedupedEntityKeySet.size,
+  };
+}
+
 export interface BotGraphAggregatedTopologyEdge extends BotGraphTopologyEdge {
   readonly primaryKind: BotGraphEdgeKind;
   readonly sourceEdges: readonly BotGraphTopologyEdge[];
@@ -1157,11 +1316,15 @@ export function aggregateFoldedTopologyEdges(
     }
   }
 
+  // Compatibility boundary: edges stay bucketed by `primaryKind` so semantic kinds remain distinct.
+  // Use `dedupeCrossKindEdgeItems(edges)` directly when computing merged counts across different kinds.
   const out: BotGraphAggregatedTopologyEdge[] = [];
   for (const bucket of buckets.values()) {
-    const items = Array.from(bucket.itemsByKey.values()).sort((a, b) =>
-      b.createdAt.localeCompare(a.createdAt),
-    );
+    const deduped = dedupeCrossKindEdgeItems(bucket.sourceEdges);
+    let dedupedCount = deduped.dedupedCount;
+    if (dedupedCount === 0) {
+      dedupedCount = deduped.dedupedTaskCount > 0 ? deduped.dedupedTaskCount : bucket.count;
+    }
     if (bucket.sourceEdges.length === 1) {
       const only = bucket.sourceEdges[0]!;
       out.push({
@@ -1169,6 +1332,8 @@ export function aggregateFoldedTopologyEdges(
         fromNodeKey: bucket.sourceVisibleId,
         toNodeKey: bucket.targetVisibleId,
         layer: bucket.layer,
+        dedupedTaskCount: deduped.dedupedTaskCount,
+        dedupedCount,
         primaryKind: bucket.primaryKind,
         sourceEdges: bucket.sourceEdges,
       });
@@ -1181,9 +1346,11 @@ export function aggregateFoldedTopologyEdges(
       fromNodeKey: bucket.sourceVisibleId,
       toNodeKey: bucket.targetVisibleId,
       count: bucket.count,
+      dedupedTaskCount: deduped.dedupedTaskCount,
+      dedupedCount,
       severity: bucket.severity,
       rootTaskIds: Array.from(bucket.rootTaskIds),
-      items,
+      items: [...deduped.items],
       primaryKind: bucket.primaryKind,
       sourceEdges: bucket.sourceEdges,
     });
@@ -2393,6 +2560,9 @@ export {
   type BotGraphArchetypeCollabEdgeKind,
   type BotGraphArchetypeEdgeInput,
   type BotGraphArchetypeInferenceResult,
+  type BotGraphArchetypeNodeResolver,
+  type BotGraphArchetypeTaskOwnerInput,
+  type BotGraphArchetypeThreadOwnerInput,
   type BotGraphChainEdgeInput,
   type BotGraphChainNodeInput,
   type BotGraphChainTraceInput,
