@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
@@ -112,10 +112,20 @@ export function BotCommandCenterTaskPanel({
   const [expandedRoots, setExpandedRoots] = useState<Record<string, boolean>>({});
   const [transferOpenTaskId, setTransferOpenTaskId] = useState<string | null>(null);
   const [transferTargetBotId, setTransferTargetBotId] = useState<string>("");
-  const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
+  const [busyTaskIds, setBusyTaskIds] = useState<Record<string, boolean>>({});
+  const inFlightTaskIdsRef = useRef<Set<string>>(new Set());
+  const actionIdempRef = useRef<Record<string, { sig: string; key: string }>>({});
+  const mountedRef = useRef(true);
   const [inlineErrors, setInlineErrors] = useState<
     Record<string, { message: string; isStale: boolean }>
   >({});
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const botById = useMemo(
     () => new Map<string, BotGraphTopologyBotNode>(topology.bots.map((b) => [b.botId, b])),
@@ -146,7 +156,16 @@ export function BotCommandCenterTaskPanel({
   }, [topology.tasks]);
 
   const sortedRootTasks = useMemo(
-    () => sortRootTasksByUrgency(topology.rootTaskChoices),
+    () =>
+      sortRootTasksByUrgency(topology.rootTaskChoices).map((item) => {
+        if (
+          (item.choice.status === "done" || item.choice.status === "cancelled") &&
+          item.choice.blockedTasks === 0
+        ) {
+          return { ...item, stage: "done" as LiveBusinessStage };
+        }
+        return item;
+      }),
     [topology.rootTaskChoices],
   );
 
@@ -252,6 +271,9 @@ export function BotCommandCenterTaskPanel({
     targetBotId?: string;
     expectedUpdatedAt?: string;
   }) => {
+    if (inFlightTaskIdsRef.current.has(params.taskId)) {
+      return;
+    }
     const cleanActor = actorMemberId?.trim() || "";
     if (!cleanActor) {
       setInlineErrors((prev) => ({
@@ -269,7 +291,23 @@ export function BotCommandCenterTaskPanel({
       return;
     }
 
-    setBusyTaskId(params.taskId);
+    const sig = JSON.stringify({
+      hostId,
+      cleanActor,
+      taskId: params.taskId,
+      action: params.action,
+      targetBotId: params.targetBotId ?? "",
+      expectedUpdatedAt: params.expectedUpdatedAt ?? "",
+    });
+    const cachedIdemp = actionIdempRef.current[params.taskId];
+    const idempotencyKey =
+      cachedIdemp && cachedIdemp.sig === sig
+        ? cachedIdemp.key
+        : createCommandCenterIdempotencyKey(`cc_${params.action}`);
+    actionIdempRef.current[params.taskId] = { sig, key: idempotencyKey };
+
+    inFlightTaskIdsRef.current.add(params.taskId);
+    setBusyTaskIds((prev) => ({ ...prev, [params.taskId]: true }));
     setInlineErrors((prev) => {
       const next = { ...prev };
       delete next[params.taskId];
@@ -282,9 +320,11 @@ export function BotCommandCenterTaskPanel({
         action: params.action,
         ...(params.targetBotId ? { targetBotId: params.targetBotId } : {}),
         ...(params.expectedUpdatedAt ? { expectedUpdatedAt: params.expectedUpdatedAt } : {}),
-        idempotencyKey: createCommandCenterIdempotencyKey(`cc_${params.action}`),
+        idempotencyKey,
       });
-      setTransferOpenTaskId(null);
+      delete actionIdempRef.current[params.taskId];
+      if (!mountedRef.current) return;
+      setTransferOpenTaskId((cur) => (cur === params.taskId ? null : cur));
       setTransferTargetBotId("");
       onTaskMutated();
       let toastKey = "botGraph.taskPanelToastClosed";
@@ -293,6 +333,14 @@ export function BotCommandCenterTaskPanel({
       onToast?.({ tone: "ok", message: t(toastKey as Parameters<typeof t>[0]) });
     } catch (err) {
       const errCode = extractCommandCenterErrorCode(err);
+      if (
+        errCode === "CONFLICT_ALREADY_SETTLED" ||
+        errCode === "CONFLICT_STALE_VERSION" ||
+        errCode === "CONFLICT_IDEMPOTENCY_MISMATCH"
+      ) {
+        delete actionIdempRef.current[params.taskId];
+      }
+      if (!mountedRef.current) return;
       const isStale = errCode === "CONFLICT_STALE_VERSION";
       const codeKey = resolveCommandCenterErrorMessageKey(err);
       let message: string;
@@ -309,7 +357,15 @@ export function BotCommandCenterTaskPanel({
       }));
       onToast?.({ tone: isStale ? "warn" : "bad", message });
     } finally {
-      setBusyTaskId(null);
+      inFlightTaskIdsRef.current.delete(params.taskId);
+      if (mountedRef.current) {
+        setBusyTaskIds((prev) => {
+          if (!prev[params.taskId]) return prev;
+          const next = { ...prev };
+          delete next[params.taskId];
+          return next;
+        });
+      }
     }
   };
 
@@ -318,11 +374,13 @@ export function BotCommandCenterTaskPanel({
     currentOwnerBotId: string,
     expectedUpdatedAt?: string,
   ) => {
+    const candidates = visibleBots.filter((b) => b.botId !== currentOwnerBotId);
     const selectedTarget =
-      transferTargetBotId ||
-      visibleBots.find((b) => b.botId !== currentOwnerBotId)?.botId ||
-      currentOwnerBotId;
-    const isBusy = busyTaskId === taskId;
+      transferTargetBotId && candidates.some((b) => b.botId === transferTargetBotId)
+        ? transferTargetBotId
+        : (candidates[0]?.botId ?? "");
+    const isBusy = Boolean(busyTaskIds[taskId]);
+    const canConfirm = Boolean(selectedTarget) && selectedTarget !== currentOwnerBotId;
     return (
       <View
         testID={`cc-task-transfer-panel-${taskId}`}
@@ -335,7 +393,7 @@ export function BotCommandCenterTaskPanel({
           {t("botGraph.taskPanelTransferTargetLabel")}
         </Text>
         <View style={styles.transferTargetsWrap}>
-          {visibleBots.map((bot) => {
+          {candidates.map((bot) => {
             const active = selectedTarget === bot.botId;
             const shortName = bot.shortName?.trim() || sanitizeLiveText(bot.name) || bot.botId;
             return (
@@ -371,7 +429,7 @@ export function BotCommandCenterTaskPanel({
           <Pressable
             testID={`cc-task-transfer-confirm-${taskId}`}
             accessibilityRole="button"
-            disabled={isBusy || !selectedTarget}
+            disabled={isBusy || !canConfirm}
             onPress={() =>
               void handleTaskAction({
                 taskId,
@@ -385,7 +443,7 @@ export function BotCommandCenterTaskPanel({
               {
                 backgroundColor: palette.accent,
                 borderColor: palette.accent,
-                opacity: isBusy ? 0.6 : 1,
+                opacity: isBusy || !canConfirm ? 0.55 : 1,
               },
             ]}
           >
@@ -420,7 +478,9 @@ export function BotCommandCenterTaskPanel({
       testID="bot-live-right-rail"
       style={[
         styles.panel,
-        width ? { width } : null,
+        width
+          ? { flexGrow: 0, flexShrink: 0, width, minWidth: 320, maxWidth: 400 }
+          : styles.panelFlex,
         { backgroundColor: palette.surface1, borderColor: palette.border },
       ]}
     >
@@ -617,8 +677,9 @@ export function BotCommandCenterTaskPanel({
             const expanded = Boolean(expandedRoots[choice.rootTaskId]);
             const iconName = resolveTaskIconLucideName(rootNode?.iconKey);
             const errInfo = inlineErrors[choice.rootTaskId];
-            const isBusy = busyTaskId === choice.rootTaskId;
+            const isBusy = Boolean(busyTaskIds[choice.rootTaskId]);
             const isTerminal = choice.status === "done" || choice.status === "cancelled";
+            const hasTransferCandidates = visibleBots.some((b) => b.botId !== choice.ownerBotId);
 
             const runsCaption = progress.hasRunCounts
               ? t("botGraph.taskPanelRootSubCaption", {
@@ -851,16 +912,16 @@ export function BotCommandCenterTaskPanel({
                         <Pressable
                           testID={`cc-task-transfer-${choice.rootTaskId}`}
                           accessibilityRole="button"
-                          disabled={isBusy}
+                          disabled={isBusy || !hasTransferCandidates}
                           onPress={() => {
+                            if (!hasTransferCandidates) return;
                             if (transferOpenTaskId === choice.rootTaskId) {
                               setTransferOpenTaskId(null);
                               setTransferTargetBotId("");
                             } else {
                               setTransferOpenTaskId(choice.rootTaskId);
                               const nextBot =
-                                visibleBots.find((b) => b.botId !== choice.ownerBotId)?.botId ??
-                                choice.ownerBotId;
+                                visibleBots.find((b) => b.botId !== choice.ownerBotId)?.botId ?? "";
                               setTransferTargetBotId(nextBot);
                             }
                           }}
@@ -875,7 +936,7 @@ export function BotCommandCenterTaskPanel({
                                 transferOpenTaskId === choice.rootTaskId
                                   ? palette.accent
                                   : palette.border,
-                              opacity: isBusy ? 0.6 : 1,
+                              opacity: isBusy || !hasTransferCandidates ? 0.5 : 1,
                             },
                           ]}
                         >
@@ -991,12 +1052,14 @@ export function BotCommandCenterTaskPanel({
 
 const styles = StyleSheet.create({
   panel: {
-    flex: 1,
     borderWidth: 1,
     borderRadius: 12,
     overflow: "hidden",
     minHeight: 0,
     minWidth: 0,
+  },
+  panelFlex: {
+    flex: 1,
   },
   header: {
     paddingHorizontal: 12,

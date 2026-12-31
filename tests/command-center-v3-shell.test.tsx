@@ -341,11 +341,12 @@ describe("command-center-v3 PR-3 shell", () => {
     const threadReplyAndDispatch = vi
       .fn()
       .mockRejectedValueOnce(new Error("CONFLICT_ALREADY_SETTLED: thread already settled"))
+      .mockRejectedValueOnce(new Error("CONFLICT_IDEMPOTENCY_MISMATCH"))
       .mockResolvedValueOnce({
         ok: true,
-        threadId: "thr-cc-ops-1",
+        threadId: "thr-cc-ops-2",
         sourceBotId: "acme-ops",
-        targetBotId: "acme-cto",
+        targetBotId: "acme-ops",
         taskId: "tsk_reply_1",
         delegationId: "del_reply_1",
         settledAt: "2026-12-31T08:05:00.000Z",
@@ -390,21 +391,40 @@ describe("command-center-v3 PR-3 shell", () => {
       findByTestId(tree.root, "cc-feedback-target-thr-cc-ops-1-acme-cto").props.onPress();
       await flush();
     });
-    await act(async () => {
-      findByTestId(tree.root, "cc-feedback-submit-thr-cc-ops-1").props.onPress();
-      await flush();
-    });
-
-    expect(
-      collectText(findByTestId(tree.root, "cc-feedback-error-thr-cc-ops-1")).join(" "),
-    ).toContain("已完成处理或已结束");
-
-    // Second click succeeds
+    // First click hits CONFLICT_ALREADY_SETTLED -> marks thread settled & refreshes
     await act(async () => {
       findByTestId(tree.root, "cc-feedback-submit-thr-cc-ops-1").props.onPress();
       await flush();
     });
     expect(onTaskMutated).toHaveBeenCalledTimes(1);
+    expect(
+      tree.root.findAll((n) => n.props?.testID === "cc-feedback-thread-thr-cc-ops-1"),
+    ).toHaveLength(0);
+
+    // Second thread tests empty-draft disable + CONFLICT_IDEMPOTENCY_MISMATCH key reset + success
+    const submitBtn2 = findByTestId(tree.root, "cc-feedback-submit-thr-cc-ops-2");
+    expect(submitBtn2.props.disabled).toBe(true);
+    await act(async () => {
+      findByTestId(tree.root, "cc-feedback-input-thr-cc-ops-2").props.onChangeText(
+        "Suppress staging alert for 15m",
+      );
+      await flush();
+    });
+    await act(async () => {
+      findByTestId(tree.root, "cc-feedback-submit-thr-cc-ops-2").props.onPress();
+      await flush();
+    });
+    const firstKey = threadReplyAndDispatch.mock.calls[1]![0].idempotencyKey;
+    expect(
+      collectText(findByTestId(tree.root, "cc-feedback-error-thr-cc-ops-2")).join(" "),
+    ).toContain("重复提交的内容不一致");
+    await act(async () => {
+      findByTestId(tree.root, "cc-feedback-submit-thr-cc-ops-2").props.onPress();
+      await flush();
+    });
+    const secondKey = threadReplyAndDispatch.mock.calls[2]![0].idempotencyKey;
+    expect(secondKey).not.toBe(firstKey);
+    expect(onTaskMutated).toHaveBeenCalledTimes(2);
     expect(toastShowSpy).toHaveBeenCalled();
   });
 
@@ -581,5 +601,273 @@ describe("command-center-v3 PR-3 shell", () => {
         expect(/[\u4e00-\u9fff]/.test(v), `en botGraph.${k} leaked CJK`).toBe(false);
       }
     });
+  });
+
+  it("reuses idempotencyKey on network retry, isolates per-task busy locks, excludes self in transfer picker, and clamps terminal badge to Done (H1/L6/P1-3)", async () => {
+    const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const topoWithStaleSubtree: BotGraphTopologyPayload = {
+      ...base,
+      rootTaskChoices: base.rootTaskChoices.map((rc) =>
+        rc.rootTaskId === "tsk_cc_01"
+          ? {
+              ...rc,
+              status: "done",
+              blockedTasks: 0,
+              progress: rc.progress?.subtree
+                ? {
+                    ...rc.progress,
+                    subtree: { ...rc.progress.subtree, blocked: 1, stuck: true },
+                  }
+                : rc.progress,
+            }
+          : rc,
+      ),
+    };
+    let resolveTaskA!: () => void;
+    let resolveTaskB!: () => void;
+    const taskAction = vi.fn().mockImplementation((input: { taskId: string }) => {
+      if (input.taskId === "tsk_cc_05") {
+        return new Promise((resolve) => {
+          resolveTaskA = () => resolve({ ok: true, action: "accept", task: {} });
+        });
+      }
+      if (input.taskId === "tsk_cc_06") {
+        return new Promise((resolve) => {
+          resolveTaskB = () => resolve({ ok: true, action: "accept", task: {} });
+        });
+      }
+      return Promise.reject(new Error("Network timeout"));
+    });
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      latestSnapshot: null,
+      taskAction,
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotCommandCenterTaskPanel
+          topology={topoWithStaleSubtree}
+          hostId="mac-studio-01"
+          actorMemberId="acme-owner"
+          palette={buildCommandCenterPalette(false)}
+          theme={LIGHT_THEME}
+          width={372}
+          onOpenRootTask={() => {}}
+          onTaskMutated={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    // Terminal root task must display settled/done label, never Blocked (P1-3)
+    expect(collectText(findByTestId(tree.root, "bot-live-root-stage-tsk_cc_01")).join(" ")).toBe(
+      "已完成",
+    );
+
+    // Network retry reuses same idempotencyKey (H1)
+    await act(async () => {
+      findByTestId(tree.root, "cc-task-accept-tsk_cc_09").props.onPress();
+      await flush();
+    });
+    await act(async () => {
+      findByTestId(tree.root, "cc-task-accept-tsk_cc_09").props.onPress();
+      await flush();
+    });
+    expect(taskAction.mock.calls[0]![0].idempotencyKey).toBe(
+      taskAction.mock.calls[1]![0].idempotencyKey,
+    );
+
+    // Concurrent task A + B locks stay independent (H1)
+    await act(async () => {
+      findByTestId(tree.root, "cc-task-accept-tsk_cc_05").props.onPress();
+      findByTestId(tree.root, "cc-task-accept-tsk_cc_06").props.onPress();
+      await flush();
+    });
+    expect(findByTestId(tree.root, "cc-task-accept-tsk_cc_05").props.disabled).toBe(true);
+    expect(findByTestId(tree.root, "cc-task-accept-tsk_cc_06").props.disabled).toBe(true);
+    await act(async () => {
+      resolveTaskA();
+      await flush();
+    });
+    expect(findByTestId(tree.root, "cc-task-accept-tsk_cc_05").props.disabled).toBe(false);
+    expect(findByTestId(tree.root, "cc-task-accept-tsk_cc_06").props.disabled).toBe(true);
+    await act(async () => {
+      resolveTaskB();
+      await flush();
+    });
+
+    // Transfer picker excludes current owner bot (L6)
+    await act(async () => {
+      findByTestId(tree.root, "cc-task-transfer-tsk_cc_09").props.onPress();
+      await flush();
+    });
+    expect(
+      tree.root.findAll((n) => n.props?.testID === "cc-task-transfer-opt-tsk_cc_09-acme-ops"),
+    ).toHaveLength(0);
+    expect(findByTestId(tree.root, "cc-task-transfer-opt-tsk_cc_09-acme-cto")).toBeDefined();
+  });
+
+  it("verifies light ok/okSoft@bg >= 5.0:1, H2 liveP0-only alert strip, and compact alert CTA", async () => {
+    const light = buildCommandCenterPalette(false);
+    const audits = auditCommandCenterPaletteContrast(light);
+    const okSoftAudit = audits.find((a) => a.pair === "ok/okSoft@bg");
+    expect(okSoftAudit).toBeDefined();
+    expect(okSoftAudit!.ratio).toBeGreaterThanOrEqual(5.0);
+
+    // H2: liveP0Items > 0 with 0 blocked tasks & 0 needs-reply threads must NOT show "0 条待回复"
+    const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const permOnlyTopo: BotGraphTopologyPayload = {
+      ...base,
+      needsReplyBotCount: 0,
+      needsReplyThreadCount: 0,
+      threads: [],
+      tasks: (base.tasks ?? []).map((tk) => ({ ...tk, status: "in_progress" })),
+      rootTaskChoices: base.rootTaskChoices.map((rc) => ({
+        ...rc,
+        status: "in_progress",
+        blockedTasks: 0,
+      })),
+      bots: base.bots.map((b) =>
+        b.botId === "acme-ops"
+          ? {
+              ...b,
+              status: "waiting_permission",
+              waitingPermissionCount: 1,
+              needsReplyThreadCount: 0,
+            }
+          : { ...b, status: "idle", waitingPermissionCount: 0, needsReplyThreadCount: 0 },
+      ),
+    };
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      latestSnapshot: null,
+      getBotTopology: vi.fn().mockResolvedValue(permOnlyTopo),
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGraphScreen
+          theme={LIGHT_THEME}
+          host={{ id: "mac-studio-01", label: "Acme Studio" } as never}
+          layout={{ compact: false, width: 1440, height: 900 } as never}
+          params={{ hostId: "mac-studio-01" }}
+          navigation={{} as never}
+        />,
+      );
+      await flush();
+      await flush();
+    });
+
+    const stripText = collectText(findByTestId(tree.root, "bot-graph-p0-strip")).join(" ");
+    expect(stripText).not.toContain("0 条待回复");
+    expect(
+      tree.root.findAll((n) => n.props?.testID === "cc-alert-primary-action-btn"),
+    ).toHaveLength(0);
+
+    // Compact layout with blocked tasks must render cc-alert-primary-action-btn
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      latestSnapshot: null,
+      getBotTopology: vi.fn().mockResolvedValue(base),
+    });
+    let compactTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      compactTree = TestRenderer.create(
+        <BotGraphScreen
+          theme={DARK_THEME}
+          host={{ id: "mac-studio-01", label: "Acme Studio" } as never}
+          layout={{ compact: true, width: 390, height: 844 } as never}
+          params={{ hostId: "mac-studio-01" }}
+          navigation={{} as never}
+        />,
+      );
+      await flush();
+      await flush();
+    });
+    expect(findByTestId(compactTree.root, "cc-alert-primary-action-btn")).toBeDefined();
+  });
+
+  it("enforces synchronous double-click lock and CONFLICT_IDEMPOTENCY_MISMATCH reset in delegate modal (M4)", async () => {
+    const topo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    let calls = 0;
+    const directDelegate = vi.fn().mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) {
+        throw new Error("CONFLICT_IDEMPOTENCY_MISMATCH");
+      }
+      return {
+        ok: true,
+        taskId: "tsk_m4",
+        delegationId: "del_m4",
+        targetBotId: "acme-ops",
+        iconKey: "rocket",
+        replayed: false,
+        task: {},
+      };
+    });
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      latestSnapshot: null,
+      directDelegate,
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotCommandCenterDelegateModal
+          open
+          hostId="mac-studio-01"
+          actorMemberId="acme-owner"
+          bots={topo.bots}
+          workspaces={topo.workspaceGroups}
+          palette={buildCommandCenterPalette(true)}
+          theme={DARK_THEME}
+          onClose={() => {}}
+          onDelegated={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    await act(async () => {
+      findByTestId(tree.root, "cc-delegate-title-input").props.onChangeText("Sync test");
+      await flush();
+    });
+    // Synchronous double press fires only once
+    await act(async () => {
+      const btn = findByTestId(tree.root, "cc-delegate-submit-btn");
+      btn.props.onPress();
+      btn.props.onPress();
+      await flush();
+    });
+    expect(directDelegate).toHaveBeenCalledTimes(1);
+    const firstKey = directDelegate.mock.calls[0]![0].idempotencyKey;
+
+    // Retry after CONFLICT_IDEMPOTENCY_MISMATCH uses a brand new key
+    await act(async () => {
+      findByTestId(tree.root, "cc-delegate-submit-btn").props.onPress();
+      await flush();
+    });
+    expect(directDelegate).toHaveBeenCalledTimes(2);
+    expect(directDelegate.mock.calls[1]![0].idempotencyKey).not.toBe(firstKey);
   });
 });

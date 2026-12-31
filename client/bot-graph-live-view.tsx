@@ -308,7 +308,7 @@ export function BotGraphLiveView({
   const isWideSplit = containerWidth >= 1020 && !hideRightRail;
   const isCompactHeader = containerWidth < 760;
   const rightRailWidth = isWideSplit
-    ? Math.min(400, Math.max(320, Math.round(containerWidth * 0.35)))
+    ? Math.min(400, Math.max(320, Math.min(372, Math.round(containerWidth * 0.34))))
     : containerWidth;
   const graphPanelWidth = isWideSplit
     ? Math.max(580, containerWidth - rightRailWidth - 12)
@@ -1797,14 +1797,14 @@ const styles = StyleSheet.create({
   },
   stageScrollHContent: {
     flexGrow: 1,
-    justifyContent: "center",
+    justifyContent: "flex-start",
   },
   stageScrollV: {
     flex: 1,
   },
   stageScrollVContent: {
     flexGrow: 1,
-    justifyContent: "center",
+    justifyContent: "flex-start",
   },
   stage: {
     position: "relative",
@@ -1814,6 +1814,7 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: 12,
     alignItems: "center",
+    paddingHorizontal: 4,
   },
   colHeaderText: {
     fontSize: 11,
@@ -1905,12 +1906,12 @@ const styles = StyleSheet.create({
     maxWidth: 168,
   },
   portTopLeft: {
-    top: -11,
-    left: -6,
+    top: -13,
+    left: 2,
   },
   portTopRight: {
-    top: -11,
-    right: -6,
+    top: -13,
+    right: 2,
   },
   portBottomLeft: {
     bottom: -11,

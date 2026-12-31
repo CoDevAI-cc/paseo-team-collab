@@ -2667,11 +2667,26 @@ export function initShowcaseHostRegistry(): void {
           ...localized.rootTaskChoices.map((rc) => {
             const ov = ccTaskOverrides?.get(rc.rootTaskId);
             if (!ov) return rc;
+            const isTerminal = ov.status === "done" || ov.status === "cancelled";
             return {
               ...rc,
               ...(ov.status ? { status: ov.status, blockedTasks: 0, activeTasks: 0 } : {}),
               ...(ov.ownerBotId ? { ownerBotId: ov.ownerBotId } : {}),
               ...(ov.updatedAt ? { updatedAt: ov.updatedAt } : {}),
+              ...(isTerminal && rc.progress?.subtree
+                ? {
+                    progress: {
+                      ...rc.progress,
+                      subtree: {
+                        ...rc.progress.subtree,
+                        blocked: 0,
+                        stuck: false,
+                        settled: true,
+                        ...(ov.status === "done" ? { done: rc.progress.subtree.total } : {}),
+                      },
+                    },
+                  }
+                : {}),
             };
           }),
         ];
@@ -2679,12 +2694,22 @@ export function initShowcaseHostRegistry(): void {
           ...(ccExtraTasks ?? []),
           ...(localized.tasks ?? []).map((tk) => {
             const ov = ccTaskOverrides?.get(tk.taskId);
-            if (!ov) return tk;
-            return {
-              ...tk,
-              ...(ov.status ? { status: ov.status } : {}),
-              ...(ov.ownerBotId ? { ownerBotId: ov.ownerBotId } : {}),
-            };
+            const rootOv = ccTaskOverrides?.get(tk.rootTaskId);
+            if (ov) {
+              return {
+                ...tk,
+                ...(ov.status ? { status: ov.status } : {}),
+                ...(ov.ownerBotId ? { ownerBotId: ov.ownerBotId } : {}),
+              };
+            }
+            if (
+              rootOv &&
+              (rootOv.status === "done" || rootOv.status === "cancelled") &&
+              tk.status === "blocked"
+            ) {
+              return { ...tk, status: rootOv.status };
+            }
+            return tk;
           }),
         ];
         const patchedThreads = (localized.threads ?? []).map((thr) =>

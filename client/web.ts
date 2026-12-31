@@ -5347,13 +5347,20 @@ export function subscribeWebEscapeKey(onEscape: () => void): () => void {
     return () => {};
   }
   const win = globalThis as {
-    addEventListener?: (type: string, listener: (ev: { key?: string }) => void) => void;
-    removeEventListener?: (type: string, listener: (ev: { key?: string }) => void) => void;
+    addEventListener?: (
+      type: string,
+      listener: (ev: { key?: string; isComposing?: boolean; keyCode?: number }) => void,
+    ) => void;
+    removeEventListener?: (
+      type: string,
+      listener: (ev: { key?: string; isComposing?: boolean; keyCode?: number }) => void,
+    ) => void;
   };
   if (typeof win.addEventListener !== "function" || typeof win.removeEventListener !== "function") {
     return () => {};
   }
-  const handleKeyDown = (ev: { key?: string }) => {
+  const handleKeyDown = (ev: { key?: string; isComposing?: boolean; keyCode?: number }) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
     if (ev.key === "Escape") {
       onEscape();
     }

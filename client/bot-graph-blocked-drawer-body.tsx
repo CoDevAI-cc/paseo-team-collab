@@ -7,10 +7,11 @@ import type {
   BotGraphTopologyPayload,
   BotGraphTopologyTaskNode,
 } from "../shared/contracts.js";
-import { pickReadableForeground, withColorAlpha } from "./appearance.js";
+import { ensureContrastColor, pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import {
   createCommandCenterIdempotencyKey,
+  extractCommandCenterErrorCode,
   resolveCommandCenterErrorMessageKey,
 } from "./bot-command-center-theme.js";
 import { getBotTaskStatusLabelKey } from "./bot-task-timeline-card.js";
@@ -276,9 +277,10 @@ export function BotGraphBlockedDrawerBody({
   const [blockedInlineErrors, setBlockedInlineErrors] = useState<Record<string, string>>({});
   const [replyDraftByThreadId, setReplyDraftByThreadId] = useState<Record<string, string>>({});
   const [replyTargetByThreadId, setReplyTargetByThreadId] = useState<Record<string, string>>({});
-  const [replyBusyThreadId, setReplyBusyThreadId] = useState<string | null>(null);
+  const [replyBusyByThreadId, setReplyBusyByThreadId] = useState<Record<string, boolean>>({});
   const [replyErrorByThreadId, setReplyErrorByThreadId] = useState<Record<string, string>>({});
   const [settledThreadIds, setSettledThreadIds] = useState<Record<string, boolean>>({});
+  const inFlightReplyThreadsRef = useRef<Set<string>>(new Set());
   const replyIdempRef = useRef<Record<string, { sig: string; key: string }>>({});
 
   const mountedRef = useRef(true);
@@ -304,6 +306,13 @@ export function BotGraphBlockedDrawerBody({
       setHandoffTargetBotId("");
       setHandoffNote("");
       setBlockedInlineErrors({});
+      setReplyDraftByThreadId({});
+      setReplyTargetByThreadId({});
+      setReplyBusyByThreadId({});
+      setReplyErrorByThreadId({});
+      setSettledThreadIds({});
+      inFlightReplyThreadsRef.current.clear();
+      replyIdempRef.current = {};
     }
     if (prevContextKeyRef.current !== blockedContextKey) {
       prevContextKeyRef.current = blockedContextKey;
@@ -933,6 +942,10 @@ export function BotGraphBlockedDrawerBody({
     botNeedsReplyThreads.length > 0 ? botNeedsReplyThreads : needsReplyThreads;
 
   const handleReplyAndDispatch = async (threadId: string, sourceBotId: string) => {
+    if (inFlightReplyThreadsRef.current.has(threadId)) {
+      return;
+    }
+    const actorKeyAtStart = blockedActorKeyRef.current;
     const draft = (replyDraftByThreadId[threadId] ?? "").trim();
     const targetBotId = (replyTargetByThreadId[threadId] ?? sourceBotId ?? bot.botId).trim();
     if (!draft) {
@@ -964,7 +977,8 @@ export function BotGraphBlockedDrawerBody({
         : createCommandCenterIdempotencyKey("cc_reply");
     replyIdempRef.current[threadId] = { sig, key: idempotencyKey };
 
-    setReplyBusyThreadId(threadId);
+    inFlightReplyThreadsRef.current.add(threadId);
+    setReplyBusyByThreadId((prev) => ({ ...prev, [threadId]: true }));
     setReplyErrorByThreadId((prev) => {
       const next = { ...prev };
       delete next[threadId];
@@ -978,6 +992,7 @@ export function BotGraphBlockedDrawerBody({
         targetBotId,
         idempotencyKey,
       });
+      if (!mountedRef.current || blockedActorKeyRef.current !== actorKeyAtStart) return;
       setSettledThreadIds((prev) => ({ ...prev, [threadId]: true }));
       setReplyDraftByThreadId((prev) => {
         const next = { ...prev };
@@ -991,6 +1006,16 @@ export function BotGraphBlockedDrawerBody({
       });
       onTaskMutated();
     } catch (err) {
+      const errCode = extractCommandCenterErrorCode(err);
+      if (errCode === "CONFLICT_IDEMPOTENCY_MISMATCH") {
+        delete replyIdempRef.current[threadId];
+      }
+      if (!mountedRef.current || blockedActorKeyRef.current !== actorKeyAtStart) return;
+      if (errCode === "CONFLICT_ALREADY_SETTLED") {
+        delete replyIdempRef.current[threadId];
+        setSettledThreadIds((prev) => ({ ...prev, [threadId]: true }));
+        onTaskMutated();
+      }
       const codeKey = resolveCommandCenterErrorMessageKey(err);
       let message: string;
       if (codeKey) {
@@ -1002,7 +1027,15 @@ export function BotGraphBlockedDrawerBody({
       }
       setReplyErrorByThreadId((prev) => ({ ...prev, [threadId]: message }));
     } finally {
-      setReplyBusyThreadId(null);
+      inFlightReplyThreadsRef.current.delete(threadId);
+      if (mountedRef.current && blockedActorKeyRef.current === actorKeyAtStart) {
+        setReplyBusyByThreadId((prev) => {
+          if (!prev[threadId]) return prev;
+          const next = { ...prev };
+          delete next[threadId];
+          return next;
+        });
+      }
     }
   };
 
@@ -1051,21 +1084,21 @@ export function BotGraphBlockedDrawerBody({
       {displayedReplyThreads.map((thr) => {
         const selectedTarget = replyTargetByThreadId[thr.threadId] ?? thr.botId;
         const draftValue = replyDraftByThreadId[thr.threadId] ?? "";
-        const isBusy = replyBusyThreadId === thr.threadId;
+        const isDraftEmpty = draftValue.trim().length === 0;
+        const isBusy = Boolean(replyBusyByThreadId[thr.threadId]);
         const replyErr = replyErrorByThreadId[thr.threadId];
         const sourceBotNode = (topology?.bots ?? []).find((b) => b.botId === thr.botId);
+        const visibleTopoBots = (topology?.bots ?? []).filter((b) => !b.hidden);
         const dispatchCandidates =
-          activeHostBots.length > 0
-            ? activeHostBots.map((opt) => ({
+          visibleTopoBots.length > 0
+            ? visibleTopoBots.map((b) => ({
+                botId: b.botId,
+                label: b.shortName?.trim() || b.name,
+              }))
+            : activeHostBots.map((opt) => ({
                 botId: opt.botId,
                 label: opt.shortName?.trim() || opt.name,
-              }))
-            : (topology?.bots ?? [])
-                .filter((b) => !b.hidden)
-                .map((b) => ({
-                  botId: b.botId,
-                  label: b.shortName?.trim() || b.name,
-                }));
+              }));
 
         return (
           <View
@@ -1215,19 +1248,29 @@ export function BotGraphBlockedDrawerBody({
               <Pressable
                 testID={`cc-feedback-submit-${thr.threadId}`}
                 accessibilityRole="button"
-                disabled={isBusy}
+                disabled={isBusy || isDraftEmpty}
                 onPress={() => void handleReplyAndDispatch(thr.threadId, thr.botId)}
                 style={[
                   styles.smallBtn,
                   {
-                    borderColor: theme.colors.accent,
-                    backgroundColor: theme.colors.accent,
+                    borderColor: isDraftEmpty ? theme.colors.border : theme.colors.accent,
+                    backgroundColor: isDraftEmpty ? theme.colors.surface1 : theme.colors.accent,
                     opacity: isBusy ? 0.6 : 1,
                   },
                 ]}
               >
-                <Icon name="Send" size={11} color={accentFg} />
-                <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
+                <Icon
+                  name="Send"
+                  size={11}
+                  color={isDraftEmpty ? theme.colors.foregroundMuted : accentFg}
+                />
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: "600",
+                    color: isDraftEmpty ? theme.colors.foregroundMuted : accentFg,
+                  }}
+                >
                   {isBusy
                     ? t("botGraph.drawerFeedbackSubmitting")
                     : t("botGraph.drawerFeedbackDispatchAction")}
@@ -1355,7 +1398,14 @@ export function BotGraphBlockedDrawerBody({
               ) : (
                 <Text
                   testID={`bot-graph-blocked-retry-readonly-${entry.taskId}`}
-                  style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+                  style={{
+                    fontSize: 11,
+                    color: ensureContrastColor(
+                      theme.colors.foregroundMuted,
+                      theme.colors.surface0,
+                      4.5,
+                    ),
+                  }}
                 >
                   {t("botGraph.liveBlockedReadonlyHint")}
                 </Text>
@@ -1400,7 +1450,14 @@ export function BotGraphBlockedDrawerBody({
           taskActionFooter = (
             <Text
               testID={`bot-graph-blocked-readonly-${tk.taskId}`}
-              style={{ fontSize: 10, color: theme.colors.foregroundMuted }}
+              style={{
+                fontSize: 11,
+                color: ensureContrastColor(
+                  theme.colors.foregroundMuted,
+                  theme.colors.surface0,
+                  4.5,
+                ),
+              }}
             >
               {t("botGraph.liveBlockedReadonlyHint")}
             </Text>

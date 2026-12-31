@@ -1260,6 +1260,16 @@ export function BotGraphScreen({
     });
   }, [showTruncatedPopover, showFilterPopover]);
 
+  useEffect(() => {
+    if (!selection || delegateModalOpen || showTruncatedPopover || showFilterPopover) {
+      return;
+    }
+    return subscribeWebEscapeKey(() => {
+      setSelection(null);
+      setPendingHighlightTaskId(null);
+    });
+  }, [selection, delegateModalOpen, showTruncatedPopover, showFilterPopover]);
+
   const activeDrawerTopology = useMemo(() => {
     if (viewMode === "triggers") return triggersTopology ?? topology;
     if (viewMode === "history") {
@@ -1964,22 +1974,58 @@ export function BotGraphScreen({
       );
     });
 
+    const hasBlockedOrReply = blockedTaskCount > 0 || needsReplyThreadCount > 0;
+    let alertSummaryText = t("botGraph.liveP0LabelClean");
+    if (blockedTaskCount > 0) {
+      alertSummaryText = t("botGraph.alertSummaryBlockedAndReply", {
+        blocked: blockedTaskCount,
+        replies: needsReplyThreadCount,
+      });
+    } else if (needsReplyThreadCount > 0) {
+      alertSummaryText = t("botGraph.alertSummaryReplyOnly", {
+        replies: needsReplyThreadCount,
+      });
+    }
+
     if (compact) {
       return (
         <View testID="bot-graph-p0-strip" style={styles.p0StripCompact}>
-          <View style={styles.p0LabelWrap}>
-            <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusWarning }]} />
-            <Text style={[styles.p0LabelText, { color: theme.colors.statusWarning }]}>
-              {t("botGraph.liveP0LabelClean")}
-            </Text>
+          <View style={styles.p0CompactHeaderRow}>
+            <View style={styles.p0LabelWrap}>
+              <View style={[styles.summaryDot, { backgroundColor: alertAccentColor }]} />
+              <Text style={[styles.p0LabelText, { color: alertAccentColor }]}>
+                {alertSummaryText}
+              </Text>
+            </View>
+            {hasBlockedOrReply ? (
+              <Pressable
+                testID="cc-alert-primary-action-btn"
+                accessibilityRole="button"
+                accessibilityLabel={alertPrimaryActionLabel}
+                onPress={handleOpenAlertDrawer}
+                style={[
+                  styles.alertPrimaryBtn,
+                  {
+                    backgroundColor: alertAccentSoft,
+                    borderColor: alertAccentBorder,
+                  },
+                ]}
+              >
+                <Text style={[styles.alertPrimaryBtnText, { color: alertAccentColor }]}>
+                  {alertPrimaryActionLabel}
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
-          <View testID="bot-graph-p0-compact-stack" style={styles.p0ChipsCompactStack}>
-            {chips.map((chip) => (
-              <View key={chip.key} style={styles.p0CompactChipSlot}>
-                {chip}
-              </View>
-            ))}
-          </View>
+          {chips.length > 0 ? (
+            <View testID="bot-graph-p0-compact-stack" style={styles.p0ChipsCompactStack}>
+              {chips.map((chip) => (
+                <View key={chip.key} style={styles.p0CompactChipSlot}>
+                  {chip}
+                </View>
+              ))}
+            </View>
+          ) : null}
         </View>
       );
     }
@@ -1988,16 +2034,7 @@ export function BotGraphScreen({
       <View testID="bot-graph-p0-strip" style={styles.p0StripRow}>
         <View style={styles.p0LabelWrap}>
           <View style={[styles.summaryDot, { backgroundColor: alertAccentColor }]} />
-          <Text style={[styles.p0LabelText, { color: alertAccentColor }]}>
-            {blockedTaskCount > 0
-              ? t("botGraph.alertSummaryBlockedAndReply", {
-                  blocked: blockedTaskCount,
-                  replies: needsReplyThreadCount,
-                })
-              : t("botGraph.alertSummaryReplyOnly", {
-                  replies: needsReplyThreadCount,
-                })}
-          </Text>
+          <Text style={[styles.p0LabelText, { color: alertAccentColor }]}>{alertSummaryText}</Text>
         </View>
         <ScrollView
           horizontal
@@ -2007,23 +2044,25 @@ export function BotGraphScreen({
         >
           {chips}
         </ScrollView>
-        <Pressable
-          testID="cc-alert-primary-action-btn"
-          accessibilityRole="button"
-          accessibilityLabel={alertPrimaryActionLabel}
-          onPress={handleOpenAlertDrawer}
-          style={[
-            styles.alertPrimaryBtn,
-            {
-              backgroundColor: alertAccentSoft,
-              borderColor: alertAccentBorder,
-            },
-          ]}
-        >
-          <Text style={[styles.alertPrimaryBtnText, { color: alertAccentColor }]}>
-            {alertPrimaryActionLabel}
-          </Text>
-        </Pressable>
+        {hasBlockedOrReply ? (
+          <Pressable
+            testID="cc-alert-primary-action-btn"
+            accessibilityRole="button"
+            accessibilityLabel={alertPrimaryActionLabel}
+            onPress={handleOpenAlertDrawer}
+            style={[
+              styles.alertPrimaryBtn,
+              {
+                backgroundColor: alertAccentSoft,
+                borderColor: alertAccentBorder,
+              },
+            ]}
+          >
+            <Text style={[styles.alertPrimaryBtnText, { color: alertAccentColor }]}>
+              {alertPrimaryActionLabel}
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
     );
   };
@@ -2190,8 +2229,23 @@ export function BotGraphScreen({
       </View>
     ) : null;
 
-  const renderTruncatedPill = (compact: boolean = false) =>
-    activeTruncationKeys.length > 0 ? (
+  const renderTruncatedPill = (compact: boolean = false) => {
+    if (activeTruncationKeys.length === 0) return null;
+    const droppedParts = activeTruncationKeys
+      .map((key) => {
+        const count = droppedCounts?.[key];
+        if (typeof count === "number" && count > 0) {
+          return `${t(TRUNCATION_LABEL_KEYS[key])} ${count}`;
+        }
+        return null;
+      })
+      .filter((part): part is string => Boolean(part));
+    const baseLabel = t("botGraph.truncatedPillLabel", { count: activeTruncationKeys.length });
+    const pillLabel =
+      !compact && droppedParts.length > 0
+        ? `${baseLabel} · ${droppedParts.join(" / ")}`
+        : baseLabel;
+    return (
       <View style={styles.truncatedAnchorWrap}>
         <Pressable
           testID="bot-graph-truncated-pill"
@@ -2211,12 +2265,13 @@ export function BotGraphScreen({
             numberOfLines={1}
             style={[styles.summaryPillText, { color: theme.colors.foregroundMuted }]}
           >
-            {t("botGraph.truncatedPillLabel", { count: activeTruncationKeys.length })}
+            {pillLabel}
           </Text>
         </Pressable>
         {renderTruncatedPopoverCard(compact)}
       </View>
-    ) : null;
+    );
+  };
 
   const renderHiddenToggle = (compact: boolean) => (
     <Pressable
@@ -2290,10 +2345,7 @@ export function BotGraphScreen({
 
   return (
     <View
-      ref={(node) => {
-        screenRootRef.current = node;
-        applyCommandCenterCssVars(node, ccCssVars, effectiveIsDark);
-      }}
+      ref={screenRootRef as never}
       testID="bot-graph-screen"
       onLayout={handleCanvasLayout}
       style={[styles.screen, { backgroundColor: theme.colors.surface0 }]}
@@ -3040,7 +3092,9 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 12,
+    flexWrap: "wrap",
+    rowGap: 8,
+    columnGap: 12,
     paddingHorizontal: 16,
     paddingVertical: 8,
     minHeight: 48,
@@ -3050,8 +3104,10 @@ const styles = StyleSheet.create({
     zIndex: 85,
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
     gap: 8,
-    flexShrink: 0,
+    flexShrink: 1,
+    maxWidth: "100%",
   },
   desktopSubRow: {
     position: "relative",
@@ -3198,8 +3254,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
     flexWrap: "wrap",
     gap: 8,
-    flex: 1,
-    minWidth: 0,
+    flexShrink: 0,
+    maxWidth: "100%",
     zIndex: 40,
   },
   screenTitleText: {
@@ -3256,6 +3312,13 @@ const styles = StyleSheet.create({
     alignItems: "stretch",
     gap: 6,
     width: "100%",
+  },
+  p0CompactHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 8,
   },
   p0LabelWrap: {
     flexDirection: "row",
@@ -3502,7 +3565,7 @@ const styles = StyleSheet.create({
   toastBottomLeft: {
     position: "absolute",
     left: 16,
-    bottom: 16,
+    bottom: 64,
     zIndex: 120,
     maxWidth: 360,
     flexDirection: "row",

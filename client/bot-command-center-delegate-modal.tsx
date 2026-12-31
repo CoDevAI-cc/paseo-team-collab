@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import {
   BOT_TASK_ICON_KEYS,
   type BotGraphTopologyBotNode,
@@ -14,6 +14,7 @@ import { BotAvatar } from "./bot-avatars.js";
 import {
   BOT_TASK_ICON_META,
   createCommandCenterIdempotencyKey,
+  extractCommandCenterErrorCode,
   resolveCommandCenterErrorMessageKey,
   type CommandCenterPalette,
 } from "./bot-command-center-theme.js";
@@ -77,7 +78,16 @@ export function BotCommandCenterDelegateModal({
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const idempotencyRef = useRef<{ sig: string; key: string } | null>(null);
+  const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
   const prevOpenRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (open && !prevOpenRef.current) {
@@ -97,12 +107,12 @@ export function BotCommandCenterDelegateModal({
   }, [open, selectableBots]);
 
   const handleClose = () => {
-    if (submitting) return;
+    if (submitting || submittingRef.current) return;
     onClose();
   };
 
   const handleSubmit = async () => {
-    if (submitting) return;
+    if (submitting || submittingRef.current) return;
     const cleanTitle = title.trim();
     const cleanSummary = summary.trim();
     const cleanActor = actorMemberId?.trim() || "";
@@ -144,6 +154,7 @@ export function BotCommandCenterDelegateModal({
       };
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     setErrorText(null);
     try {
@@ -161,9 +172,14 @@ export function BotCommandCenterDelegateModal({
       const targetBotName =
         targetBot?.shortName?.trim() || targetBot?.name?.trim() || resolvedTarget;
       idempotencyRef.current = null;
+      if (!mountedRef.current) return;
       onDelegated(result, { targetBotName });
       onClose();
     } catch (err) {
+      if (extractCommandCenterErrorCode(err) === "CONFLICT_IDEMPOTENCY_MISMATCH") {
+        idempotencyRef.current = null;
+      }
+      if (!mountedRef.current) return;
       const codeKey = resolveCommandCenterErrorMessageKey(err);
       let message: string;
       if (codeKey) {
@@ -175,7 +191,10 @@ export function BotCommandCenterDelegateModal({
       }
       setErrorText(message);
     } finally {
-      setSubmitting(false);
+      submittingRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -288,9 +307,9 @@ export function BotCommandCenterDelegateModal({
         {selectableWorkspaces.length > 0 ? (
           <View style={styles.fieldGroup}>
             <Text style={[styles.label, { color: palette.textSecondary }]}>
-              {t("botGraph.delegateWorkspaceLabel")}
+              {`${t("botGraph.delegateWorkspaceLabel")} (${selectableWorkspaces.length})`}
             </Text>
-            <View style={styles.chipWrap}>
+            <ScrollView style={styles.workspaceScroll} contentContainerStyle={styles.chipWrap}>
               <Pressable
                 testID="cc-delegate-ws-auto"
                 accessibilityRole="button"
@@ -317,7 +336,7 @@ export function BotCommandCenterDelegateModal({
                   {t("botGraph.delegateWorkspaceAuto")}
                 </Text>
               </Pressable>
-              {selectableWorkspaces.slice(0, 8).map((ws) => {
+              {selectableWorkspaces.map((ws) => {
                 const wsId = ws.workspaceId!;
                 const selected = workspaceId === wsId;
                 const label = sanitizeLiveText(formatWorkspaceLabel(ws)) || wsId;
@@ -352,7 +371,7 @@ export function BotCommandCenterDelegateModal({
                   </Pressable>
                 );
               })}
-            </View>
+            </ScrollView>
           </View>
         ) : null}
 
@@ -411,6 +430,7 @@ export function BotCommandCenterDelegateModal({
           </Text>
           <TextInput
             testID="cc-delegate-title-input"
+            autoFocus
             value={title}
             onChangeText={(next: string) => {
               setTitle(next);
@@ -540,6 +560,9 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 8,
+  },
+  workspaceScroll: {
+    maxHeight: 96,
   },
   botChip: {
     flexDirection: "row",

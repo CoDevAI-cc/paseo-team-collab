@@ -103,10 +103,10 @@ const LIGHT_PALETTE_RAW: CommandCenterPalette = {
   accentSoft: "rgba(29, 78, 216, 0.1)",
   accentBorder: "rgba(29, 78, 216, 0.35)",
   accentFg: pickReadableForeground("#1d4ed8"),
-  ok: "#047857",
-  okSoft: "rgba(4, 120, 87, 0.1)",
-  okBorder: "rgba(4, 120, 87, 0.35)",
-  okFg: pickReadableForeground("#047857"),
+  ok: "#046c4e",
+  okSoft: "rgba(4, 108, 78, 0.1)",
+  okBorder: "rgba(4, 108, 78, 0.36)",
+  okFg: pickReadableForeground("#046c4e"),
   run: "#1d4ed8",
   runSoft: "rgba(29, 78, 216, 0.1)",
   runBorder: "rgba(29, 78, 216, 0.35)",
@@ -136,21 +136,29 @@ export function resolveCommandCenterIsDark(
 export function buildCommandCenterPalette(isDark: boolean): CommandCenterPalette {
   const base = isDark ? DARK_PALETTE_RAW : LIGHT_PALETTE_RAW;
   const surface = base.surface1;
+  const text = ensureContrastColor(base.text, surface, 4.5);
+  const textSecondary = ensureContrastColor(base.textSecondary, surface, 4.5);
+  const textMuted = ensureContrastColor(base.textMuted, surface, 4.5);
+  const accent = ensureContrastColor(base.accent, surface, 4.5);
+  const ok = ensureContrastColor(base.ok, surface, 4.5);
+  const run = ensureContrastColor(base.run, surface, 4.5);
+  const warn = ensureContrastColor(base.warn, surface, 4.5);
+  const bad = ensureContrastColor(base.bad, surface, 4.5);
   return {
     ...base,
-    text: ensureContrastColor(base.text, surface, 4.5),
-    textSecondary: ensureContrastColor(base.textSecondary, surface, 4.5),
-    textMuted: ensureContrastColor(base.textMuted, surface, 4.5),
-    accent: ensureContrastColor(base.accent, surface, 4.5),
-    accentFg: pickReadableForeground(base.accent, base.accentFg),
-    ok: ensureContrastColor(base.ok, surface, 4.5),
-    okFg: pickReadableForeground(base.ok, base.okFg),
-    run: ensureContrastColor(base.run, surface, 4.5),
-    runFg: pickReadableForeground(base.run, base.runFg),
-    warn: ensureContrastColor(base.warn, surface, 4.5),
-    warnFg: pickReadableForeground(base.warn, base.warnFg),
-    bad: ensureContrastColor(base.bad, surface, 4.5),
-    badFg: pickReadableForeground(base.bad, base.badFg),
+    text,
+    textSecondary,
+    textMuted,
+    accent,
+    accentFg: pickReadableForeground(accent, base.accentFg),
+    ok,
+    okFg: pickReadableForeground(ok, base.okFg),
+    run,
+    runFg: pickReadableForeground(run, base.runFg),
+    warn,
+    warnFg: pickReadableForeground(warn, base.warnFg),
+    bad,
+    badFg: pickReadableForeground(bad, base.badFg),
   };
 }
 
@@ -382,8 +390,33 @@ export function createCommandCenterIdempotencyKey(prefix: string): string {
   return `${prefix}_${ts}_${idempotencyCounter}_${rand}`.slice(0, 128);
 }
 
+function parseHexRgb(hex: string): [number, number, number] | null {
+  const clean = hex.trim().replace(/^#/, "");
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return [
+    Number.parseInt(clean.slice(0, 2), 16),
+    Number.parseInt(clean.slice(2, 4), 16),
+    Number.parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function compositeRgbaOverHex(rgba: string, bgHex: string): string {
+  const match = /^rgba\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\)$/i.exec(
+    rgba.trim(),
+  );
+  const bg = parseHexRgb(bgHex);
+  if (!match || !bg) return bgHex;
+  const a = Math.max(0, Math.min(1, Number(match[4])));
+  const r = Math.round(Number(match[1]) * a + bg[0] * (1 - a));
+  const g = Math.round(Number(match[2]) * a + bg[1] * (1 - a));
+  const b = Math.round(Number(match[3]) * a + bg[2] * (1 - a));
+  const toHex = (c: number) => Math.max(0, Math.min(255, c)).toString(16).padStart(2, "0");
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
 /**
- * Helper for tests & runtime checks to assert WCAG contrast ratio >= 4.5:1 across all palette pairs.
+ * Helper for tests & runtime checks to assert WCAG contrast ratio >= 4.5:1 across all palette pairs,
+ * including soft badge/button backgrounds composited over `bg`.
  */
 export function auditCommandCenterPaletteContrast(
   palette: CommandCenterPalette,
@@ -395,14 +428,19 @@ export function auditCommandCenterPaletteContrast(
     ["textSecondary/surface1", palette.textSecondary, palette.surface1],
     ["textMuted/surface1", palette.textMuted, palette.surface1],
     ["accent/surface1", palette.accent, palette.surface1],
+    ["accent/accentSoft@bg", palette.accent, compositeRgbaOverHex(palette.accentSoft, palette.bg)],
     ["accentFg/accent", palette.accentFg, palette.accent],
     ["ok/surface1", palette.ok, palette.surface1],
+    ["ok/okSoft@bg", palette.ok, compositeRgbaOverHex(palette.okSoft, palette.bg)],
     ["okFg/ok", palette.okFg, palette.ok],
     ["run/surface1", palette.run, palette.surface1],
+    ["run/runSoft@bg", palette.run, compositeRgbaOverHex(palette.runSoft, palette.bg)],
     ["runFg/run", palette.runFg, palette.run],
     ["warn/surface1", palette.warn, palette.surface1],
+    ["warn/warnSoft@bg", palette.warn, compositeRgbaOverHex(palette.warnSoft, palette.bg)],
     ["warnFg/warn", palette.warnFg, palette.warn],
     ["bad/surface1", palette.bad, palette.surface1],
+    ["bad/badSoft@bg", palette.bad, compositeRgbaOverHex(palette.badSoft, palette.bg)],
     ["badFg/bad", palette.badFg, palette.bad],
   ];
   return pairs.map(([pair, fg, bg]) => ({
