@@ -697,4 +697,72 @@ describe("PC Ecosystem sparse layout & collision guards", () => {
       }
     });
   });
+
+  it("anchors every rendered edge capsule within 16px of its own SVG quadratic curve across sparse/normal/dense", () => {
+    const palette = buildCommandCenterPalette(true);
+    const distanceToQuadratic = (px: number, py: number, d: string): number => {
+      const m =
+        /^M\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Q\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$/.exec(
+          d.trim(),
+        );
+      if (!m) return Number.POSITIVE_INFINITY;
+      const [sx, sy, cx, cy, ex, ey] = m.slice(1).map(Number) as [
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+      ];
+      let minDist = Number.POSITIVE_INFINITY;
+      const steps = 80;
+      for (let i = 0; i <= steps; i += 1) {
+        const t = i / steps;
+        const u = 1 - t;
+        const qx = u * u * sx + 2 * u * t * cx + t * t * ex;
+        const qy = u * u * sy + 2 * u * t * cy + t * t * ey;
+        const dist = Math.hypot(px - qx, py - qy);
+        if (dist < minDist) minDist = dist;
+      }
+      return minDist;
+    };
+
+    (["sparse", "normal", "dense"] as const).forEach((scale) => {
+      const topo = buildShowcaseBotTopology("mac-studio-01", {
+        graphScale: scale,
+        mode: "live",
+        includeHistory30d: true,
+      });
+      const activeBots = scale === "sparse" ? topo.bots.slice(0, 4) : topo.bots;
+      const visibleWs = filterLiveWorkspaces(topo.workspaceGroups).visible;
+      (["status", "project"] as const).forEach((groupBy) => {
+        const grouped = buildCommandCenterGroups({
+          topology: topo,
+          visibleBots: activeBots,
+          visibleWorkspaces: visibleWs,
+          groupBy,
+        });
+        [false, true].forEach((show30d) => {
+          const lay = computeEcosystemGalaxyLayout({
+            topology: topo,
+            visibleBots: activeBots,
+            groups: grouped.groups,
+            show30dOverlay: show30d,
+            palette,
+            width: 1260,
+            height: groupBy === "project" ? 780 : 784,
+          });
+          lay.edges
+            .filter((e) => e.sourceEdges.length > 0 && e.d.trim().length > 0)
+            .forEach((e) => {
+              const dist = distanceToQuadratic(e.midX, e.midY, e.d);
+              expect(
+                dist,
+                `${scale} ${groupBy} 30d:${show30d} edge ${e.edgeKey} detached (${dist.toFixed(1)}px)`,
+              ).toBeLessThanOrEqual(16);
+            });
+        });
+      });
+    });
+  });
 });

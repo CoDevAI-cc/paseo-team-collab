@@ -688,6 +688,24 @@ function trimLineToNodePerimeter(
   };
 }
 
+const DEFAULT_ON_CURVE_TS: readonly number[] = [0.5, 0.38, 0.62, 0.28, 0.72, 0.2, 0.8, 0.14, 0.86];
+
+function computeBoxOverlapArea(
+  x: number,
+  y: number,
+  boxes: readonly ExclusionBox[],
+  halfW = 11,
+  halfH = 9,
+): number {
+  let area = 0;
+  for (const b of boxes) {
+    const ox = Math.max(0, Math.min(x + halfW, b.maxX) - Math.max(x - halfW, b.minX));
+    const oy = Math.max(0, Math.min(y + halfH, b.maxY) - Math.max(y - halfH, b.minY));
+    area += ox * oy;
+  }
+  return area;
+}
+
 function pickSafeEdgeCapsulePoint(params: {
   sx: number;
   sy: number;
@@ -703,59 +721,64 @@ function pickSafeEdgeCapsulePoint(params: {
   const isClearOfCaps = (x: number, y: number) =>
     placedCapsules.every((p) => Math.hypot(x - p.x, y - p.y) >= 24);
 
-  let fallbackPt = evalQuadraticBezier(sx, sy, cx, cy, ex, ey, preferredTs[0] ?? 0.5);
-  let bestScore = Number.POSITIVE_INFINITY;
+  const orderedTs = Array.from(new Set([...preferredTs, ...DEFAULT_ON_CURVE_TS]));
+  const candidatePts = orderedTs.map((t) => evalQuadraticBezier(sx, sy, cx, cy, ex, ey, t));
 
-  const candidatePts = preferredTs.map((t) => evalQuadraticBezier(sx, sy, cx, cy, ex, ey, t));
-  const perfect = candidatePts.find(
+  // 1) Pure on-curve search (keeps badge tightly anchored to its own link).
+  const onCurveStrict = candidatePts.find(
     (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 18) && isClearOfCaps(pt.x, pt.y),
   );
-  if (perfect) {
-    return perfect;
-  }
+  if (onCurveStrict) return onCurveStrict;
 
-  candidatePts.forEach((pt) => {
-    const inside = isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 18);
+  const onCurveRelaxed = candidatePts.find(
+    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 15) && isClearOfCaps(pt.x, pt.y),
+  );
+  if (onCurveRelaxed) return onCurveRelaxed;
+
+  const onCurveClearBoxStrict = candidatePts.find(
+    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 18),
+  );
+  if (onCurveClearBoxStrict) return onCurveClearBoxStrict;
+
+  const onCurveClearBoxRelaxed = candidatePts.find(
+    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 15),
+  );
+  if (onCurveClearBoxRelaxed) return onCurveClearBoxRelaxed;
+
+  // 2) Small perpendicular nudge capped strictly at <= 14px so badges never detach visually.
+  const dx = ex - sx;
+  const dy = ey - sy;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len;
+  const ny = dx / len;
+  const tinyOffsets = [8, -8, 14, -14];
+  const nudgedPts = candidatePts.flatMap((base) =>
+    tinyOffsets.map((off) => ({ x: base.x + nx * off, y: base.y + ny * off })),
+  );
+  const nudgedClear = nudgedPts.find(
+    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 15) && isClearOfCaps(pt.x, pt.y),
+  );
+  if (nudgedClear) return nudgedClear;
+
+  const nudgedClearBox = nudgedPts.find((pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 15));
+  if (nudgedClearBox) return nudgedClearBox;
+
+  // 3) Final fallback: least-overlapping on-curve point (0px drift from curve).
+  let bestOnCurve = candidatePts[0] ?? evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.5);
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const pt of candidatePts) {
+    const overlapArea = computeBoxOverlapArea(pt.x, pt.y, exclusionBoxes);
     const minCapDist = placedCapsules.reduce(
       (min, p) => Math.min(min, Math.hypot(pt.x - p.x, pt.y - p.y)),
       100,
     );
-    const score = (inside ? 1000 : 0) + Math.max(0, 26 - minCapDist) * 10;
+    const score = overlapArea * 10 + Math.max(0, 26 - minCapDist) * 2;
     if (score < bestScore) {
       bestScore = score;
-      fallbackPt = pt;
-    }
-  });
-
-  // If still inside an exclusion box (or colliding with another capsule), search outward along
-  // perpendicular normals and midpoint candidates until strictly outside all exclusion boxes.
-  if (isInsideAnyBox(fallbackPt.x, fallbackPt.y, exclusionBoxes, 18)) {
-    const dx = ex - sx;
-    const dy = ey - sy;
-    const len = Math.hypot(dx, dy) || 1;
-    const nx = -dy / len;
-    const ny = dx / len;
-    const offsets = [24, -24, 42, -42, 60, -60, 78, -78, 96, -96, 118, -118];
-    const baseCandidates = [
-      fallbackPt,
-      evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.5),
-      evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.32),
-      evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.68),
-    ];
-    const clearPt = baseCandidates
-      .flatMap((base) => offsets.map((off) => ({ x: base.x + nx * off, y: base.y + ny * off })))
-      .find((pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 18) && isClearOfCaps(pt.x, pt.y));
-    if (clearPt) {
-      return clearPt;
-    }
-    const nonOverlappingPt = baseCandidates
-      .flatMap((base) => offsets.map((off) => ({ x: base.x + nx * off, y: base.y + ny * off })))
-      .find((pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 18));
-    if (nonOverlappingPt) {
-      return nonOverlappingPt;
+      bestOnCurve = pt;
     }
   }
-  return fallbackPt;
+  return bestOnCurve;
 }
 
 function buildQuadraticCurve(
@@ -1517,7 +1540,7 @@ export function computeEcosystemGalaxyLayout(params: {
     // Blocked links in project mode (e.g. OPS -> feat/blueprint-sync) bend wider to clear the Owner / COO gap.
     let bend = idx % 2 === 0 ? 0.14 : -0.14;
     if (toBot) {
-      bend = idx % 2 === 0 ? 0.28 : -0.28;
+      bend = idx % 2 === 0 ? 0.42 : -0.42;
     } else if (isLeftDownwardSweep) {
       bend = 0.46;
     } else if (isProjectMode && be.isBlocked && toWs) {
@@ -1527,11 +1550,44 @@ export function computeEcosystemGalaxyLayout(params: {
     }
     idx += 1;
 
-    const curve = buildQuadraticCurve(trimmed.sx, trimmed.sy, trimmed.ex, trimmed.ey, bend, 0.45);
+    let curve = buildQuadraticCurve(trimmed.sx, trimmed.sy, trimmed.ex, trimmed.ey, bend, 0.45);
     const hasCapsule = be.sourceEdges.length > 0;
     let midX = curve.midX;
     let midY = curve.midY;
     if (hasCapsule) {
+      const preferredTs = [0.5, 0.38, 0.62, 0.28, 0.72, 0.2, 0.8, 0.14, 0.86];
+      const hasOnCurveClearPoint = (cand: { cx: number; cy: number }) =>
+        preferredTs.some((t) => {
+          const pt = evalQuadraticBezier(
+            trimmed.sx,
+            trimmed.sy,
+            cand.cx,
+            cand.cy,
+            trimmed.ex,
+            trimmed.ey,
+            t,
+          );
+          return !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 15);
+        });
+      // For short bot-to-bot arcs whose default bend passes behind a bot's pills,
+      // try opposite/wider bend so the link itself curves cleanly around the pill.
+      if (toBot && !hasOnCurveClearPoint(curve)) {
+        const altBends = [-bend, bend * 1.45, -bend * 1.45, 0.72, -0.72];
+        for (const altBend of altBends) {
+          const altCurve = buildQuadraticCurve(
+            trimmed.sx,
+            trimmed.sy,
+            trimmed.ex,
+            trimmed.ey,
+            altBend,
+            0.45,
+          );
+          if (hasOnCurveClearPoint(altCurve)) {
+            curve = altCurve;
+            break;
+          }
+        }
+      }
       const safePt = pickSafeEdgeCapsulePoint({
         sx: trimmed.sx,
         sy: trimmed.sy,
@@ -1541,7 +1597,7 @@ export function computeEcosystemGalaxyLayout(params: {
         ey: trimmed.ey,
         exclusionBoxes,
         placedCapsules,
-        preferredTs: [0.5, 0.36, 0.64, 0.28, 0.72, 0.22, 0.78],
+        preferredTs,
       });
       midX = safePt.x;
       midY = safePt.y;
