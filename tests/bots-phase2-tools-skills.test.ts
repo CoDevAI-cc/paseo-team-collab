@@ -4725,6 +4725,9 @@ describe("Team Bots Phase 2: skills, built-in tools, /bot, and webhooks", () => 
     expect(prompt).toContain('scope="thread"');
     expect(prompt).toContain('scope="mine"');
     expect(prompt).toContain('scope="related"');
+    expect(prompt).toContain("overrides the paseo-handoff skill");
+    expect(prompt).toContain("never fall back to native create_agent");
+    expect(prompt).toContain("bot_threads");
     expect(prompt).not.toContain('labels["team-collab.task-id"]');
     expect(prompt).not.toContain("explicit foreground background=false");
   });
