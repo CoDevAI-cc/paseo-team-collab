@@ -1882,9 +1882,21 @@ export class DispatchExecutor {
     let remoteClient: RemoteSendClient | null = null;
 
     try {
-      const client = (await input.paseo.hosts.client(
-        input.serverId,
-      )) as unknown as RemoteSendClient;
+      const client = (await withSettlementTimeout(
+        Promise.resolve().then(() => input.paseo.hosts.client(input.serverId)),
+        5_000,
+      )) as unknown as RemoteSendClient | null;
+      if (!client) {
+        return {
+          text: `Refused: timed out connecting to remote host '${input.serverId}'.`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_host_offline",
+            serverId: input.serverId,
+          },
+        };
+      }
       remoteClient = client;
       const probeRes = await this.probeRemoteAuthz({
         remoteClient: client,
@@ -2137,9 +2149,21 @@ export class DispatchExecutor {
     let remoteClient: RemoteCreateClient | null = null;
 
     try {
-      const client = (await input.paseo.hosts.client(
-        input.serverId,
-      )) as unknown as RemoteCreateClient;
+      const client = (await withSettlementTimeout(
+        Promise.resolve().then(() => input.paseo.hosts.client(input.serverId)),
+        5_000,
+      )) as unknown as RemoteCreateClient | null;
+      if (!client) {
+        return {
+          text: `Refused: timed out connecting to remote host '${input.serverId}'.`,
+          isError: true,
+          structuredContent: {
+            ok: false,
+            errorCode: "remote_host_offline",
+            serverId: input.serverId,
+          },
+        };
+      }
       remoteClient = client;
       const probeRes = await this.probeRemoteAuthz({
         remoteClient: client,
@@ -2246,12 +2270,17 @@ export class DispatchExecutor {
       const remoteLabels: Record<string, string> = {
         ...input.labels,
         [TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY]: "true",
-        ...(input.readonly === true ? { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" } : {}),
       };
+      if (input.readonly === true) {
+        remoteLabels[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] = "true";
+      } else {
+        delete remoteLabels[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY];
+      }
       const remoteMetadata: Record<string, string> = {
         [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: liveBot.id,
         "team-collab.origin-host-id": input.originServerId,
         "team-collab.dispatch-id": dispatchId,
+        ...(input.readonly === true ? { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" } : {}),
         ...(input.taskId ? { [TEAM_COLLAB_TASK_ID_META_KEY]: input.taskId } : {}),
         ...(input.allowInteractiveMode === true
           ? { [TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]: "true" }

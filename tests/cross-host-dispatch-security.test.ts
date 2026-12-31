@@ -721,7 +721,65 @@ describe("bot_dispatch_agent cross-host gates and guaranteed dispose", () => {
         .every((e) => !e.summary.includes(secretKey) && !(e.detail ?? "").includes(secretKey)),
     ).toBe(true);
 
-    // 4 & 9. remoteClient.dispose() called even on create error, and ensureTaskForDispatch throw does not fail remote_create
+    // 4 & 9. remoteClient.dispose() called when agents.create truly throws, and ensureTaskForDispatch throw does not fail remote_create
+    const spoofReadonlyLabelRes = await dispatchTool.execute(
+      {
+        action: "create",
+        serverId: "ez-dev1",
+        workspaceId: "ws_remote",
+        prompt: "Attempt label spoof",
+        labels: { "team-collab.dispatch-readonly": "true" },
+        confirmed: true,
+        confirmServerId: "ez-dev1",
+        notifyOnComplete: true,
+      },
+      { paseo: localPaseo } as never,
+    );
+    expect(spoofReadonlyLabelRes.isError).toBe(true);
+    expect(spoofReadonlyLabelRes.structuredContent).toMatchObject({
+      errorCode: "remote_label_forbidden",
+    });
+
+    const createErrDispose = vi.fn(async () => {});
+    (localPaseo as { hosts: { client: ReturnType<typeof vi.fn> } }).hosts.client.mockResolvedValue({
+      plugins: { invoke: sendInvoke },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({
+            id: "ws_remote",
+            projectName: "core-api",
+            metadata: {},
+          }),
+          current: () => null,
+          agents: {
+            create: async () => {
+              throw new Error("remote create crashed");
+            },
+          },
+        }),
+      },
+      providers: { snapshot: async () => ({ entries: [] }) },
+      dispose: createErrDispose,
+    });
+    const failedCreateRes = await dispatchTool.execute(
+      {
+        action: "create",
+        serverId: "ez-dev1",
+        workspaceId: "ws_remote",
+        prompt: "Trigger create failure",
+        provider: "codex/gpt-5",
+        confirmed: true,
+        confirmServerId: "ez-dev1",
+        notifyOnComplete: true,
+      },
+      { paseo: localPaseo } as never,
+    );
+    expect(failedCreateRes.isError).toBe(true);
+    expect(failedCreateRes.structuredContent).toMatchObject({
+      errorCode: "remote_dispatch_failed",
+    });
+    expect(createErrDispose).toHaveBeenCalledTimes(1);
+
     const throwDispose = vi.fn(async () => {});
     const onRemoteDispatchCreated = vi.fn();
     (localPaseo as { hosts: { client: ReturnType<typeof vi.fn> } }).hosts.client.mockResolvedValue({

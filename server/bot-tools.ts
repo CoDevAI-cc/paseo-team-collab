@@ -84,6 +84,7 @@ import type { BotTaskService } from "./bot-task-service.js";
 import { HostSnapshotService } from "./host-snapshot-service.js";
 import { DispatchExecutor, type DispatchToolOutcome } from "./dispatch-executor.js";
 import { isCallerMarkedDispatchLeaf } from "./dispatch-guards.js";
+import { withSettlementTimeout } from "./dispatch-settlement-guard.js";
 import type { ModelRouter } from "./model-router.js";
 import type { RoutingExecutionKernel } from "./routing-execution-kernel.js";
 import type { RoutingFailoverManager } from "./routing-failover.js";
@@ -1411,9 +1412,12 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
         }
         const requestedServerId = input.serverId?.trim() || null;
         let effectiveOriginHostId = hostId?.trim() || "local";
-        if (requestedServerId && context.paseo?.hosts?.list) {
+        if (requestedServerId && typeof context.paseo?.hosts?.list === "function") {
           try {
-            const hostDir = await context.paseo.hosts.list();
+            const hostDir = await withSettlementTimeout(
+              Promise.resolve().then(() => context.paseo!.hosts!.list()),
+              5_000,
+            );
             if (hostDir?.self?.serverId?.trim()) {
               effectiveOriginHostId = hostDir.self.serverId.trim();
             }

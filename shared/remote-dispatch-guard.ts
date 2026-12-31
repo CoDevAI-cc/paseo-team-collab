@@ -238,7 +238,7 @@ const FORBIDDEN_LABEL_EXACT = new Set([
   "team-collab.allow-interactive-mode",
 ]);
 
-const FORBIDDEN_LABEL_PREFIXES = ["paseo.open-agent-tab.", "team-collab.owner"];
+const FORBIDDEN_LABEL_PREFIXES = ["paseo.open-agent-tab.", "team-collab."];
 
 export function isForbiddenRemoteDispatchLabel(rawKey: string): boolean {
   const key = rawKey.trim().toLowerCase();

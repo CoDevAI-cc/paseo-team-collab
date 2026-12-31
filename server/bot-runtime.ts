@@ -8815,13 +8815,89 @@ export class BotRuntime {
     timelinePage: unknown,
     lastActivityAt: string | null,
   ) {
-    const dispatchTurnId = dispatch.turnId?.trim() || null;
-    const artifacts = extractTurnArtifacts(timelinePage, dispatchTurnId, null);
-    if (artifacts.turnMatched && artifacts.errorMessage) {
-      return {
-        kind: "failed" as const,
-        errorMessage: redactSecrets(artifacts.errorMessage).slice(0, 1500),
-      };
+    const entries = readTimelineEntries(timelinePage);
+    if (entries.length > 0) {
+      const dispatchTurnId = dispatch.turnId?.trim() || null;
+      const artifacts = extractTurnArtifacts(timelinePage, dispatchTurnId, null);
+      if (artifacts.turnMatched && artifacts.errorMessage) {
+        let selectedEntries: Record<string, unknown>[];
+        if (dispatchTurnId) {
+          selectedEntries = entries.filter(
+            (entry) => typeof entry.turnId === "string" && entry.turnId === dispatchTurnId,
+          );
+        } else {
+          let lastUserIdx = -1;
+          for (let i = entries.length - 1; i >= 0; i -= 1) {
+            const item = unwrapTimelineItem(entries[i]);
+            if (item.type === "user_message") {
+              lastUserIdx = i;
+              break;
+            }
+          }
+          selectedEntries = lastUserIdx >= 0 ? entries.slice(lastUserIdx) : entries;
+        }
+        const selectedTurnId =
+          dispatchTurnId ??
+          selectedEntries
+            .map((entry) => (typeof entry.turnId === "string" ? entry.turnId.trim() : ""))
+            .filter(Boolean)
+            .at(-1) ??
+          null;
+        if (
+          !dispatchTurnId &&
+          dispatch.queuedBehindTurnId &&
+          selectedTurnId === dispatch.queuedBehindTurnId
+        ) {
+          return { kind: "none" as const };
+        }
+        if (dispatchTurnId) {
+          return {
+            kind: "failed" as const,
+            errorMessage: redactSecrets(artifacts.errorMessage).slice(0, 1500),
+          };
+        }
+        const createdAtMs = parseIsoTimestampMs(dispatch.createdAt);
+        let latestErrTsMs: number | null = null;
+        for (const entry of selectedEntries) {
+          const item = unwrapTimelineItem(entry);
+          for (const candidate of [
+            entry.completedAt,
+            entry.timestamp,
+            entry.createdAt,
+            entry.updatedAt,
+            item.completedAt,
+            item.timestamp,
+            item.createdAt,
+            item.updatedAt,
+          ]) {
+            let parsed: number | null = null;
+            if (typeof candidate === "number" && Number.isFinite(candidate)) {
+              parsed = candidate;
+            } else if (typeof candidate === "string") {
+              parsed = parseIsoTimestampMs(candidate);
+            }
+            if (parsed !== null && (latestErrTsMs === null || parsed > latestErrTsMs)) {
+              latestErrTsMs = parsed;
+            }
+          }
+        }
+        const isUntrackedSend = dispatch.action === "send";
+        const effectiveErrTsMs = isUntrackedSend
+          ? latestErrTsMs
+          : (latestErrTsMs ?? parseIsoTimestampMs(lastActivityAt));
+        if (createdAtMs !== null) {
+          if (isUntrackedSend && (effectiveErrTsMs === null || effectiveErrTsMs <= createdAtMs)) {
+            return { kind: "none" as const };
+          }
+          if (!isUntrackedSend && effectiveErrTsMs !== null && effectiveErrTsMs < createdAtMs) {
+            return { kind: "none" as const };
+          }
+        }
+        return {
+          kind: "failed" as const,
+          errorMessage: redactSecrets(artifacts.errorMessage).slice(0, 1500),
+        };
+      }
     }
     return this.evaluateTimelineForDispatch(dispatch, timelinePage, lastActivityAt);
   }

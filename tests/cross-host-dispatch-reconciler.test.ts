@@ -561,6 +561,69 @@ describe("RemoteDispatchReconciler & local orphan sweep isolation", () => {
     expect(memoryStore.getBotDispatch(dspSecond.dispatchId)?.status).toBe("running");
     expect(memoryStore.getBotDispatch(dspSecond.dispatchId)?.reviewScore).toBeNull();
 
+    // 11. Untracked remote send ignores stale/queuedBehindTurnId error turns, settles only fresh error turn
+    const dspStaleErr = memoryStore.createBotDispatch({
+      dispatchId: "dsp_send_stale_err",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag_send_stale",
+      targetServerId: "ez-dev1",
+      originServerId: "m4",
+      action: "send",
+      queuedBehindTurnId: "t_old",
+      notifyOnComplete: false,
+      createdAt: "2026-12-30T00:05:00.000Z",
+    });
+    const staleEvalQueued = runtime.evaluateRemoteDispatchTimeline(
+      dspStaleErr,
+      {
+        entries: [
+          { type: "user_message", turnId: "t_old", text: "old prompt" },
+          {
+            type: "error",
+            turnId: "t_old",
+            message: "old failure",
+            timestamp: "2026-12-30T00:06:00.000Z",
+          },
+        ],
+      },
+      "2026-12-30T00:06:00.000Z",
+    );
+    expect(staleEvalQueued).toEqual({ kind: "none" });
+
+    const staleEvalBefore = runtime.evaluateRemoteDispatchTimeline(
+      dspStaleErr,
+      {
+        entries: [
+          { type: "user_message", turnId: "t_prev", text: "earlier prompt" },
+          {
+            type: "error",
+            turnId: "t_prev",
+            message: "earlier failure",
+            timestamp: "2026-12-30T00:04:00.000Z",
+          },
+        ],
+      },
+      "2026-12-30T00:04:00.000Z",
+    );
+    expect(staleEvalBefore).toEqual({ kind: "none" });
+
+    const freshEval = runtime.evaluateRemoteDispatchTimeline(
+      dspStaleErr,
+      {
+        entries: [
+          { type: "user_message", turnId: "t_new", text: "new prompt" },
+          {
+            type: "error",
+            turnId: "t_new",
+            message: "new remote boom",
+            timestamp: "2026-12-30T00:05:30.000Z",
+          },
+        ],
+      },
+      "2026-12-30T00:05:30.000Z",
+    );
+    expect(freshEval).toEqual({ kind: "failed", errorMessage: "new remote boom" });
+
     recBatch.dispose();
     runtime.dispose();
     memoryStore.close();
