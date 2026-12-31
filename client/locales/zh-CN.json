@@ -3596,6 +3596,7 @@
     "drawerFeedbackErrUnavailable": "当前连接不支持反馈并派发",
     "drawerFeedbackErrGeneric": "派发失败，请稍后重试",
     "drawerFeedbackSuccessToast": "已回写决策并派发给 {{name}}",
+    "drawerReplyBadge": "待回复",
     "emptyWorkspacesDrawerTitle": "空或未关联工作区（{{count}}）",
     "emptyWorkspacesDrawerEmpty": "当前没有空工作区",
     "emptyWorkspacesArchivedCount": "{{count}} 个已归档代理",

@@ -608,7 +608,7 @@ export function BotCommandCenterEcoView({
                     styles.subClusterLabelAnchor,
                     {
                       left: sc.cx - 72,
-                      top: Math.max(16, sc.cy - sc.ry - 14),
+                      top: Math.max(16, sc.cy - sc.ry - 6),
                       width: 144,
                       zIndex: 4,
                     },

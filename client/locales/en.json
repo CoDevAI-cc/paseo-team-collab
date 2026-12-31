@@ -3596,6 +3596,7 @@
     "drawerFeedbackErrUnavailable": "Reply and dispatch is unavailable on this host",
     "drawerFeedbackErrGeneric": "Dispatch failed. Try again",
     "drawerFeedbackSuccessToast": "Decision saved and dispatched to {{name}}",
+    "drawerReplyBadge": "Reply",
     "emptyWorkspacesDrawerTitle": "Empty or unlinked workspaces ({{count}})",
     "emptyWorkspacesDrawerEmpty": "No empty workspaces",
     "emptyWorkspacesArchivedCount": "{{count}} archived agents",

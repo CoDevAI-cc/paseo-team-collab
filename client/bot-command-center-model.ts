@@ -872,8 +872,8 @@ export function computeEcosystemGalaxyLayout(params: {
       bucket: sub.dominantBucket,
     });
     const n = sub.workspaces.length;
-    const orbR = n >= 3 ? 22 : 24;
-    const orbCenterY = Math.round(scy + 12);
+    const orbR = n >= 3 ? 21 : 23;
+    const orbCenterY = Math.round(scy + 2);
     if (n === 1) {
       workspaceNodes.push(
         createEcoWorkspaceNode(sub.workspaces[0]!, Math.round(scx), orbCenterY, orbR, palette),
@@ -942,9 +942,10 @@ export function computeEcosystemGalaxyLayout(params: {
       }
 
       const numRows = rowBuckets.length;
-      const innerTop = cy - ry + 42;
-      const innerBottom = cy + ry - 18;
-      const innerH = Math.max(124, innerBottom - innerTop);
+      const subRowGap = numRows > 1 ? 26 : 0;
+      const innerTop = cy - ry + 38;
+      const innerBottom = cy + ry - 14;
+      const innerH = Math.max(124, innerBottom - innerTop - subRowGap * Math.max(0, numRows - 1));
       const rowH = innerH / numRows;
       const innerLeft = cx - rx + 18;
       const innerW = Math.max(240, (rx - 18) * 2);
@@ -954,8 +955,8 @@ export function computeEcosystemGalaxyLayout(params: {
           (sum, s) => sum + (s.workspaces.length >= 2 ? 2 : 1),
           0,
         );
-        const scy = innerTop + rowH * (rIdx + 0.5);
-        const sry = Math.min(72, Math.max(58, rowH * 0.43));
+        const scy = innerTop + rIdx * (rowH + subRowGap) + rowH * 0.5;
+        const sry = Math.min(58, Math.max(48, rowH * 0.44));
         let cursorX = innerLeft;
         rowItems.forEach((sub) => {
           const w = sub.workspaces.length >= 2 ? 2 : 1;
@@ -1048,10 +1049,10 @@ export function computeEcosystemGalaxyLayout(params: {
     const rightRx = Math.round((rightRight - rightLeft) / 2);
 
     const rowWeight = (g: CommandCenterGroupEntry): number => {
-      if (g.projectSubgroups.length <= 1) return 1.05;
+      if (g.projectSubgroups.length <= 1) return 1.0;
       const hasMulti = g.projectSubgroups.some((s) => s.workspaces.length >= 2);
       if (g.projectSubgroups.length >= 4 || (hasMulti && g.projectSubgroups.length >= 3)) {
-        return 2.55;
+        return 3.05;
       }
       return 1.35;
     };
@@ -1061,8 +1062,8 @@ export function computeEcosystemGalaxyLayout(params: {
       1,
       weights.reduce((s, w) => s + w, 0),
     );
-    const gap = 44;
-    const usableH = Math.max(360, height - 92 - gap * Math.max(0, groups.length - 1));
+    const gap = 38;
+    const usableH = Math.max(360, height - 80 - gap * Math.max(0, groups.length - 1));
     let cursorY = 24;
 
     groups.forEach((group, idx) => {

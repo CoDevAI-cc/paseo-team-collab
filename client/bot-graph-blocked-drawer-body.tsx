@@ -1152,7 +1152,7 @@ export function BotGraphBlockedDrawerBody({
                 <Text
                   style={{ fontSize: 10, fontWeight: "600", color: theme.colors.statusWarning }}
                 >
-                  {t("botGraph.runtimeStatusNeedsInput")}
+                  {t("botGraph.drawerReplyBadge")}
                 </Text>
               </View>
             </View>
