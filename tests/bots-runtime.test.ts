@@ -9452,6 +9452,19 @@ describe("BotRuntime reconcileArchivedThreads throttled background mode", () => 
       archivedReason: "user",
     });
     memoryStore.upsertThread({
+      threadId: "thr_strict_rollover",
+      botId: targetBot.id,
+      agentId: "ag_strict_rollover",
+      title: "Rollover Archived",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: now,
+      lastActivityAt: now,
+      archivedAt: now,
+      archivedReason: "rollover" as never,
+    });
+    memoryStore.upsertThread({
       threadId: "thr_other_bot",
       botId: otherBot.id,
       agentId: "ag_other_primary",
@@ -9522,7 +9535,49 @@ describe("BotRuntime reconcileArchivedThreads throttled background mode", () => 
         ),
       ).rejects.toThrow(/refusing to fall back/i);
 
+      await expect(
+        runtime.sendMessage(
+          {
+            botId: targetBot.id,
+            threadId: "thr_strict_rollover",
+            actorMemberId: "jerry",
+            text: "Should fail closed (rollover reason not reopenable)",
+            reopenSoftArchived: true,
+          },
+          mockPaseo,
+        ),
+      ).rejects.toThrow(/refusing to fall back/i);
+
       expect(sentMessages).toEqual([]);
+
+      // Concurrent reopen TOCTOU: another request reopens the thread while reopenThreadIfSoftArchived skips it
+      const origReopen = runtime.reopenThreadIfSoftArchived.bind(runtime);
+      runtime.reopenThreadIfSoftArchived = async () => {
+        memoryStore.setThreadArchived("thr_strict_archived", false);
+        return {
+          reopenedThreadIds: [],
+          reopenedBotIds: [],
+          paseoArchivedThreadIds: [],
+        };
+      };
+      try {
+        const reopenedRes = await runtime.sendMessage(
+          {
+            botId: targetBot.id,
+            threadId: "thr_strict_archived",
+            actorMemberId: "jerry",
+            text: "Should succeed after concurrent reopen",
+            reopenSoftArchived: true,
+          },
+          mockPaseo,
+        );
+        expect(reopenedRes.threadId).toBe("thr_strict_archived");
+        expect(sentMessages).toEqual([
+          { agentId: "ag_strict_archived", text: "Should succeed after concurrent reopen" },
+        ]);
+      } finally {
+        runtime.reopenThreadIfSoftArchived = origReopen;
+      }
     } finally {
       runtime.dispose();
     }

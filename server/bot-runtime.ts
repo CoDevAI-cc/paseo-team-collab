@@ -1902,15 +1902,16 @@ export class BotRuntime {
           );
         }
         if (params.reopenSoftArchived) {
-          const reopenRes = await this.reopenThreadIfSoftArchived({
+          await this.reopenThreadIfSoftArchived({
             threadIds: [archived.threadId],
             expectedBotId: bot.id,
             allowedReasons: ["tasks_completed", "user", "auto_stale"],
             mode: "explicit",
             paseo,
           });
-          if (reopenRes.reopenedThreadIds.includes(archived.threadId)) {
-            return this.memoryStore.getThread(archived.threadId) ?? archived;
+          const refreshed = this.memoryStore.getThread(archived.threadId);
+          if (refreshed && refreshed.botId === bot.id && !refreshed.archivedAt) {
+            return refreshed;
           }
         }
       }

@@ -203,6 +203,8 @@ export function BotWorkbenchScreen({
   const botId = params.botId || "";
   const workbenchBotKey = makeBotDockKey(targetHostId, botId);
   const requestedThreadId = typeof params.threadId === "string" ? params.threadId.trim() : "";
+  const requestedThreadIdRef = useRef<string>(requestedThreadId);
+  requestedThreadIdRef.current = requestedThreadId;
   const initialNavSeqRef = useRef<number>(
     getLatestBotWorkbenchNavigation(targetHostId, botId)?.seq ?? 0,
   );
@@ -663,209 +665,210 @@ export function BotWorkbenchScreen({
       setLoadRefreshing(false);
       return;
     }
-    setLoadError(null);
     setLoadRefreshing(true);
     loadDirtyRef.current = false;
+    const runLoadIteration = async (): Promise<"continue" | "stop"> => {
+      loadDirtyRef.current = false;
+      const seq = ++loadSeqRef.current;
+      const liveRequestedThreadId = requestedThreadIdRef.current;
+      const iterHostEntry = hostEntryRef.current;
+      if (
+        !iterHostEntry?.getBot ||
+        !iterHostEntry?.readBotBrain ||
+        !mountedRef.current ||
+        activeTargetKeyRef.current !== targetKey
+      ) {
+        return "stop";
+      }
+      let botResult: PromiseSettledResult<Awaited<ReturnType<typeof iterHostEntry.getBot>>>;
+      let brainResult: PromiseSettledResult<Awaited<ReturnType<typeof iterHostEntry.readBotBrain>>>;
+      if (effectiveActorMemberId) {
+        [botResult, brainResult] = await Promise.allSettled([
+          iterHostEntry.getBot({
+            botId,
+            actorMemberId: effectiveActorMemberId,
+          }),
+          iterHostEntry.readBotBrain({
+            botId,
+            actorMemberId: effectiveActorMemberId,
+          }),
+        ]);
+      } else {
+        try {
+          const botResVal = await iterHostEntry.getBot({
+            botId,
+            actorMemberId: undefined,
+          });
+          botResult = { status: "fulfilled", value: botResVal };
+        } catch (err) {
+          botResult = { status: "rejected", reason: err };
+        }
+        if (
+          !mountedRef.current ||
+          seq !== loadSeqRef.current ||
+          activeTargetKeyRef.current !== targetKey
+        ) {
+          return "continue";
+        }
+        if (botResult.status === "rejected") {
+          throw botResult.reason;
+        }
+        if (!botResult.value.found || !botResult.value.summary) {
+          loadedTargetKeyRef.current = null;
+          pendingSwitchThreadIdRef.current = null;
+          delete lastSummaryActiveCountByBotRef.current[botCountKey];
+          setSummary(null);
+          clearCachedLiveCountForBot(botCountKey);
+          setBrain(null);
+          setLoadError("not_found");
+          return "continue";
+        }
+        try {
+          const brainResVal = await iterHostEntry.readBotBrain({
+            botId,
+            actorMemberId: undefined,
+          });
+          brainResult = { status: "fulfilled", value: brainResVal };
+        } catch (err) {
+          brainResult = { status: "rejected", reason: err };
+        }
+      }
+      if (
+        !mountedRef.current ||
+        seq !== loadSeqRef.current ||
+        activeTargetKeyRef.current !== targetKey
+      ) {
+        return "continue";
+      }
+      if (botResult.status === "rejected") {
+        throw botResult.reason;
+      }
+      const botRes = botResult.value;
+      if (!botRes.found || !botRes.summary) {
+        loadedTargetKeyRef.current = null;
+        pendingSwitchThreadIdRef.current = null;
+        delete lastSummaryActiveCountByBotRef.current[botCountKey];
+        setSummary(null);
+        clearCachedLiveCountForBot(botCountKey);
+        setBrain(null);
+        setLoadError("not_found");
+        return "continue";
+      }
+      if (brainResult.status === "rejected") {
+        throw brainResult.reason;
+      }
+      const brainRes = brainResult.value;
+      setLoadError(null);
+      const isSameLoadedTarget = loadedTargetKeyRef.current === targetKey;
+      loadedTargetKeyRef.current = targetKey;
+      summaryEpochRef.current += 1;
+      const prevSummaryCount = lastSummaryActiveCountByBotRef.current[botCountKey];
+      const nextSummaryCount = botRes.summary.activeTaskCount ?? 0;
+      lastSummaryActiveCountByBotRef.current[botCountKey] = nextSummaryCount;
+      setSummary(botRes.summary);
+      if (!tasksPanelMountedRef.current && prevSummaryCount !== nextSummaryCount) {
+        clearCachedLiveCountForBot(botCountKey);
+      }
+      setBrain(brainRes);
+      const pendingSwitchId = pendingSwitchThreadIdRef.current;
+      const pendingInActive = Boolean(
+        pendingSwitchId && brainRes.threads.some((thr) => thr.threadId === pendingSwitchId),
+      );
+      const pendingInArchived = Boolean(
+        pendingSwitchId &&
+        !pendingInActive &&
+        (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === pendingSwitchId),
+      );
+      if (pendingSwitchId && (pendingInActive || pendingInArchived || !loadDirtyRef.current)) {
+        pendingSwitchThreadIdRef.current = null;
+      }
+      const prevViewingArchivedId = viewingArchivedThreadIdRef.current;
+      const hasUnconsumedReqThread = Boolean(
+        liveRequestedThreadId && appliedReqThreadRef.current !== liveRequestedThreadId,
+      );
+      if (pendingInActive && pendingSwitchId) {
+        appliedReqThreadRef.current = liveRequestedThreadId;
+        settledMissingReqThreadRef.current = "";
+        setViewingArchivedThreadId(null);
+        setSelectedThreadId(pendingSwitchId);
+      } else if (pendingInArchived && pendingSwitchId) {
+        appliedReqThreadRef.current = liveRequestedThreadId;
+        settledMissingReqThreadRef.current = "";
+        setViewingArchivedThreadId(pendingSwitchId);
+      } else if (pendingSwitchId && loadDirtyRef.current) {
+        // Keep awaiting target thread until the queued follow-up refresh finishes.
+      } else if (
+        !hasUnconsumedReqThread &&
+        prevViewingArchivedId &&
+        brainRes.threads.some((thr) => thr.threadId === prevViewingArchivedId)
+      ) {
+        // Thread auto-reopened while previewing it: switch seamlessly back to active view.
+        setViewingArchivedThreadId(null);
+        setSelectedThreadId(prevViewingArchivedId);
+      } else {
+        const reqInActive =
+          hasUnconsumedReqThread &&
+          brainRes.threads.some((thr) => thr.threadId === liveRequestedThreadId);
+        const reqInArchived =
+          hasUnconsumedReqThread &&
+          !reqInActive &&
+          (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === liveRequestedThreadId);
+        const canFinalizeMissingReq = hasUnconsumedReqThread && !loadDirtyRef.current;
+        setSelectedThreadId((prev) => {
+          if (reqInActive) {
+            return liveRequestedThreadId;
+          }
+          if (hasUnconsumedReqThread && !reqInArchived && loadDirtyRef.current) {
+            return prev;
+          }
+          if (isSameLoadedTarget && prev && brainRes.threads.some((thr) => thr.threadId === prev)) {
+            return prev;
+          }
+          return (
+            resolveDefaultBotThreadId({
+              threads: brainRes.threads,
+              requestedThreadId: liveRequestedThreadId,
+              lastThreadId: getSidebarPreferences().botWorkbenchUi.lastThreadByBot[workbenchBotKey],
+            }) ?? ""
+          );
+        });
+        if (reqInActive) {
+          appliedReqThreadRef.current = liveRequestedThreadId;
+          settledMissingReqThreadRef.current = "";
+          setViewingArchivedThreadId(null);
+        } else if (reqInArchived) {
+          appliedReqThreadRef.current = liveRequestedThreadId;
+          settledMissingReqThreadRef.current = "";
+          setViewingArchivedThreadId(liveRequestedThreadId);
+        } else if (canFinalizeMissingReq) {
+          settledMissingReqThreadRef.current = liveRequestedThreadId;
+          setViewingArchivedThreadId((prev) => {
+            if (prev && (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === prev)) {
+              return prev;
+            }
+            return null;
+          });
+        } else {
+          setViewingArchivedThreadId((prev) => {
+            if (prev && (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === prev)) {
+              return prev;
+            }
+            return null;
+          });
+        }
+      }
+      if (mountedRef.current && activeTargetKeyRef.current === targetKey && !loadDirtyRef.current) {
+        setLoading(false);
+      }
+      return "continue";
+    };
     let runPromise: Promise<void> | undefined;
     runPromise = (async () => {
       try {
         do {
-          loadDirtyRef.current = false;
-          const seq = ++loadSeqRef.current;
-          const iterHostEntry = hostEntryRef.current;
-          if (
-            !iterHostEntry?.getBot ||
-            !iterHostEntry?.readBotBrain ||
-            !mountedRef.current ||
-            activeTargetKeyRef.current !== targetKey
-          ) {
+          const outcome = await runLoadIteration();
+          if (outcome === "stop") {
             return;
-          }
-          let botResult: PromiseSettledResult<Awaited<ReturnType<typeof iterHostEntry.getBot>>>;
-          let brainResult: PromiseSettledResult<
-            Awaited<ReturnType<typeof iterHostEntry.readBotBrain>>
-          >;
-          if (effectiveActorMemberId) {
-            [botResult, brainResult] = await Promise.allSettled([
-              iterHostEntry.getBot({
-                botId,
-                actorMemberId: effectiveActorMemberId,
-              }),
-              iterHostEntry.readBotBrain({
-                botId,
-                actorMemberId: effectiveActorMemberId,
-              }),
-            ]);
-          } else {
-            try {
-              const botResVal = await iterHostEntry.getBot({
-                botId,
-                actorMemberId: undefined,
-              });
-              botResult = { status: "fulfilled", value: botResVal };
-            } catch (err) {
-              botResult = { status: "rejected", reason: err };
-            }
-            if (
-              !mountedRef.current ||
-              seq !== loadSeqRef.current ||
-              activeTargetKeyRef.current !== targetKey
-            ) {
-              continue;
-            }
-            if (botResult.status === "rejected") {
-              throw botResult.reason;
-            }
-            if (!botResult.value.found || !botResult.value.summary) {
-              loadedTargetKeyRef.current = null;
-              pendingSwitchThreadIdRef.current = null;
-              delete lastSummaryActiveCountByBotRef.current[botCountKey];
-              setSummary(null);
-              clearCachedLiveCountForBot(botCountKey);
-              setBrain(null);
-              setLoadError("not_found");
-              continue;
-            }
-            try {
-              const brainResVal = await iterHostEntry.readBotBrain({
-                botId,
-                actorMemberId: undefined,
-              });
-              brainResult = { status: "fulfilled", value: brainResVal };
-            } catch (err) {
-              brainResult = { status: "rejected", reason: err };
-            }
-          }
-          if (
-            !mountedRef.current ||
-            seq !== loadSeqRef.current ||
-            activeTargetKeyRef.current !== targetKey
-          ) {
-            continue;
-          }
-          if (botResult.status === "rejected") {
-            throw botResult.reason;
-          }
-          const botRes = botResult.value;
-          if (!botRes.found || !botRes.summary) {
-            loadedTargetKeyRef.current = null;
-            pendingSwitchThreadIdRef.current = null;
-            delete lastSummaryActiveCountByBotRef.current[botCountKey];
-            setSummary(null);
-            clearCachedLiveCountForBot(botCountKey);
-            setBrain(null);
-            setLoadError("not_found");
-            continue;
-          }
-          if (brainResult.status === "rejected") {
-            throw brainResult.reason;
-          }
-          const brainRes = brainResult.value;
-          const isSameLoadedTarget = loadedTargetKeyRef.current === targetKey;
-          loadedTargetKeyRef.current = targetKey;
-          summaryEpochRef.current += 1;
-          const prevSummaryCount = lastSummaryActiveCountByBotRef.current[botCountKey];
-          const nextSummaryCount = botRes.summary.activeTaskCount ?? 0;
-          lastSummaryActiveCountByBotRef.current[botCountKey] = nextSummaryCount;
-          setSummary(botRes.summary);
-          if (!tasksPanelMountedRef.current && prevSummaryCount !== nextSummaryCount) {
-            clearCachedLiveCountForBot(botCountKey);
-          }
-          setBrain(brainRes);
-          const pendingSwitchId = pendingSwitchThreadIdRef.current;
-          const pendingInActive = Boolean(
-            pendingSwitchId && brainRes.threads.some((thr) => thr.threadId === pendingSwitchId),
-          );
-          const pendingInArchived = Boolean(
-            pendingSwitchId &&
-            !pendingInActive &&
-            (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === pendingSwitchId),
-          );
-          if (pendingSwitchId && (pendingInActive || pendingInArchived || !loadDirtyRef.current)) {
-            pendingSwitchThreadIdRef.current = null;
-          }
-          const prevViewingArchivedId = viewingArchivedThreadIdRef.current;
-          const hasUnconsumedReqThread = Boolean(
-            requestedThreadId && appliedReqThreadRef.current !== requestedThreadId,
-          );
-          if (pendingInActive && pendingSwitchId) {
-            setViewingArchivedThreadId(null);
-            setSelectedThreadId(pendingSwitchId);
-          } else if (pendingInArchived && pendingSwitchId) {
-            setViewingArchivedThreadId(pendingSwitchId);
-          } else if (pendingSwitchId && loadDirtyRef.current) {
-            // Keep awaiting target thread until the queued follow-up refresh finishes.
-          } else if (
-            !hasUnconsumedReqThread &&
-            prevViewingArchivedId &&
-            brainRes.threads.some((thr) => thr.threadId === prevViewingArchivedId)
-          ) {
-            // Thread auto-reopened while previewing it: switch seamlessly back to active view.
-            setViewingArchivedThreadId(null);
-            setSelectedThreadId(prevViewingArchivedId);
-          } else {
-            const reqInActive =
-              hasUnconsumedReqThread &&
-              brainRes.threads.some((thr) => thr.threadId === requestedThreadId);
-            const reqInArchived =
-              hasUnconsumedReqThread &&
-              !reqInActive &&
-              (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === requestedThreadId);
-            const canFinalizeMissingReq = hasUnconsumedReqThread && !loadDirtyRef.current;
-            setSelectedThreadId((prev) => {
-              if (reqInActive) {
-                return requestedThreadId;
-              }
-              if (hasUnconsumedReqThread && !reqInArchived && loadDirtyRef.current) {
-                return prev;
-              }
-              if (
-                isSameLoadedTarget &&
-                prev &&
-                brainRes.threads.some((thr) => thr.threadId === prev)
-              ) {
-                return prev;
-              }
-              return (
-                resolveDefaultBotThreadId({
-                  threads: brainRes.threads,
-                  requestedThreadId,
-                  lastThreadId:
-                    getSidebarPreferences().botWorkbenchUi.lastThreadByBot[workbenchBotKey],
-                }) ?? ""
-              );
-            });
-            if (reqInActive) {
-              appliedReqThreadRef.current = requestedThreadId;
-              settledMissingReqThreadRef.current = "";
-              setViewingArchivedThreadId(null);
-            } else if (reqInArchived) {
-              appliedReqThreadRef.current = requestedThreadId;
-              settledMissingReqThreadRef.current = "";
-              setViewingArchivedThreadId(requestedThreadId);
-            } else if (canFinalizeMissingReq) {
-              settledMissingReqThreadRef.current = requestedThreadId;
-              setViewingArchivedThreadId((prev) => {
-                if (prev && (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === prev)) {
-                  return prev;
-                }
-                return null;
-              });
-            } else {
-              setViewingArchivedThreadId((prev) => {
-                if (prev && (brainRes.archivedThreads ?? []).some((thr) => thr.threadId === prev)) {
-                  return prev;
-                }
-                return null;
-              });
-            }
-          }
-          if (
-            mountedRef.current &&
-            activeTargetKeyRef.current === targetKey &&
-            !loadDirtyRef.current
-          ) {
-            setLoading(false);
           }
         } while (
           loadDirtyRef.current &&
@@ -1011,6 +1014,8 @@ export function BotWorkbenchScreen({
       const inActive = threads.some((thr) => thr.threadId === clean);
       const inArchived = !inActive && archivedThreads.some((thr) => thr.threadId === clean);
       recordThreadTransition(clean, { archived: inArchived });
+      appliedReqThreadRef.current = requestedThreadIdRef.current;
+      settledMissingReqThreadRef.current = "";
       pendingSwitchThreadIdRef.current = clean;
       if (inArchived) {
         setViewingArchivedThreadId(clean);
@@ -1027,16 +1032,22 @@ export function BotWorkbenchScreen({
   );
 
   useEffect(() => {
-    if (!requestedThreadId || appliedReqThreadRef.current === requestedThreadId) {
+    if (
+      !requestedThreadId ||
+      pendingSwitchThreadIdRef.current ||
+      appliedReqThreadRef.current === requestedThreadId
+    ) {
       return;
     }
     const available = threads.length > 0 ? threads : (summary?.threads ?? []);
     if (available.some((thr) => thr.threadId === requestedThreadId)) {
       appliedReqThreadRef.current = requestedThreadId;
+      settledMissingReqThreadRef.current = "";
       setViewingArchivedThreadId(null);
       setSelectedThreadId(requestedThreadId);
     } else if (archivedThreads.some((thr) => thr.threadId === requestedThreadId)) {
       appliedReqThreadRef.current = requestedThreadId;
+      settledMissingReqThreadRef.current = "";
       setViewingArchivedThreadId(requestedThreadId);
     }
   }, [archivedThreads, navSeq, requestedThreadId, threads, summary?.threads]);
@@ -1647,6 +1658,8 @@ export function BotWorkbenchScreen({
           activeThreadCount: nextThreads.length,
         };
       });
+      appliedReqThreadRef.current = requestedThreadIdRef.current;
+      settledMissingReqThreadRef.current = "";
       pendingSwitchThreadIdRef.current = nextThread.threadId;
       updateBotWorkbenchLastThread(workbenchBotKey, nextThread.threadId);
       if (options?.closeModal) {
@@ -1940,6 +1953,8 @@ export function BotWorkbenchScreen({
           activeThreadCount: nextThreads.length,
         };
       });
+      appliedReqThreadRef.current = requestedThreadIdRef.current;
+      settledMissingReqThreadRef.current = "";
       pendingSwitchThreadIdRef.current = thread.threadId;
       updateBotWorkbenchLastThread(workbenchBotKey, thread.threadId);
       mutation.commitLocalEpoch();

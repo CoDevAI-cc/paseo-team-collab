@@ -7430,4 +7430,277 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       reg.dispose();
     }
   });
+
+  it("settles coalesced in-flight deep-link switches to missing threads and lets explicit create-thread consume pending requestedThreadId", async () => {
+    setPlatformOs("ios");
+    resetSidebarPreferencesForTests();
+    const ts = "2026-12-31T10:00:00.000Z";
+    const bot = { ...SAMPLE_BOT_SUMMARY.bot, id: "race-r1-bot", name: "Race R1 Bot" };
+    const primaryThread: BotThreadSummary = {
+      threadId: "thr_r1_primary",
+      botId: bot.id,
+      agentId: "ag_r1_primary",
+      title: "Primary",
+      isPrimary: true,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+    };
+    const oldDeepThread: BotThreadSummary = {
+      threadId: "thr_r1_old_deep",
+      botId: bot.id,
+      agentId: "ag_r1_old_deep",
+      title: "Old Deep",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+    };
+    let createdCounter = 0;
+    let serverActiveThreads: BotThreadSummary[] = [primaryThread, oldDeepThread];
+    let deferBrain = false;
+    let returnNotFoundOnce = false;
+    const pendingBrainResolvers: Array<() => void> = [];
+    let getBotCalls = 0;
+    let readBrainCalls = 0;
+
+    const makeSummary = (): BotRuntimeSummary => ({
+      ...SAMPLE_BOT_SUMMARY,
+      bot,
+      threads: serverActiveThreads,
+      activeThreadCount: serverActiveThreads.length,
+    });
+    const makeBrain = () => ({
+      bot,
+      hostId: "m4",
+      canEdit: true,
+      soulMarkdown: "# Soul",
+      coreMemoryMarkdown: "",
+      coreMemoryBytes: 0,
+      memoryDocs: [],
+      mcpTemplates: [],
+      configuredSecretKeys: [],
+      threads: serverActiveThreads,
+      archivedThreads: [],
+      evolutionProposals: [],
+      skills: [],
+      recentRuns: [],
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (wsId) => ({
+        workspaceId: wsId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => {
+        getBotCalls += 1;
+        if (returnNotFoundOnce) {
+          returnNotFoundOnce = false;
+          return { found: false, summary: null };
+        }
+        return { found: true, summary: makeSummary() };
+      },
+      readBotBrain: async () => {
+        readBrainCalls += 1;
+        if (deferBrain) {
+          await new Promise<void>((resolve) => {
+            pendingBrainResolvers.push(resolve);
+          });
+        }
+        return makeBrain();
+      },
+      createBotThread: async () => {
+        createdCounter += 1;
+        const next: BotThreadSummary = {
+          threadId: `thr_r1_created_${createdCounter}`,
+          botId: bot.id,
+          agentId: `ag_r1_created_${createdCounter}`,
+          title: `Created ${createdCounter}`,
+          isPrimary: false,
+          kind: "human",
+          createdByMemberId: "jerry",
+          createdAt: ts,
+          lastActivityAt: ts,
+        };
+        serverActiveThreads = [next, ...serverActiveThreads];
+        return { ok: true, thread: next };
+      },
+    });
+
+    const flushAll = async () => {
+      await act(async () => {
+        for (let i = 0; i < 4; i += 1) {
+          while (pendingBrainResolvers.length > 0) {
+            pendingBrainResolvers.shift()!();
+          }
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      });
+    };
+
+    const collectTextContent = (node: ReactTestInstance): string =>
+      node.children
+        .map((child) => (typeof child === "string" ? child : collectTextContent(child)))
+        .join(" ");
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    const renderWorkbench = (threadId?: string) =>
+      React.createElement(BotWorkbenchScreen, {
+        theme: TEST_THEME,
+        host: { id: "m4", label: "m4" },
+        layout: { compact: true, platform: "ios" },
+        params: {
+          hostId: "m4",
+          botId: bot.id,
+          actorMemberId: "jerry",
+          ...(threadId ? { threadId } : {}),
+        },
+      });
+
+    const findChatTestIds = () =>
+      renderer.root
+        .findAll(
+          (n) => typeof n.props?.testID === "string" && n.props.testID.startsWith("agent-chat:"),
+        )
+        .map((n) => n.props.testID as string);
+
+    const hasSwitchingPlaceholder = () =>
+      renderer.root.findAll((n) => n.props?.testID === "bot-workbench-switching-thread").length > 0;
+
+    const clickCreateThread = async () => {
+      const newThreadBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-workbench-compact-new-thread-btn",
+      )[0];
+      expect(newThreadBtn).toBeDefined();
+      await act(async () => {
+        newThreadBtn!.props.onPress();
+      });
+      const createSubmitBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          collectTextContent(n).includes("bots.createThreadAction"),
+      )[0];
+      expect(createSubmitBtn).toBeDefined();
+      await act(async () => {
+        createSubmitBtn!.props.onPress();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+    };
+
+    try {
+      // Case 1: Initial mount settles, then an in-flight loadData switches to nonexistent requestedThreadId ("thr_ghost") -> coalesced rerun settles placeholder
+      await act(async () => {
+        renderer = TestRenderer.create(renderWorkbench());
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      });
+      expect(readBrainCalls).toBe(1);
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_primary"]);
+
+      // Start an in-flight refresh on an existing thread, then switch mid-flight to a nonexistent deep link
+      deferBrain = true;
+      await act(async () => {
+        renderer.update(renderWorkbench("thr_r1_old_deep"));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(readBrainCalls).toBe(2);
+      await act(async () => {
+        renderer.update(renderWorkbench("thr_ghost"));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(hasSwitchingPlaceholder()).toBe(true);
+      // Release first load (which triggers coalesced second iteration reading live "thr_ghost")
+      deferBrain = false;
+      await flushAll();
+      expect(readBrainCalls).toBe(3);
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_old_deep"]);
+
+      // Also verify coalesced retry clears loadError after a transient not_found iteration
+      returnNotFoundOnce = true;
+      deferBrain = true;
+      await act(async () => {
+        renderer.update(renderWorkbench("thr_r1_old_deep"));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      await act(async () => {
+        notifyTeamBotsChanged();
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      });
+      deferBrain = false;
+      await flushAll();
+      expect(getBotCalls).toBeGreaterThanOrEqual(4);
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_old_deep"]);
+
+      // Case 2a: Explicit create-thread while nonexistent requestedThreadId is unconsumed & readBotBrain is delayed
+      deferBrain = true;
+      await act(async () => {
+        renderer.update(renderWorkbench("thr_unconsumed_ghost"));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(hasSwitchingPlaceholder()).toBe(true);
+      await clickCreateThread();
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_created_1"]);
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      deferBrain = false;
+      await flushAll();
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_created_1"]);
+
+      // Case 2b: Explicit create-thread while EXISTING (not-yet-loaded) requestedThreadId is unconsumed & readBotBrain is delayed
+      const unloadedDeepThread: BotThreadSummary = {
+        threadId: "thr_r1_unloaded_deep",
+        botId: bot.id,
+        agentId: "ag_r1_unloaded_deep",
+        title: "Unloaded Deep",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: ts,
+        lastActivityAt: ts,
+      };
+      serverActiveThreads = [unloadedDeepThread, ...serverActiveThreads];
+      deferBrain = true;
+      await act(async () => {
+        renderer.update(renderWorkbench("thr_r1_unloaded_deep"));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(hasSwitchingPlaceholder()).toBe(true);
+      await clickCreateThread();
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_created_2"]);
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      deferBrain = false;
+      await flushAll();
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_created_2"]);
+      expect(findChatTestIds()).not.toContain("agent-chat:ag_r1_unloaded_deep");
+      // Follow-up refresh poll must not snap back to the old deep-link thread
+      await act(async () => {
+        notifyTeamBotsChanged();
+        await new Promise((resolve) => setTimeout(resolve, 240));
+      });
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_created_2"]);
+    } finally {
+      deferBrain = false;
+      while (pendingBrainResolvers.length > 0) {
+        pendingBrainResolvers.shift()!();
+      }
+      if (renderer) {
+        await act(async () => renderer.unmount());
+      }
+      reg.dispose();
+    }
+  });
 });
