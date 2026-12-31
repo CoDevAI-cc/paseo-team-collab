@@ -249,13 +249,21 @@ export function resolveBucketBorderColor(
 export function classifyAgentStatusBucket(
   agent: Pick<BotGraphTopologyAgentSummary, "runtimeStatus" | "pendingPermissions">,
 ): CommandCenterStatusBucket {
-  if (agent.runtimeStatus === "failed") {
+  const rs = String(agent.runtimeStatus ?? "")
+    .trim()
+    .toLowerCase();
+  if (rs === "failed" || rs === "error" || rs === "blocked") {
     return "bad";
   }
-  if (agent.pendingPermissions.length > 0 || agent.runtimeStatus === "waiting_permission") {
+  if (
+    agent.pendingPermissions.length > 0 ||
+    rs === "waiting_permission" ||
+    rs === "needs_input" ||
+    rs === "delegation_waiting"
+  ) {
     return "warn";
   }
-  if (agent.runtimeStatus === "running" || agent.runtimeStatus === "initializing") {
+  if (rs === "running" || rs === "initializing") {
     return "run";
   }
   return "ok";
