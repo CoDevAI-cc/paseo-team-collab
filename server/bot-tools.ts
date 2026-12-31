@@ -2758,20 +2758,36 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
             : snap.counts;
 
         let routingQuality: ReturnType<typeof evaluateRoutingQualitySignals> | undefined;
-        // Host-wide aggregates must not leak across personal or project-scoped bots.
+        const ownerMemberId = liveBot.ownerMemberId?.trim() || null;
+        const allowHostWideQuality = !isPersonal && !hasProjectScope;
+        const allowPersonalQuality = isPersonal && !hasProjectScope && ownerMemberId !== null;
+        // Host-wide aggregates stay restricted to unscoped team bots; personal unscoped bots
+        // with an ownerMemberId may read strictly their own owner's sourceBotId dispatches.
         if (
-          !isPersonal &&
-          !hasProjectScope &&
+          (allowHostWideQuality || allowPersonalQuality) &&
           memoryStore &&
           usageLedger &&
           typeof memoryStore.listTerminalDispatchesSince === "function" &&
           typeof usageLedger.lookupTurnEventsForDispatches === "function"
         ) {
           try {
+            let sourceBotIds: string[] | undefined;
+            if (allowPersonalQuality) {
+              const ownerBotIds = new Set<string>([liveBot.id]);
+              if (botStore && typeof botStore.listBots === "function") {
+                for (const candidate of botStore.listBots()) {
+                  if (candidate.ownerMemberId?.trim() === ownerMemberId) {
+                    ownerBotIds.add(candidate.id);
+                  }
+                }
+              }
+              sourceBotIds = Array.from(ownerBotIds);
+            }
             routingQuality = evaluateRoutingQualitySignals({
               memoryStore,
               usageLedger,
               window: "24h",
+              ...(sourceBotIds !== undefined ? { sourceBotIds } : {}),
             });
           } catch {
             // Best-effort read-only telemetry; never fail triage summary.
