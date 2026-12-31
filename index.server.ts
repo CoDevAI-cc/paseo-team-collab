@@ -1569,7 +1569,7 @@ export default function contribute(
         lastMemoryDreamMs === 0
           ? nowMs - daemonStartedAtMs >= MEMORY_DREAM_INITIAL_DELAY_MS
           : nowMs - lastMemoryDreamMs >= MEMORY_DREAM_INTERVAL_MS;
-      if (!memoryDreamInFlight && memoryDreamDue) {
+      if (paseo && !memoryDreamInFlight && memoryDreamDue) {
         memoryDreamInFlight = true;
         lastMemoryDreamMs = nowMs;
         void botMemoryDreamer
