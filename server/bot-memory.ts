@@ -611,6 +611,67 @@ function buildLikeTokenClauses(tokens: readonly string[]): {
   };
 }
 
+export function applyExactLiteralReplace(
+  content: string,
+  oldText: unknown,
+  newText: unknown,
+  targetLabel: string,
+):
+  | { ok: true; nextContent: string; unchanged: boolean }
+  | { ok: false; matchCount: number; error: string } {
+  if (typeof oldText !== "string" || oldText.length === 0) {
+    return {
+      ok: false,
+      matchCount: 0,
+      error: 'str_replace requires a non-empty string "oldText".',
+    };
+  }
+  if (typeof newText !== "string") {
+    return {
+      ok: false,
+      matchCount: 0,
+      error: 'str_replace requires a string "newText" (empty string is allowed to delete).',
+    };
+  }
+
+  let matchCount = 0;
+  let firstIdx = -1;
+  let offset = 0;
+  while (offset <= content.length - oldText.length) {
+    const idx = content.indexOf(oldText, offset);
+    if (idx === -1) {
+      break;
+    }
+    if (firstIdx === -1) {
+      firstIdx = idx;
+    }
+    matchCount += 1;
+    // Advance by 1 so overlapping ambiguous occurrences (e.g. "aa" in "aaa") are rejected.
+    offset = idx + 1;
+  }
+
+  if (matchCount === 0) {
+    return {
+      ok: false,
+      matchCount: 0,
+      error: `str_replace failed: oldText matched 0 times in ${targetLabel}. Verify exact text or provide more context.`,
+    };
+  }
+  if (matchCount > 1) {
+    return {
+      ok: false,
+      matchCount,
+      error: `str_replace failed: oldText matched ${matchCount} times in ${targetLabel}. Provide more surrounding context so oldText matches exactly once.`,
+    };
+  }
+  if (oldText === newText) {
+    return { ok: true, nextContent: content, unchanged: true };
+  }
+  const nextContent =
+    content.slice(0, firstIdx) + newText + content.slice(firstIdx + oldText.length);
+  return { ok: true, nextContent, unchanged: false };
+}
+
 export function memoryPathWeight(relPath: string): number {
   const normalized = relPath.replace(/\\/g, "/").trim().replace(/^\/+/, "");
   if (normalized === "MEMORY.md") {
@@ -7328,7 +7389,7 @@ export class BotMemoryStore {
       name: "bot_memory_write",
       title: "Write Bot Memory",
       description:
-        'Persist durable facts to root MEMORY.md (must pass target="core"), daily logs under memory/daily/YYYY-MM-DD.md, or notes under memory/topics/<topic>.md. When target="archive" and relPath is omitted, content defaults to appending to memory/daily/YYYY-MM-DD.md.',
+        'Persist durable facts to root MEMORY.md (must pass target="core"), daily logs under memory/daily/YYYY-MM-DD.md, or notes under memory/topics/<topic>.md. Supports mode="append" (default; appends content, omitting relPath defaults to today\'s memory/daily/YYYY-MM-DD.md), mode="replace" (full overwrite), and mode="str_replace" (exact literal single-match edit using oldText and newText; empty newText deletes the match; fail-closed if the file is missing, parameters are invalid, or oldText matches 0 or >1 times including overlaps). Before mode="replace" or mode="str_replace" overwrites an existing file with different content, the previous content is automatically saved to a rolling snapshot outside memory/ (never indexed in SQLite FTS or counted in the MEMORY.md budget; fails closed if snapshot creation fails).',
       input: z.object({
         target: z.enum(["core", "archive"]).default("archive"),
         relPath: z
@@ -7336,14 +7397,133 @@ export class BotMemoryStore {
           .trim()
           .optional()
           .describe(
-            "Archive path when target='archive', e.g. 'memory/daily/2026-12-16.md' or 'memory/topics/deploy.md'. Omit to append to today's memory/daily/YYYY-MM-DD.md. Never pass 'MEMORY.md' or 'memory/MEMORY.md' here; use target='core' for root MEMORY.md.",
+            "Archive path when target='archive', e.g. 'memory/daily/2026-12-16.md' or 'memory/topics/deploy.md'. Omit to target today's memory/daily/YYYY-MM-DD.md. Never pass 'MEMORY.md' or 'memory/MEMORY.md' here; use target='core' for root MEMORY.md.",
           ),
-        mode: z.enum(["append", "replace"]).default("append"),
-        content: z.string().min(1).max(65536),
+        mode: z
+          .enum(["append", "replace", "str_replace"])
+          .default("append")
+          .describe(
+            'Write mode: "append" (default) appends content; "replace" overwrites the file after saving a snapshot when the file already exists and content changes; "str_replace" performs an exact literal single-match replacement using oldText and newText (fail-closed on missing file or 0 / >1 matches; snapshots before overwrite).',
+          ),
+        content: z
+          .string()
+          .min(1)
+          .max(65536)
+          .optional()
+          .describe(
+            'Required non-empty content for mode="append" and mode="replace". Unused when mode="str_replace".',
+          ),
+        oldText: z
+          .string()
+          .min(1)
+          .max(65536)
+          .optional()
+          .describe(
+            'Required non-empty literal text to match exactly once when mode="str_replace" (regex is never used).',
+          ),
+        newText: z
+          .string()
+          .max(65536)
+          .optional()
+          .describe(
+            'Required replacement string when mode="str_replace". Pass "" to delete the matched text.',
+          ),
       }),
-      execute: ({ target, relPath, mode, content }) => {
+      execute: ({ target, relPath, mode, content, oldText, newText }) => {
         if (target === "core") {
-          const existing = mode === "append" ? this.botStore.readCoreMemory(botId).content : "";
+          if (mode === "str_replace") {
+            const existingMeta = this.botStore.readCoreMemoryWithMeta(botId, {
+              rejectSymlink: true,
+            });
+            if (!existingMeta.exists) {
+              return {
+                isError: true,
+                text: "Memory file not found: MEMORY.md",
+              };
+            }
+            const replaced = applyExactLiteralReplace(
+              existingMeta.content,
+              oldText,
+              newText,
+              "MEMORY.md",
+            );
+            if (!replaced.ok) {
+              return { isError: true, text: replaced.error };
+            }
+            if (replaced.unchanged) {
+              return {
+                text: `No changes to MEMORY.md (${existingMeta.bytes} bytes).`,
+                structuredContent: {
+                  relPath: "MEMORY.md",
+                  bytes: existingMeta.bytes,
+                  updatedAt: existingMeta.updatedAt,
+                  unchanged: true,
+                },
+              };
+            }
+            const nextBytes = Buffer.byteLength(replaced.nextContent, "utf8");
+            if (nextBytes > memoryPolicy.coreMemoryMaxBytes) {
+              throw new Error(
+                `MEMORY.md exceeds maxBytes (${nextBytes} > ${memoryPolicy.coreMemoryMaxBytes})`,
+              );
+            }
+            this.botStore.saveMemorySnapshot(botId, "MEMORY.md", existingMeta.content);
+            const saved = this.botStore.writeCoreMemory(
+              botId,
+              replaced.nextContent,
+              memoryPolicy.coreMemoryMaxBytes,
+            );
+            this.indexMemoryDoc(botId, "MEMORY.md", replaced.nextContent, saved.updatedAt);
+            return {
+              text: `Updated MEMORY.md (${saved.bytes} bytes).`,
+              structuredContent: { relPath: "MEMORY.md", ...saved },
+            };
+          }
+
+          if (typeof content !== "string" || content.length === 0) {
+            return {
+              isError: true,
+              text: `mode="${mode}" requires a non-empty string "content".`,
+            };
+          }
+          if (mode === "replace") {
+            const existingMeta = this.botStore.readCoreMemoryWithMeta(botId, {
+              rejectSymlink: true,
+            });
+            const nextContent = `${content.trim()}\n`;
+            if (existingMeta.exists && nextContent === existingMeta.content) {
+              return {
+                text: `No changes to MEMORY.md (${existingMeta.bytes} bytes).`,
+                structuredContent: {
+                  relPath: "MEMORY.md",
+                  bytes: existingMeta.bytes,
+                  updatedAt: existingMeta.updatedAt,
+                  unchanged: true,
+                },
+              };
+            }
+            const nextBytes = Buffer.byteLength(nextContent, "utf8");
+            if (nextBytes > memoryPolicy.coreMemoryMaxBytes) {
+              throw new Error(
+                `MEMORY.md exceeds maxBytes (${nextBytes} > ${memoryPolicy.coreMemoryMaxBytes})`,
+              );
+            }
+            if (existingMeta.exists && nextContent !== existingMeta.content) {
+              this.botStore.saveMemorySnapshot(botId, "MEMORY.md", existingMeta.content);
+            }
+            const saved = this.botStore.writeCoreMemory(
+              botId,
+              nextContent,
+              memoryPolicy.coreMemoryMaxBytes,
+            );
+            this.indexMemoryDoc(botId, "MEMORY.md", nextContent, saved.updatedAt);
+            return {
+              text: `Updated MEMORY.md (${saved.bytes} bytes).`,
+              structuredContent: { relPath: "MEMORY.md", ...saved },
+            };
+          }
+
+          const existing = this.botStore.readCoreMemory(botId).content;
           const nextContent =
             existing.trim().length > 0
               ? `${existing.trimEnd()}\n\n${content.trim()}\n`
@@ -7372,10 +7552,84 @@ export class BotMemoryStore {
         if (deniedMsg) {
           return { isError: true, text: deniedMsg };
         }
-        const existing =
-          mode === "append"
-            ? (this.botStore.readArchiveMemory(botId, targetPath)?.content ?? "")
-            : "";
+
+        if (mode === "str_replace") {
+          const existingDoc = this.botStore.readArchiveMemory(botId, targetPath, {
+            rejectSymlink: true,
+          });
+          if (!existingDoc) {
+            return {
+              isError: true,
+              text: `Memory file not found: ${targetPath}`,
+            };
+          }
+          const replaced = applyExactLiteralReplace(
+            existingDoc.content,
+            oldText,
+            newText,
+            existingDoc.relPath,
+          );
+          if (!replaced.ok) {
+            return { isError: true, text: replaced.error };
+          }
+          if (replaced.unchanged) {
+            return {
+              text: `No changes to ${existingDoc.relPath} (${existingDoc.bytes} bytes).`,
+              structuredContent: {
+                relPath: existingDoc.relPath,
+                bytes: existingDoc.bytes,
+                updatedAt: existingDoc.updatedAt,
+                unchanged: true,
+              },
+            };
+          }
+          this.botStore.saveMemorySnapshot(botId, existingDoc.relPath, existingDoc.content);
+          const saved = this.botStore.writeArchiveMemory(
+            botId,
+            existingDoc.relPath,
+            replaced.nextContent,
+          );
+          this.indexMemoryDoc(botId, saved.relPath, replaced.nextContent, saved.updatedAt);
+          return {
+            text: `Saved ${saved.relPath} (${saved.bytes} bytes).`,
+            structuredContent: saved,
+          };
+        }
+
+        if (typeof content !== "string" || content.length === 0) {
+          return {
+            isError: true,
+            text: `mode="${mode}" requires a non-empty string "content".`,
+          };
+        }
+        if (mode === "replace") {
+          const existingDoc = this.botStore.readArchiveMemory(botId, targetPath, {
+            rejectSymlink: true,
+          });
+          const nextContent = `${content.trim()}\n`;
+          if (existingDoc && nextContent === existingDoc.content) {
+            return {
+              text: `No changes to ${existingDoc.relPath} (${existingDoc.bytes} bytes).`,
+              structuredContent: {
+                relPath: existingDoc.relPath,
+                bytes: existingDoc.bytes,
+                updatedAt: existingDoc.updatedAt,
+                unchanged: true,
+              },
+            };
+          }
+          if (existingDoc && nextContent !== existingDoc.content) {
+            this.botStore.saveMemorySnapshot(botId, existingDoc.relPath, existingDoc.content);
+          }
+          const saved = this.botStore.writeArchiveMemory(botId, targetPath, nextContent);
+          this.indexMemoryDoc(botId, saved.relPath, nextContent, saved.updatedAt);
+          return {
+            text: `Saved ${saved.relPath} (${saved.bytes} bytes).`,
+            structuredContent: saved,
+          };
+        }
+
+        const existing = this.botStore.readArchiveMemory(botId, targetPath)?.content ?? "";
         const nextContent =
           existing.trim().length > 0
             ? `${existing.trimEnd()}\n\n${content.trim()}\n`
