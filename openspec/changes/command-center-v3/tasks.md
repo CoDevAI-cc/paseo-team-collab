@@ -28,10 +28,12 @@
 ## Batch 2 — PR-4：生态图与分层图重构（待实施）
 
 - [ ] 重构默认生态图（星系圆簇、卫星 Agent、进度弧、流动光点与动态开关，尊重 `prefers-reduced-motion`）。
+- [ ] 在 `client/bot-graph-live-model.ts` 将 `topology.threads` / `topology.tasks`（或 `resolveNodeToBotKey`）接入 `inferOrgArchetype` 与 `isStructuredCoordinatorCandidate`，消除线上 `thread:` / `task:` 协作边误判为 `flat`。
 - [ ] 重构分层图（矩阵台账、正交折线、四色堆叠进度条）、双分组交叉分层（`按状态 / 按项目`）与键盘/ARIA 焦点。
 - [ ] 通过实拍验收与独立复核。
 
 ## Batch 3 — PR-5：卡通三层数字办公室与 OpenSpec 归档（待实施）
 
 - [ ] 重构 1F/2F/3F 数字办公室（归档墙、磨砂闭门办公、拟人小员工状态与悬停提示）。
+- [ ] 在 `client/bot-digital-office-view.tsx` 将 `topology.threads` / `topology.tasks` 透传给 `computeOfficeLayout` / `inferOrgArchetype`，与生态图口径保持一致。
 - [ ] 统一文案去黑话，更新用户文档，跑完最终实拍与门禁后执行 `openspec archive command-center-v3`。

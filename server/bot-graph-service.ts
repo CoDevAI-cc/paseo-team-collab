@@ -935,17 +935,22 @@ export class BotGraphService {
     graphWriteGen: number;
     explicitNowMs: number | undefined;
   }): string {
-    const actorProfile = params.actorMemberId
-      ? (params.roster.find((m) => m.id === params.actorMemberId) ?? null)
+    const normalizeTeams = (teams: readonly string[] | undefined): string[] =>
+      Array.isArray(teams)
+        ? Array.from(new Set(teams.map((t) => t.trim().toLowerCase()).filter(Boolean))).sort()
+        : [];
+    const actorLower = params.actorMemberId?.trim().toLowerCase() || null;
+    const actorProfile = actorLower
+      ? (params.roster.find((m) => m.id.trim().toLowerCase() === actorLower) ?? null)
       : null;
-    const actorTeams = Array.isArray(actorProfile?.teams)
-      ? Array.from(new Set(actorProfile.teams.map((t) => t.trim()).filter(Boolean))).sort()
-      : [];
+    const actorTeams = normalizeTeams(actorProfile?.teams);
     const actorFingerprint = actorProfile
       ? `${actorProfile.enabled !== false ? "1" : "0"}:${actorTeams.join(",")}`
       : "none";
     const rosterFingerprint = params.roster
-      .map((m) => JSON.stringify([m.id, m.name ?? "", m.enabled !== false ? 1 : 0]))
+      .map((m) =>
+        JSON.stringify([m.id, m.name ?? "", m.enabled !== false ? 1 : 0, normalizeTeams(m.teams)]),
+      )
       .sort()
       .join("|");
     const botsFingerprint = params.allBots
@@ -1378,38 +1383,71 @@ export class BotGraphService {
           );
       }
     }
+    const useSqlTriggerRunSummary =
+      !skipTriggerRuns &&
+      !this.canViewTaskFn &&
+      typeof this.memoryStore.summarizeTriggerRunsForBots === "function";
     const triggerRunSummaryRows =
-      !skipTriggerRuns && typeof this.memoryStore.listTriggerRunSummaryRowsForBots === "function"
+      !skipTriggerRuns &&
+      !useSqlTriggerRunSummary &&
+      typeof this.memoryStore.listTriggerRunSummaryRowsForBots === "function"
         ? this.memoryStore.listTriggerRunSummaryRowsForBots(visibleBotIds, since30dIso, 2000)
         : [];
+    const sqlTriggerRunSummary = useSqlTriggerRunSummary
+      ? this.memoryStore.summarizeTriggerRunsForBots(visibleBotIds, since30dIso, 20)
+      : null;
     const activeTriggerRunsReturned =
       triggerRunSummaryRows.length > 0
         ? triggerRunSummaryRows
             .slice(0, TOPOLOGY_TRIGGER_RUNS_LIMIT)
             .filter((r) => isTriggerRunUnsettled(r)).length
         : rawTriggerRuns.filter((r) => r.status === "queued").length;
-    const droppedActiveTriggerRuns =
-      !skipTriggerRuns && triggerRunCounts
-        ? Math.max(0, triggerRunCounts.active - activeTriggerRunsReturned)
-        : 0;
+    let droppedActiveTriggerRuns = 0;
+    if (!skipTriggerRuns && triggerRunCounts) {
+      if (useSqlTriggerRunSummary) {
+        droppedActiveTriggerRuns = Math.max(
+          0,
+          triggerRunCounts.active - Math.min(triggerRunCounts.active, TOPOLOGY_TRIGGER_RUNS_LIMIT),
+        );
+      } else {
+        droppedActiveTriggerRuns = Math.max(0, triggerRunCounts.active - activeTriggerRunsReturned);
+      }
+    }
     const recentTriggerRuns = rawTriggerRuns;
     const distinctTriggerKeysForHiddenSummary = skipTriggerRuns
       ? this.memoryStore.listDistinctTriggerKeysForBots(visibleBotIds, since30dIso)
       : [];
 
     const skipTaskEvents = mode === "live" || mode === "triggers";
-    const rawTaskEvents = skipTaskEvents
-      ? []
-      : this.memoryStore.listRecentTaskEventsForBots(
+    let rawTaskEventEntries: Array<{
+      event: ReturnType<BotMemoryStore["listRecentTaskEventsForBots"]>[number];
+      taskIsActive: boolean;
+    }> = [];
+    if (!skipTaskEvents) {
+      if (typeof this.memoryStore.listRecentTaskEventsWithActivityForBots === "function") {
+        rawTaskEventEntries = this.memoryStore.listRecentTaskEventsWithActivityForBots(
           visibleBotIds,
           since30dIso,
           TOPOLOGY_TASK_EVENTS_LIMIT + 1,
         );
+      } else {
+        const activeTaskIdFallback = new Set(
+          rawRecentTasks.filter((t) => isBotTaskActiveStatus(t.status)).map((t) => t.taskId),
+        );
+        rawTaskEventEntries = this.memoryStore
+          .listRecentTaskEventsForBots(visibleBotIds, since30dIso, TOPOLOGY_TASK_EVENTS_LIMIT + 1)
+          .map((event) => ({
+            event,
+            taskIsActive: Boolean(event.taskId && activeTaskIdFallback.has(event.taskId)),
+          }));
+      }
+    }
     const taskEventsTruncated =
-      !skipTaskEvents && rawTaskEvents.length > TOPOLOGY_TASK_EVENTS_LIMIT;
-    const recentTaskEvents = taskEventsTruncated
-      ? rawTaskEvents.slice(0, TOPOLOGY_TASK_EVENTS_LIMIT)
-      : rawTaskEvents;
+      !skipTaskEvents && rawTaskEventEntries.length > TOPOLOGY_TASK_EVENTS_LIMIT;
+    const recentTaskEventEntries = taskEventsTruncated
+      ? rawTaskEventEntries.slice(0, TOPOLOGY_TASK_EVENTS_LIMIT)
+      : rawTaskEventEntries;
+    const recentTaskEvents = recentTaskEventEntries.map((entry) => entry.event);
     const taskEventCounts =
       !skipTaskEvents && typeof this.memoryStore.countRecentTaskEventsForBots === "function"
         ? this.memoryStore.countRecentTaskEventsForBots(visibleBotIds, since30dIso)
@@ -1418,17 +1456,17 @@ export class BotGraphService {
     if (!skipTaskEvents && taskEventCounts) {
       taskEventsDropped = Math.max(0, taskEventCounts.total - recentTaskEvents.length);
     } else if (taskEventsTruncated) {
-      taskEventsDropped = rawTaskEvents.length - recentTaskEvents.length;
+      taskEventsDropped = rawTaskEventEntries.length - recentTaskEvents.length;
     }
     let droppedActiveTaskEvents = 0;
-    if (!skipTaskEvents && taskEventCounts && taskEventCounts.active > 0) {
-      const returnedActiveTaskIds = new Set(
-        rawRecentTasks.filter((t) => isBotTaskActiveStatus(t.status)).map((t) => t.taskId),
-      );
-      const activeEventsReturned = recentTaskEvents.filter(
-        (ev) => ev.taskId && returnedActiveTaskIds.has(ev.taskId),
+    if (!skipTaskEvents && taskEventCounts && taskEventsDropped > 0 && taskEventCounts.active > 0) {
+      const activeEventsReturned = recentTaskEventEntries.filter(
+        (entry) => entry.taskIsActive,
       ).length;
-      droppedActiveTaskEvents = Math.max(0, taskEventCounts.active - activeEventsReturned);
+      droppedActiveTaskEvents = Math.min(
+        taskEventsDropped,
+        Math.max(0, taskEventCounts.active - activeEventsReturned),
+      );
     }
 
     const droppedCounts: BotGraphTopologyDroppedCounts = {
@@ -2623,40 +2661,53 @@ export class BotGraphService {
     if (!skipTriggerRuns) {
       const summary = buildEmptyTriggerRunSummary();
       const reasonCounts = new Map<string, number>();
-      const sourceRows =
-        triggerRunSummaryRows.length > 0
-          ? triggerRunSummaryRows
-          : recentTriggerRuns.map((r) => ({
-              runId: r.runId,
-              botId: r.botId,
-              source: r.source,
-              triggerId: r.triggerId ?? null,
-              status: r.status,
-              settlementStatus: null as string | null,
-              settledAt: null as string | null,
-              fallbackReason: r.fallbackReason ?? null,
-              taskId: r.taskId ?? null,
-            }));
-      for (const run of sourceRows) {
-        if (!visibleBotIdSet.has(run.botId)) continue;
-        if (isDispatchCallbackTriggerRun(run)) continue;
-        const runTaskVis = run.taskId ? getTaskVisibility(run.taskId) : null;
-        if (runTaskVis?.state === "hidden") continue;
-        summary.total += 1;
-        if (run.status === "completed") {
-          summary.succeeded += 1;
-        } else if (isTriggerRunFailed(run.status)) {
-          summary.failed += 1;
-        }
-        if (isTriggerRunUnsettled(run)) {
-          summary.unsettled += 1;
-        }
-        const rawReason = run.fallbackReason?.trim();
-        if (rawReason) {
-          summary.fallbackCount += 1;
+      if (sqlTriggerRunSummary) {
+        summary.total = sqlTriggerRunSummary.total;
+        summary.succeeded = sqlTriggerRunSummary.succeeded;
+        summary.failed = sqlTriggerRunSummary.failed;
+        summary.unsettled = sqlTriggerRunSummary.unsettled;
+        summary.fallbackCount = sqlTriggerRunSummary.fallbackCount;
+        for (const entry of sqlTriggerRunSummary.rawFallbackReasons) {
           const safeReason =
-            sanitizeTextPreview(rawReason, TOPOLOGY_FALLBACK_REASON_MAX_CHARS) || "redacted";
-          reasonCounts.set(safeReason, (reasonCounts.get(safeReason) ?? 0) + 1);
+            sanitizeTextPreview(entry.reason, TOPOLOGY_FALLBACK_REASON_MAX_CHARS) || "redacted";
+          reasonCounts.set(safeReason, (reasonCounts.get(safeReason) ?? 0) + entry.count);
+        }
+      } else {
+        const sourceRows =
+          triggerRunSummaryRows.length > 0
+            ? triggerRunSummaryRows
+            : recentTriggerRuns.map((r) => ({
+                runId: r.runId,
+                botId: r.botId,
+                source: r.source,
+                triggerId: r.triggerId ?? null,
+                status: r.status,
+                settlementStatus: null as string | null,
+                settledAt: null as string | null,
+                fallbackReason: r.fallbackReason ?? null,
+                taskId: r.taskId ?? null,
+              }));
+        for (const run of sourceRows) {
+          if (!visibleBotIdSet.has(run.botId)) continue;
+          if (isDispatchCallbackTriggerRun(run)) continue;
+          const runTaskVis = run.taskId ? getTaskVisibility(run.taskId) : null;
+          if (runTaskVis?.state === "hidden") continue;
+          summary.total += 1;
+          if (run.status === "completed") {
+            summary.succeeded += 1;
+          } else if (isTriggerRunFailed(run.status)) {
+            summary.failed += 1;
+          }
+          if (isTriggerRunUnsettled(run)) {
+            summary.unsettled += 1;
+          }
+          const rawReason = run.fallbackReason?.trim();
+          if (rawReason) {
+            summary.fallbackCount += 1;
+            const safeReason =
+              sanitizeTextPreview(rawReason, TOPOLOGY_FALLBACK_REASON_MAX_CHARS) || "redacted";
+            reasonCounts.set(safeReason, (reasonCounts.get(safeReason) ?? 0) + 1);
+          }
         }
       }
       summary.topFallbackReasons = Array.from(reasonCounts.entries())
@@ -2679,6 +2730,15 @@ export class BotGraphService {
                 .filter(Boolean)
             : [],
         );
+        const canViewMemberId = (memberId: string | null | undefined): boolean => {
+          const clean = memberId?.trim().toLowerCase();
+          if (!clean) return false;
+          if (actorMemberLower === null || clean === actorMemberLower) {
+            return true;
+          }
+          const memberProfile = rosterById.get(clean);
+          return Boolean(memberProfile?.teams?.some((t) => actorTeams.has(t.trim().toLowerCase())));
+        };
         const visibleTaskLinkedWorkspaceIds = new Set<string>();
         for (const task of hydratedTasks) {
           for (const link of task.links) {
@@ -2696,8 +2756,7 @@ export class BotGraphService {
             continue;
           }
           if (wsInfo.ownerKind === "member" && wsInfo.ownerId) {
-            const wsOwnerLower = wsInfo.ownerId.trim().toLowerCase();
-            if (actorMemberLower && wsOwnerLower === actorMemberLower) {
+            if (canViewMemberId(wsInfo.ownerId)) {
               visibleWorkspaceIdSet.add(wsId);
             }
             continue;
@@ -2742,14 +2801,7 @@ export class BotGraphService {
             const memberId = rec.currentOwnerId.startsWith("member:")
               ? rec.currentOwnerId.slice(7).trim()
               : rec.currentOwnerId.trim();
-            if (!memberId) continue;
-            const memberLower = memberId.toLowerCase();
-            const memberProfile = rosterById.get(memberLower);
-            const sharesTeam =
-              actorMemberLower === null ||
-              memberLower === actorMemberLower ||
-              Boolean(memberProfile?.teams?.some((t) => actorTeams.has(t.trim().toLowerCase())));
-            if (!sharesTeam) continue;
+            if (!memberId || !canViewMemberId(memberId)) continue;
             const acc = ensureHandoffTarget("member", memberId);
             semanticSignals.push({
               kind: "handoff",

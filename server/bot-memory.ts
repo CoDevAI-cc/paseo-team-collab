@@ -5615,6 +5615,7 @@ export class BotMemoryStore {
          )`,
       )
       .run(record.botId, record.botId);
+    this.bumpTaskWriteGen();
   }
 
   setTriggerRunTaskId(runId: string, taskId: string | null): void {
@@ -10057,9 +10058,100 @@ export class BotMemoryStore {
   }
 
   /**
+   * Exact SQL aggregation for `bot_trigger_runs` inside the topology window (no 2000-row cap).
+   * Excludes dispatch callbacks and runs linked to tasks owned by bots outside `botIds`.
+   */
+  summarizeTriggerRunsForBots(
+    botIds: readonly string[],
+    sinceIso: string,
+    topReasonsLimit = 20,
+  ): {
+    total: number;
+    succeeded: number;
+    failed: number;
+    unsettled: number;
+    fallbackCount: number;
+    rawFallbackReasons: Array<{ reason: string; count: number }>;
+  } {
+    const empty = {
+      total: 0,
+      succeeded: 0,
+      failed: 0,
+      unsettled: 0,
+      fallbackCount: 0,
+      rawFallbackReasons: [] as Array<{ reason: string; count: number }>,
+    };
+    if (this.closed || botIds.length === 0) return empty;
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return empty;
+    const placeholders = unique.map(() => "?").join(", ");
+    const safeReasonsLimit = Math.max(1, Math.min(50, Math.floor(topReasonsLimit)));
+    const baseWhere = `
+      FROM bot_trigger_runs r
+      LEFT JOIN bot_tasks t ON t.task_id = r.task_id
+      WHERE r.bot_id IN (${placeholders})
+        AND r.source != 'delegation'
+        AND (r.trigger_id IS NULL OR r.trigger_id NOT LIKE 'dispatch:%')
+        AND r.source NOT LIKE 'dispatch:%'
+        AND (r.task_id IS NULL OR t.task_id IS NULL OR t.owner_bot_id IN (${placeholders}))
+        AND (
+          r.status = 'queued'
+          OR (r.settlement_status IS NOT NULL AND r.settled_at IS NULL)
+          OR r.created_at >= ?
+        )
+    `;
+    const agg = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           SUM(CASE WHEN r.status = 'completed' THEN 1 ELSE 0 END) AS succeeded,
+           SUM(CASE WHEN r.status IN ('failed', 'blocked_budget', 'blocked_rate_limit', 'blocked_paused') THEN 1 ELSE 0 END) AS failed,
+           SUM(CASE WHEN r.status = 'queued' OR (r.settlement_status IS NOT NULL AND r.settled_at IS NULL) THEN 1 ELSE 0 END) AS unsettled,
+           SUM(CASE WHEN r.fallback_reason IS NOT NULL AND TRIM(r.fallback_reason) != '' THEN 1 ELSE 0 END) AS fallback_count
+         ${baseWhere}`,
+      )
+      .get(...unique, ...unique, sinceIso) as
+      | {
+          total?: number;
+          succeeded?: number | null;
+          failed?: number | null;
+          unsettled?: number | null;
+          fallback_count?: number | null;
+        }
+      | undefined;
+
+    const reasonRows = this.db
+      .prepare(
+        `SELECT TRIM(r.fallback_reason) AS reason, COUNT(*) AS cnt
+         ${baseWhere}
+           AND r.fallback_reason IS NOT NULL
+           AND TRIM(r.fallback_reason) != ''
+         GROUP BY TRIM(r.fallback_reason)
+         ORDER BY cnt DESC, reason ASC
+         LIMIT ?`,
+      )
+      .all(...unique, ...unique, sinceIso, safeReasonsLimit) as Array<{
+      reason: string;
+      cnt: number;
+    }>;
+
+    return {
+      total: Number(agg?.total ?? 0),
+      succeeded: Number(agg?.succeeded ?? 0),
+      failed: Number(agg?.failed ?? 0),
+      unsettled: Number(agg?.unsettled ?? 0),
+      fallbackCount: Number(agg?.fallback_count ?? 0),
+      rawFallbackReasons: reasonRows.map((row) => ({
+        reason: String(row.reason),
+        count: Number(row.cnt ?? 0),
+      })),
+    };
+  }
+
+  /**
    * Guarded retention cleanup for historical `bot_trigger_runs`.
    * Protects queued runs, unsettled runs (`settlement_status IS NOT NULL AND settled_at IS NULL`),
-   * and recent failed / fallback_reason rows inside the extended error retention window.
+   * and recent failed / blocked_* / fallback_reason rows inside the extended error retention window.
    */
   pruneExpiredTriggerRuns(options?: {
     retentionDays?: number;
@@ -10087,7 +10179,9 @@ export class BotMemoryStore {
            WHERE status != 'queued'
              AND NOT (settlement_status IS NOT NULL AND settled_at IS NULL)
              AND (
-               (status != 'failed' AND (fallback_reason IS NULL OR TRIM(fallback_reason) = '') AND created_at < ?)
+               (status NOT IN ('failed', 'blocked_budget', 'blocked_rate_limit', 'blocked_paused')
+                AND (fallback_reason IS NULL OR TRIM(fallback_reason) = '')
+                AND created_at < ?)
                OR created_at < ?
              )
            ORDER BY created_at ASC, rowid ASC
@@ -10095,8 +10189,12 @@ export class BotMemoryStore {
          )`,
       )
       .run(cutoffIso, errorCutoffIso, maxDelete) as { changes?: number };
+    const deleted = Number(result?.changes ?? 0);
+    if (deleted > 0) {
+      this.bumpTaskWriteGen();
+    }
     return {
-      deleted: Number(result?.changes ?? 0),
+      deleted,
       cutoffIso,
       errorCutoffIso,
     };
@@ -10384,6 +10482,21 @@ export class BotMemoryStore {
     sinceIso: string,
     limit = 300,
   ): BotTaskEvent[] {
+    return this.listRecentTaskEventsWithActivityForBots(botIds, sinceIso, limit).map(
+      (entry) => entry.event,
+    );
+  }
+
+  /**
+   * Lists recent task events with an accurate `taskIsActive` flag scoped strictly to
+   * tasks owned by `botIds` so private tasks on invisible bots never leak active state
+   * or cause false `droppedActiveCount` mismatches.
+   */
+  listRecentTaskEventsWithActivityForBots(
+    botIds: readonly string[],
+    sinceIso: string,
+    limit = 300,
+  ): Array<{ event: BotTaskEvent; taskIsActive: boolean }> {
     if (this.closed || botIds.length === 0) return [];
     const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
     if (unique.length === 0) return [];
@@ -10391,8 +10504,12 @@ export class BotMemoryStore {
     const placeholders = unique.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
-        `SELECT e.* FROM bot_task_events e
-         LEFT JOIN bot_tasks t ON t.task_id = e.task_id
+        `SELECT e.*,
+                CASE WHEN t.status IN ('pending', 'in_progress', 'waiting', 'blocked') THEN 1 ELSE 0 END AS _task_is_active
+         FROM bot_task_events e
+         LEFT JOIN bot_tasks t
+           ON t.task_id = e.task_id
+          AND t.owner_bot_id IN (${placeholders})
          WHERE (e.from_bot_id IN (${placeholders}) OR e.to_bot_id IN (${placeholders}))
            AND (
              t.status IN ('pending', 'in_progress', 'waiting', 'blocked')
@@ -10408,8 +10525,11 @@ export class BotMemoryStore {
            e.rowid DESC
          LIMIT ?`,
       )
-      .all(...unique, ...unique, sinceIso, bounded) as Record<string, unknown>[];
-    return rows.map((r) => this.mapTaskEventRow(r));
+      .all(...unique, ...unique, ...unique, sinceIso, bounded) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      event: this.mapTaskEventRow(r),
+      taskIsActive: Number(r._task_is_active ?? 0) === 1,
+    }));
   }
 
   countRecentTaskEventsForBots(
@@ -10426,14 +10546,16 @@ export class BotMemoryStore {
            COUNT(*) AS total,
            SUM(CASE WHEN t.status IN ('pending', 'in_progress', 'waiting', 'blocked') THEN 1 ELSE 0 END) AS active
          FROM bot_task_events e
-         LEFT JOIN bot_tasks t ON t.task_id = e.task_id
+         LEFT JOIN bot_tasks t
+           ON t.task_id = e.task_id
+          AND t.owner_bot_id IN (${placeholders})
          WHERE (e.from_bot_id IN (${placeholders}) OR e.to_bot_id IN (${placeholders}))
            AND (
              t.status IN ('pending', 'in_progress', 'waiting', 'blocked')
              OR e.created_at >= ?
            )`,
       )
-      .get(...unique, ...unique, sinceIso) as
+      .get(...unique, ...unique, ...unique, sinceIso) as
       | { total?: number; active?: number | null }
       | undefined;
     return {

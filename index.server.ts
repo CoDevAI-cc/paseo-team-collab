@@ -438,10 +438,12 @@ export default function contribute(
   const hostSnapshotService = new HostSnapshotService();
   const botTaskCacheAbort = new AbortController();
 
+  let botGraphServiceRef: BotGraphService | null = null;
   const invalidateSnapshotCache = () => {
     snapshotGeneration += 1;
     snapshotCache = null;
     hostSnapshotService.invalidateWorkspaces();
+    botGraphServiceRef?.invalidateTopologyCache();
     invalidateRpcReadCache(SNAPSHOT_CACHE_BUCKETS);
   };
 
@@ -543,7 +545,6 @@ export default function contribute(
     }
   };
 
-  let botGraphServiceRef: BotGraphService | null = null;
   // Invariant: bots.list / bots.get / bots.brain_read do not embed unmanaged non-task-linked agent state, so !isManaged && !isTaskLinked only invalidates SNAPSHOT_CACHE_BUCKETS.
   const invalidateAgentLifecycleCaches = (isManaged: boolean, isTaskLinked: boolean): void => {
     if (isManaged || isTaskLinked) {

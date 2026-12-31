@@ -146,6 +146,15 @@ commandCenterSummary?: {
    - 入参：`{ actorMemberId, targetBotId, title (1..160), summary (0..4000), priority?, iconKey? (10 图标白名单), idempotencyKey? }`
    - 语义：校验 `actorMemberId` 对 `targetBotId` 权限 → 创建任务并持久化 `icon_key` → 触发直派委派 → 广播 `notifyGraphSync`。
 
+#### 幂等键存储与冲突错误码约定（PR-2）
+
+- **幂等键（`idempotencyKey`）**：不新增 SQLite 幂等表；使用有界内存 TTL 表（按 `${actorMemberId}\0${rpcName}\0${idempotencyKey}` 分键，默认 TTL `5` 分钟、上限 `1000` 条 LRU 淘汰）缓存首次成功结果，防止双击/网络重试重复建委派。进程重启后的跨重启并发保护由 SQLite 乐观锁 `expectedUpdatedAt` 与线程结算态 `delegation_settled_at` 兜底。
+- **标准错误码**：
+  - `CONFLICT_STALE_VERSION`：`expectedUpdatedAt` 与数据库当前 `updated_at` 不一致（拒绝静默覆盖）；
+  - `CONFLICT_ALREADY_SETTLED`：目标线程已结算或任务已处终态且不支持该动作；
+  - `PERMISSION_DENIED`：`actorMemberId` 对来源线程、任务或目标 Bot 无操作权限；
+  - `INVALID_TARGET_BOT`：`targetBotId` 不存在、已隐藏/停用或不允许派发。
+
 ## 3. PR-3 ~ PR-5 边界约束
 
 - 前端通过 CSS 变量实现深/浅双主题（对比度 >= 4.5:1），禁止 `filter: invert()` 与外部 CDN；

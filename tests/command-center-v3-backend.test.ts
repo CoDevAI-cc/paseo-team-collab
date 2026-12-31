@@ -670,4 +670,291 @@ describe("Command Center v3 PR-1 backend snapshot, auth, aggregation, and cache"
     await graphService.getTopology({ actorMemberId: "member-a", mode: "full" });
     expect(workspaceFetchCount).toBe(4);
   });
+
+  it("H1: protects blocked_budget, blocked_rate_limit, and blocked_paused runs inside errorRetentionDays", () => {
+    const bot = makeTeamBot("guard-bot", "Guard", "member-a", "team-alpha");
+    botStore.upsertBot(bot);
+    const nowMs = Date.parse("2026-12-30T10:00:00.000Z");
+    const dayMs = 24 * 60 * 60 * 1000;
+    const fifteenDaysAgo = new Date(nowMs - 15 * dayMs).toISOString();
+
+    for (const status of ["blocked_budget", "blocked_rate_limit", "blocked_paused"] as const) {
+      memoryStore.recordTriggerRun({
+        runId: `run_${status}`,
+        botId: bot.id,
+        source: "schedule",
+        triggerId: "sch_1",
+        status,
+        summary: status,
+        createdAt: fifteenDaysAgo,
+      });
+    }
+    memoryStore.recordTriggerRun({
+      runId: "run_old_completed_15d",
+      botId: bot.id,
+      source: "schedule",
+      triggerId: "sch_1",
+      status: "completed",
+      summary: "ok",
+      createdAt: fifteenDaysAgo,
+    });
+
+    const res = memoryStore.pruneExpiredTriggerRuns({
+      retentionDays: 14,
+      errorRetentionDays: 30,
+      nowMs,
+    });
+    expect(res.deleted).toBe(1);
+    const remaining = memoryStore
+      .listRecentTriggerRunsForBots([bot.id], new Date(nowMs - 40 * dayMs).toISOString(), 20)
+      .map((r) => r.runId)
+      .sort();
+    expect(remaining).toEqual([
+      "run_blocked_budget",
+      "run_blocked_paused",
+      "run_blocked_rate_limit",
+    ]);
+  });
+
+  it("H2: does not count invisible private bot task events as droppedActiveCount or leak active state", async () => {
+    const botA = makeTeamBot("bot-a-vis", "BotA", "member-a", "team-alpha");
+    botStore.upsertBot(botA);
+    const botBPriv = makePersonalBot("bot-b-hid", "BotBPriv", "member-b");
+    botStore.upsertBot(botBPriv);
+    const nowMs = Date.parse("2026-12-30T10:00:00.000Z");
+    const nowIso = new Date(nowMs).toISOString();
+
+    const secretTask = memoryStore.createTask({
+      ownerBotId: botBPriv.id,
+      title: "Private Secret Task",
+      status: "in_progress",
+      nowIso,
+    });
+    memoryStore.appendTaskEvent({
+      taskId: secretTask.taskId,
+      eventKind: "dispatched_to_bot",
+      fromBotId: botA.id,
+      toBotId: botBPriv.id,
+      actorKind: "bot",
+      actorId: botA.id,
+      summary: "Cross event",
+      createdAt: nowIso,
+    });
+
+    const sinceIso = new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString();
+    expect(memoryStore.countRecentTaskEventsForBots([botA.id], sinceIso)).toEqual({
+      total: 1,
+      active: 0,
+    });
+
+    const graphService = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      usageLedger,
+      getHostId: () => "host-test",
+      getRosterMembers: () => roster,
+      topologyCacheTtlMs: 0,
+    });
+    const payload = await graphService.getTopology({
+      actorMemberId: "member-a",
+      mode: "full",
+      nowMs,
+    });
+    expect(payload.droppedCounts?.taskEvents).toBe(0);
+    expect(payload.droppedActiveCount).toBe(0);
+    expect(JSON.stringify(payload)).not.toContain("Private Secret Task");
+
+    // Also verify when >500 visible active tasks exist (task #501 excluded from rawRecentTasks),
+    // returned events for that task are NOT miscounted as droppedActiveTaskEvents.
+    const oldestActiveTask = memoryStore.createTask({
+      ownerBotId: botA.id,
+      title: "Active 501",
+      status: "in_progress",
+      nowIso: new Date(nowMs - 25 * 24 * 60 * 60 * 1000).toISOString(),
+    });
+    for (let i = 0; i < 500; i += 1) {
+      memoryStore.createTask({
+        ownerBotId: botA.id,
+        title: `Newer Active ${i}`,
+        status: "in_progress",
+        nowIso: new Date(nowMs - i * 1000).toISOString(),
+      });
+    }
+    memoryStore.appendTaskEvent({
+      taskId: oldestActiveTask.taskId,
+      eventKind: "status_changed",
+      fromBotId: botA.id,
+      toBotId: botA.id,
+      actorKind: "bot",
+      actorId: botA.id,
+      summary: "Still active beyond 500 tasks",
+      createdAt: nowIso,
+    });
+    const over500Payload = await graphService.getTopology({
+      actorMemberId: "member-a",
+      mode: "full",
+      nowMs,
+    });
+    // 1 task dropped due to 500 cap; 500 createTask auto-events + 2 oldest + 1 cross-bot = 503 total, 300 returned => 203 dropped.
+    // All 300 returned events are visible active (502 visible active total, excluding private Bot B's task), so droppedActiveTaskEvents = 202.
+    expect(over500Payload.droppedCounts?.tasks).toBe(1);
+    expect(over500Payload.droppedCounts?.taskEvents).toBe(203);
+    expect(over500Payload.droppedActiveCount).toBe(203);
+    const oldestEvents = memoryStore
+      .listRecentTaskEventsWithActivityForBots([botA.id], sinceIso, 300)
+      .filter((entry) => entry.event.taskId === oldestActiveTask.taskId);
+    expect(oldestEvents.length).toBeGreaterThanOrEqual(1);
+    expect(oldestEvents.every((entry) => entry.taskIsActive)).toBe(true);
+  });
+
+  it("H3: avoids double-counting parent rootTaskIds, preserves distinct delegations under same root, and keeps bucket.count for itemless edges", () => {
+    const childTreeEdges: BotGraphTopologyEdge[] = [
+      {
+        edgeKey: "e_tasks",
+        kind: "cross_bot_task",
+        layer: "active",
+        fromNodeKey: "bot:a",
+        toNodeKey: "bot:b",
+        count: 2,
+        severity: "normal",
+        rootTaskIds: ["tsk_root"],
+        items: [
+          {
+            kind: "task",
+            id: "tsk_sub1",
+            title: "Sub 1",
+            status: "in_progress",
+            rootTaskId: "tsk_root",
+            createdAt: "2026-12-30T08:00:00.000Z",
+          },
+          {
+            kind: "task",
+            id: "tsk_sub2",
+            title: "Sub 2",
+            status: "done",
+            rootTaskId: "tsk_root",
+            createdAt: "2026-12-30T08:01:00.000Z",
+          },
+        ],
+      },
+      {
+        edgeKey: "e_dels",
+        kind: "delegation",
+        layer: "active",
+        fromNodeKey: "bot:a",
+        toNodeKey: "bot:b",
+        count: 2,
+        severity: "normal",
+        rootTaskIds: ["tsk_root"],
+        items: [
+          {
+            kind: "delegation",
+            id: "del_1",
+            title: "Del 1",
+            status: "running",
+            rootTaskId: "tsk_root",
+            createdAt: "2026-12-30T08:02:00.000Z",
+          },
+          {
+            kind: "delegation",
+            id: "del_2",
+            title: "Del 2",
+            status: "completed",
+            rootTaskId: "tsk_root",
+            createdAt: "2026-12-30T08:03:00.000Z",
+          },
+        ],
+      },
+    ];
+    const deduped = dedupeCrossKindEdgeItems(childTreeEdges);
+    expect(deduped.dedupedTaskCount).toBe(2);
+    expect(deduped.dedupedTaskIds).toEqual(["tsk_sub1", "tsk_sub2"]);
+    expect(deduped.dedupedCount).toBe(4);
+
+    const itemlessEdge: BotGraphTopologyEdge = {
+      edgeKey: "ws_link_5",
+      kind: "workspace_link",
+      layer: "active",
+      fromNodeKey: "bot:a",
+      toNodeKey: "ws:w1",
+      count: 5,
+      severity: "normal",
+      rootTaskIds: [],
+      items: [],
+    };
+    const aggregated = aggregateFoldedTopologyEdges([itemlessEdge], (k) => k);
+    expect(aggregated).toHaveLength(1);
+    expect(aggregated[0]?.count).toBe(5);
+    expect(aggregated[0]?.dedupedCount).toBe(5);
+  });
+
+  it("M2 & M4: handles case-insensitive actor/team cache keys, TOCTOU in-flight invalidation, and live-mode zero trigger scan", async () => {
+    const bot = makeTeamBot("team-bot-cache", "TeamCache", "member-a", "team-alpha");
+    botStore.upsertBot(bot);
+
+    let currentRoster: TeamMemberProfile[] = [
+      makeMember("member-a", "Alice", ["team-alpha"]),
+      makeMember("member-b", "Bob", ["team-alpha"]),
+    ];
+
+    let callIndex = 0;
+    const deferredResolvers: Array<(val: []) => void> = [];
+    const listTriggerRunsSpy = vi.spyOn(memoryStore, "listRecentTriggerRunsForBots");
+    const listSummaryRowsSpy = vi.spyOn(memoryStore, "listTriggerRunSummaryRowsForBots");
+    const countTriggerRunsSpy = vi.spyOn(memoryStore, "countRecentTriggerRunsForBots");
+    const summarizeTriggerRunsSpy = vi.spyOn(memoryStore, "summarizeTriggerRunsForBots");
+
+    const graphService = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      usageLedger,
+      getHostId: () => "host-test",
+      getRosterMembers: () => currentRoster,
+      topologyCacheTtlMs: 3_000,
+      listWorkspaces: async () => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          return new Promise<[]>((resolve) => {
+            deferredResolvers.push(resolve);
+          });
+        }
+        return [];
+      },
+    });
+
+    // TOCTOU race: req1 starts and hangs; write invalidates; req2 runs fresh; req1 resolves late and must NOT poison cache
+    const req1 = graphService.getTopology({ actorMemberId: "Member-A", mode: "full" });
+    graphService.invalidateTopologyCache();
+    const req2 = await graphService.getTopology({ actorMemberId: "member-a", mode: "full" });
+    expect(callIndex).toBe(2);
+    deferredResolvers[0]?.([]);
+    await req1;
+
+    // Subsequent call within TTL reuses req2 (NOT req1)
+    const req3 = await graphService.getTopology({ actorMemberId: "member-a", mode: "full" });
+    expect(callIndex).toBe(2);
+    expect(req3).toBe(req2);
+
+    // Roster team change immediately alters cache key (M2)
+    currentRoster = [
+      makeMember("member-a", "Alice", ["team-alpha"]),
+      makeMember("member-b", "Bob", ["team-beta"]),
+    ];
+    await graphService.getTopology({ actorMemberId: "member-a", mode: "full" });
+    expect(callIndex).toBe(3);
+
+    // Live mode strictly skips all 30d trigger_runs queries (M4)
+    listTriggerRunsSpy.mockClear();
+    listSummaryRowsSpy.mockClear();
+    countTriggerRunsSpy.mockClear();
+    summarizeTriggerRunsSpy.mockClear();
+    const livePayload = await graphService.getTopology({ actorMemberId: "member-a", mode: "live" });
+    expect(livePayload.triggerRunSummary).toBeUndefined();
+    expect(listTriggerRunsSpy).not.toHaveBeenCalled();
+    expect(listSummaryRowsSpy).not.toHaveBeenCalled();
+    expect(countTriggerRunsSpy).not.toHaveBeenCalled();
+    expect(summarizeTriggerRunsSpy).not.toHaveBeenCalled();
+  });
 });

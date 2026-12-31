@@ -1172,34 +1172,70 @@ export interface BotGraphCrossKindEdgeDedupeResult {
 }
 
 /**
- * Deduplicate edge items across multiple semantic edge kinds by `taskId`
- * (falling back to `rootTaskId`, then stable `<item.kind>:<item.id>` key).
+ * Deduplicate edge items across multiple semantic edge kinds.
+ *
+ * Rules:
+ * - Every `item.kind === "task"` contributes its `item.id` to `dedupedTaskIdSet` and `task:<id>` to `dedupedEntityKeySet`.
+ * - Child task items (`rootTaskId !== item.id`) suppress their parent `rootTaskId` from being double-counted via `edge.rootTaskIds`.
+ * - Non-`task` items (e.g. `delegation`) collapse to `task:<rootTaskId>` only when there is no child-task ambiguity
+ *   and no second distinct non-`task` item of the same kind sharing that `rootTaskId`; otherwise they keep `<kind>:<id>`.
  */
 export function dedupeCrossKindEdgeItems(
   edges: ReadonlyArray<Pick<BotGraphTopologyEdge, "items" | "rootTaskIds">>,
 ): BotGraphCrossKindEdgeDedupeResult {
   const dedupedTaskIdSet = new Set<string>();
+  const childTaskRootIds = new Set<string>();
+  const nonTaskIdsByKindAndRoot = new Map<string, Set<string>>();
   const itemByKey = new Map<string, BotGraphEdgeItemSummary>();
-  const dedupedEntityKeySet = new Set<string>();
 
   for (const edge of edges) {
-    for (const rootId of edge.rootTaskIds) {
-      if (rootId) {
-        dedupedTaskIdSet.add(rootId);
-      }
-    }
     for (const item of edge.items) {
-      const taskId = item.kind === "task" ? item.id : item.rootTaskId?.trim() || null;
-      const entityKey = taskId ? `task:${taskId}` : `${item.kind}:${item.id}`;
-      if (taskId) {
-        dedupedTaskIdSet.add(taskId);
-      }
-      dedupedEntityKeySet.add(entityKey);
       const itemKey = `${item.kind}:${item.id}`;
       if (!itemByKey.has(itemKey)) {
         itemByKey.set(itemKey, item);
       }
+      const rootId = item.rootTaskId?.trim() || null;
+      if (item.kind === "task") {
+        dedupedTaskIdSet.add(item.id);
+        if (rootId && rootId !== item.id) {
+          childTaskRootIds.add(rootId);
+        }
+      } else if (rootId) {
+        const groupKey = `${item.kind}\0${rootId}`;
+        let idSet = nonTaskIdsByKindAndRoot.get(groupKey);
+        if (!idSet) {
+          idSet = new Set<string>();
+          nonTaskIdsByKindAndRoot.set(groupKey, idSet);
+        }
+        idSet.add(item.id);
+      }
     }
+  }
+
+  for (const edge of edges) {
+    for (const rawRootId of edge.rootTaskIds) {
+      const rootId = rawRootId?.trim();
+      if (rootId && !childTaskRootIds.has(rootId)) {
+        dedupedTaskIdSet.add(rootId);
+      }
+    }
+  }
+
+  const dedupedEntityKeySet = new Set<string>();
+  for (const item of itemByKey.values()) {
+    if (item.kind === "task") {
+      dedupedEntityKeySet.add(`task:${item.id}`);
+      continue;
+    }
+    const rootId = item.rootTaskId?.trim() || null;
+    if (rootId) {
+      const siblings = nonTaskIdsByKindAndRoot.get(`${item.kind}\0${rootId}`)?.size ?? 1;
+      if (!childTaskRootIds.has(rootId) && siblings === 1) {
+        dedupedEntityKeySet.add(`task:${rootId}`);
+        continue;
+      }
+    }
+    dedupedEntityKeySet.add(`${item.kind}:${item.id}`);
   }
 
   const items = Array.from(itemByKey.values()).sort((a, b) =>
@@ -1280,11 +1316,15 @@ export function aggregateFoldedTopologyEdges(
     }
   }
 
+  // Compatibility boundary: edges stay bucketed by `primaryKind` so semantic kinds remain distinct.
+  // Use `dedupeCrossKindEdgeItems(edges)` directly when computing merged counts across different kinds.
   const out: BotGraphAggregatedTopologyEdge[] = [];
   for (const bucket of buckets.values()) {
     const deduped = dedupeCrossKindEdgeItems(bucket.sourceEdges);
-    const dedupedCount =
-      deduped.dedupedCount > 0 ? deduped.dedupedCount : Math.max(1, deduped.dedupedTaskCount);
+    let dedupedCount = deduped.dedupedCount;
+    if (dedupedCount === 0) {
+      dedupedCount = deduped.dedupedTaskCount > 0 ? deduped.dedupedTaskCount : bucket.count;
+    }
     if (bucket.sourceEdges.length === 1) {
       const only = bucket.sourceEdges[0]!;
       out.push({
