@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import {
@@ -31,6 +31,7 @@ export interface BotCommandCenterDelegateModalProps {
   workspaces: readonly BotGraphTopologyWorkspaceGroup[];
   palette: CommandCenterPalette;
   theme: PluginTheme;
+  compact?: boolean;
   onClose(): void;
   onDelegated(result: TeamCollabBotsDirectDelegateOutput, meta: { targetBotName: string }): void;
 }
@@ -57,6 +58,7 @@ export function BotCommandCenterDelegateModal({
   workspaces,
   palette,
   theme,
+  compact = false,
   onClose,
   onDelegated,
 }: BotCommandCenterDelegateModalProps) {
@@ -198,227 +200,181 @@ export function BotCommandCenterDelegateModal({
     }
   };
 
-  return (
-    <Modal
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) handleClose();
-      }}
-      title={t("botGraph.delegateModalTitle")}
-      icon={<Icon name="Send" size={16} color={palette.accent} />}
-    >
-      <Modal.Content style={[styles.modalBody, { backgroundColor: palette.surface1 }]}>
-        <View style={styles.fieldGroup}>
+  const chipHitSlop = compact ? ({ top: 4, bottom: 4, left: 2, right: 2 } as const) : undefined;
+  const formFields = (
+    <>
+      <View style={styles.fieldGroup}>
+        <Text style={[styles.label, { color: palette.textSecondary }]}>
+          {t("botGraph.delegateTargetLabel")}
+        </Text>
+        <View style={styles.chipWrap}>
+          {selectableBots.map((bot) => {
+            const selected = bot.botId === targetBotId;
+            const shortLabel = bot.shortName?.trim() || sanitizeLiveText(bot.name) || bot.botId;
+            return (
+              <Pressable
+                key={bot.botId}
+                testID={`cc-delegate-target-${bot.botId}`}
+                accessibilityRole="button"
+                accessibilityLabel={shortLabel}
+                accessibilityState={{ selected }}
+                hitSlop={chipHitSlop}
+                disabled={submitting}
+                onPress={() => {
+                  setTargetBotId(bot.botId);
+                  setErrorText(null);
+                }}
+                style={[
+                  styles.botChip,
+                  compact && styles.botChipCompact,
+                  {
+                    backgroundColor: selected ? palette.accentSoft : palette.surface2,
+                    borderColor: selected ? palette.accent : palette.border,
+                  },
+                ]}
+              >
+                <BotAvatar
+                  avatar={bot.avatar}
+                  avatarDataUri={bot.avatarDataUri}
+                  size={18}
+                  status={bot.status}
+                  showBadges={false}
+                  theme={theme}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.botChipText,
+                    {
+                      color: selected ? palette.accent : palette.text,
+                      fontWeight: selected ? "600" : "500",
+                    },
+                  ]}
+                >
+                  {shortLabel}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+
+      <View style={styles.fieldRow}>
+        <View style={[styles.fieldGroup, styles.flexHalf]}>
           <Text style={[styles.label, { color: palette.textSecondary }]}>
-            {t("botGraph.delegateTargetLabel")}
+            {t("botGraph.delegatePriorityLabel")}
           </Text>
           <View style={styles.chipWrap}>
-            {selectableBots.map((bot) => {
-              const selected = bot.botId === targetBotId;
-              const shortLabel = bot.shortName?.trim() || sanitizeLiveText(bot.name) || bot.botId;
+            {PRIORITY_OPTIONS.map((opt) => {
+              const selected = priority === opt.value;
               return (
                 <Pressable
-                  key={bot.botId}
-                  testID={`cc-delegate-target-${bot.botId}`}
+                  key={opt.value}
+                  testID={`cc-delegate-priority-${opt.value}`}
                   accessibilityRole="button"
-                  accessibilityLabel={shortLabel}
                   accessibilityState={{ selected }}
+                  hitSlop={chipHitSlop}
                   disabled={submitting}
-                  onPress={() => {
-                    setTargetBotId(bot.botId);
-                    setErrorText(null);
-                  }}
+                  onPress={() => setPriority(opt.value)}
                   style={[
-                    styles.botChip,
+                    styles.smallChip,
+                    compact && styles.smallChipCompact,
                     {
                       backgroundColor: selected ? palette.accentSoft : palette.surface2,
                       borderColor: selected ? palette.accent : palette.border,
                     },
                   ]}
                 >
-                  <BotAvatar
-                    avatar={bot.avatar}
-                    avatarDataUri={bot.avatarDataUri}
-                    size={18}
-                    status={bot.status}
-                    showBadges={false}
-                    theme={theme}
-                  />
                   <Text
-                    numberOfLines={1}
                     style={[
-                      styles.botChipText,
+                      styles.smallChipText,
                       {
                         color: selected ? palette.accent : palette.text,
-                        fontWeight: selected ? "600" : "500",
+                        fontWeight: selected ? "600" : "400",
                       },
                     ]}
                   >
-                    {shortLabel}
+                    {t(opt.labelKey)}
                   </Text>
                 </Pressable>
               );
             })}
           </View>
         </View>
+      </View>
 
-        <View style={styles.fieldRow}>
-          <View style={[styles.fieldGroup, styles.flexHalf]}>
-            <Text style={[styles.label, { color: palette.textSecondary }]}>
-              {t("botGraph.delegatePriorityLabel")}
-            </Text>
-            <View style={styles.chipWrap}>
-              {PRIORITY_OPTIONS.map((opt) => {
-                const selected = priority === opt.value;
-                return (
-                  <Pressable
-                    key={opt.value}
-                    testID={`cc-delegate-priority-${opt.value}`}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected }}
-                    disabled={submitting}
-                    onPress={() => setPriority(opt.value)}
-                    style={[
-                      styles.smallChip,
-                      {
-                        backgroundColor: selected ? palette.accentSoft : palette.surface2,
-                        borderColor: selected ? palette.accent : palette.border,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.smallChipText,
-                        {
-                          color: selected ? palette.accent : palette.text,
-                          fontWeight: selected ? "600" : "400",
-                        },
-                      ]}
-                    >
-                      {t(opt.labelKey)}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-        </View>
-
-        {selectableWorkspaces.length > 0 ? (
-          <View style={styles.fieldGroup}>
-            <Text style={[styles.label, { color: palette.textSecondary }]}>
-              {workspaces.length > selectableWorkspaces.length
-                ? t("botGraph.delegateWorkspaceLabelPartial", {
-                    shown: selectableWorkspaces.length,
-                    total: workspaces.length,
-                  })
-                : t("botGraph.delegateWorkspaceLabel", {
-                    count: selectableWorkspaces.length,
-                  })}
-            </Text>
-            <ScrollView style={styles.workspaceScroll} contentContainerStyle={styles.chipWrap}>
-              <Pressable
-                testID="cc-delegate-ws-auto"
-                accessibilityRole="button"
-                accessibilityState={{ selected: workspaceId === null }}
-                disabled={submitting}
-                onPress={() => setWorkspaceId(null)}
+      {selectableWorkspaces.length > 0 ? (
+        <View style={styles.fieldGroup}>
+          <Text style={[styles.label, { color: palette.textSecondary }]}>
+            {workspaces.length > selectableWorkspaces.length
+              ? t("botGraph.delegateWorkspaceLabelPartial", {
+                  shown: selectableWorkspaces.length,
+                  total: workspaces.length,
+                })
+              : t("botGraph.delegateWorkspaceLabel", {
+                  count: selectableWorkspaces.length,
+                })}
+          </Text>
+          <ScrollView
+            style={[styles.workspaceScroll, compact && styles.workspaceScrollCompact]}
+            contentContainerStyle={styles.chipWrap}
+          >
+            <Pressable
+              testID="cc-delegate-ws-auto"
+              accessibilityRole="button"
+              accessibilityState={{ selected: workspaceId === null }}
+              hitSlop={chipHitSlop}
+              disabled={submitting}
+              onPress={() => setWorkspaceId(null)}
+              style={[
+                styles.smallChip,
+                compact && styles.smallChipCompact,
+                {
+                  backgroundColor: workspaceId === null ? palette.accentSoft : palette.surface2,
+                  borderColor: workspaceId === null ? palette.accent : palette.border,
+                },
+              ]}
+            >
+              <Text
                 style={[
-                  styles.smallChip,
+                  styles.smallChipText,
                   {
-                    backgroundColor: workspaceId === null ? palette.accentSoft : palette.surface2,
-                    borderColor: workspaceId === null ? palette.accent : palette.border,
+                    color: workspaceId === null ? palette.accent : palette.text,
+                    fontWeight: workspaceId === null ? "600" : "400",
                   },
                 ]}
               >
-                <Text
-                  style={[
-                    styles.smallChipText,
-                    {
-                      color: workspaceId === null ? palette.accent : palette.text,
-                      fontWeight: workspaceId === null ? "600" : "400",
-                    },
-                  ]}
-                >
-                  {t("botGraph.delegateWorkspaceAuto")}
-                </Text>
-              </Pressable>
-              {selectableWorkspaces.map((ws) => {
-                const wsId = ws.workspaceId!;
-                const selected = workspaceId === wsId;
-                const label = sanitizeLiveText(formatWorkspaceLabel(ws)) || wsId;
-                return (
-                  <Pressable
-                    key={wsId}
-                    testID={`cc-delegate-ws-${wsId}`}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected }}
-                    disabled={submitting}
-                    onPress={() => setWorkspaceId(wsId)}
-                    style={[
-                      styles.smallChip,
-                      {
-                        backgroundColor: selected ? palette.accentSoft : palette.surface2,
-                        borderColor: selected ? palette.accent : palette.border,
-                      },
-                    ]}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.smallChipText,
-                        {
-                          color: selected ? palette.accent : palette.text,
-                          fontWeight: selected ? "600" : "400",
-                        },
-                      ]}
-                    >
-                      {label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          </View>
-        ) : null}
-
-        <View style={styles.fieldGroup}>
-          <Text style={[styles.label, { color: palette.textSecondary }]}>
-            {t("botGraph.delegateIconLabel")}
-          </Text>
-          <View testID="cc-delegate-icon-grid" style={styles.iconGrid}>
-            {BOT_TASK_ICON_KEYS.map((key) => {
-              const meta = BOT_TASK_ICON_META[key];
-              const selected = iconKey === key;
-              const label = t(meta.labelKey);
+                {t("botGraph.delegateWorkspaceAuto")}
+              </Text>
+            </Pressable>
+            {selectableWorkspaces.map((ws) => {
+              const wsId = ws.workspaceId!;
+              const selected = workspaceId === wsId;
+              const label = sanitizeLiveText(formatWorkspaceLabel(ws)) || wsId;
               return (
                 <Pressable
-                  key={key}
-                  testID={`cc-delegate-icon-${key}`}
+                  key={wsId}
+                  testID={`cc-delegate-ws-${wsId}`}
                   accessibilityRole="button"
-                  accessibilityLabel={label}
                   accessibilityState={{ selected }}
+                  hitSlop={chipHitSlop}
                   disabled={submitting}
-                  onPress={() => setIconKey(key)}
+                  onPress={() => setWorkspaceId(wsId)}
                   style={[
-                    styles.iconOption,
+                    styles.smallChip,
+                    compact && styles.smallChipCompact,
                     {
                       backgroundColor: selected ? palette.accentSoft : palette.surface2,
                       borderColor: selected ? palette.accent : palette.border,
                     },
                   ]}
                 >
-                  <Icon
-                    name={meta.lucideName}
-                    size={16}
-                    color={selected ? palette.accent : palette.textSecondary}
-                  />
                   <Text
                     numberOfLines={1}
                     style={[
-                      styles.iconOptionLabel,
+                      styles.smallChipText,
                       {
-                        color: selected ? palette.accent : palette.textMuted,
+                        color: selected ? palette.accent : palette.text,
                         fontWeight: selected ? "600" : "400",
                       },
                     ]}
@@ -428,125 +384,239 @@ export function BotCommandCenterDelegateModal({
                 </Pressable>
               );
             })}
-          </View>
+          </ScrollView>
         </View>
+      ) : null}
 
-        <View style={styles.fieldGroup}>
-          <Text style={[styles.label, { color: palette.textSecondary }]}>
-            {t("botGraph.delegateTitleLabel")}
-          </Text>
-          <TextInput
-            testID="cc-delegate-title-input"
-            autoFocus
-            value={title}
-            onChangeText={(next: string) => {
-              setTitle(next);
-              if (errorText) setErrorText(null);
-            }}
-            maxLength={160}
-            editable={!submitting}
-            placeholder={t("botGraph.delegateTitlePlaceholder")}
-            placeholderTextColor={palette.textMuted}
-            accessibilityLabel={t("botGraph.delegateTitleLabel")}
-            style={[
-              styles.textInput,
-              {
-                color: palette.text,
-                backgroundColor: palette.bg,
-                borderColor: errorText && !title.trim() ? palette.bad : palette.borderStrong,
-              },
-            ]}
-          />
+      <View style={styles.fieldGroup}>
+        <Text style={[styles.label, { color: palette.textSecondary }]}>
+          {t("botGraph.delegateIconLabel")}
+        </Text>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          testID="cc-delegate-icon-grid"
+          contentContainerStyle={styles.iconStripContent}
+        >
+          {BOT_TASK_ICON_KEYS.map((key) => {
+            const meta = BOT_TASK_ICON_META[key];
+            const selected = iconKey === key;
+            const label = t(meta.labelKey);
+            return (
+              <Pressable
+                key={key}
+                testID={`cc-delegate-icon-${key}`}
+                accessibilityRole="button"
+                accessibilityLabel={label}
+                accessibilityState={{ selected }}
+                disabled={submitting}
+                onPress={() => setIconKey(key)}
+                style={[
+                  styles.iconOption,
+                  {
+                    backgroundColor: selected ? palette.accentSoft : palette.surface2,
+                    borderColor: selected ? palette.accent : palette.border,
+                  },
+                ]}
+              >
+                <Icon
+                  name={meta.lucideName}
+                  size={16}
+                  color={selected ? palette.accent : palette.textSecondary}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.iconOptionLabel,
+                    {
+                      color: selected ? palette.accent : palette.textMuted,
+                      fontWeight: selected ? "600" : "400",
+                    },
+                  ]}
+                >
+                  {label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </View>
+
+      <View style={styles.fieldGroup}>
+        <Text style={[styles.label, { color: palette.textSecondary }]}>
+          {t("botGraph.delegateTitleLabel")}
+        </Text>
+        <TextInput
+          testID="cc-delegate-title-input"
+          autoFocus={!compact}
+          value={title}
+          onChangeText={(next: string) => {
+            setTitle(next);
+            if (errorText) setErrorText(null);
+          }}
+          maxLength={160}
+          editable={!submitting}
+          placeholder={t("botGraph.delegateTitlePlaceholder")}
+          placeholderTextColor={palette.textMuted}
+          accessibilityLabel={t("botGraph.delegateTitleLabel")}
+          style={[
+            styles.textInput,
+            {
+              color: palette.text,
+              backgroundColor: palette.bg,
+              borderColor: errorText && !title.trim() ? palette.bad : palette.borderStrong,
+            },
+          ]}
+        />
+      </View>
+
+      <View style={styles.fieldGroup}>
+        <Text style={[styles.label, { color: palette.textSecondary }]}>
+          {t("botGraph.delegateSummaryLabel")}
+        </Text>
+        <TextInput
+          testID="cc-delegate-summary-input"
+          value={summary}
+          onChangeText={setSummary}
+          maxLength={4000}
+          multiline
+          editable={!submitting}
+          placeholder={t("botGraph.delegateSummaryPlaceholder")}
+          placeholderTextColor={palette.textMuted}
+          accessibilityLabel={t("botGraph.delegateSummaryLabel")}
+          style={[
+            styles.textArea,
+            compact && styles.textAreaCompact,
+            {
+              color: palette.text,
+              backgroundColor: palette.bg,
+              borderColor: palette.border,
+            },
+          ]}
+        />
+      </View>
+
+      {errorText ? (
+        <View
+          testID="cc-delegate-error"
+          style={[
+            styles.errorBox,
+            { backgroundColor: palette.badSoft, borderColor: palette.badBorder },
+          ]}
+        >
+          <Icon name="AlertTriangle" size={12} color={palette.bad} />
+          <Text style={[styles.errorText, { color: palette.bad }]}>{errorText}</Text>
         </View>
+      ) : null}
+    </>
+  );
 
-        <View style={styles.fieldGroup}>
-          <Text style={[styles.label, { color: palette.textSecondary }]}>
-            {t("botGraph.delegateSummaryLabel")}
-          </Text>
-          <TextInput
-            testID="cc-delegate-summary-input"
-            value={summary}
-            onChangeText={setSummary}
-            maxLength={4000}
-            multiline
-            editable={!submitting}
-            placeholder={t("botGraph.delegateSummaryPlaceholder")}
-            placeholderTextColor={palette.textMuted}
-            accessibilityLabel={t("botGraph.delegateSummaryLabel")}
-            style={[
-              styles.textArea,
-              {
-                color: palette.text,
-                backgroundColor: palette.bg,
-                borderColor: palette.border,
-              },
-            ]}
-          />
-        </View>
+  const footerRow = (
+    <View
+      style={[
+        styles.footerRow,
+        compact && [styles.footerRowCompact, { borderTopColor: palette.border }],
+      ]}
+    >
+      <Pressable
+        testID="cc-delegate-cancel-btn"
+        accessibilityRole="button"
+        hitSlop={compact ? ({ top: 2, bottom: 2, left: 4, right: 4 } as const) : undefined}
+        disabled={submitting}
+        onPress={handleClose}
+        style={[
+          styles.secondaryBtn,
+          compact && styles.footerBtnCompact,
+          {
+            backgroundColor: palette.surface2,
+            borderColor: palette.border,
+            opacity: submitting ? 0.6 : 1,
+          },
+        ]}
+      >
+        <Text style={[styles.secondaryBtnText, { color: palette.text }]}>
+          {t("botGraph.delegateCancelAction")}
+        </Text>
+      </Pressable>
+      <Pressable
+        testID="cc-delegate-submit-btn"
+        accessibilityRole="button"
+        hitSlop={compact ? ({ top: 2, bottom: 2, left: 4, right: 4 } as const) : undefined}
+        disabled={submitting}
+        onPress={() => void handleSubmit()}
+        style={[
+          styles.primaryBtn,
+          compact && styles.footerBtnCompact,
+          {
+            backgroundColor: palette.ok,
+            borderColor: palette.ok,
+            opacity: submitting ? 0.65 : 1,
+          },
+        ]}
+      >
+        <Icon name="Send" size={12} color={palette.okFg} />
+        <Text style={[styles.primaryBtnText, { color: palette.okFg }]}>
+          {submitting ? t("botGraph.delegateSubmittingAction") : t("botGraph.delegateSubmitAction")}
+        </Text>
+      </Pressable>
+    </View>
+  );
 
-        {errorText ? (
-          <View
-            testID="cc-delegate-error"
-            style={[
-              styles.errorBox,
-              { backgroundColor: palette.badSoft, borderColor: palette.badBorder },
-            ]}
+  return (
+    <Modal
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) handleClose();
+      }}
+      title={t("botGraph.delegateModalTitle")}
+      icon={<Icon name="Send" size={16} color={palette.accent} />}
+    >
+      <Modal.Content
+        scrollable={false}
+        style={[
+          styles.modalBodyShell,
+          compact && styles.modalBodyShellCompact,
+          { backgroundColor: palette.surface1 },
+        ]}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+          style={styles.keyboardAvoiding}
+        >
+          <ScrollView
+            style={styles.formScroll}
+            contentContainerStyle={[styles.modalBody, compact && styles.modalBodyCompact]}
           >
-            <Icon name="AlertTriangle" size={12} color={palette.bad} />
-            <Text style={[styles.errorText, { color: palette.bad }]}>{errorText}</Text>
-          </View>
-        ) : null}
-
-        <View style={styles.footerRow}>
-          <Pressable
-            testID="cc-delegate-cancel-btn"
-            accessibilityRole="button"
-            disabled={submitting}
-            onPress={handleClose}
-            style={[
-              styles.secondaryBtn,
-              {
-                backgroundColor: palette.surface2,
-                borderColor: palette.border,
-                opacity: submitting ? 0.6 : 1,
-              },
-            ]}
-          >
-            <Text style={[styles.secondaryBtnText, { color: palette.text }]}>
-              {t("botGraph.delegateCancelAction")}
-            </Text>
-          </Pressable>
-          <Pressable
-            testID="cc-delegate-submit-btn"
-            accessibilityRole="button"
-            disabled={submitting}
-            onPress={() => void handleSubmit()}
-            style={[
-              styles.primaryBtn,
-              {
-                backgroundColor: palette.ok,
-                borderColor: palette.ok,
-                opacity: submitting ? 0.65 : 1,
-              },
-            ]}
-          >
-            <Icon name="Send" size={12} color={palette.okFg} />
-            <Text style={[styles.primaryBtnText, { color: palette.okFg }]}>
-              {submitting
-                ? t("botGraph.delegateSubmittingAction")
-                : t("botGraph.delegateSubmitAction")}
-            </Text>
-          </Pressable>
-        </View>
+            {formFields}
+          </ScrollView>
+          {footerRow}
+        </KeyboardAvoidingView>
       </Modal.Content>
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
+  modalBodyShell: {
+    flexShrink: 1,
+    padding: 0,
+  },
+  modalBodyShellCompact: {
+    maxHeight: "85%",
+  },
+  keyboardAvoiding: {
+    flexShrink: 1,
+  },
+  formScroll: {
+    flexShrink: 1,
+  },
   modalBody: {
     padding: 16,
     gap: 12,
+  },
+  modalBodyCompact: {
+    padding: 12,
+    gap: 10,
   },
   fieldGroup: {
     gap: 6,
@@ -571,6 +641,9 @@ const styles = StyleSheet.create({
   workspaceScroll: {
     maxHeight: 96,
   },
+  workspaceScrollCompact: {
+    maxHeight: 76,
+  },
   botChip: {
     flexDirection: "row",
     alignItems: "center",
@@ -580,6 +653,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 6,
     maxWidth: "100%",
+  },
+  botChipCompact: {
+    minHeight: 40,
   },
   botChipText: {
     fontSize: 12,
@@ -591,23 +667,28 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
     paddingVertical: 4,
     maxWidth: 220,
+    justifyContent: "center",
+  },
+  smallChipCompact: {
+    minHeight: 36,
+    paddingHorizontal: 10,
   },
   smallChipText: {
     fontSize: 11,
   },
-  iconGrid: {
+  iconStripContent: {
     flexDirection: "row",
-    flexWrap: "wrap",
+    alignItems: "center",
     gap: 8,
+    paddingRight: 8,
   },
   iconOption: {
-    width: "18%",
-    minWidth: 72,
-    flexGrow: 1,
+    minWidth: 64,
+    minHeight: 44,
     borderWidth: 1,
     borderRadius: 8,
-    paddingVertical: 8,
-    paddingHorizontal: 4,
+    paddingVertical: 6,
+    paddingHorizontal: 8,
     alignItems: "center",
     justifyContent: "center",
     gap: 4,
@@ -631,6 +712,9 @@ const styles = StyleSheet.create({
     minHeight: 72,
     textAlignVertical: "top",
   },
+  textAreaCompact: {
+    minHeight: 56,
+  },
   errorBox: {
     flexDirection: "row",
     alignItems: "center",
@@ -649,7 +733,19 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "flex-end",
     gap: 8,
-    paddingTop: 4,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: "transparent",
+  },
+  footerRowCompact: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderTopWidth: 1,
+  },
+  footerBtnCompact: {
+    minHeight: 40,
+    justifyContent: "center",
   },
   secondaryBtn: {
     borderWidth: 1,

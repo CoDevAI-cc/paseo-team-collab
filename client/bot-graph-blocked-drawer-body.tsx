@@ -218,6 +218,7 @@ export interface BotGraphBlockedDrawerBodyProps {
   actorMemberId: string | null;
   topology: BotGraphTopologyPayload | null;
   theme: PluginHostProps["theme"];
+  compactTouch?: boolean;
   pendingBlockedRetries: Record<string, PendingBlockedRetryEntry>;
   onChangePendingBlockedRetries: React.Dispatch<
     React.SetStateAction<Record<string, PendingBlockedRetryEntry>>
@@ -239,6 +240,7 @@ export function BotGraphBlockedDrawerBody({
   actorMemberId,
   topology,
   theme,
+  compactTouch = false,
   pendingBlockedRetries,
   onChangePendingBlockedRetries,
   dispatchedBlockedThreads,
@@ -885,6 +887,7 @@ export function BotGraphBlockedDrawerBody({
       onPress={() => onOpenTaskFlow(rootTaskId, taskId)}
       style={[
         styles.smallBtn,
+        compactTouch && styles.compactTouchBtn,
         {
           borderColor: emphasize ? theme.colors.accent : theme.colors.border,
           backgroundColor: theme.colors.surface1,
@@ -1070,6 +1073,7 @@ export function BotGraphBlockedDrawerBody({
             onPress={() => setBlockedShowAllForBot(true)}
             style={[
               styles.smallBtn,
+              compactTouch && styles.compactTouchBtn,
               { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
             ]}
           >
@@ -1241,6 +1245,7 @@ export function BotGraphBlockedDrawerBody({
                 }
                 style={[
                   styles.smallBtn,
+                  compactTouch && styles.compactTouchBtn,
                   { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
                 ]}
               >
@@ -1257,6 +1262,7 @@ export function BotGraphBlockedDrawerBody({
                 onPress={() => void handleReplyAndDispatch(thr.threadId, thr.botId)}
                 style={[
                   styles.smallBtn,
+                  compactTouch && styles.compactTouchBtn,
                   {
                     borderColor: isDraftEmpty ? theme.colors.border : theme.colors.accent,
                     backgroundColor: isDraftEmpty ? theme.colors.surface1 : theme.colors.accent,
@@ -1319,6 +1325,7 @@ export function BotGraphBlockedDrawerBody({
               }
               style={[
                 styles.smallBtn,
+                compactTouch && styles.compactTouchBtn,
                 { borderColor: theme.colors.accent, backgroundColor: theme.colors.surface1 },
               ]}
             >
@@ -1388,6 +1395,7 @@ export function BotGraphBlockedDrawerBody({
                   onPress={() => void handleBlockedRetryDispatch(entry)}
                   style={[
                     styles.smallBtn,
+                    compactTouch && styles.compactTouchBtn,
                     {
                       borderColor: theme.colors.accent,
                       backgroundColor: theme.colors.accent,
@@ -1422,6 +1430,7 @@ export function BotGraphBlockedDrawerBody({
                 onPress={() => handleDismissRetry(entry)}
                 style={[
                   styles.smallBtn,
+                  compactTouch && styles.compactTouchBtn,
                   { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
                 ]}
               >
@@ -1490,6 +1499,7 @@ export function BotGraphBlockedDrawerBody({
                   onPress={() => void handleBlockedSetStatus(tk, "cancelled")}
                   style={[
                     styles.smallBtn,
+                    compactTouch && styles.compactTouchBtn,
                     {
                       borderColor: theme.colors.statusDanger,
                       backgroundColor: theme.colors.statusDanger,
@@ -1508,6 +1518,7 @@ export function BotGraphBlockedDrawerBody({
                   onPress={() => setBlockedActionPanel(null)}
                   style={[
                     styles.smallBtn,
+                    compactTouch && styles.compactTouchBtn,
                     {
                       borderColor: theme.colors.border,
                       backgroundColor: theme.colors.surface0,
@@ -1601,6 +1612,7 @@ export function BotGraphBlockedDrawerBody({
                   onPress={() => void handleBlockedHandoffSubmit(tk)}
                   style={[
                     styles.smallBtn,
+                    compactTouch && styles.compactTouchBtn,
                     {
                       borderColor: theme.colors.accent,
                       backgroundColor: theme.colors.accent,
@@ -1622,6 +1634,7 @@ export function BotGraphBlockedDrawerBody({
                   }}
                   style={[
                     styles.smallBtn,
+                    compactTouch && styles.compactTouchBtn,
                     {
                       borderColor: theme.colors.border,
                       backgroundColor: theme.colors.surface0,
@@ -1650,6 +1663,7 @@ export function BotGraphBlockedDrawerBody({
                   }}
                   style={[
                     styles.smallBtn,
+                    compactTouch && styles.compactTouchBtn,
                     {
                       borderColor: theme.colors.accent,
                       backgroundColor: theme.colors.surface1,
@@ -1669,6 +1683,7 @@ export function BotGraphBlockedDrawerBody({
                 onPress={() => void handleBlockedSetStatus(tk, "done")}
                 style={[
                   styles.smallBtn,
+                  compactTouch && styles.compactTouchBtn,
                   {
                     borderColor: theme.colors.border,
                     backgroundColor: theme.colors.surface1,
@@ -1687,6 +1702,7 @@ export function BotGraphBlockedDrawerBody({
                 onPress={() => setBlockedActionPanel({ taskId: tk.taskId, mode: "confirm_cancel" })}
                 style={[
                   styles.smallBtn,
+                  compactTouch && styles.compactTouchBtn,
                   {
                     borderColor: theme.colors.border,
                     backgroundColor: theme.colors.surface1,
@@ -1780,6 +1796,7 @@ export function BotGraphBlockedDrawerBody({
               onPress={() => onOpenTaskFlow(rc.rootTaskId, rc.rootTaskId)}
               style={[
                 styles.smallBtn,
+                compactTouch && styles.compactTouchBtn,
                 {
                   borderColor: theme.colors.accent,
                   backgroundColor: theme.colors.surface1,
@@ -1810,6 +1827,7 @@ export function BotGraphBlockedDrawerBody({
           }
           style={[
             styles.btn,
+            compactTouch && styles.compactTouchBtn,
             { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
           ]}
         >
@@ -1864,6 +1882,10 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     paddingHorizontal: 7,
     paddingVertical: 4,
+  },
+  compactTouchBtn: {
+    minHeight: 36,
+    paddingHorizontal: 10,
   },
   itemCard: {
     borderWidth: 1,

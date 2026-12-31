@@ -41,6 +41,7 @@ export interface BotCommandCenterTaskPanelProps {
   palette: CommandCenterPalette;
   theme: PluginTheme;
   width?: number;
+  compact?: boolean;
   onOpenRootTask(rootTaskId: string): void;
   onOpenBlockedForRoot?(choice: BotGraphRootTaskChoice): void;
   onTaskMutated(): void;
@@ -99,6 +100,7 @@ export function BotCommandCenterTaskPanel({
   palette,
   theme,
   width,
+  compact = false,
   onOpenRootTask,
   onOpenBlockedForRoot,
   onTaskMutated,
@@ -418,6 +420,7 @@ export function BotCommandCenterTaskPanel({
                 onPress={() => setTransferTargetBotId(bot.botId)}
                 style={[
                   styles.transferChip,
+                  compact && styles.transferChipCompact,
                   {
                     backgroundColor: active ? palette.accentSoft : palette.surface1,
                     borderColor: active ? palette.accent : palette.border,
@@ -485,6 +488,9 @@ export function BotCommandCenterTaskPanel({
     );
   };
 
+  const chipHitSlop = compact ? ({ top: 4, bottom: 4, left: 2, right: 2 } as const) : undefined;
+  const actionHitSlop = compact ? ({ top: 4, bottom: 4, left: 2, right: 2 } as const) : undefined;
+
   return (
     <View
       testID="bot-live-right-rail"
@@ -498,7 +504,11 @@ export function BotCommandCenterTaskPanel({
     >
       <View
         testID="bot-live-p1-panel"
-        style={[styles.header, { borderBottomColor: palette.border }]}
+        style={[
+          styles.header,
+          compact && styles.headerCompact,
+          { borderBottomColor: palette.border },
+        ]}
       >
         <View style={styles.headerTopRow}>
           <Text style={[styles.panelTitle, { color: palette.text }]}>
@@ -570,9 +580,11 @@ export function BotCommandCenterTaskPanel({
                 testID={`cc-task-filter-${chip.key}`}
                 accessibilityRole="button"
                 accessibilityState={{ selected: active }}
+                hitSlop={chipHitSlop}
                 onPress={() => setStatusFilter(chip.key)}
                 style={[
                   styles.filterChip,
+                  compact && styles.filterChipCompact,
                   {
                     backgroundColor: active ? activeBg : palette.bg,
                     borderColor: active ? activeBorder : palette.border,
@@ -605,9 +617,11 @@ export function BotCommandCenterTaskPanel({
               testID="cc-task-bot-filter-all"
               accessibilityRole="button"
               accessibilityState={{ selected: botFilter === "all" }}
+              hitSlop={chipHitSlop}
               onPress={() => setBotFilter("all")}
               style={[
                 styles.botFilterChip,
+                compact && styles.botFilterChipCompact,
                 {
                   backgroundColor: botFilter === "all" ? palette.accentSoft : palette.bg,
                   borderColor: botFilter === "all" ? palette.accent : palette.border,
@@ -632,9 +646,11 @@ export function BotCommandCenterTaskPanel({
                   testID={`cc-task-bot-filter-${bot.botId}`}
                   accessibilityRole="button"
                   accessibilityState={{ selected: active }}
+                  hitSlop={chipHitSlop}
                   onPress={() => setBotFilter(active ? "all" : bot.botId)}
                   style={[
                     styles.botFilterChip,
+                    compact && styles.botFilterChipCompact,
                     {
                       backgroundColor: active ? palette.accentSoft : palette.bg,
                       borderColor: active ? palette.accent : palette.border,
@@ -657,403 +673,432 @@ export function BotCommandCenterTaskPanel({
         ) : null}
       </View>
 
-      <ScrollView
-        testID="cc-task-panel-list"
-        style={styles.listScroll}
-        contentContainerStyle={styles.listContent}
-      >
-        {filteredRootTasks.length === 0 ? (
-          <View style={styles.emptyWrap}>
-            <Text style={[styles.emptyText, { color: palette.textMuted }]}>
-              {t("botGraph.taskPanelEmpty")}
-            </Text>
-          </View>
-        ) : (
-          filteredRootTasks.map(({ choice, stage, progress }) => {
-            const stageMeta = resolveStageStyle(stage, palette, t);
-            const rootNode = rootTaskNodeById.get(choice.rootTaskId);
-            const ownerBot = botById.get(choice.ownerBotId);
-            const subs = subtasksByRootId.get(choice.rootTaskId) ?? [];
-            const crossBotBlocker = subs.find(
-              (s) => s.status === "blocked" && s.ownerBotId !== choice.ownerBotId,
-            );
-            const crossBotBlockerName = crossBotBlocker
-              ? botById.get(crossBotBlocker.ownerBotId)?.shortName?.trim() ||
-                botById.get(crossBotBlocker.ownerBotId)?.name?.trim() ||
-                crossBotBlocker.ownerBotId
-              : null;
-            const expanded = Boolean(expandedRoots[choice.rootTaskId]);
-            const iconName = resolveTaskIconLucideName(rootNode?.iconKey);
-            const errInfo = inlineErrors[choice.rootTaskId];
-            const isBusy = Boolean(busyTaskIds[choice.rootTaskId]);
-            const isTerminal = choice.status === "done" || choice.status === "cancelled";
-            const hasTransferCandidates = visibleBots.some((b) => b.botId !== choice.ownerBotId);
+      {(() => {
+        const listInner =
+          filteredRootTasks.length === 0 ? (
+            <View style={styles.emptyWrap}>
+              <Text style={[styles.emptyText, { color: palette.textMuted }]}>
+                {t("botGraph.taskPanelEmpty")}
+              </Text>
+            </View>
+          ) : (
+            filteredRootTasks.map(({ choice, stage, progress }) => {
+              const stageMeta = resolveStageStyle(stage, palette, t);
+              const rootNode = rootTaskNodeById.get(choice.rootTaskId);
+              const ownerBot = botById.get(choice.ownerBotId);
+              const subs = subtasksByRootId.get(choice.rootTaskId) ?? [];
+              const crossBotBlocker = subs.find(
+                (s) => s.status === "blocked" && s.ownerBotId !== choice.ownerBotId,
+              );
+              const crossBotBlockerName = crossBotBlocker
+                ? botById.get(crossBotBlocker.ownerBotId)?.shortName?.trim() ||
+                  botById.get(crossBotBlocker.ownerBotId)?.name?.trim() ||
+                  crossBotBlocker.ownerBotId
+                : null;
+              const expanded = Boolean(expandedRoots[choice.rootTaskId]);
+              const iconName = resolveTaskIconLucideName(rootNode?.iconKey);
+              const errInfo = inlineErrors[choice.rootTaskId];
+              const isBusy = Boolean(busyTaskIds[choice.rootTaskId]);
+              const isTerminal = choice.status === "done" || choice.status === "cancelled";
+              const hasTransferCandidates = visibleBots.some((b) => b.botId !== choice.ownerBotId);
 
-            const runsCaption = progress.hasRunCounts
-              ? t("botGraph.taskPanelRootSubCaption", {
-                  rootDone: progress.runsDone,
-                  rootTotal: progress.runsTotal,
-                  subDone: progress.tasksDone,
-                  subTotal: progress.tasksTotal,
-                })
-              : t("botGraph.liveTasksProgress", {
-                  done: progress.tasksDone,
-                  total: progress.tasksTotal,
-                });
+              const runsCaption = progress.hasRunCounts
+                ? t("botGraph.taskPanelRootSubCaption", {
+                    rootDone: progress.runsDone,
+                    rootTotal: progress.runsTotal,
+                    subDone: progress.tasksDone,
+                    subTotal: progress.tasksTotal,
+                  })
+                : t("botGraph.liveTasksProgress", {
+                    done: progress.tasksDone,
+                    total: progress.tasksTotal,
+                  });
 
-            let barColor = palette.run;
-            if (stage === "blocked") barColor = palette.bad;
-            else if (stage === "pending_review" || stage === "pending_confirm") {
-              barColor = palette.warn;
-            } else if (stage === "done") barColor = palette.ok;
+              let barColor = palette.run;
+              if (stage === "blocked") barColor = palette.bad;
+              else if (stage === "pending_review" || stage === "pending_confirm") {
+                barColor = palette.warn;
+              } else if (stage === "done") barColor = palette.ok;
 
-            return (
-              <View
-                key={choice.rootTaskId}
-                style={[
-                  styles.card,
-                  {
-                    backgroundColor: palette.bg,
-                    borderColor: stage === "blocked" ? palette.badBorder : palette.border,
-                  },
-                ]}
-              >
-                <Pressable
-                  testID={`bot-live-root-card-${choice.rootTaskId}`}
-                  accessibilityRole="button"
-                  accessibilityLabel={sanitizeLiveText(choice.title)}
-                  onPress={() => onOpenRootTask(choice.rootTaskId)}
-                  style={styles.cardTopPress}
+              return (
+                <View
+                  key={choice.rootTaskId}
+                  style={[
+                    styles.card,
+                    {
+                      backgroundColor: palette.bg,
+                      borderColor: stage === "blocked" ? palette.badBorder : palette.border,
+                    },
+                  ]}
                 >
-                  <View style={styles.cardTitleRow}>
-                    <View
-                      style={[
-                        styles.taskIconBox,
-                        { backgroundColor: palette.surface2, borderColor: palette.border },
-                      ]}
-                    >
-                      <Icon
-                        name={iconName}
-                        size={13}
-                        color={stage === "blocked" ? palette.bad : palette.textSecondary}
-                      />
-                    </View>
-                    <Text numberOfLines={2} style={[styles.cardTitle, { color: palette.text }]}>
-                      {sanitizeLiveText(choice.title) || t("botGraph.liveP1TitleClean")}
-                    </Text>
-                    <View
-                      testID={`bot-live-root-stage-${choice.rootTaskId}`}
-                      style={[
-                        styles.stageBadge,
-                        { backgroundColor: stageMeta.bg, borderColor: stageMeta.border },
-                      ]}
-                    >
-                      <Text style={[styles.stageBadgeText, { color: stageMeta.color }]}>
-                        {stageMeta.label}
-                      </Text>
-                    </View>
-                  </View>
-
-                  <View style={styles.metaRow}>
-                    {ownerBot ? (
-                      <BotAvatar
-                        avatar={ownerBot.avatar}
-                        avatarDataUri={ownerBot.avatarDataUri}
-                        size={16}
-                        showBadges={false}
-                        theme={theme}
-                      />
-                    ) : null}
-                    <Text numberOfLines={1} style={[styles.metaText, { color: palette.textMuted }]}>
-                      {sanitizeLiveText(choice.ownerBotName) || choice.ownerBotId}
-                    </Text>
-                    {crossBotBlockerName ? (
+                  <Pressable
+                    testID={`bot-live-root-card-${choice.rootTaskId}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={sanitizeLiveText(choice.title)}
+                    onPress={() => onOpenRootTask(choice.rootTaskId)}
+                    style={styles.cardTopPress}
+                  >
+                    <View style={styles.cardTitleRow}>
                       <View
                         style={[
-                          styles.crossBlockerPill,
-                          { backgroundColor: palette.badSoft, borderColor: palette.badBorder },
+                          styles.taskIconBox,
+                          { backgroundColor: palette.surface2, borderColor: palette.border },
                         ]}
                       >
-                        <Text
-                          numberOfLines={1}
-                          style={[styles.crossBlockerText, { color: palette.bad }]}
-                        >
-                          {t("botGraph.taskPanelCrossBotBlocker", {
-                            bot: crossBotBlockerName,
-                          })}
+                        <Icon
+                          name={iconName}
+                          size={13}
+                          color={stage === "blocked" ? palette.bad : palette.textSecondary}
+                        />
+                      </View>
+                      <Text numberOfLines={2} style={[styles.cardTitle, { color: palette.text }]}>
+                        {sanitizeLiveText(choice.title) || t("botGraph.liveP1TitleClean")}
+                      </Text>
+                      <View
+                        testID={`bot-live-root-stage-${choice.rootTaskId}`}
+                        style={[
+                          styles.stageBadge,
+                          { backgroundColor: stageMeta.bg, borderColor: stageMeta.border },
+                        ]}
+                      >
+                        <Text style={[styles.stageBadgeText, { color: stageMeta.color }]}>
+                          {stageMeta.label}
                         </Text>
                       </View>
-                    ) : null}
-                  </View>
+                    </View>
 
-                  <View style={styles.progressMetaRow}>
-                    <Text
-                      testID={`bot-live-root-runs-${choice.rootTaskId}`}
-                      style={[styles.progressText, { color: palette.textMuted }]}
-                    >
-                      {runsCaption}
-                    </Text>
-                    <Text
-                      testID={`bot-live-root-tasks-${choice.rootTaskId}`}
-                      style={[styles.progressPctText, { color: palette.textSecondary }]}
-                    >
-                      {`${progress.taskPct}%`}
-                    </Text>
-                  </View>
-
-                  <View style={[styles.progressTrack, { backgroundColor: palette.surface2 }]}>
-                    <View
-                      style={[
-                        styles.progressFill,
-                        { width: `${progress.taskPct}%`, backgroundColor: barColor },
-                      ]}
-                    />
-                  </View>
-                </Pressable>
-
-                {errInfo ? (
-                  <View
-                    testID={`cc-task-error-${choice.rootTaskId}`}
-                    style={[
-                      styles.inlineErrorBox,
-                      { backgroundColor: palette.badSoft, borderColor: palette.badBorder },
-                    ]}
-                  >
-                    <Text style={[styles.inlineErrorText, { color: palette.bad }]}>
-                      {errInfo.message}
-                    </Text>
-                    {errInfo.isStale ? (
-                      <Pressable
-                        testID={`cc-task-refresh-${choice.rootTaskId}`}
-                        accessibilityRole="button"
-                        onPress={() => {
-                          setInlineErrors((prev) => {
-                            const next = { ...prev };
-                            delete next[choice.rootTaskId];
-                            return next;
-                          });
-                          onTaskMutated();
-                        }}
-                        style={[
-                          styles.inlineRefreshBtn,
-                          { backgroundColor: palette.surface1, borderColor: palette.border },
-                        ]}
+                    <View style={styles.metaRow}>
+                      {ownerBot ? (
+                        <BotAvatar
+                          avatar={ownerBot.avatar}
+                          avatarDataUri={ownerBot.avatarDataUri}
+                          size={16}
+                          showBadges={false}
+                          theme={theme}
+                        />
+                      ) : null}
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.metaText, { color: palette.textMuted }]}
                       >
-                        <Text style={[styles.inlineRefreshText, { color: palette.accent }]}>
-                          {t("botGraph.refreshAction")}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                ) : null}
-
-                <View style={styles.actionFooter}>
-                  <View style={styles.quickActionsRow}>
-                    {stage === "blocked" && onOpenBlockedForRoot ? (
-                      <Pressable
-                        testID={`bot-live-root-handle-blocked-${choice.rootTaskId}`}
-                        accessibilityRole="button"
-                        onPress={() => onOpenBlockedForRoot(choice)}
-                        style={[
-                          styles.actionBtn,
-                          { backgroundColor: palette.badSoft, borderColor: palette.badBorder },
-                        ]}
-                      >
-                        <Text style={[styles.actionBtnText, { color: palette.bad }]}>
-                          {t("botGraph.liveBlockedHandleAction")}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-
-                    {!isTerminal ? (
-                      <>
-                        <Pressable
-                          testID={`cc-task-accept-${choice.rootTaskId}`}
-                          accessibilityRole="button"
-                          disabled={isBusy}
-                          onPress={() =>
-                            void handleTaskAction({
-                              taskId: choice.rootTaskId,
-                              action: "accept",
-                              expectedUpdatedAt: choice.updatedAt,
-                            })
-                          }
+                        {sanitizeLiveText(choice.ownerBotName) || choice.ownerBotId}
+                      </Text>
+                      {crossBotBlockerName ? (
+                        <View
                           style={[
-                            styles.actionBtn,
-                            {
-                              backgroundColor: palette.okSoft,
-                              borderColor: palette.okBorder,
-                              opacity: isBusy ? 0.6 : 1,
-                            },
-                          ]}
-                        >
-                          <Text style={[styles.actionBtnText, { color: palette.ok }]}>
-                            {t("botGraph.taskPanelAcceptAction")}
-                          </Text>
-                        </Pressable>
-
-                        <Pressable
-                          testID={`cc-task-close-${choice.rootTaskId}`}
-                          accessibilityRole="button"
-                          disabled={isBusy}
-                          onPress={() =>
-                            void handleTaskAction({
-                              taskId: choice.rootTaskId,
-                              action: "close",
-                              expectedUpdatedAt: choice.updatedAt,
-                            })
-                          }
-                          style={[
-                            styles.actionBtn,
-                            {
-                              backgroundColor: palette.surface2,
-                              borderColor: palette.border,
-                              opacity: isBusy ? 0.6 : 1,
-                            },
-                          ]}
-                        >
-                          <Text style={[styles.actionBtnText, { color: palette.textSecondary }]}>
-                            {t("botGraph.taskPanelCloseAction")}
-                          </Text>
-                        </Pressable>
-
-                        <Pressable
-                          testID={`cc-task-transfer-${choice.rootTaskId}`}
-                          accessibilityRole="button"
-                          disabled={isBusy || !hasTransferCandidates}
-                          onPress={() => {
-                            if (!hasTransferCandidates) return;
-                            if (transferOpenTaskId === choice.rootTaskId) {
-                              setTransferOpenTaskId(null);
-                              setTransferTargetBotId("");
-                            } else {
-                              setTransferOpenTaskId(choice.rootTaskId);
-                              const nextBot =
-                                visibleBots.find((b) => b.botId !== choice.ownerBotId)?.botId ?? "";
-                              setTransferTargetBotId(nextBot);
-                            }
-                          }}
-                          style={[
-                            styles.actionBtn,
-                            {
-                              backgroundColor:
-                                transferOpenTaskId === choice.rootTaskId
-                                  ? palette.accentSoft
-                                  : palette.surface2,
-                              borderColor:
-                                transferOpenTaskId === choice.rootTaskId
-                                  ? palette.accent
-                                  : palette.border,
-                              opacity: isBusy || !hasTransferCandidates ? 0.5 : 1,
-                            },
+                            styles.crossBlockerPill,
+                            { backgroundColor: palette.badSoft, borderColor: palette.badBorder },
                           ]}
                         >
                           <Text
+                            numberOfLines={1}
+                            style={[styles.crossBlockerText, { color: palette.bad }]}
+                          >
+                            {t("botGraph.taskPanelCrossBotBlocker", {
+                              bot: crossBotBlockerName,
+                            })}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+
+                    <View style={styles.progressMetaRow}>
+                      <Text
+                        testID={`bot-live-root-runs-${choice.rootTaskId}`}
+                        style={[styles.progressText, { color: palette.textMuted }]}
+                      >
+                        {runsCaption}
+                      </Text>
+                      <Text
+                        testID={`bot-live-root-tasks-${choice.rootTaskId}`}
+                        style={[styles.progressPctText, { color: palette.textSecondary }]}
+                      >
+                        {`${progress.taskPct}%`}
+                      </Text>
+                    </View>
+
+                    <View style={[styles.progressTrack, { backgroundColor: palette.surface2 }]}>
+                      <View
+                        style={[
+                          styles.progressFill,
+                          { width: `${progress.taskPct}%`, backgroundColor: barColor },
+                        ]}
+                      />
+                    </View>
+                  </Pressable>
+
+                  {errInfo ? (
+                    <View
+                      testID={`cc-task-error-${choice.rootTaskId}`}
+                      style={[
+                        styles.inlineErrorBox,
+                        { backgroundColor: palette.badSoft, borderColor: palette.badBorder },
+                      ]}
+                    >
+                      <Text style={[styles.inlineErrorText, { color: palette.bad }]}>
+                        {errInfo.message}
+                      </Text>
+                      {errInfo.isStale ? (
+                        <Pressable
+                          testID={`cc-task-refresh-${choice.rootTaskId}`}
+                          accessibilityRole="button"
+                          onPress={() => {
+                            setInlineErrors((prev) => {
+                              const next = { ...prev };
+                              delete next[choice.rootTaskId];
+                              return next;
+                            });
+                            onTaskMutated();
+                          }}
+                          style={[
+                            styles.inlineRefreshBtn,
+                            { backgroundColor: palette.surface1, borderColor: palette.border },
+                          ]}
+                        >
+                          <Text style={[styles.inlineRefreshText, { color: palette.accent }]}>
+                            {t("botGraph.refreshAction")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  ) : null}
+
+                  <View style={styles.actionFooter}>
+                    <View style={styles.quickActionsRow}>
+                      {stage === "blocked" && onOpenBlockedForRoot ? (
+                        <Pressable
+                          testID={`bot-live-root-handle-blocked-${choice.rootTaskId}`}
+                          accessibilityRole="button"
+                          hitSlop={actionHitSlop}
+                          onPress={() => onOpenBlockedForRoot(choice)}
+                          style={[
+                            styles.actionBtn,
+                            compact && styles.actionBtnCompact,
+                            { backgroundColor: palette.badSoft, borderColor: palette.badBorder },
+                          ]}
+                        >
+                          <Text style={[styles.actionBtnText, { color: palette.bad }]}>
+                            {t("botGraph.liveBlockedHandleAction")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+
+                      {!isTerminal ? (
+                        <>
+                          <Pressable
+                            testID={`cc-task-accept-${choice.rootTaskId}`}
+                            accessibilityRole="button"
+                            hitSlop={actionHitSlop}
+                            disabled={isBusy}
+                            onPress={() =>
+                              void handleTaskAction({
+                                taskId: choice.rootTaskId,
+                                action: "accept",
+                                expectedUpdatedAt: choice.updatedAt,
+                              })
+                            }
                             style={[
-                              styles.actionBtnText,
+                              styles.actionBtn,
+                              compact && styles.actionBtnCompact,
                               {
-                                color:
-                                  transferOpenTaskId === choice.rootTaskId
-                                    ? palette.accent
-                                    : palette.textSecondary,
+                                backgroundColor: palette.okSoft,
+                                borderColor: palette.okBorder,
+                                opacity: isBusy ? 0.6 : 1,
                               },
                             ]}
                           >
-                            {t("botGraph.taskPanelTransferAction")}
-                          </Text>
-                        </Pressable>
-                      </>
+                            <Text style={[styles.actionBtnText, { color: palette.ok }]}>
+                              {t("botGraph.taskPanelAcceptAction")}
+                            </Text>
+                          </Pressable>
+
+                          <Pressable
+                            testID={`cc-task-close-${choice.rootTaskId}`}
+                            accessibilityRole="button"
+                            hitSlop={actionHitSlop}
+                            disabled={isBusy}
+                            onPress={() =>
+                              void handleTaskAction({
+                                taskId: choice.rootTaskId,
+                                action: "close",
+                                expectedUpdatedAt: choice.updatedAt,
+                              })
+                            }
+                            style={[
+                              styles.actionBtn,
+                              compact && styles.actionBtnCompact,
+                              {
+                                backgroundColor: palette.surface2,
+                                borderColor: palette.border,
+                                opacity: isBusy ? 0.6 : 1,
+                              },
+                            ]}
+                          >
+                            <Text style={[styles.actionBtnText, { color: palette.textSecondary }]}>
+                              {t("botGraph.taskPanelCloseAction")}
+                            </Text>
+                          </Pressable>
+
+                          <Pressable
+                            testID={`cc-task-transfer-${choice.rootTaskId}`}
+                            accessibilityRole="button"
+                            hitSlop={actionHitSlop}
+                            disabled={isBusy || !hasTransferCandidates}
+                            onPress={() => {
+                              if (!hasTransferCandidates) return;
+                              if (transferOpenTaskId === choice.rootTaskId) {
+                                setTransferOpenTaskId(null);
+                                setTransferTargetBotId("");
+                              } else {
+                                setTransferOpenTaskId(choice.rootTaskId);
+                                const nextBot =
+                                  visibleBots.find((b) => b.botId !== choice.ownerBotId)?.botId ??
+                                  "";
+                                setTransferTargetBotId(nextBot);
+                              }
+                            }}
+                            style={[
+                              styles.actionBtn,
+                              compact && styles.actionBtnCompact,
+                              {
+                                backgroundColor:
+                                  transferOpenTaskId === choice.rootTaskId
+                                    ? palette.accentSoft
+                                    : palette.surface2,
+                                borderColor:
+                                  transferOpenTaskId === choice.rootTaskId
+                                    ? palette.accent
+                                    : palette.border,
+                                opacity: isBusy || !hasTransferCandidates ? 0.5 : 1,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.actionBtnText,
+                                {
+                                  color:
+                                    transferOpenTaskId === choice.rootTaskId
+                                      ? palette.accent
+                                      : palette.textSecondary,
+                                },
+                              ]}
+                            >
+                              {t("botGraph.taskPanelTransferAction")}
+                            </Text>
+                          </Pressable>
+                        </>
+                      ) : null}
+                    </View>
+
+                    {subs.length > 0 ? (
+                      <Pressable
+                        testID={`cc-task-expand-${choice.rootTaskId}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ expanded }}
+                        hitSlop={compact ? { top: 6, bottom: 6, left: 4, right: 4 } : undefined}
+                        onPress={() =>
+                          setExpandedRoots((prev) => ({
+                            ...prev,
+                            [choice.rootTaskId]: !prev[choice.rootTaskId],
+                          }))
+                        }
+                        style={[styles.expandBtn, compact && styles.expandBtnCompact]}
+                      >
+                        <Text style={[styles.expandBtnText, { color: palette.textMuted }]}>
+                          {t("botGraph.taskPanelSubtasksCount", { count: subs.length })}
+                        </Text>
+                        <Icon
+                          name={expanded ? "ChevronUp" : "ChevronDown"}
+                          size={12}
+                          color={palette.textMuted}
+                        />
+                      </Pressable>
                     ) : null}
                   </View>
 
-                  {subs.length > 0 ? (
-                    <Pressable
-                      testID={`cc-task-expand-${choice.rootTaskId}`}
-                      accessibilityRole="button"
-                      accessibilityState={{ expanded }}
-                      onPress={() =>
-                        setExpandedRoots((prev) => ({
-                          ...prev,
-                          [choice.rootTaskId]: !prev[choice.rootTaskId],
-                        }))
-                      }
-                      style={styles.expandBtn}
+                  {transferOpenTaskId === choice.rootTaskId
+                    ? renderTransferPicker(choice.rootTaskId, choice.ownerBotId, choice.updatedAt)
+                    : null}
+
+                  {expanded && subs.length > 0 ? (
+                    <View
+                      testID={`cc-task-subtasks-${choice.rootTaskId}`}
+                      style={[styles.subtaskList, { borderTopColor: palette.border }]}
                     >
-                      <Text style={[styles.expandBtnText, { color: palette.textMuted }]}>
-                        {t("botGraph.taskPanelSubtasksCount", { count: subs.length })}
-                      </Text>
-                      <Icon
-                        name={expanded ? "ChevronUp" : "ChevronDown"}
-                        size={12}
-                        color={palette.textMuted}
-                      />
-                    </Pressable>
+                      {subs.map((sub) => {
+                        const subOwner = botById.get(sub.ownerBotId);
+                        const subIcon = resolveTaskIconLucideName(sub.iconKey);
+                        let dotColor = palette.run;
+                        if (sub.status === "blocked") dotColor = palette.bad;
+                        else if (sub.status === "waiting") dotColor = palette.warn;
+                        else if (sub.status === "done" || sub.status === "cancelled") {
+                          dotColor = palette.ok;
+                        }
+                        const subErr = inlineErrors[sub.taskId];
+                        return (
+                          <View
+                            key={sub.taskId}
+                            testID={`cc-subtask-row-${sub.taskId}`}
+                            style={[
+                              styles.subtaskRow,
+                              {
+                                backgroundColor: palette.surface1,
+                                borderColor: palette.border,
+                              },
+                            ]}
+                          >
+                            <View style={[styles.subtaskDot, { backgroundColor: dotColor }]} />
+                            <Icon name={subIcon} size={11} color={palette.textMuted} />
+                            <Text
+                              numberOfLines={1}
+                              style={[styles.subtaskTitle, { color: palette.text }]}
+                            >
+                              {sub.title}
+                            </Text>
+                            <Text
+                              numberOfLines={1}
+                              style={[styles.subtaskOwner, { color: palette.textMuted }]}
+                            >
+                              {subOwner?.shortName?.trim() || subOwner?.name || sub.ownerBotId}
+                            </Text>
+                            <Text style={[styles.subtaskStatus, { color: dotColor }]}>
+                              {t(getBotTaskStatusLabelKey(sub.status))}
+                            </Text>
+                            {subErr ? (
+                              <Text style={[styles.inlineErrorText, { color: palette.bad }]}>
+                                {subErr.message}
+                              </Text>
+                            ) : null}
+                          </View>
+                        );
+                      })}
+                    </View>
                   ) : null}
                 </View>
-
-                {transferOpenTaskId === choice.rootTaskId
-                  ? renderTransferPicker(choice.rootTaskId, choice.ownerBotId, choice.updatedAt)
-                  : null}
-
-                {expanded && subs.length > 0 ? (
-                  <View
-                    testID={`cc-task-subtasks-${choice.rootTaskId}`}
-                    style={[styles.subtaskList, { borderTopColor: palette.border }]}
-                  >
-                    {subs.map((sub) => {
-                      const subOwner = botById.get(sub.ownerBotId);
-                      const subIcon = resolveTaskIconLucideName(sub.iconKey);
-                      let dotColor = palette.run;
-                      if (sub.status === "blocked") dotColor = palette.bad;
-                      else if (sub.status === "waiting") dotColor = palette.warn;
-                      else if (sub.status === "done" || sub.status === "cancelled") {
-                        dotColor = palette.ok;
-                      }
-                      const subErr = inlineErrors[sub.taskId];
-                      return (
-                        <View
-                          key={sub.taskId}
-                          testID={`cc-subtask-row-${sub.taskId}`}
-                          style={[
-                            styles.subtaskRow,
-                            {
-                              backgroundColor: palette.surface1,
-                              borderColor: palette.border,
-                            },
-                          ]}
-                        >
-                          <View style={[styles.subtaskDot, { backgroundColor: dotColor }]} />
-                          <Icon name={subIcon} size={11} color={palette.textMuted} />
-                          <Text
-                            numberOfLines={1}
-                            style={[styles.subtaskTitle, { color: palette.text }]}
-                          >
-                            {sub.title}
-                          </Text>
-                          <Text
-                            numberOfLines={1}
-                            style={[styles.subtaskOwner, { color: palette.textMuted }]}
-                          >
-                            {subOwner?.shortName?.trim() || subOwner?.name || sub.ownerBotId}
-                          </Text>
-                          <Text style={[styles.subtaskStatus, { color: dotColor }]}>
-                            {t(getBotTaskStatusLabelKey(sub.status))}
-                          </Text>
-                          {subErr ? (
-                            <Text style={[styles.inlineErrorText, { color: palette.bad }]}>
-                              {subErr.message}
-                            </Text>
-                          ) : null}
-                        </View>
-                      );
-                    })}
-                  </View>
-                ) : null}
-              </View>
-            );
-          })
-        )}
-      </ScrollView>
+              );
+            })
+          );
+        if (compact) {
+          return (
+            <View
+              testID="cc-task-panel-list"
+              style={[styles.listContent, styles.listContentCompact]}
+            >
+              {listInner}
+            </View>
+          );
+        }
+        return (
+          <ScrollView
+            testID="cc-task-panel-list"
+            style={styles.listScroll}
+            contentContainerStyle={styles.listContent}
+          >
+            {listInner}
+          </ScrollView>
+        );
+      })()}
     </View>
   );
 }
@@ -1123,11 +1168,21 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingVertical: 2,
   },
+  headerCompact: {
+    paddingHorizontal: 8,
+    paddingTop: 8,
+    paddingBottom: 8,
+  },
   filterChip: {
     borderWidth: 1,
     borderRadius: 999,
     paddingHorizontal: 8,
     paddingVertical: 3,
+    justifyContent: "center",
+  },
+  filterChipCompact: {
+    minHeight: 36,
+    paddingHorizontal: 10,
   },
   filterChipText: {
     fontSize: 11,
@@ -1143,6 +1198,11 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     paddingHorizontal: 7,
     paddingVertical: 2,
+    justifyContent: "center",
+  },
+  botFilterChipCompact: {
+    minHeight: 36,
+    paddingHorizontal: 10,
   },
   botFilterText: {
     fontSize: 10,
@@ -1156,6 +1216,11 @@ const styles = StyleSheet.create({
     padding: 10,
     gap: 8,
     paddingBottom: 20,
+  },
+  listContentCompact: {
+    paddingHorizontal: 6,
+    paddingTop: 8,
+    paddingBottom: 88,
   },
   emptyWrap: {
     paddingVertical: 24,
@@ -1265,6 +1330,11 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     paddingHorizontal: 8,
     paddingVertical: 4,
+    justifyContent: "center",
+  },
+  actionBtnCompact: {
+    minHeight: 36,
+    paddingHorizontal: 10,
   },
   actionBtnText: {
     fontSize: 11,
@@ -1276,6 +1346,10 @@ const styles = StyleSheet.create({
     gap: 2,
     paddingHorizontal: 4,
     paddingVertical: 2,
+  },
+  expandBtnCompact: {
+    minHeight: 36,
+    paddingHorizontal: 8,
   },
   expandBtnText: {
     fontSize: 11,
@@ -1300,6 +1374,11 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     paddingHorizontal: 7,
     paddingVertical: 3,
+    justifyContent: "center",
+  },
+  transferChipCompact: {
+    minHeight: 36,
+    paddingHorizontal: 10,
   },
   transferChipText: {
     fontSize: 11,

@@ -110,6 +110,13 @@ if (graphViewModeRaw === "indicator" || graphViewModeRaw === "office") {
 const ecoViewRaw = search.get("ecoView")?.trim() || null;
 const ecoViewParam: "list" | "map" | null =
   ecoViewRaw === "list" || ecoViewRaw === "map" ? ecoViewRaw : null;
+const livePaneRaw = search.get("livePane")?.trim() || null;
+let livePaneParam: "tasks" | "eco" | "flow" | "office" | null = null;
+if (livePaneRaw === "tasks") livePaneParam = "tasks";
+else if (livePaneRaw === "eco" || livePaneRaw === "views") livePaneParam = "eco";
+else if (livePaneRaw === "flow" || livePaneRaw === "hierarchy") livePaneParam = "flow";
+else if (livePaneRaw === "office") livePaneParam = "office";
+const mobileMenuParam = search.get("mobileMenu") === "1";
 const graphRootTaskParam = search.get("rootTaskId")?.trim() || null;
 const graphRootTaskIdsRaw = search.get("rootTaskIds")?.trim() || "";
 const graphRootTaskIdsParam = graphRootTaskIdsRaw
@@ -250,6 +257,8 @@ function SingleView({
     tab?: string;
     viewMode?: string;
     ecoView?: string;
+    livePane?: string;
+    mobileMenu?: string;
     rootTaskId?: string;
     rootTaskIds?: string;
     taskId?: string;
@@ -424,6 +433,8 @@ function SingleView({
       tab: activeView === "office" ? "topology" : graphTabParam,
       ...(graphViewModeParam ? { viewMode: graphViewModeParam } : {}),
       ...(ecoViewParam ? { ecoView: ecoViewParam } : {}),
+      ...(livePaneParam ? { livePane: livePaneParam } : {}),
+      ...(mobileMenuParam ? { mobileMenu: "1" } : {}),
       ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),
       ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
       ...(graphTaskIdParam ? { taskId: graphTaskIdParam } : {}),
@@ -707,6 +718,8 @@ function PreviewApp() {
     tab?: string;
     viewMode?: string;
     ecoView?: string;
+    livePane?: string;
+    mobileMenu?: string;
     rootTaskId?: string;
     rootTaskIds?: string;
     taskId?: string;

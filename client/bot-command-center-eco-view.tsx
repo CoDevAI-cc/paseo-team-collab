@@ -106,6 +106,7 @@ export interface CommandCenterEcoListViewProps {
   show30dOverlay?: boolean;
   historyCountsByBot?: ReadonlyMap<string, number>;
   selectedKey: string | null;
+  compactPadding?: boolean;
   palette: CommandCenterPalette;
   theme: PluginHostProps["theme"];
   onSelect(selection: BotGraphSelection): void;
@@ -263,6 +264,7 @@ export function CommandCenterEcoListView({
   show30dOverlay = false,
   historyCountsByBot,
   selectedKey,
+  compactPadding = false,
   palette,
   theme,
   onSelect,
@@ -322,12 +324,20 @@ export function CommandCenterEcoListView({
   }
 
   return (
-    <View testID="cc-eco-list-view" style={[styles.listRoot, { backgroundColor: palette.bg }]}>
+    <View
+      testID="cc-eco-list-view"
+      style={[
+        styles.listRoot,
+        compactPadding && styles.listRootCompact,
+        { backgroundColor: palette.bg },
+      ]}
+    >
       {owner || visibleActiveBots.length > 0 ? (
         <View
           testID="cc-eco-list-command-section"
           style={[
             styles.listSectionCard,
+            compactPadding && styles.listSectionCardCompact,
             { backgroundColor: palette.surface1, borderColor: palette.border },
           ]}
         >
@@ -396,6 +406,7 @@ export function CommandCenterEcoListView({
                   testID={`cc-eco-list-bot-${bot.botId}`}
                   style={[
                     styles.listBotRow,
+                    compactPadding && styles.listBotRowCompact,
                     {
                       backgroundColor: isSelected ? palette.accentSoft : palette.surface2,
                       borderColor: isSelected ? palette.accentBorder : palette.border,
@@ -474,9 +485,6 @@ export function CommandCenterEcoListView({
                         </View>
                       ) : null}
                     </View>
-                    {blockedCount === 0 ? (
-                      <Icon name="ChevronRight" size={14} color={palette.textMuted} />
-                    ) : null}
                   </Pressable>
 
                   {scheduleBadgeText || blockedCount > 0 ? (
@@ -488,9 +496,15 @@ export function CommandCenterEcoListView({
                           accessibilityLabel={t("botGraph.liveScheduleBadgeTooltip", {
                             time: scheduleBadgeText,
                           })}
+                          hitSlop={
+                            compactPadding
+                              ? ({ top: 6, bottom: 6, left: 2, right: 2 } as const)
+                              : undefined
+                          }
                           onPress={() => onOpenBotSchedules(bot)}
                           style={[
                             styles.listSchedulePill,
+                            compactPadding && styles.listSchedulePillCompact,
                             {
                               backgroundColor: palette.surface1,
                               borderColor: palette.border,
@@ -514,6 +528,11 @@ export function CommandCenterEcoListView({
                             name: shortLabel,
                             count: blockedCount,
                           })}
+                          hitSlop={
+                            compactPadding
+                              ? ({ top: 8, bottom: 8, left: 6, right: 6 } as const)
+                              : undefined
+                          }
                           onPress={() =>
                             onOpenBotBlockedTasks
                               ? onOpenBotBlockedTasks(bot)
@@ -527,6 +546,26 @@ export function CommandCenterEcoListView({
                         </Pressable>
                       ) : null}
                     </View>
+                  ) : null}
+
+                  {blockedCount === 0 ? (
+                    <Pressable
+                      testID={`cc-eco-list-bot-chevron-${bot.botId}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={t("botGraph.ccBotAriaLabel", {
+                        name: shortLabel,
+                        status: badgeLabel,
+                      })}
+                      hitSlop={
+                        compactPadding
+                          ? ({ top: 10, bottom: 10, left: 6, right: 6 } as const)
+                          : undefined
+                      }
+                      onPress={() => onSelect({ kind: "bot", bot })}
+                      style={styles.listBotChevronPress}
+                    >
+                      <Icon name="ChevronRight" size={14} color={palette.textMuted} />
+                    </Pressable>
                   ) : null}
                 </View>
               );
@@ -558,6 +597,7 @@ export function CommandCenterEcoListView({
             testID={`cc-eco-list-group-${group.groupKey}`}
             style={[
               styles.listSectionCard,
+              compactPadding && styles.listSectionCardCompact,
               { backgroundColor: palette.surface1, borderColor: palette.border },
             ]}
           >
@@ -739,6 +779,8 @@ export function BotCommandCenterEcoView(props: BotCommandCenterEcoViewProps) {
     [topology, extraEdges, show30dOverlay],
   );
 
+  const isCompactList = !isWeb || containerWidth < ECO_NARROW_BREAKPOINT;
+
   if (!isWeb) {
     return (
       <CommandCenterEcoListView
@@ -749,6 +791,7 @@ export function BotCommandCenterEcoView(props: BotCommandCenterEcoViewProps) {
         show30dOverlay={show30dOverlay}
         historyCountsByBot={listHistoryCounts}
         selectedKey={selectedKey}
+        compactPadding={isCompactList}
         palette={palette}
         theme={theme}
         onSelect={onSelect}
@@ -843,6 +886,7 @@ export function BotCommandCenterEcoView(props: BotCommandCenterEcoViewProps) {
           show30dOverlay={show30dOverlay}
           historyCountsByBot={listHistoryCounts}
           selectedKey={selectedKey}
+          compactPadding
           palette={palette}
           theme={theme}
           onSelect={onSelect}
@@ -853,14 +897,16 @@ export function BotCommandCenterEcoView(props: BotCommandCenterEcoViewProps) {
     );
   }
 
-  return (
-    <View
-      style={isNarrowWeb ? [styles.narrowWebShell, { backgroundColor: palette.bg }] : undefined}
-    >
-      {narrowWebToggle}
-      <BotCommandCenterEcoMapView {...props} />
-    </View>
-  );
+  if (isNarrowWeb) {
+    return (
+      <View style={[styles.narrowWebShell, { backgroundColor: palette.bg }]}>
+        {narrowWebToggle}
+        <BotCommandCenterEcoMapView {...props} />
+      </View>
+    );
+  }
+
+  return <BotCommandCenterEcoMapView {...props} />;
 }
 
 /**
@@ -1238,27 +1284,29 @@ function BotCommandCenterEcoMapView({
           isDark={palette.isDark}
         />
 
-        {/* Top-right short edge count legend note (P2 CMO clarity) */}
-        <View
-          testID="cc-eco-edge-count-note"
-          pointerEvents="none"
-          style={{
-            position: "absolute",
-            right: 16,
-            top: 10,
-            zIndex: 8,
-            paddingHorizontal: 8,
-            paddingVertical: 3,
-            borderRadius: 999,
-            borderWidth: 1,
-            borderColor: palette.border,
-            backgroundColor: palette.surface1,
-          }}
-        >
-          <Text style={{ fontSize: 10, color: palette.textMuted }}>
-            {t("botGraph.ccEdgeCountNote")}
-          </Text>
-        </View>
+        {/* Top-right short edge count legend note (hidden on narrow <640px where text shrinks too small) */}
+        {containerWidth >= ECO_NARROW_BREAKPOINT ? (
+          <View
+            testID="cc-eco-edge-count-note"
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              right: 16,
+              top: 10,
+              zIndex: 8,
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: palette.border,
+              backgroundColor: palette.surface1,
+            }}
+          >
+            <Text style={{ fontSize: 10, color: palette.textMuted }}>
+              {t("botGraph.ccEdgeCountNote")}
+            </Text>
+          </View>
+        ) : null}
 
         {/* Cluster pill headers + sub-cluster project captions */}
         {ecoLayout.clusters.map((c) => {
@@ -1772,6 +1820,14 @@ function BotCommandCenterEcoMapView({
           );
         })}
       </View>
+      {containerWidth < ECO_NARROW_BREAKPOINT ? (
+        <Text
+          testID="cc-eco-map-tap-hint"
+          style={[styles.narrowMapHintText, { color: palette.textMuted }]}
+        >
+          {t("botGraph.ccMapTapHint")}
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -1922,7 +1978,6 @@ const styles = StyleSheet.create({
   },
   botBlockedCorner: {
     position: "absolute",
-    top: -6,
     minWidth: 20,
     height: 20,
     paddingHorizontal: 5,
@@ -1994,6 +2049,12 @@ const styles = StyleSheet.create({
     padding: 12,
     gap: 12,
   },
+  listRootCompact: {
+    paddingHorizontal: 6,
+    paddingVertical: 8,
+    paddingBottom: 88,
+    gap: 8,
+  },
   listEmptyCard: {
     margin: 12,
     padding: 16,
@@ -2009,6 +2070,10 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     padding: 12,
     gap: 8,
+  },
+  listSectionCardCompact: {
+    paddingHorizontal: 6,
+    paddingVertical: 8,
   },
   listSectionHead: {
     flexDirection: "row",
@@ -2048,6 +2113,28 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 10,
     padding: 8,
+  },
+  listBotRowCompact: {
+    paddingHorizontal: 6,
+    paddingVertical: 8,
+    gap: 6,
+  },
+  listBotChevronPress: {
+    alignItems: "center",
+    justifyContent: "center",
+    minWidth: 24,
+    minHeight: 28,
+    flexShrink: 0,
+  },
+  listSchedulePillCompact: {
+    minHeight: 28,
+    paddingHorizontal: 8,
+  },
+  narrowMapHintText: {
+    fontSize: 11,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    textAlign: "center",
   },
   listBotMainPress: {
     flex: 1,
