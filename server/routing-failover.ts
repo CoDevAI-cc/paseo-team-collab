@@ -87,6 +87,7 @@ export const MUTATING_BOT_OR_MCP_TOOLS: ReadonlySet<string> = new Set([
   "bot_hub_promote_skill",
   "bot_manage_schedule",
   "bot_notify_teammates",
+  "bot_create_thread",
   "bot_switch_model_tier",
   "bot_escalate_task",
 ]);

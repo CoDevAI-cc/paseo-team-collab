@@ -48,8 +48,10 @@ import {
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
   type BotDefinition,
+  type BotGuardrailStatus,
   type BotKnowledgeScopeInput,
   type BotSchedule,
+  type BotThreadSummary,
   type HostModelRoutingSettings,
   type ModelUsageDetail,
   type TeamCollabHandoffCreateOutput,
@@ -142,10 +144,51 @@ export interface BotBuiltinToolsOptions {
     input: Omit<SwitchAgentModelTierInput, "botId" | "paseo">,
     paseo: PaseoApi | null | undefined,
   ) => Promise<SwitchAgentModelTierResult>;
+  getGuardrailStatus?: (bot: BotDefinition, nowMs?: number) => BotGuardrailStatus | null;
+  createHandoffThread?: (
+    input: {
+      botId: string;
+      actorMemberId: string;
+      title: string;
+      sourceThreadId: string;
+    },
+    paseo: PaseoApi | null | undefined,
+  ) => Promise<{ ok: boolean; thread: BotThreadSummary }>;
+  sendThreadMessage?: (
+    input: {
+      botId: string;
+      actorMemberId: string;
+      threadId: string;
+      text: string;
+    },
+    paseo: PaseoApi | null | undefined,
+  ) => Promise<{ ok: boolean; threadId: string; agentId: string }>;
   getHostModelRoutingSettings?: () => HostModelRoutingSettings | undefined;
   resolveExpertRecipe?: (
     options: ResolveExpertRecipeWithCacheOptions,
   ) => Promise<ResolveExpertRecipeWithCacheResult>;
+}
+
+const HANDOFF_THREAD_SAME_SOURCE_WINDOW_MS = 5 * 60_000;
+const HANDOFF_THREAD_SAME_SOURCE_LIMIT = 1;
+const HANDOFF_THREAD_HOURLY_WINDOW_MS = 60 * 60_000;
+const HANDOFF_THREAD_HOURLY_LIMIT = 3;
+const HANDOFF_THREAD_DAILY_LIMIT = 10;
+const activeHandoffThreadLocksByStore = new WeakMap<BotMemoryStore, Set<string>>();
+
+function acquireHandoffThreadLock(store: BotMemoryStore, key: string): (() => void) | null {
+  let locks = activeHandoffThreadLocksByStore.get(store);
+  if (!locks) {
+    locks = new Set<string>();
+    activeHandoffThreadLocksByStore.set(store, locks);
+  }
+  if (locks.has(key)) {
+    return null;
+  }
+  locks.add(key);
+  return () => {
+    locks?.delete(key);
+  };
 }
 
 export function resolveLocalDateWindow(
@@ -379,6 +422,9 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     routingEscalation,
     routingKernel,
     switchAgentModelTier,
+    getGuardrailStatus,
+    createHandoffThread,
+    sendThreadMessage,
     getHostModelRoutingSettings,
     resolveExpertRecipe,
   } = options;
@@ -2619,6 +2665,329 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       },
     });
 
+    const createThreadTool = defineAgentTool({
+      name: "bot_create_thread",
+      title: "Create Handoff Thread on Current Personal Bot",
+      description:
+        "Create a new human thread on this same personal bot seeded with handoff context. Defaults to standby (startImmediately=false) and owner in-app notification (notifyOwner=true). Never accepts targetBotId or rolloverFromThreadId.",
+      input: z.object({
+        title: z.string().trim().min(1).max(120),
+        handoffSummary: z.string().trim().min(1).max(4000),
+        startImmediately: z.boolean().default(false),
+        sourceTaskId: BotTaskIdSchema.optional(),
+        notifyOwner: z.boolean().default(true),
+      }),
+      execute: async (input, context) => {
+        const liveBot = getLiveBot();
+        if (liveBot.scope !== "personal") {
+          return {
+            text: "Refused: bot_create_thread is only allowed on personal bots.",
+            isError: true,
+          };
+        }
+        const triggeredBy = options.triggeredByMemberId?.trim() || null;
+        if (
+          !triggeredBy ||
+          triggeredBy === SYSTEM_BOT_MEMBER_ID ||
+          triggeredBy !== liveBot.ownerMemberId
+        ) {
+          return {
+            text: `Refused: bot_create_thread requires triggeredByMemberId === '${liveBot.ownerMemberId}' (current trigger: ${triggeredBy ?? "none"}).`,
+            isError: true,
+          };
+        }
+        const leafErr = checkLeafBlocked("bot_create_thread", liveBot, context);
+        if (leafErr) {
+          return leafErr;
+        }
+        if (!memoryStore) {
+          return {
+            text: "Refused: memory store is unavailable to verify source thread and rate limits.",
+            isError: true,
+          };
+        }
+        const cleanSourceThreadId = sourceThreadId?.trim() || null;
+        if (!cleanSourceThreadId) {
+          return {
+            text: "Refused: missing sourceThreadId; bot_create_thread fails closed without a verified source thread.",
+            isError: true,
+          };
+        }
+        const sourceThread = memoryStore.getThread(cleanSourceThreadId);
+        if (!sourceThread || sourceThread.botId !== liveBot.id) {
+          return {
+            text: `Refused: source thread '${cleanSourceThreadId}' does not exist or does not belong to bot '${liveBot.id}'.`,
+            isError: true,
+          };
+        }
+        if (sourceThread.kind !== "human") {
+          return {
+            text: `Refused: bot_create_thread is forbidden from '${sourceThread.kind}' threads.`,
+            isError: true,
+          };
+        }
+        const existingSourceRef = sourceThread.sourceAgentRef?.trim() ?? "";
+        if (existingSourceRef.startsWith("handoff:")) {
+          return {
+            text: "Refused: chained handoffs from an existing handoff thread are forbidden.",
+            isError: true,
+          };
+        }
+
+        const nowMs = Date.now();
+        const guardrail = getGuardrailStatus?.(liveBot, nowMs) ?? null;
+        if (guardrail) {
+          if (guardrail.pausedByGuardrail) {
+            return {
+              text: `Refused: bot '${liveBot.id}' is paused by guardrail (${guardrail.pauseReason ?? "pausedByGuardrail"}).`,
+              isError: true,
+            };
+          }
+          if (guardrail.dailyBudgetUsd > 0 && guardrail.dailySpentUsd >= guardrail.dailyBudgetUsd) {
+            return {
+              text: `Refused: daily budget exceeded ($${guardrail.dailySpentUsd.toFixed(2)} >= $${guardrail.dailyBudgetUsd.toFixed(2)}).`,
+              isError: true,
+            };
+          }
+        } else {
+          if (liveBot.guardrails.pausedByGuardrail) {
+            return {
+              text: `Refused: bot '${liveBot.id}' is paused by guardrail circuit breaker.`,
+              isError: true,
+            };
+          }
+          if (usageLedger && liveBot.guardrails.dailyBudgetUsd > 0) {
+            const dailySpentUsd = usageLedger.getDailyBotSpendUsd(
+              liveBot.id,
+              formatLocalDate(nowMs),
+            );
+            if (dailySpentUsd >= liveBot.guardrails.dailyBudgetUsd) {
+              return {
+                text: `Refused: daily budget exceeded ($${dailySpentUsd.toFixed(2)} >= $${liveBot.guardrails.dailyBudgetUsd.toFixed(2)}).`,
+                isError: true,
+              };
+            }
+          }
+        }
+
+        if (input.sourceTaskId) {
+          if (!botTaskService) {
+            return {
+              text: "Refused: task service is unavailable to verify sourceTaskId.",
+              isError: true,
+            };
+          }
+          try {
+            botTaskService.assertBotCanBindTask(liveBot, input.sourceTaskId);
+          } catch (err) {
+            return {
+              text: err instanceof Error ? err.message : String(err),
+              isError: true,
+            };
+          }
+        }
+
+        if (!createHandoffThread) {
+          return {
+            text: "Thread creation callback is unavailable in this runtime.",
+            isError: true,
+          };
+        }
+
+        const startImmediately = input.startImmediately ?? false;
+        const notifyOwner = input.notifyOwner ?? true;
+        const cleanSourceTaskId = input.sourceTaskId?.trim() || undefined;
+
+        const releaseLock = acquireHandoffThreadLock(memoryStore, `bot:${liveBot.id}`);
+        if (!releaseLock) {
+          return {
+            text: "Refused: another bot_create_thread call is already in progress for this bot.",
+            isError: true,
+          };
+        }
+
+        try {
+          const sourceAgentRef = `handoff:${cleanSourceThreadId}`;
+          const fiveMinAgoIso = new Date(
+            nowMs - HANDOFF_THREAD_SAME_SOURCE_WINDOW_MS,
+          ).toISOString();
+          const sameSourceCount = memoryStore.countHandoffThreadsSince(
+            liveBot.id,
+            fiveMinAgoIso,
+            sourceAgentRef,
+          );
+          if (sameSourceCount >= HANDOFF_THREAD_SAME_SOURCE_LIMIT) {
+            return {
+              text: `Rate limited: source thread '${cleanSourceThreadId}' already created ${sameSourceCount} handoff thread(s) in the last 5 minutes (limit: ${HANDOFF_THREAD_SAME_SOURCE_LIMIT}).`,
+              isError: true,
+            };
+          }
+
+          const oneHourAgoIso = new Date(nowMs - HANDOFF_THREAD_HOURLY_WINDOW_MS).toISOString();
+          const hourlyCount = memoryStore.countHandoffThreadsSince(liveBot.id, oneHourAgoIso);
+          if (hourlyCount >= HANDOFF_THREAD_HOURLY_LIMIT) {
+            return {
+              text: `Rate limited: bot '${liveBot.id}' already created ${hourlyCount} handoff thread(s) in the last hour (limit: ${HANDOFF_THREAD_HOURLY_LIMIT}).`,
+              isError: true,
+            };
+          }
+
+          // Use UTC calendar day to match `bot_threads.created_at` UTC ISO-8601 strings;
+          // BotScheduler.getGuardrailStatus `dailySpentUsd` tracks local calendar date via formatLocalDate.
+          const nowDate = new Date(nowMs);
+          const startOfUtcDayIso = new Date(
+            Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate()),
+          ).toISOString();
+          const dailyCount = memoryStore.countHandoffThreadsSince(liveBot.id, startOfUtcDayIso);
+          if (dailyCount >= HANDOFF_THREAD_DAILY_LIMIT) {
+            return {
+              text: `Rate limited: bot '${liveBot.id}' already created ${dailyCount} handoff thread(s) today UTC (limit: ${HANDOFF_THREAD_DAILY_LIMIT}).`,
+              isError: true,
+            };
+          }
+
+          const createdRes = await createHandoffThread(
+            {
+              botId: liveBot.id,
+              actorMemberId: triggeredBy,
+              title: input.title,
+              sourceThreadId: cleanSourceThreadId,
+            },
+            context.paseo,
+          );
+          const created = createdRes.thread;
+
+          let taskLinked: boolean | undefined;
+          let taskLinkError: string | undefined;
+          if (cleanSourceTaskId && botTaskService) {
+            try {
+              await botTaskService.linkTaskForBotTool({
+                callerBot: liveBot,
+                taskId: cleanSourceTaskId,
+                kind: "thread",
+                targetId: created.threadId,
+                relation: "executes",
+                label: created.title,
+                paseo: context.paseo as never,
+              });
+              taskLinked = true;
+            } catch (err) {
+              taskLinked = false;
+              taskLinkError = err instanceof Error ? err.message : String(err);
+            }
+          }
+
+          const seedPrompt = startImmediately
+            ? [
+                `[Handoff Context from thread ${cleanSourceThreadId}]`,
+                input.handoffSummary,
+                "",
+                "请基于以上交接上下文直接推进本线程首轮工作。",
+              ].join("\n")
+            : [
+                `[Handoff Context from thread ${cleanSourceThreadId}]`,
+                input.handoffSummary,
+                "",
+                "约束：仅确认已收到交接上下文并待命，禁止调用任何工具、禁止再创建线程或派发任务，等待用户下一步指示。",
+              ].join("\n");
+
+          let seeded = false;
+          let started = false;
+          let seedError: string | undefined;
+          if (sendThreadMessage) {
+            try {
+              await sendThreadMessage(
+                {
+                  botId: liveBot.id,
+                  actorMemberId: triggeredBy,
+                  threadId: created.threadId,
+                  text: seedPrompt,
+                },
+                context.paseo,
+              );
+              seeded = true;
+              started = startImmediately;
+            } catch (err) {
+              seedError = err instanceof Error ? err.message : String(err);
+            }
+          } else {
+            seedError = "sendThreadMessage callback is unavailable in this runtime.";
+          }
+
+          let notified = false;
+          let notifyError: string | undefined;
+          if (notifyOwner) {
+            if (botNotifier) {
+              try {
+                const notifyRes = await botNotifier.notifyTeammates({
+                  bot: liveBot,
+                  hostId,
+                  title: `新交接线程：${created.title}`,
+                  body: `来源线程 ${cleanSourceThreadId}${startImmediately ? "（已开始首轮）" : "（待命中）"}`,
+                  severity: "info",
+                  targetMemberIds: [liveBot.ownerMemberId],
+                  threadId: created.threadId,
+                  agentId: created.agentId,
+                  sendWebhooks: false,
+                });
+                notified = Boolean(notifyRes.inAppSent);
+              } catch (err) {
+                notifyError = err instanceof Error ? err.message : String(err);
+              }
+            } else {
+              notifyError = "BotNotifier is unavailable in this runtime.";
+            }
+          }
+
+          recordBotAudit(usageLedger, liveBot, {
+            category: "handoff",
+            action: "bot.thread.create_handoff",
+            riskLevel: startImmediately ? "medium" : "info",
+            workspaceId: `bot:${liveBot.id}`,
+            agentId: created.agentId,
+            targetOwnerId: liveBot.ownerMemberId,
+            summary: `Bot '${liveBot.id}' created handoff thread '${created.title}' (${created.threadId}) from '${cleanSourceThreadId}'`,
+            detail: JSON.stringify({
+              sourceThreadId: cleanSourceThreadId,
+              newThreadId: created.threadId,
+              sourceAgentRef,
+              startImmediately,
+              sourceTaskId: cleanSourceTaskId ?? null,
+              taskLinked: taskLinked ?? null,
+              seeded,
+              started,
+              notifyOwner,
+              notified,
+              ...(seedError ? { seedError } : {}),
+              ...(taskLinkError ? { taskLinkError } : {}),
+              ...(notifyError ? { notifyError } : {}),
+            }),
+          });
+
+          const payload = {
+            ok: true as const,
+            threadId: created.threadId,
+            agentId: created.agentId,
+            title: created.title,
+            kind: "human" as const,
+            seeded,
+            started,
+            ...(cleanSourceTaskId ? { taskLinked } : {}),
+            ...(taskLinkError ? { taskLinkError } : {}),
+            notified,
+            ...(notifyError ? { notifyError } : {}),
+            ...(seedError ? { seedError } : {}),
+          };
+          return {
+            text: `Created handoff thread '${created.title}' (${created.threadId}, agentId: ${created.agentId}, seeded: ${seeded}, started: ${started}, notified: ${notified}).`,
+            structuredContent: payload,
+          };
+        } finally {
+          releaseLock();
+        }
+      },
+    });
+
     tools.push(
       listWorkspacesTool,
       listAgentsTool,
@@ -2630,6 +2999,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       assignWorkspaceTool,
       switchModelTierTool,
       escalateTaskTool,
+      createThreadTool,
     );
   }
 

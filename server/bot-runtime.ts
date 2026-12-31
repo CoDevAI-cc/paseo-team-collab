@@ -226,6 +226,7 @@ import {
   type BotScheduleThreadRotation,
   type BotThreadArchivedReason,
   type BotThreadAutoArchivePauseReason,
+  type BotThreadKind,
   type BotThreadSummary,
   type BotThreadTaskBrief,
   type BotThreadTaskSummary,
@@ -5541,6 +5542,10 @@ export class BotRuntime {
   async createThread(
     input: TeamCollabBotsThreadCreateInput,
     paseo: PaseoApi | null | undefined,
+    internalOptions?: {
+      sourceAgentRef?: string | null;
+      kind?: BotThreadKind;
+    },
   ): Promise<{ ok: boolean; thread: BotThreadSummary }> {
     const bot = this.botStore.getBot(input.botId);
     if (!bot) {
@@ -5599,7 +5604,8 @@ export class BotRuntime {
       agentId,
       title,
       isPrimary,
-      kind: "human",
+      kind: internalOptions?.kind ?? "human",
+      sourceAgentRef: internalOptions?.sourceAgentRef ?? null,
       titleSource: !hasExplicitTitle && !isPrimary ? "default" : "user",
       createdByMemberId: input.actorMemberId,
       createdAt: now,
@@ -11210,6 +11216,33 @@ export class BotRuntime {
               botId: bot.id,
               paseo: paseoArg,
             }),
+          getGuardrailStatus: (targetBot, nowMs) =>
+            this.getScheduler?.()?.getGuardrailStatus(targetBot, nowMs) ?? null,
+          createHandoffThread: (handoffInput, paseoArg) =>
+            this.createThread(
+              {
+                botId: handoffInput.botId,
+                actorMemberId: handoffInput.actorMemberId,
+                title: handoffInput.title,
+              },
+              paseoArg,
+              {
+                kind: "human",
+                sourceAgentRef: `handoff:${handoffInput.sourceThreadId}`,
+              },
+            ),
+          sendThreadMessage: (msgInput, paseoArg) =>
+            this.sendMessage(
+              {
+                botId: msgInput.botId,
+                actorMemberId: msgInput.actorMemberId,
+                threadId: msgInput.threadId,
+                text: msgInput.text,
+                strictThreadId: true,
+                reopenSoftArchived: false,
+              },
+              paseoArg,
+            ),
           getHostModelRoutingSettings: this.getHostModelRoutingSettings,
         })
       : [];

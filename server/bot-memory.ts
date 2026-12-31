@@ -5931,6 +5931,35 @@ export class BotMemoryStore {
     return Number(row?.cnt) || 0;
   }
 
+  countHandoffThreadsSince(
+    botId: string,
+    sinceIso: string,
+    sourceAgentRef?: string | null,
+  ): number {
+    if (this.closed) return 0;
+    const cleanSourceRef = sourceAgentRef?.trim() || null;
+    const row = cleanSourceRef
+      ? (this.db
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM bot_threads
+             WHERE bot_id = ?
+               AND source_agent_ref = ?
+               AND created_at >= ?`,
+          )
+          .get(botId, cleanSourceRef, sinceIso) as { cnt?: number | null } | undefined)
+      : (this.db
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM bot_threads
+             WHERE bot_id = ?
+               AND source_agent_ref LIKE 'handoff:%'
+               AND created_at >= ?`,
+          )
+          .get(botId, sinceIso) as { cnt?: number | null } | undefined);
+    return Number(row?.cnt) || 0;
+  }
+
   private mapDelegationRow(row: BotDelegationRow): BotDelegationRecord {
     let intent: BotDelegationIntent = "task";
     if (
@@ -10981,6 +11010,7 @@ export function buildBotPromptInstructions(params: {
       "- Recurring schedules/cron/reminders: ALWAYS use bot_manage_schedule (when available) instead of Paseo create_heartbeat/create_schedule so schedules run in isolated threads, stay visible in Bot Workbench, and obey budget, quiet-hours, and rate-limit guardrails.",
       "- Credentials hygiene: NEVER print plaintext passwords, temporary/initial passwords, API keys, tokens, or SSH private keys in replies or summaries; instruct the user to set/reset credentials out-of-band or via a protected file/admin UI.",
       "- Workspaces & ownership: ALWAYS use bot_create_workspace / bot_assign_workspace / bot_handoff_workspace (when enabled) instead of manually writing team-collab.* metadata.",
+      "- Handoff thread creation (personal bots only): Use bot_create_thread (when enabled) only to split or hand off work into a fresh human thread on the same bot; leave startImmediately=false unless immediate execution is requested, and never chain handoffs from an existing handoff thread.",
       "- Cross-session learning: Use bot_recent_work_digest (when available) to review recent user-agent Q&A, repeated corrections/failures, and permission patterns within your permitted scope.",
       "- Evolution & read-only protection: NEVER directly modify SOUL.md, AGENTS.md, private USER.md, shared profiles/, knowledge/, skill scripts/; submit soul / agents / user_override / private_skill / knowledge via bot_propose_evolution. Shared profiles (profiles/members|teams) are human-owned — never propose them.",
       "- Hub baseline & skill promotion: Use bot_hub_status / bot_hub_attach / bot_hub_detach / bot_sync_baseline / bot_hub_diff_blueprint (read-only preview) to inspect optional Hub blueprint bindings; bot_hub_apply_blueprint ALWAYS requires confirmed=true plus expectedDetailDigest (merges SOUL.md/AGENTS.md only, never touches USER.md/MEMORY.md/memory/profiles/guardrails). bot_hub_promote_skill ALWAYS requires confirmed=true, runs local secret/PII preflight first, promotes only accepted private_skill/knowledge proposals or local skills via PR-only (no direct_push, never automatic). Credentials are loaded lazily locally and never printed.",
