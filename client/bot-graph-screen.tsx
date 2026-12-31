@@ -19,6 +19,12 @@ import {
   type BotGraphTruncationKey,
 } from "../shared/contracts.js";
 import { BotDigitalOfficeView } from "./bot-digital-office-view.js";
+import {
+  reconcileBlockedPendingRetries,
+  reconcileDispatchedBlockedThreads,
+  type DispatchedBlockedThreadEntry,
+  type PendingBlockedRetryEntry,
+} from "./bot-graph-blocked-drawer-body.js";
 import { BotGraphDetailDrawer, type BotGraphSelection } from "./bot-graph-detail-drawer.js";
 import {
   computeLiveRunningAgentCount,
@@ -186,7 +192,11 @@ function getSelectionKey(selection: BotGraphSelection | null): string | null {
   if (selection.kind === "trigger") return selection.trigger.nodeKey;
   if (selection.kind === "bot") return selection.bot.nodeKey;
   if (selection.kind === "bot_schedules") return `${selection.bot.nodeKey}:schedules`;
-  if (selection.kind === "bot_blocked") return `${selection.bot.nodeKey}:blocked`;
+  if (selection.kind === "bot_blocked") {
+    return selection.focusRootTaskId
+      ? `${selection.bot.nodeKey}:blocked:${selection.focusRootTaskId}`
+      : `${selection.bot.nodeKey}:blocked`;
+  }
   return selection.agent.nodeKey;
 }
 
@@ -258,6 +268,12 @@ export function BotGraphScreen({
   const [focusRootTaskIds, setFocusRootTaskIds] = useState<string[]>(() => [...paramRootTaskIds]);
   const [pendingHighlightTaskId, setPendingHighlightTaskId] = useState<string | null>(paramTaskId);
   const [selection, setSelection] = useState<BotGraphSelection | null>(null);
+  const [pendingBlockedRetries, setPendingBlockedRetries] = useState<
+    Record<string, PendingBlockedRetryEntry>
+  >({});
+  const [dispatchedBlockedThreads, setDispatchedBlockedThreads] = useState<
+    Record<string, DispatchedBlockedThreadEntry>
+  >({});
 
   const [topology, setTopology] = useState<BotGraphTopologyPayload | null>(null);
   const topologyRef = useRef<BotGraphTopologyPayload | null>(null);
@@ -1069,6 +1085,31 @@ export function BotGraphScreen({
     topology,
   ]);
 
+  useEffect(() => {
+    setPendingBlockedRetries((prev) =>
+      reconcileBlockedPendingRetries(prev, {
+        hostId: resolvedHostId,
+        actorMemberId: effectiveActorMemberId,
+        topology,
+      }),
+    );
+    setDispatchedBlockedThreads((prev) =>
+      reconcileDispatchedBlockedThreads(prev, {
+        hostId: resolvedHostId,
+        actorMemberId: effectiveActorMemberId,
+        topology,
+      }),
+    );
+  }, [resolvedHostId, effectiveActorMemberId, topology]);
+
+  const activeActorPendingRetries = useMemo(() => {
+    const actor = effectiveActorMemberId?.trim() ?? "";
+    if (!resolvedHostId || !actor) return [];
+    return Object.values(pendingBlockedRetries).filter(
+      (entry) => entry.hostId === resolvedHostId && entry.actorMemberId === actor,
+    );
+  }, [pendingBlockedRetries, resolvedHostId, effectiveActorMemberId]);
+
   const historyOverlayEdges = useMemo(() => {
     if (!show30dOverlay || !historyEventsTopology) return undefined;
     return historyEventsTopology.edges.filter(
@@ -1138,8 +1179,15 @@ export function BotGraphScreen({
       return fresh ? { kind: "bot_schedules", bot: fresh } : null;
     }
     if (selection.kind === "bot_blocked") {
-      const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
-      return fresh ? { kind: "bot_blocked", bot: fresh } : null;
+      const botPool = topology?.bots ?? activeDrawerTopology.bots;
+      const fresh = botPool.find((b) => b.nodeKey === selection.bot.nodeKey);
+      return fresh
+        ? {
+            kind: "bot_blocked",
+            bot: fresh,
+            ...(selection.focusRootTaskId ? { focusRootTaskId: selection.focusRootTaskId } : {}),
+          }
+        : null;
     }
     if (selection.kind === "thread") {
       const fresh = (activeDrawerTopology.threads ?? []).find(
@@ -1212,6 +1260,29 @@ export function BotGraphScreen({
     }
     return fresh ? { kind: "edge", edge: fresh } : null;
   }, [selection, activeDrawerTopology, flow, viewMode, show30dOverlay, historyOverlayEdges]);
+
+  const hiddenActorPendingRetries = useMemo(() => {
+    if (activeActorPendingRetries.length === 0) return [];
+    if (resolvedSelection?.kind !== "bot_blocked") return activeActorPendingRetries;
+    const focusRoot = resolvedSelection.focusRootTaskId?.trim() || null;
+    const botId = resolvedSelection.bot.botId;
+    const hasFocusedMatch = Boolean(
+      focusRoot &&
+      ((topology?.tasks ?? []).some(
+        (tk) => tk.rootTaskId === focusRoot && tk.status === "blocked",
+      ) ||
+        activeActorPendingRetries.some((entry) => entry.rootTaskId === focusRoot)),
+    );
+    if (hasFocusedMatch && focusRoot) {
+      return activeActorPendingRetries.filter((entry) => entry.rootTaskId !== focusRoot);
+    }
+    return activeActorPendingRetries.filter(
+      (entry) =>
+        entry.drawerBotId !== botId &&
+        entry.originalOwnerBotId !== botId &&
+        entry.targetOwnerBotId !== botId,
+    );
+  }, [activeActorPendingRetries, resolvedSelection, topology?.tasks]);
 
   const wideDesktop = containerWidth >= 1100;
   const isNarrowTopBar = layout.compact || containerWidth < 920;
@@ -2044,6 +2115,59 @@ export function BotGraphScreen({
         </View>
       ) : null}
 
+      {hiddenActorPendingRetries.length > 0 ? (
+        <View
+          testID="bot-graph-pending-retries-banner"
+          style={[
+            styles.pendingRetriesBanner,
+            {
+              borderColor: withColorAlpha(theme.colors.statusWarning, 0.45),
+              backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.08),
+            },
+          ]}
+        >
+          <Icon name="RefreshCw" size={12} color={theme.colors.statusWarning} />
+          <Text style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}>
+            {hiddenActorPendingRetries.length === 1
+              ? t("botGraph.liveBlockedPendingRetriesBannerOne")
+              : t("botGraph.liveBlockedPendingRetriesBanner", {
+                  count: hiddenActorPendingRetries.length,
+                })}
+          </Text>
+          <Pressable
+            testID="bot-graph-pending-retries-open-btn"
+            accessibilityRole="button"
+            onPress={() => {
+              const first = hiddenActorPendingRetries[0]!;
+              const botPool = topology?.bots ?? activeDrawerTopology?.bots ?? [];
+              const targetBot =
+                botPool.find((b) => b.botId === first.drawerBotId) ??
+                botPool.find((b) => b.botId === first.targetOwnerBotId) ??
+                botPool.find((b) => b.botId === first.originalOwnerBotId) ??
+                botPool[0];
+              if (targetBot) {
+                setSelection({
+                  kind: "bot_blocked",
+                  bot: targetBot,
+                  focusRootTaskId: first.rootTaskId,
+                });
+              }
+            }}
+            style={[
+              styles.pendingRetriesBtn,
+              {
+                borderColor: withColorAlpha(theme.colors.statusWarning, 0.55),
+                backgroundColor: theme.colors.surface1,
+              },
+            ]}
+          >
+            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.statusWarning }}>
+              {t("botGraph.liveBlockedViewRetriesAction")}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
       {viewMode === "topology" && show30dOverlay && tabErrorMsg ? (
         <View
           testID="bot-graph-overlay-error"
@@ -2197,6 +2321,24 @@ export function BotGraphScreen({
                       onSelect={(nextSel) => setSelection(nextSel)}
                       onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
                       onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
+                      onOpenBlockedForRoot={(choice) => {
+                        const blockedSubtask = (topology.tasks ?? []).find(
+                          (tk) => tk.rootTaskId === choice.rootTaskId && tk.status === "blocked",
+                        );
+                        const targetBot =
+                          (blockedSubtask
+                            ? topology.bots.find((b) => b.botId === blockedSubtask.ownerBotId)
+                            : undefined) ??
+                          topology.bots.find((b) => b.botId === choice.ownerBotId) ??
+                          topology.bots[0];
+                        if (targetBot) {
+                          setSelection({
+                            kind: "bot_blocked",
+                            bot: targetBot,
+                            focusRootTaskId: choice.rootTaskId,
+                          });
+                        }
+                      }}
                       onOpenRootTask={(rootTaskId) => handleOpenTaskFlow(rootTaskId)}
                       onJumpToTriggers={() => {
                         setViewMode("triggers");
@@ -2292,12 +2434,20 @@ export function BotGraphScreen({
           selection={resolvedSelection}
           hostId={resolvedHostId}
           actorMemberId={effectiveActorMemberId}
-          topology={activeDrawerTopology}
+          topology={
+            resolvedSelection?.kind === "bot_blocked"
+              ? (topology ?? activeDrawerTopology)
+              : activeDrawerTopology
+          }
           flow={flow}
           wideDesktop={wideDesktop}
           theme={theme}
           layout={layout}
           navigation={navigation}
+          pendingBlockedRetries={pendingBlockedRetries}
+          onChangePendingBlockedRetries={setPendingBlockedRetries}
+          dispatchedBlockedThreads={dispatchedBlockedThreads}
+          onChangeDispatchedBlockedThreads={setDispatchedBlockedThreads}
           onClose={() => {
             setSelection(null);
             setPendingHighlightTaskId(null);
@@ -2717,6 +2867,23 @@ const styles = StyleSheet.create({
     marginHorizontal: 14,
     marginTop: 8,
     padding: 9,
+  },
+  pendingRetriesBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: 8,
+    marginHorizontal: 14,
+    marginTop: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  pendingRetriesBtn: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
   },
   mainBody: {
     flex: 1,

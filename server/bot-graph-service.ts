@@ -73,6 +73,7 @@ import {
   type TeamMemberProfile,
   type WorkspaceOwnerKind,
 } from "../shared/settings.js";
+import { sanitizeTextPreview } from "../shared/turn-classifier.js";
 import { BotMemoryStore, type BotDispatchRecord, type BotTaskDbRow } from "./bot-memory.js";
 import { BotStore } from "./bot-store.js";
 import { BotTaskService, type LiveAgentMeta } from "./bot-task-service.js";
@@ -117,6 +118,7 @@ const TOPOLOGY_DISPATCHES_LIMIT = 200;
 const TOPOLOGY_DELEGATIONS_LIMIT = 200;
 const TOPOLOGY_TRIGGER_RUNS_LIMIT = 500;
 const TOPOLOGY_TASK_EVENTS_LIMIT = 300;
+const TOPOLOGY_BLOCKED_REASON_MAX_CHARS = 500;
 
 export interface BotGraphTopologyTiming {
   hostId: string;
@@ -1993,6 +1995,28 @@ export class BotGraphService {
     for (const task of hydratedTasks) {
       const threadId = threadIdByTaskId.get(task.taskId) ?? null;
       const safeRoot = toSafeRootId(task.rootTaskId) ?? task.taskId;
+      let parentTaskCompleted = false;
+      if (task.parentTaskId && task.parentTaskId !== task.taskId) {
+        const parentVis = taskVisibilityCache.get(task.parentTaskId);
+        if (parentVis?.state === "visible" && parentVis.row.status === "done") {
+          parentTaskCompleted = true;
+        }
+      }
+      if (!parentTaskCompleted && task.rootTaskId && task.rootTaskId !== task.taskId) {
+        const rootHydrated = hydratedTaskById.get(task.rootTaskId);
+        if (rootHydrated && rootHydrated.status === "done") {
+          parentTaskCompleted = true;
+        } else {
+          const rootVis = taskVisibilityCache.get(task.rootTaskId);
+          if (rootVis?.state === "visible" && rootVis.row.status === "done") {
+            parentTaskCompleted = true;
+          }
+        }
+      }
+      const blockedReason =
+        task.status === "blocked"
+          ? sanitizeTextPreview(task.blockedReason, TOPOLOGY_BLOCKED_REASON_MAX_CHARS)
+          : undefined;
       rawTaskNodes.push({
         nodeKey: `task:${task.taskId}`,
         taskId: task.taskId,
@@ -2009,6 +2033,8 @@ export class BotGraphService {
         delegationDepthLimitReached: task.delegationDepthLimitReached ?? false,
         delegationRunCount: task.delegationRunCount ?? 0,
         reopenCount: task.reopenCount ?? 0,
+        ...(task.status === "blocked" ? { blockedReason } : {}),
+        ...(parentTaskCompleted ? { parentTaskCompleted: true } : {}),
         isExpanded: true,
       });
 

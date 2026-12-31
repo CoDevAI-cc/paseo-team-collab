@@ -33,6 +33,13 @@ import {
   type TriagePermissionSummary,
   type WorkspaceOwnerMetadata,
 } from "../shared/contracts.js";
+import {
+  BotGraphBlockedDrawerBody,
+  reconcileBlockedPendingRetries,
+  reconcileDispatchedBlockedThreads,
+  type DispatchedBlockedThreadEntry,
+  type PendingBlockedRetryEntry,
+} from "./bot-graph-blocked-drawer-body.js";
 import { pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotTaskDecisionsSection } from "./bot-task-decisions-section.js";
@@ -75,7 +82,7 @@ export type BotGraphSelection =
   | { kind: "trigger"; trigger: BotGraphTopologyTriggerNode }
   | { kind: "bot"; bot: BotGraphTopologyBotNode }
   | { kind: "bot_schedules"; bot: BotGraphTopologyBotNode }
-  | { kind: "bot_blocked"; bot: BotGraphTopologyBotNode }
+  | { kind: "bot_blocked"; bot: BotGraphTopologyBotNode; focusRootTaskId?: string | null }
   | { kind: "thread"; thread: BotGraphTopologyThreadNode }
   | { kind: "topology_task"; task: BotGraphTopologyTaskNode }
   | { kind: "handoff_target"; target: BotGraphTopologyHandoffTargetNode }
@@ -102,6 +109,14 @@ export interface BotGraphDetailDrawerProps {
     rootTaskIds?: readonly string[] | null;
     nodeKey?: string | null;
   }): void;
+  pendingBlockedRetries?: Record<string, PendingBlockedRetryEntry>;
+  onChangePendingBlockedRetries?: React.Dispatch<
+    React.SetStateAction<Record<string, PendingBlockedRetryEntry>>
+  >;
+  dispatchedBlockedThreads?: Record<string, DispatchedBlockedThreadEntry>;
+  onChangeDispatchedBlockedThreads?: React.Dispatch<
+    React.SetStateAction<Record<string, DispatchedBlockedThreadEntry>>
+  >;
   onOpenTriggersTab?(): void;
   onPermissionCompleted(): void;
 }
@@ -214,6 +229,10 @@ export function BotGraphDetailDrawer({
   onClose,
   onOpenTaskFlow,
   onLocateInTopology,
+  pendingBlockedRetries: controlledPendingRetries,
+  onChangePendingBlockedRetries: controlledSetPendingRetries,
+  dispatchedBlockedThreads: controlledDispatchedThreads,
+  onChangeDispatchedBlockedThreads: controlledSetDispatchedThreads,
   onOpenTriggersTab,
   onPermissionCompleted,
 }: BotGraphDetailDrawerProps) {
@@ -226,6 +245,16 @@ export function BotGraphDetailDrawer({
   const [taskDetailForKey, setTaskDetailForKey] = useState<string | null>(null);
   const [loadingTaskDetail, setLoadingTaskDetail] = useState(false);
   const [detailRefreshTick, setDetailRefreshTick] = useState(0);
+  const [localPendingRetries, setLocalPendingRetries] = useState<
+    Record<string, PendingBlockedRetryEntry>
+  >({});
+  const [localDispatchedThreads, setLocalDispatchedThreads] = useState<
+    Record<string, DispatchedBlockedThreadEntry>
+  >({});
+  const pendingBlockedRetries = controlledPendingRetries ?? localPendingRetries;
+  const setPendingBlockedRetries = controlledSetPendingRetries ?? setLocalPendingRetries;
+  const dispatchedBlockedThreads = controlledDispatchedThreads ?? localDispatchedThreads;
+  const setDispatchedBlockedThreads = controlledSetDispatchedThreads ?? setLocalDispatchedThreads;
 
   const mountedRef = useRef(true);
   const taskDetailSeqRef = useRef(0);
@@ -296,6 +325,20 @@ export function BotGraphDetailDrawer({
   const activeTaskCanEdit =
     activeTaskKey && taskDetailForKey === activeTaskKey ? taskCanEdit : false;
   const activeHostEntry = hostId ? getTeamCollabHostEntry(hostId) : null;
+
+  useEffect(() => {
+    if (controlledPendingRetries !== undefined) return;
+    setLocalPendingRetries((prev) =>
+      reconcileBlockedPendingRetries(prev, { hostId, actorMemberId, topology }),
+    );
+  }, [controlledPendingRetries, hostId, actorMemberId, topology]);
+
+  useEffect(() => {
+    if (controlledDispatchedThreads !== undefined) return;
+    setLocalDispatchedThreads((prev) =>
+      reconcileDispatchedBlockedThreads(prev, { hostId, actorMemberId, topology }),
+    );
+  }, [controlledDispatchedThreads, hostId, actorMemberId, topology]);
 
   if (!selection) {
     return null;
@@ -1126,134 +1169,22 @@ export function BotGraphDetailDrawer({
     }
 
     if (selection.kind === "bot_blocked") {
-      const b = selection.bot;
-      const blockedTasks = (topology?.tasks ?? []).filter(
-        (tk) => tk.ownerBotId === b.botId && tk.status === "blocked",
-      );
-      const blockedRootIdsFromTasks = new Set(blockedTasks.map((tk) => tk.rootTaskId));
-      const blockedRoots = (topology?.rootTaskChoices ?? []).filter(
-        (rc) =>
-          rc.ownerBotId === b.botId &&
-          (rc.status === "blocked" || rc.blockedTasks > 0) &&
-          !blockedRootIdsFromTasks.has(rc.rootTaskId),
-      );
       return (
-        <View testID={`bot-graph-blocked-drawer-${b.botId}`} style={styles.bodyStack}>
-          {blockedTasks.length === 0 && blockedRoots.length === 0 ? (
-            <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
-              {t("botGraph.liveBlockedDrawerEmpty")}
-            </Text>
-          ) : null}
-
-          {blockedTasks.map((tk) => (
-            <View
-              key={tk.taskId}
-              testID={`bot-graph-blocked-task-${tk.taskId}`}
-              style={[
-                styles.itemCard,
-                {
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: withColorAlpha(theme.colors.statusDanger, 0.45),
-                },
-              ]}
-            >
-              <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}>
-                {tk.title}
-              </Text>
-              <View style={styles.rowBetween}>
-                <Text style={{ fontSize: 11, color: theme.colors.statusDanger }}>
-                  {t(getBotTaskStatusLabelKey(tk.status))}
-                </Text>
-                <Pressable
-                  testID={`bot-graph-blocked-task-flow-${tk.taskId}`}
-                  accessibilityRole="button"
-                  onPress={() => onOpenTaskFlow(tk.rootTaskId, tk.taskId)}
-                  style={[
-                    styles.smallBtn,
-                    {
-                      borderColor: theme.colors.accent,
-                      backgroundColor: theme.colors.surface1,
-                    },
-                  ]}
-                >
-                  <Icon name="GitBranch" size={11} color={theme.colors.accent} />
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accent }}>
-                    {t("botGraph.viewTaskFlowAction")}
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          ))}
-
-          {blockedRoots
-            .filter((rc) => !blockedTasks.some((tk) => tk.taskId === rc.rootTaskId))
-            .map((rc) => (
-              <View
-                key={`root:${rc.rootTaskId}`}
-                testID={`bot-graph-blocked-root-${rc.rootTaskId}`}
-                style={[
-                  styles.itemCard,
-                  {
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: withColorAlpha(theme.colors.statusDanger, 0.45),
-                  },
-                ]}
-              >
-                <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}>
-                  {rc.title}
-                </Text>
-                <View style={styles.rowBetween}>
-                  <Text style={{ fontSize: 11, color: theme.colors.statusDanger }}>
-                    {rc.blockedTasks > 0
-                      ? `${t(getBotTaskStatusLabelKey(rc.status))} · ${t("botGraph.liveOutSummaryBlocked", { count: rc.blockedTasks })}`
-                      : t(getBotTaskStatusLabelKey(rc.status))}
-                  </Text>
-                  <Pressable
-                    testID={`bot-graph-blocked-root-flow-${rc.rootTaskId}`}
-                    accessibilityRole="button"
-                    onPress={() => onOpenTaskFlow(rc.rootTaskId, rc.rootTaskId)}
-                    style={[
-                      styles.smallBtn,
-                      {
-                        borderColor: theme.colors.accent,
-                        backgroundColor: theme.colors.surface1,
-                      },
-                    ]}
-                  >
-                    <Icon name="GitBranch" size={11} color={theme.colors.accent} />
-                    <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.accent }}>
-                      {t("botGraph.viewTaskFlowAction")}
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-            ))}
-
-          <View style={styles.actionRow}>
-            <Pressable
-              testID={`bot-graph-blocked-open-tasks-${b.botId}`}
-              accessibilityRole="button"
-              onPress={() =>
-                openHostBotWorkbench({
-                  hostId,
-                  botId: b.botId,
-                  ...(b.name?.trim() ? { botName: b.name.trim() } : {}),
-                  inspectorTab: "tasks",
-                  ...(actorMemberId ? { actorMemberId } : {}),
-                })
-              }
-              style={[
-                styles.btn,
-                { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
-              ]}
-            >
-              <Icon name="ListChecks" size={12} color={accentFg} />
-              <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
-                {t("botGraph.liveBlockedDrawerOpenAll")}
-              </Text>
-            </Pressable>
-          </View>
-        </View>
+        <BotGraphBlockedDrawerBody
+          bot={selection.bot}
+          focusRootTaskId={selection.focusRootTaskId}
+          hostId={hostId}
+          actorMemberId={actorMemberId}
+          topology={topology}
+          theme={theme}
+          pendingBlockedRetries={pendingBlockedRetries}
+          onChangePendingBlockedRetries={setPendingBlockedRetries}
+          dispatchedBlockedThreads={dispatchedBlockedThreads}
+          onChangeDispatchedBlockedThreads={setDispatchedBlockedThreads}
+          resolveBotName={resolveBotName}
+          onOpenTaskFlow={onOpenTaskFlow}
+          onTaskMutated={onPermissionCompleted}
+        />
       );
     }
 

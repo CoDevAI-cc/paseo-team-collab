@@ -243,18 +243,50 @@ export function computeP1ScrollHintInfo(params: {
   containerHeight: number;
   contentHeight: number;
   avgCardHeight?: number;
+  headerHeight?: number;
+  cardGap?: number;
+  measuredCardHeights?: readonly number[];
   fallbackVisibleCount?: number;
 }): { shown: number; total: number } | null {
   const { total, containerHeight, contentHeight } = params;
   if (total <= 1) return null;
-  const avgCardHeight = params.avgCardHeight ?? 76;
   const fallbackVisibleCount = params.fallbackVisibleCount ?? 4;
   if (containerHeight > 0 && contentHeight > 0) {
     if (contentHeight <= containerHeight + 8) return null;
-    const shown = Math.max(
-      1,
-      Math.min(total - 1, Math.floor((containerHeight - 40) / avgCardHeight)),
-    );
+    const headerHeight = params.headerHeight ?? 40;
+    const availableHeight = Math.max(0, containerHeight - headerHeight);
+    const hasMeasuredArray =
+      Array.isArray(params.measuredCardHeights) && params.measuredCardHeights.length > 0;
+    if (hasMeasuredArray) {
+      const cardGap = params.cardGap ?? 8;
+      const validHeights = params.measuredCardHeights!.filter((h) => h > 0);
+      const fallbackCardHeight =
+        validHeights.length > 0
+          ? validHeights.reduce((sum, h) => sum + h, 0) / validHeights.length
+          : (params.avgCardHeight ?? 68);
+      let usedHeight = 0;
+      let visibleCount = 0;
+      for (let i = 0; i < total; i += 1) {
+        const rawH = params.measuredCardHeights![i];
+        const cardH = typeof rawH === "number" && rawH > 0 ? rawH : fallbackCardHeight;
+        const nextUsed = visibleCount === 0 ? cardH : usedHeight + cardGap + cardH;
+        if (nextUsed <= availableHeight + 2) {
+          usedHeight = nextUsed;
+          visibleCount += 1;
+        } else {
+          break;
+        }
+      }
+      const shown = Math.max(1, Math.min(total - 1, visibleCount));
+      return { shown, total };
+    }
+    const usesLegacyAvgCardHeight =
+      params.avgCardHeight !== undefined && params.cardGap === undefined;
+    const cardGap = usesLegacyAvgCardHeight ? 0 : (params.cardGap ?? 8);
+    const cardHeight = params.avgCardHeight ?? 68;
+    const stride = Math.max(1, cardHeight + cardGap);
+    const rawFit = Math.floor((availableHeight + cardGap + 2) / stride);
+    const shown = Math.max(1, Math.min(total - 1, rawFit));
     return { shown, total };
   }
   if (total > fallbackVisibleCount) {

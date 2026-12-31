@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type LayoutChangeEvent, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import {
@@ -57,6 +57,7 @@ export interface BotGraphLiveViewProps {
   onSelect(selection: BotGraphSelection): void;
   onOpenBotSchedules(bot: BotGraphTopologyBotNode): void;
   onOpenBotBlockedTasks?(bot: BotGraphTopologyBotNode): void;
+  onOpenBlockedForRoot?(choice: BotGraphRootTaskChoice): void;
   onOpenRootTask(rootTaskId: string): void;
   onJumpToTriggers(): void;
   onJumpToArchivedWorkspaces(): void;
@@ -254,6 +255,7 @@ export function BotGraphLiveView({
   onSelect,
   onOpenBotSchedules,
   onOpenBotBlockedTasks,
+  onOpenBlockedForRoot,
   onOpenRootTask,
   onJumpToTriggers,
   onJumpToArchivedWorkspaces,
@@ -294,6 +296,18 @@ export function BotGraphLiveView({
   const [hoveredNodeKey, setHoveredNodeKey] = useState<string | null>(null);
   const [p1ViewportHeight, setP1ViewportHeight] = useState(0);
   const [p1ContentHeight, setP1ContentHeight] = useState(0);
+  const [p1NoteHeight, setP1NoteHeight] = useState(0);
+  const [p1CardHeights, setP1CardHeights] = useState<Record<string, number>>({});
+  const p1CardHeightsRef = useRef<Record<string, number>>({});
+
+  const recordP1CardHeight = useCallback((rootTaskId: string, rawHeight: number) => {
+    const h = Math.round(rawHeight);
+    if (h <= 0) return;
+    const prev = p1CardHeightsRef.current[rootTaskId];
+    if (prev !== undefined && Math.abs(prev - h) < 1) return;
+    p1CardHeightsRef.current = { ...p1CardHeightsRef.current, [rootTaskId]: h };
+    setP1CardHeights(p1CardHeightsRef.current);
+  }, []);
 
   useEffect(() => {
     if (!isActive) {
@@ -344,19 +358,43 @@ export function BotGraphLiveView({
     [topology.rootTaskChoices],
   );
 
+  useEffect(() => {
+    const activeIds = new Set(sortedRootTasks.map((item) => item.choice.rootTaskId));
+    const cur = p1CardHeightsRef.current;
+    let pruned = false;
+    const next: Record<string, number> = {};
+    for (const [id, h] of Object.entries(cur)) {
+      if (activeIds.has(id)) {
+        next[id] = h;
+      } else {
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      p1CardHeightsRef.current = next;
+      setP1CardHeights(next);
+    }
+  }, [sortedRootTasks]);
+
   const stoppedMismatchCount = useMemo(
     () => sortedRootTasks.filter((item) => item.progress.isRunsStoppedWithOpenTasks).length,
     [sortedRootTasks],
   );
-  const p1ScrollHint = useMemo(
-    () =>
-      computeP1ScrollHintInfo({
-        total: sortedRootTasks.length,
-        containerHeight: p1ViewportHeight,
-        contentHeight: p1ContentHeight,
-      }),
-    [sortedRootTasks.length, p1ViewportHeight, p1ContentHeight],
-  );
+  const p1ScrollHint = useMemo(() => {
+    const measuredCardHeights = sortedRootTasks.map(
+      (item) => p1CardHeights[item.choice.rootTaskId] ?? 0,
+    );
+    const hasMeasuredCard = measuredCardHeights.some((h) => h > 0);
+    const headerHeight = p1NoteHeight > 0 ? 10 + p1NoteHeight + 8 : 10;
+    return computeP1ScrollHintInfo({
+      total: sortedRootTasks.length,
+      containerHeight: p1ViewportHeight,
+      contentHeight: p1ContentHeight,
+      headerHeight,
+      cardGap: 8,
+      ...(hasMeasuredCard ? { measuredCardHeights } : {}),
+    });
+  }, [sortedRootTasks, p1ViewportHeight, p1ContentHeight, p1NoteHeight, p1CardHeights]);
 
   const graphLayoutWidth = isWideSplit
     ? Math.max(760, graphPanelWidth - 2)
@@ -555,25 +593,8 @@ export function BotGraphLiveView({
       barColor = theme.colors.statusSuccess;
     }
 
-    return (
-      <Pressable
-        key={choice.rootTaskId}
-        testID={`bot-live-root-card-${choice.rootTaskId}`}
-        accessibilityRole="button"
-        onPress={() => onOpenRootTask(choice.rootTaskId)}
-        style={({ pressed }) => [
-          styles.itemCard,
-          {
-            backgroundColor: isWarningCard
-              ? withColorAlpha(theme.colors.statusWarning, 0.05)
-              : theme.colors.surface0,
-            borderColor: isWarningCard
-              ? withColorAlpha(theme.colors.statusWarning, 0.35)
-              : theme.colors.border,
-          },
-          pressed && { backgroundColor: theme.colors.surface2 },
-        ]}
-      >
+    const cardContent = (
+      <>
         <View style={styles.itemTop}>
           <Text numberOfLines={1} style={[styles.itemTitle, { color: theme.colors.foreground }]}>
             {title}
@@ -616,6 +637,79 @@ export function BotGraphLiveView({
             ]}
           />
         </View>
+      </>
+    );
+
+    const handleCardLayout = (ev: LayoutChangeEvent) => {
+      recordP1CardHeight(choice.rootTaskId, ev.nativeEvent.layout.height);
+    };
+
+    if (stage === "blocked" && onOpenBlockedForRoot) {
+      return (
+        <View
+          key={choice.rootTaskId}
+          onLayout={handleCardLayout}
+          style={[
+            styles.itemCard,
+            {
+              backgroundColor: theme.colors.surface0,
+              borderColor: withColorAlpha(theme.colors.statusDanger, 0.35),
+            },
+          ]}
+        >
+          <Pressable
+            testID={`bot-live-root-card-${choice.rootTaskId}`}
+            accessibilityRole="button"
+            onPress={() => onOpenRootTask(choice.rootTaskId)}
+            style={({ pressed }) => [styles.itemCardBodyPress, pressed && { opacity: 0.8 }]}
+          >
+            {cardContent}
+          </Pressable>
+          <View style={styles.itemFooterActionRow}>
+            <Pressable
+              testID={`bot-live-root-handle-blocked-${choice.rootTaskId}`}
+              accessibilityRole="button"
+              onPress={() => onOpenBlockedForRoot(choice)}
+              style={({ pressed }) => [
+                styles.handleBlockedBtn,
+                {
+                  borderColor: withColorAlpha(theme.colors.statusDanger, 0.45),
+                  backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08),
+                },
+                pressed && { backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.16) },
+              ]}
+            >
+              <Icon name="AlertTriangle" size={11} color={theme.colors.statusDanger} />
+              <Text style={[styles.handleBlockedBtnText, { color: theme.colors.statusDanger }]}>
+                {t("botGraph.liveBlockedHandleAction")}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      );
+    }
+
+    return (
+      <Pressable
+        key={choice.rootTaskId}
+        testID={`bot-live-root-card-${choice.rootTaskId}`}
+        accessibilityRole="button"
+        onLayout={handleCardLayout}
+        onPress={() => onOpenRootTask(choice.rootTaskId)}
+        style={({ pressed }) => [
+          styles.itemCard,
+          {
+            backgroundColor: isWarningCard
+              ? withColorAlpha(theme.colors.statusWarning, 0.05)
+              : theme.colors.surface0,
+            borderColor: isWarningCard
+              ? withColorAlpha(theme.colors.statusWarning, 0.35)
+              : theme.colors.border,
+          },
+          pressed && { backgroundColor: theme.colors.surface2 },
+        ]}
+      >
+        {cardContent}
       </Pressable>
     );
   };
@@ -1695,6 +1789,12 @@ export function BotGraphLiveView({
         >
           <View
             testID="bot-live-p1-note"
+            onLayout={(ev) => {
+              const h = Math.round(ev.nativeEvent.layout.height);
+              if (h > 0 && Math.abs(h - p1NoteHeight) >= 1) {
+                setP1NoteHeight(h);
+              }
+            }}
             style={[
               styles.stageNote,
               { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
@@ -2207,6 +2307,28 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 9,
     gap: 5,
+  },
+  itemCardBodyPress: {
+    gap: 5,
+  },
+  itemFooterActionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    paddingTop: 2,
+  },
+  handleBlockedBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  handleBlockedBtnText: {
+    fontSize: 11,
+    fontWeight: "600",
   },
   itemTop: {
     flexDirection: "row",
