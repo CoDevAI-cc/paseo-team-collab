@@ -324,6 +324,9 @@ export function BotGraphScreen({
   const [futureViewMode, setFutureViewMode] = useState<BotGraphFutureViewMode>(() =>
     BotGraphFutureViewModeSchema.catch("indicator").parse(params.viewMode),
   );
+  const [ecoViewMode, setEcoViewMode] = useState<"map" | "list">(() =>
+    params.ecoView === "list" ? "list" : "map",
+  );
   // Clear lingering toast when switching between Eco / Flow / Office views
   useEffect(() => {
     if (toastTimerRef.current !== null) {
@@ -612,6 +615,9 @@ export function BotGraphScreen({
       const parsedViewMode = BotGraphFutureViewModeSchema.safeParse(params.viewMode);
       setFutureViewMode(parsedViewMode.success ? parsedViewMode.data : "indicator");
     }
+    if (params.ecoView === "list" || params.ecoView === "map") {
+      setEcoViewMode(params.ecoView);
+    }
     const nextParamRoots = paramRootTaskIdsRef.current;
     if (nextParamRoots.length > 0) {
       userTouchedRootsRef.current = true;
@@ -633,6 +639,7 @@ export function BotGraphScreen({
   }, [
     params.tab,
     params.viewMode,
+    params.ecoView,
     paramRootTaskIdsKey,
     paramTaskId,
     nextFocusTick,
@@ -1513,6 +1520,7 @@ export function BotGraphScreen({
 
   const wideDesktop = containerWidth >= 1100;
   const isNarrowTopBar = layout.compact || containerWidth < 920;
+  const isNativeCompact = Platform.OS !== "web" && layout.compact;
   const selectedKey = getSelectionKey(resolvedSelection);
   const selectableHostEntries = useMemo(
     () =>
@@ -1604,7 +1612,7 @@ export function BotGraphScreen({
         )
       : null;
 
-  const renderWaitingPermissionPill = () =>
+  const renderWaitingPermissionPill = (compact = false) =>
     waitingPermissionLabel ? (
       <Pressable
         testID="bot-graph-waiting-permission-summary"
@@ -1623,6 +1631,7 @@ export function BotGraphScreen({
         }}
         style={[
           styles.summaryPill,
+          compact && styles.summaryPillCompactWrap,
           {
             backgroundColor: theme.colors.statusWarning,
             borderColor: theme.colors.statusWarning,
@@ -1631,9 +1640,10 @@ export function BotGraphScreen({
       >
         <View style={[styles.summaryDot, { backgroundColor: theme.colors.surface0 }]} />
         <Text
-          numberOfLines={1}
+          numberOfLines={compact ? 2 : 1}
           style={[
             styles.summaryPillText,
+            compact && styles.summaryPillTextWrap,
             { color: pickReadableForeground(theme.colors.statusWarning) },
           ]}
         >
@@ -1642,7 +1652,7 @@ export function BotGraphScreen({
       </Pressable>
     ) : null;
 
-  const renderNeedsReplyPill = () =>
+  const renderNeedsReplyPill = (compact = false) =>
     needsReplyLabel ? (
       <Pressable
         testID="bot-graph-needs-reply-summary"
@@ -1655,6 +1665,7 @@ export function BotGraphScreen({
         }}
         style={[
           styles.summaryPill,
+          compact && styles.summaryPillCompactWrap,
           {
             backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.12),
             borderColor: withColorAlpha(theme.colors.statusWarning, 0.45),
@@ -1663,15 +1674,19 @@ export function BotGraphScreen({
       >
         <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusWarning }]} />
         <Text
-          numberOfLines={1}
-          style={[styles.summaryPillText, { color: theme.colors.statusWarning }]}
+          numberOfLines={compact ? 2 : 1}
+          style={[
+            styles.summaryPillText,
+            compact && styles.summaryPillTextWrap,
+            { color: theme.colors.statusWarning },
+          ]}
         >
           {needsReplyLabel}
         </Text>
       </Pressable>
     ) : null;
 
-  const renderRunningPill = () => {
+  const renderRunningPill = (compact = false) => {
     const anyRunning = liveRunningBotsCount > 0 || liveRunningCount > 0;
     let runningKey:
       | "botGraph.runningSummary"
@@ -1690,6 +1705,7 @@ export function BotGraphScreen({
         testID="bot-graph-running-summary"
         style={[
           styles.summaryPill,
+          compact && styles.summaryPillCompactWrap,
           {
             backgroundColor: anyRunning
               ? withColorAlpha(theme.colors.statusSuccess, 0.12)
@@ -1711,9 +1727,10 @@ export function BotGraphScreen({
           ]}
         />
         <Text
-          numberOfLines={1}
+          numberOfLines={compact ? 2 : 1}
           style={[
             styles.summaryPillText,
+            compact && styles.summaryPillTextWrap,
             {
               color: anyRunning ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
             },
@@ -1733,7 +1750,7 @@ export function BotGraphScreen({
     updateSidebarPreferences({ botGraphShowHistory30d: !show30dOverlay });
   }, [show30dOverlay]);
 
-  const renderFilterPopoverButton = (compact: boolean) => (
+  const renderFilterPopoverButton = (compact: boolean, showBrowserAction = false) => (
     <View style={styles.filterAnchorWrap}>
       <Pressable
         testID="bot-graph-filter-btn"
@@ -1867,6 +1884,36 @@ export function BotGraphScreen({
                   {showIdleBots
                     ? t("botGraph.liveHideIdleBots", { count: liveIdleBotsCount })
                     : t("botGraph.liveShowIdleBots", { count: liveIdleBotsCount })}
+                </Text>
+              </Pressable>
+            ) : null}
+            {showBrowserAction && showOpenInBrowser ? (
+              <Pressable
+                testID="bot-graph-open-browser-btn"
+                accessibilityRole="button"
+                accessibilityLabel={t("botGraph.openInBrowserAction")}
+                onPress={() => {
+                  setShowFilterPopover(false);
+                  handleOpenInBrowser();
+                }}
+                style={[
+                  styles.toggleChip,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                  },
+                ]}
+              >
+                <Icon name="ExternalLink" size={12} color={theme.colors.foregroundMuted} />
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 11,
+                    fontWeight: "500",
+                    color: theme.colors.foreground,
+                  }}
+                >
+                  {t("botGraph.openInBrowserAction")}
                 </Text>
               </Pressable>
             ) : null}
@@ -2293,19 +2340,23 @@ export function BotGraphScreen({
       })
       .filter((part): part is string => Boolean(part));
     const baseLabel = t("botGraph.truncatedPillLabel", { count: activeTruncationKeys.length });
-    const pillLabel =
-      !compact && droppedParts.length > 0
-        ? `${baseLabel} · ${droppedParts.join(" / ")}`
-        : baseLabel;
+    let pillLabel = baseLabel;
+    if (compact) {
+      pillLabel = String(activeTruncationKeys.length);
+    } else if (droppedParts.length > 0) {
+      pillLabel = `${baseLabel} · ${droppedParts.join(" / ")}`;
+    }
     return (
       <View style={styles.truncatedAnchorWrap}>
         <Pressable
           testID="bot-graph-truncated-pill"
           accessibilityRole="button"
+          accessibilityLabel={baseLabel}
           accessibilityState={{ expanded: showTruncatedPopover }}
           onPress={() => setShowTruncatedPopover((prev) => !prev)}
           style={[
             styles.summaryPill,
+            compact && styles.summaryPillCompactBadge,
             {
               backgroundColor: showTruncatedPopover ? theme.colors.surface2 : theme.colors.surface1,
               borderColor: theme.colors.border,
@@ -2420,6 +2471,7 @@ export function BotGraphScreen({
                 <BoundNavHistoryControls
                   theme={theme}
                   compact
+                  hideBackButton={isNativeCompact}
                   showSourcePill={false}
                   showHistoryMenu={false}
                   testIDPrefix="bot-graph-compact-nav"
@@ -2436,8 +2488,8 @@ export function BotGraphScreen({
               </View>
               <View style={styles.compactHeaderActions}>
                 {viewMode === "topology" ? renderTruncatedPill(true) : null}
-                {viewMode === "topology" ? renderFilterPopoverButton(true) : null}
-                {showOpenInBrowser ? (
+                {viewMode === "topology" ? renderFilterPopoverButton(true, isNativeCompact) : null}
+                {showOpenInBrowser && !isNativeCompact ? (
                   <ActionButton
                     testID="bot-graph-open-browser-btn"
                     accessibilityLabel={t("botGraph.openInBrowserAction")}
@@ -2775,16 +2827,14 @@ export function BotGraphScreen({
               {viewMode === "topology" ? (
                 <>
                   <View style={styles.narrowFutureToggleRow}>
-                    <ScrollView
-                      horizontal
-                      showsHorizontalScrollIndicator={false}
-                      style={styles.narrowFilterStrip}
-                      contentContainerStyle={styles.narrowFilterStripContent}
+                    <View
+                      testID="bot-graph-narrow-status-pills"
+                      style={styles.narrowStatusPillsWrap}
                     >
-                      {renderWaitingPermissionPill()}
-                      {renderNeedsReplyPill()}
-                      {renderRunningPill()}
-                    </ScrollView>
+                      {renderWaitingPermissionPill(true)}
+                      {renderNeedsReplyPill(true)}
+                      {renderRunningPill(true)}
+                    </View>
                     {renderFutureViewModeToggle(true)}
                   </View>
                   {renderP0ActionStrip(true)}
@@ -2876,6 +2926,8 @@ export function BotGraphScreen({
                           ? futureViewMode
                           : "eco"
                       }
+                      ecoViewMode={ecoViewMode}
+                      onChangeEcoViewMode={setEcoViewMode}
                       selectedKey={selectedKey}
                       containerWidth={
                         wideDesktop && resolvedSelection
@@ -3119,7 +3171,7 @@ const styles = StyleSheet.create({
     flexDirection: "column",
     alignItems: "stretch",
     gap: 8,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingVertical: 8,
   },
   desktopTopBarStack: {
@@ -3230,7 +3282,7 @@ const styles = StyleSheet.create({
     zIndex: 85,
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 4,
     flexShrink: 0,
   },
   compactScreenTitleText: {
@@ -3255,36 +3307,33 @@ const styles = StyleSheet.create({
   controlsTabsScrollContent: {
     flexDirection: "row",
     alignItems: "center",
-    paddingRight: 32,
+    paddingRight: 12,
   },
   tabsScrollFadeRight: {
     position: "absolute",
     top: 0,
     right: 0,
     bottom: 0,
-    width: 24,
+    width: 12,
     flexDirection: "row",
     zIndex: 5,
   },
   tabsScrollFadeStep: {
-    width: 8,
+    width: 4,
     height: "100%",
   },
-  narrowFilterStrip: {
-    flexGrow: 0,
-    flexShrink: 0,
-    marginBottom: 8,
-    maxWidth: "100%",
-  },
-  narrowFilterStripContent: {
+  narrowStatusPillsWrap: {
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
     gap: 6,
-    paddingBottom: 2,
+    width: "100%",
+    maxWidth: "100%",
+    minWidth: 0,
   },
   compactRefreshBtn: {
-    minWidth: 34,
-    minHeight: 34,
+    minWidth: 32,
+    minHeight: 32,
     paddingHorizontal: 0,
     flexShrink: 0,
   },
@@ -3312,15 +3361,28 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
     flexShrink: 0,
   },
+  summaryPillCompactBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 3,
+    gap: 3,
+  },
+  summaryPillCompactWrap: {
+    flexShrink: 1,
+    maxWidth: "100%",
+  },
   summaryDot: {
     width: 6,
     height: 6,
     borderRadius: 3,
+    flexShrink: 0,
   },
   summaryPillText: {
     fontSize: 11,
     fontWeight: "500",
     fontVariant: ["tabular-nums"],
+  },
+  summaryPillTextWrap: {
+    flexShrink: 1,
   },
   truncatedAnchorWrap: {
     position: "relative",

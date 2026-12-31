@@ -461,6 +461,7 @@ export function SegmentedTabs<Value extends string>({
             }}
             style={({ pressed }) => [
               uiStyles.segmentItem,
+              compactLayout && !stretch && uiStyles.segmentItemCompact,
               stretch && uiStyles.segmentItemStretch,
               {
                 minHeight,
@@ -474,6 +475,7 @@ export function SegmentedTabs<Value extends string>({
               numberOfLines={1}
               style={[
                 uiStyles.segmentLabel,
+                compactLayout && !stretch && uiStyles.segmentLabelCompact,
                 {
                   flexShrink: 1,
                   color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
@@ -920,8 +922,15 @@ const uiStyles = StyleSheet.create({
     minWidth: 0,
     paddingHorizontal: 4,
   },
+  segmentItemCompact: {
+    paddingHorizontal: 7,
+    gap: 3,
+  },
   segmentLabel: {
     fontSize: 12,
+  },
+  segmentLabelCompact: {
+    fontSize: 11,
   },
   dropdownTrigger: {
     flexDirection: "row",

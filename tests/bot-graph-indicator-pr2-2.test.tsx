@@ -493,6 +493,34 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       );
       await flush();
     });
+    // On narrow Web (< 640px), PR-M1 scales Eco to fit cleanly with zero horizontal overflow fade.
+    expect(
+      tree.root.findAll((n) => n.props?.testID === "bot-live-canvas-scroll-fade"),
+    ).toHaveLength(0);
+
+    // On mid-width Web (640..907px), 0.68 floor keeps horizontal overflow and shows the fade hint.
+    await act(async () => {
+      tree.update(
+        <BotGraphLiveView
+          topology={hybrid}
+          show30dOverlay={false}
+          showIdleBots={false}
+          selectedKey="bot:acme-api"
+          containerWidth={760}
+          theme={TEST_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onClearSelection={onClear}
+          onSelect={onSelect}
+          onOpenBotSchedules={() => {}}
+          onOpenBotBlockedTasks={onOpenBlocked}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
+      await flush();
+    });
     const canvasFade = findByTestIdUnique(tree.root, "bot-live-canvas-scroll-fade");
     expect(canvasFade.props.pointerEvents).toBe("none");
 

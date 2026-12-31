@@ -451,6 +451,7 @@ export interface NavHistoryControlsProps {
   isEntryAvailable?: (entry: NavHistoryEntry) => boolean;
   theme: PluginTheme;
   compact?: boolean;
+  hideBackButton?: boolean;
   compactSourcePill?: boolean;
   showSourcePill?: boolean;
   showHistoryMenu?: boolean;
@@ -475,6 +476,7 @@ export const NavHistoryControls = memo(function NavHistoryControls({
   isEntryAvailable,
   theme,
   compact = false,
+  hideBackButton = false,
   compactSourcePill = false,
   showSourcePill = false,
   showHistoryMenu = false,
@@ -629,7 +631,7 @@ export const NavHistoryControls = memo(function NavHistoryControls({
       })
     );
 
-  if (compact && !canGoBack && !canGoForward) {
+  if (compact && (hideBackButton || !canGoBack) && !canGoForward) {
     return null;
   }
 
@@ -648,7 +650,7 @@ export const NavHistoryControls = memo(function NavHistoryControls({
           },
         ]}
       >
-        {!compact || canGoBack ? (
+        {!hideBackButton && (!compact || canGoBack) ? (
           <NavHistoryIconButton
             testID={`${testIDPrefix}-back-btn`}
             icon="ArrowLeft"
@@ -750,6 +752,7 @@ export const NavHistoryControls = memo(function NavHistoryControls({
 export interface BoundNavHistoryControlsProps {
   theme: PluginTheme;
   compact?: boolean;
+  hideBackButton?: boolean;
   compactSourcePill?: boolean;
   showSourcePill?: boolean;
   showHistoryMenu?: boolean;
@@ -770,6 +773,7 @@ export interface BoundNavHistoryControlsProps {
 export const BoundNavHistoryControls = memo(function BoundNavHistoryControls({
   theme,
   compact = false,
+  hideBackButton = false,
   compactSourcePill = false,
   showSourcePill = true,
   showHistoryMenu = true,
@@ -850,6 +854,7 @@ export const BoundNavHistoryControls = memo(function BoundNavHistoryControls({
       isEntryAvailable={effectiveIsAvailable}
       theme={theme}
       compact={compact}
+      hideBackButton={hideBackButton}
       compactSourcePill={compactSourcePill}
       showSourcePill={showSourcePill}
       showHistoryMenu={showHistoryMenu}
