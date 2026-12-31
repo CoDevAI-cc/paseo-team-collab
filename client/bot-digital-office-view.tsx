@@ -30,6 +30,7 @@ import {
 } from "./appearance.js";
 import type { BotGraphSelection } from "./bot-graph-detail-drawer.js";
 import {
+  buildTopologyNodeToBotResolver,
   computeHistoryCountsByBot,
   computeLiveBotCornerBadges,
   filterLiveWorkspaces,
@@ -2644,9 +2645,13 @@ export function BotDigitalOfficeView({
       needsReplyThreadCount: bot.needsReplyThreadCount,
     }));
 
+    const resolveNodeToBotKey = buildTopologyNodeToBotResolver(topology);
     return computeOfficeLayout({
       bots: botInputs,
       edges: topology.edges,
+      threads: topology.threads,
+      tasks: topology.tasks,
+      resolveNodeToBotKey,
       subagents,
       roomPresence: topology.roomPresence,
       groupBy,
@@ -2655,7 +2660,8 @@ export function BotDigitalOfficeView({
     });
   }, [topology, groupBy, memberLabels, t]);
 
-  // Align archetype with Flow Graph (`BotGraphLiveView`) by filtering silent idle bots before `inferOrgArchetype`
+  // Align archetype with Flow Graph (`BotGraphLiveView`) by filtering silent idle bots
+  // and folding `thread:` / `task:` collaboration endpoints before `inferOrgArchetype`
   const resolvedArchetype = useMemo<BotGraphOrgArchetype>(() => {
     const liveWorkspaces = filterLiveWorkspaces(topology.workspaceGroups).visible;
     const activeVisibleBots = topology.bots.filter(
@@ -2664,9 +2670,13 @@ export function BotDigitalOfficeView({
     if (activeVisibleBots.length === 0) {
       return officeLayout.archetype;
     }
+    const resolveNodeToBotKey = buildTopologyNodeToBotResolver(topology);
     return inferOrgArchetype({
       bots: activeVisibleBots,
       edges: topology.edges,
+      threads: topology.threads,
+      tasks: topology.tasks,
+      resolveNodeToBotKey,
     }).archetype;
   }, [topology, officeLayout.archetype]);
 

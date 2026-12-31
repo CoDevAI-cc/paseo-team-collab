@@ -11,7 +11,7 @@ import {
   BOT_GRAPH_TASK_FLOW_DEFAULT_ROOTS,
   BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
   BotGraphFutureViewModeSchema,
-  aggregateFoldedTopologyEdges,
+  dedupeCrossKindEdgeItems,
   buildPluginSurfaceWebUrl,
   computeTopologyNeedsReplySummary,
   computeTopologyWaitingPermissionSummary,
@@ -49,6 +49,7 @@ import {
   filterLiveWorkspaces,
   isSilentIdleBot,
 } from "./bot-graph-live-model.js";
+import { computeMergedEdgeCount } from "./bot-command-center-model.js";
 import { BotGraphLiveView } from "./bot-graph-live-view.js";
 import {
   BotHistoryTabView,
@@ -1435,30 +1436,36 @@ export function BotGraphScreen({
           sourceEdges: freshSources,
         };
       }
-      const recomputed = aggregateFoldedTopologyEdges(freshSources, (nodeKey) => {
-        if (
-          selection.sourceEdges?.some((se) => se.fromNodeKey === nodeKey) &&
-          selection.edge.fromNodeKey !== nodeKey
-        ) {
-          return selection.edge.fromNodeKey;
+      const deduped = dedupeCrossKindEdgeItems(freshSources);
+      const sevRank = (sev: "normal" | "warning" | "danger") => {
+        if (sev === "danger") return 2;
+        if (sev === "warning") return 1;
+        return 0;
+      };
+      let severity: "normal" | "warning" | "danger" = freshSources[0]!.severity;
+      freshSources.forEach((src) => {
+        if (sevRank(src.severity) > sevRank(severity)) {
+          severity = src.severity;
         }
-        if (
-          selection.sourceEdges?.some((se) => se.toNodeKey === nodeKey) &&
-          selection.edge.toNodeKey !== nodeKey
-        ) {
-          return selection.edge.toNodeKey;
-        }
-        return nodeKey;
       });
-      const merged = recomputed[0];
-      if (!merged) return null;
+      const mergedRootIds = Array.from(
+        new Set([...freshSources.flatMap((src) => src.rootTaskIds), ...deduped.dedupedTaskIds]),
+      );
+      const resolvedCount = computeMergedEdgeCount(freshSources, deduped.dedupedCount);
+      const firstSource = freshSources[0]!;
       return {
         kind: "edge",
         edge: {
-          ...merged,
+          ...firstSource,
           edgeKey: selection.edge.edgeKey,
           fromNodeKey: selection.edge.fromNodeKey,
           toNodeKey: selection.edge.toNodeKey,
+          count: resolvedCount,
+          dedupedTaskCount: deduped.dedupedTaskCount,
+          dedupedCount: deduped.dedupedCount,
+          severity,
+          rootTaskIds: mergedRootIds,
+          items: [...deduped.items],
         },
         sourceEdges: freshSources,
       };
@@ -2067,6 +2074,7 @@ export function BotGraphScreen({
     );
   };
 
+  const isEcoMode = futureViewMode === "indicator" || futureViewMode === "eco";
   const renderFutureViewModeToggle = (compact: boolean) => (
     <View
       testID="bot-graph-future-mode-toggle"
@@ -2081,12 +2089,38 @@ export function BotGraphScreen({
       <Pressable
         testID="bot-graph-future-mode-indicator"
         accessibilityRole="button"
-        accessibilityState={{ selected: futureViewMode === "indicator" }}
+        accessibilityState={{ selected: isEcoMode }}
         hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
         onPress={() => setFutureViewMode("indicator")}
         style={[
           styles.futureModeBtn,
-          futureViewMode === "indicator" && {
+          isEcoMode && {
+            backgroundColor: theme.colors.surface2,
+          },
+        ]}
+      >
+        <Text
+          numberOfLines={1}
+          style={[
+            styles.futureModeText,
+            {
+              color: isEcoMode ? theme.colors.foreground : theme.colors.foregroundMuted,
+              fontWeight: isEcoMode ? "600" : "400",
+            },
+          ]}
+        >
+          {t("botGraph.viewModeEco")}
+        </Text>
+      </Pressable>
+      <Pressable
+        testID="bot-graph-future-mode-flow"
+        accessibilityRole="button"
+        accessibilityState={{ selected: futureViewMode === "flow" }}
+        hitSlop={compact ? COMPACT_TOGGLE_CHIP_HIT_SLOP : undefined}
+        onPress={() => setFutureViewMode("flow")}
+        style={[
+          styles.futureModeBtn,
+          futureViewMode === "flow" && {
             backgroundColor: theme.colors.surface2,
           },
         ]}
@@ -2097,14 +2131,12 @@ export function BotGraphScreen({
             styles.futureModeText,
             {
               color:
-                futureViewMode === "indicator"
-                  ? theme.colors.foreground
-                  : theme.colors.foregroundMuted,
-              fontWeight: futureViewMode === "indicator" ? "600" : "400",
+                futureViewMode === "flow" ? theme.colors.foreground : theme.colors.foregroundMuted,
+              fontWeight: futureViewMode === "flow" ? "600" : "400",
             },
           ]}
         >
-          {t("botGraph.viewModeIndicator")}
+          {t("botGraph.viewModeFlow")}
         </Text>
       </Pressable>
       <Pressable
@@ -2838,6 +2870,7 @@ export function BotGraphScreen({
                       showIdleBots={showIdleBots}
                       hideRightRail={Boolean(resolvedSelection) && containerWidth < 1720}
                       isActive={futureViewMode !== "office"}
+                      diagramMode={futureViewMode === "flow" ? "flow" : "eco"}
                       selectedKey={selectedKey}
                       containerWidth={
                         wideDesktop && resolvedSelection

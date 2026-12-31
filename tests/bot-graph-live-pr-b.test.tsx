@@ -430,11 +430,12 @@ describe("PR-B Live Redesign", () => {
         await flush();
       });
 
-      // 4-column headers visible
-      expect(findByTestIdUnique(tree.root, "bot-live-col-header-0")).toBeDefined();
-      expect(findByTestIdUnique(tree.root, "bot-live-col-header-1")).toBeDefined();
-      expect(findByTestIdUnique(tree.root, "bot-live-col-header-2")).toBeDefined();
-      expect(findByTestIdUnique(tree.root, "bot-live-col-header-3")).toBeDefined();
+      // PR-4 Ecosystem Galaxy default layout renders dual grouping toggle + cluster nebula pills
+      expect(findByTestIdUnique(tree.root, "cc-groupby-toggle")).toBeDefined();
+      expect(
+        tree.root.findAll((n) => String(n.props?.testID ?? "").startsWith("cc-eco-cluster-"))
+          .length,
+      ).toBeGreaterThan(0);
 
       // Four-corner badges on OPS
       expect(findByTestIdUnique(tree.root, "bot-badge-in-acme-ops")).toBeDefined();
@@ -1227,7 +1228,7 @@ describe("PR-B Live Redesign", () => {
       const wsStatusBadgeTokens = collectTextContent(
         findByTestIdUnique(tree.root, "ws-badge-status-ws-acme-funnel"),
       ).join(" ");
-      expect(wsStatusBadgeTokens).toContain("liveStatusSettled");
+      expect(wsStatusBadgeTokens).toContain("ccBucketSettled");
 
       // Truncated pill uses quiet neutral border from Command Center dual-theme palette
       const truncStyle = StyleSheet.flatten(

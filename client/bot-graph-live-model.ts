@@ -875,12 +875,54 @@ function buildArrowPoints(tipX: number, tipY: number, fromX: number, fromY: numb
   return `${tipX.toFixed(1)},${tipY.toFixed(1)} ${leftX.toFixed(1)},${leftY.toFixed(1)} ${rightX.toFixed(1)},${rightY.toFixed(1)}`;
 }
 
+export function buildTopologyNodeToBotResolver(
+  topology: Pick<BotGraphTopologyPayload, "bots" | "threads" | "tasks">,
+): (nodeKey: string) => string | null {
+  const ownerMap = new Map<string, string>();
+  topology.bots.forEach((bot) => {
+    const botKey = bot.nodeKey.trim();
+    if (botKey) {
+      ownerMap.set(botKey, botKey);
+    }
+    (bot.threadSummaries ?? []).forEach((thr) => {
+      if (thr.threadId) {
+        ownerMap.set(`thread:${thr.threadId}`, botKey);
+      }
+    });
+    (bot.extraThreads ?? []).forEach((thr) => {
+      if (thr.threadId) {
+        ownerMap.set(`thread:${thr.threadId}`, botKey);
+      }
+    });
+  });
+  (topology.threads ?? []).forEach((thr) => {
+    const botId = thr.botId.trim();
+    if (!botId) return;
+    const botKey = botId.startsWith("bot:") ? botId : `bot:${botId}`;
+    if (thr.nodeKey) ownerMap.set(thr.nodeKey.trim(), botKey);
+    if (thr.threadId) ownerMap.set(`thread:${thr.threadId}`, botKey);
+  });
+  (topology.tasks ?? []).forEach((task) => {
+    const botId = task.ownerBotId.trim();
+    if (!botId) return;
+    const botKey = botId.startsWith("bot:") ? botId : `bot:${botId}`;
+    if (task.nodeKey) ownerMap.set(task.nodeKey.trim(), botKey);
+    if (task.taskId) ownerMap.set(`task:${task.taskId}`, botKey);
+  });
+  return (rawKey: string): string | null => {
+    const key = rawKey.trim();
+    if (!key) return null;
+    return ownerMap.get(key) ?? (key.startsWith("bot:") ? key : null);
+  };
+}
+
 function isCoordinatorBotCandidate(
   bot: BotGraphTopologyBotNode,
   visibleBotKeySet: ReadonlySet<string>,
   edges: readonly BotGraphTopologyEdge[],
+  resolveNodeToBotKey?: (nodeKey: string) => string | null,
 ): boolean {
-  return isStructuredCoordinatorCandidate(bot, visibleBotKeySet, edges);
+  return isStructuredCoordinatorCandidate(bot, visibleBotKeySet, edges, resolveNodeToBotKey);
 }
 
 /**
@@ -905,10 +947,14 @@ export function computeLiveGraphLayout(params: {
   const safeWidth = Number.isFinite(params.width) ? params.width : 960;
   const totalWidth = Math.max(760, Math.round(safeWidth));
   const combinedEdges = extraEdges ? [...topology.edges, ...extraEdges] : topology.edges;
+  const resolveNodeToBotKey = buildTopologyNodeToBotResolver(topology);
 
   const archetypeInfo = inferOrgArchetype({
     bots: visibleBots,
     edges: topology.edges,
+    threads: topology.threads,
+    tasks: topology.tasks,
+    resolveNodeToBotKey,
   });
   const archetype = archetypeInfo.archetype;
 
@@ -920,7 +966,7 @@ export function computeLiveGraphLayout(params: {
     visibleBots.forEach((bot) => execBots.push(bot));
   } else if (visibleBots.length >= 2) {
     visibleBots.forEach((bot) => {
-      if (isCoordinatorBotCandidate(bot, visibleBotKeySet, topology.edges)) {
+      if (isCoordinatorBotCandidate(bot, visibleBotKeySet, topology.edges, resolveNodeToBotKey)) {
         coordBots.push(bot);
       } else {
         execBots.push(bot);

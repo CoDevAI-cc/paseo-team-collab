@@ -1,0 +1,1416 @@
+import {
+  dedupeCrossKindEdgeItems,
+  type BotGraphTopologyAgentSummary,
+  type BotGraphTopologyBotNode,
+  type BotGraphTopologyEdge,
+  type BotGraphTopologyMemberNode,
+  type BotGraphTopologyPayload,
+  type BotGraphTopologyWorkspaceGroup,
+} from "../shared/contracts.js";
+import type { CommandCenterPalette } from "./bot-command-center-theme.js";
+import {
+  buildTopologyNodeToBotResolver,
+  getBotDisplayShortLabel,
+  sanitizeLiveText,
+} from "./bot-graph-live-model.js";
+
+/**
+ * Dual grouping axis shared across Ecosystem (Galaxy) and Hierarchy (Flow) views.
+ * Strictly organizes data as 3 layers:
+ *   - `status`: Status Group -> Project Sub-cluster -> Workspace -> Agents
+ *   - `project`: Project Group -> Workspace -> Status-stratified Agents
+ */
+export type CommandCenterGroupBy = "status" | "project";
+
+/**
+ * Four unified command-center progress buckets aligned with `#218` status semantics:
+ *   - `bad` (red): blocked / failed / error
+ *   - `warn` (amber): waiting_permission / pending_reply / pending_confirm / needs_review
+ *   - `run` (blue): running / initializing
+ *   - `ok` (green): settled / done / idle
+ */
+export type CommandCenterStatusBucket = "bad" | "warn" | "run" | "ok";
+
+export const COMMAND_CENTER_STATUS_ORDER: readonly CommandCenterStatusBucket[] = [
+  "bad",
+  "warn",
+  "run",
+  "ok",
+] as const;
+
+export interface CommandCenterProgressCounts {
+  readonly ok: number;
+  readonly run: number;
+  readonly warn: number;
+  readonly bad: number;
+  readonly total: number;
+  readonly okPct: number;
+}
+
+export interface CommandCenterAgentEntry {
+  readonly agent: BotGraphTopologyAgentSummary;
+  readonly bucket: CommandCenterStatusBucket;
+  readonly title: string;
+}
+
+export interface CommandCenterWorkspaceEntry {
+  readonly workspace: BotGraphTopologyWorkspaceGroup;
+  readonly projectKey: string;
+  readonly projectLabel: string;
+  readonly workspaceLabel: string;
+  readonly branchLabel: string | null;
+  readonly ownerBotId: string | null;
+  readonly ownerLabel: string | null;
+  readonly dominantBucket: CommandCenterStatusBucket;
+  readonly counts: CommandCenterProgressCounts;
+  readonly agents: readonly CommandCenterAgentEntry[];
+  readonly agentsByBucket: Readonly<
+    Record<CommandCenterStatusBucket, readonly CommandCenterAgentEntry[]>
+  >;
+  readonly blockedCount: number;
+}
+
+export interface CommandCenterProjectSubgroup {
+  readonly projectKey: string;
+  readonly projectLabel: string;
+  readonly workspaces: readonly CommandCenterWorkspaceEntry[];
+  readonly counts: CommandCenterProgressCounts;
+  readonly dominantBucket: CommandCenterStatusBucket;
+}
+
+export interface CommandCenterGroupEntry {
+  readonly groupKey: string;
+  readonly groupKind: CommandCenterGroupBy;
+  readonly statusBucket?: CommandCenterStatusBucket;
+  readonly projectKey?: string;
+  readonly label: string;
+  readonly dominantBucket: CommandCenterStatusBucket;
+  readonly counts: CommandCenterProgressCounts;
+  readonly workspaceCount: number;
+  readonly projectSubgroups: readonly CommandCenterProjectSubgroup[];
+  readonly workspaces: readonly CommandCenterWorkspaceEntry[];
+}
+
+export interface SegmentedRingArc {
+  readonly bucket: CommandCenterStatusBucket;
+  readonly stroke: string;
+  readonly value: number;
+  readonly dashArray: string;
+  readonly dashOffset: number;
+}
+
+export interface StackedBarSegment {
+  readonly bucket: CommandCenterStatusBucket;
+  readonly color: string;
+  readonly count: number;
+  readonly ratio: number;
+  readonly widthPct: number;
+}
+
+export interface EcoClusterCircle {
+  readonly clusterKey: string;
+  readonly label: string;
+  readonly groupKind: CommandCenterGroupBy;
+  readonly bucket: CommandCenterStatusBucket;
+  readonly cx: number;
+  readonly cy: number;
+  readonly rx: number;
+  readonly ry: number;
+  readonly counts: CommandCenterProgressCounts;
+  readonly workspaceCount: number;
+  readonly subClusters: readonly EcoSubClusterCircle[];
+}
+
+export interface EcoSubClusterCircle {
+  readonly subKey: string;
+  readonly label: string;
+  readonly cx: number;
+  readonly cy: number;
+  readonly rx: number;
+  readonly ry: number;
+  readonly bucket: CommandCenterStatusBucket;
+}
+
+export interface EcoSatelliteDot {
+  readonly nodeKey: string;
+  readonly agent: BotGraphTopologyAgentSummary;
+  readonly bucket: CommandCenterStatusBucket;
+  readonly x: number;
+  readonly y: number;
+  readonly r: number;
+  readonly quadrant: 0 | 1 | 2 | 3;
+  readonly title: string;
+}
+
+export interface EcoWorkspaceNode {
+  readonly entry: CommandCenterWorkspaceEntry;
+  readonly cx: number;
+  readonly cy: number;
+  readonly r: number;
+  readonly label: string;
+  readonly satellites: readonly EcoSatelliteDot[];
+  readonly arcs: readonly SegmentedRingArc[];
+}
+
+export interface EcoBotNode {
+  readonly bot: BotGraphTopologyBotNode;
+  readonly cx: number;
+  readonly cy: number;
+  readonly r: number;
+  readonly bucket: CommandCenterStatusBucket;
+  readonly shortLabel: string;
+}
+
+export interface EcoOwnerNode {
+  readonly member: BotGraphTopologyMemberNode;
+  readonly cx: number;
+  readonly cy: number;
+  readonly r: number;
+  readonly label: string;
+}
+
+export interface EcoEdgeSpec {
+  readonly edgeKey: string;
+  readonly fromNodeKey: string;
+  readonly toNodeKey: string;
+  readonly d: string;
+  readonly midX: number;
+  readonly midY: number;
+  readonly bucket: CommandCenterStatusBucket;
+  readonly isHistory: boolean;
+  readonly isBlocked: boolean;
+  readonly count: number;
+  readonly sourceEdges: readonly BotGraphTopologyEdge[];
+  readonly animated: boolean;
+  readonly pulseDurationSec: number;
+}
+
+export interface EcoGalaxyLayout {
+  readonly width: number;
+  readonly height: number;
+  readonly owner: EcoOwnerNode | null;
+  readonly extraOwners: readonly EcoOwnerNode[];
+  readonly orbitCenterX: number;
+  readonly orbitCenterY: number;
+  readonly orbitRadius: number;
+  readonly bots: readonly EcoBotNode[];
+  readonly clusters: readonly EcoClusterCircle[];
+  readonly workspaceNodes: readonly EcoWorkspaceNode[];
+  readonly edges: readonly EcoEdgeSpec[];
+}
+
+export interface FlowOrthogonalEdge {
+  readonly edgeKey: string;
+  readonly fromBotNodeKey: string;
+  readonly toGroupKey: string;
+  readonly d: string;
+  readonly bucket: CommandCenterStatusBucket;
+  readonly isBlocked: boolean;
+  readonly count: number;
+}
+
+const BUCKET_URGENCY_RANK: Readonly<Record<CommandCenterStatusBucket, number>> = {
+  bad: 0,
+  warn: 1,
+  run: 2,
+  ok: 3,
+};
+
+export function resolveBucketColor(
+  bucket: CommandCenterStatusBucket,
+  palette: CommandCenterPalette,
+): string {
+  if (bucket === "bad") return palette.bad;
+  if (bucket === "warn") return palette.warn;
+  if (bucket === "run") return palette.run;
+  return palette.ok;
+}
+
+export function resolveBucketSoftColor(
+  bucket: CommandCenterStatusBucket,
+  palette: CommandCenterPalette,
+): string {
+  if (bucket === "bad") return palette.badSoft;
+  if (bucket === "warn") return palette.warnSoft;
+  if (bucket === "run") return palette.runSoft;
+  return palette.okSoft;
+}
+
+export function resolveBucketBorderColor(
+  bucket: CommandCenterStatusBucket,
+  palette: CommandCenterPalette,
+): string {
+  if (bucket === "bad") return palette.badBorder;
+  if (bucket === "warn") return palette.warnBorder;
+  if (bucket === "run") return palette.runBorder;
+  return palette.okBorder;
+}
+
+export function classifyAgentStatusBucket(
+  agent: Pick<BotGraphTopologyAgentSummary, "runtimeStatus" | "pendingPermissions">,
+): CommandCenterStatusBucket {
+  if (agent.runtimeStatus === "failed") {
+    return "bad";
+  }
+  if (agent.pendingPermissions.length > 0 || agent.runtimeStatus === "waiting_permission") {
+    return "warn";
+  }
+  if (agent.runtimeStatus === "running" || agent.runtimeStatus === "initializing") {
+    return "run";
+  }
+  return "ok";
+}
+
+export function classifyBotStatusBucket(
+  bot: Pick<
+    BotGraphTopologyBotNode,
+    | "status"
+    | "waitingPermissionCount"
+    | "needsReplyThreadCount"
+    | "driftAlertTaskCount"
+    | "blockedByCalleeCount"
+    | "delegationWaitingCount"
+    | "outgoingSummary"
+  >,
+): CommandCenterStatusBucket {
+  if (
+    bot.status === "error" ||
+    (bot.outgoingSummary?.blockedCount ?? 0) > 0 ||
+    bot.driftAlertTaskCount > 0
+  ) {
+    return "bad";
+  }
+  if (
+    bot.waitingPermissionCount > 0 ||
+    bot.status === "waiting_permission" ||
+    (bot.needsReplyThreadCount ?? 0) > 0 ||
+    bot.status === "needs_input" ||
+    (bot.blockedByCalleeCount ?? 0) > 0 ||
+    (bot.delegationWaitingCount ?? 0) > 0 ||
+    bot.status === "delegation_waiting"
+  ) {
+    return "warn";
+  }
+  if (bot.status === "running") {
+    return "run";
+  }
+  return "ok";
+}
+
+export function computeProgressCounts(buckets: {
+  ok: number;
+  run: number;
+  warn: number;
+  bad: number;
+}): CommandCenterProgressCounts {
+  const ok = Math.max(0, buckets.ok);
+  const run = Math.max(0, buckets.run);
+  const warn = Math.max(0, buckets.warn);
+  const bad = Math.max(0, buckets.bad);
+  const total = ok + run + warn + bad;
+  const okPct = total > 0 ? Math.round((ok / total) * 100) : 0;
+  return { ok, run, warn, bad, total, okPct };
+}
+
+export function pickDominantBucket(
+  counts: Pick<CommandCenterProgressCounts, "ok" | "run" | "warn" | "bad">,
+): CommandCenterStatusBucket {
+  if (counts.bad > 0) return "bad";
+  if (counts.warn > 0) return "warn";
+  if (counts.run > 0) return "run";
+  return "ok";
+}
+
+/**
+ * Truncate workspace labels generously so names like `team-collab 主仓` stay readable.
+ */
+export function formatGenerousWorkspaceLabel(raw: string, maxChars = 24): string {
+  const clean = sanitizeLiveText(raw);
+  if (!clean) return "";
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars - 1)}…`;
+}
+
+export function buildSegmentedRingArcs(
+  counts: CommandCenterProgressCounts,
+  radius: number,
+  palette: CommandCenterPalette,
+): SegmentedRingArc[] {
+  const circumference = 2 * Math.PI * radius;
+  if (counts.total <= 0) {
+    return [
+      {
+        bucket: "ok",
+        stroke: palette.borderStrong,
+        value: 0,
+        dashArray: `${circumference.toFixed(2)} ${circumference.toFixed(2)}`,
+        dashOffset: 0,
+      },
+    ];
+  }
+  const ordered: Array<{ bucket: CommandCenterStatusBucket; value: number }> = [
+    { bucket: "bad", value: counts.bad },
+    { bucket: "warn", value: counts.warn },
+    { bucket: "run", value: counts.run },
+    { bucket: "ok", value: counts.ok },
+  ];
+  const nonZero = ordered.filter((seg) => seg.value > 0);
+  const gap = nonZero.length > 1 ? 2.5 : 0;
+  let consumed = 0;
+  return nonZero.map((seg) => {
+    const rawLen = (seg.value / counts.total) * circumference;
+    const len = Math.max(2, rawLen - gap);
+    const arc: SegmentedRingArc = {
+      bucket: seg.bucket,
+      stroke: resolveBucketColor(seg.bucket, palette),
+      value: seg.value,
+      dashArray: `${len.toFixed(2)} ${Math.max(0, circumference - len).toFixed(2)}`,
+      dashOffset: -consumed,
+    };
+    consumed += rawLen;
+    return arc;
+  });
+}
+
+export function buildStackedBarSegments(
+  counts: CommandCenterProgressCounts,
+  palette: CommandCenterPalette,
+): StackedBarSegment[] {
+  if (counts.total <= 0) return [];
+  const order: CommandCenterStatusBucket[] = ["ok", "run", "warn", "bad"];
+  return order
+    .map((bucket) => ({ bucket, count: counts[bucket] }))
+    .filter((entry) => entry.count > 0)
+    .map((entry) => {
+      const ratio = entry.count / counts.total;
+      return {
+        bucket: entry.bucket,
+        color: resolveBucketColor(entry.bucket, palette),
+        count: entry.count,
+        ratio,
+        widthPct: Math.round(ratio * 1000) / 10,
+      };
+    });
+}
+
+function buildWorkspaceEntry(
+  wg: BotGraphTopologyWorkspaceGroup,
+  ownerBotById: ReadonlyMap<string, BotGraphTopologyBotNode>,
+  fallbackWorkspaceLabel: string,
+): CommandCenterWorkspaceEntry {
+  const projectLabel =
+    sanitizeLiveText(wg.projectName) || sanitizeLiveText(wg.name) || fallbackWorkspaceLabel;
+  const projectKey = projectLabel.toLowerCase();
+  const branchLabel = sanitizeLiveText(wg.branch) || null;
+  const displayRaw = sanitizeLiveText(wg.displayLabel) || "";
+  let workspaceLabel = fallbackWorkspaceLabel;
+  if (displayRaw && displayRaw.includes(" / ")) {
+    const branchPart = displayRaw.slice(displayRaw.indexOf(" / ") + 3).trim();
+    workspaceLabel = branchPart || projectLabel;
+  } else if (branchLabel) {
+    workspaceLabel = branchLabel;
+  } else if (displayRaw) {
+    workspaceLabel = displayRaw;
+  } else {
+    workspaceLabel = projectLabel;
+  }
+
+  const ownerBotIdRaw = wg.ownerId?.startsWith("bot:")
+    ? wg.ownerId.slice(4)
+    : (wg.activeAgents.find((ag) => ag.ownerBotId)?.ownerBotId ?? null);
+  const ownerBot = ownerBotIdRaw ? ownerBotById.get(ownerBotIdRaw) : undefined;
+  const ownerLabel =
+    sanitizeLiveText(wg.ownerName) || (ownerBot ? getBotDisplayShortLabel(ownerBot) : null);
+
+  const blockedHint = Math.max(0, wg.outgoingSummary?.blockedCount ?? 0);
+
+  const byBucket: Record<CommandCenterStatusBucket, CommandCenterAgentEntry[]> = {
+    bad: [],
+    warn: [],
+    run: [],
+    ok: [],
+  };
+
+  let ok = 0;
+  let run = 0;
+  let warn = 0;
+  let bad = 0;
+
+  wg.activeAgents.forEach((ag, idx) => {
+    let bucket = classifyAgentStatusBucket(ag);
+    // Reflect explicit workspace-level blocked hint on the first idle agent so
+    // ring/bar progress color matches the blocked cluster without overriding
+    // unrelated settled workspaces from Bot-level `warn` status.
+    if (bucket === "ok" && idx === 0 && blockedHint > 0) {
+      bucket = "bad";
+    }
+    const entry: CommandCenterAgentEntry = {
+      agent: ag,
+      bucket,
+      title: sanitizeLiveText(ag.title) || `${workspaceLabel} #${idx + 1}`,
+    };
+    byBucket[bucket].push(entry);
+    if (bucket === "bad") bad += 1;
+    else if (bucket === "warn") warn += 1;
+    else if (bucket === "run") run += 1;
+    else ok += 1;
+  });
+
+  const sortedAgents: CommandCenterAgentEntry[] = [
+    ...byBucket.bad,
+    ...byBucket.warn,
+    ...byBucket.run,
+    ...byBucket.ok,
+  ];
+  const counts = computeProgressCounts({ ok, run, warn, bad });
+  const dominantBucket = blockedHint > 0 ? "bad" : pickDominantBucket(counts);
+
+  return {
+    workspace: wg,
+    projectKey,
+    projectLabel,
+    workspaceLabel,
+    branchLabel,
+    ownerBotId: ownerBotIdRaw,
+    ownerLabel,
+    dominantBucket,
+    counts,
+    agents: sortedAgents,
+    agentsByBucket: byBucket,
+    blockedCount: Math.max(blockedHint, byBucket.bad.length),
+  };
+}
+
+function sumCounts(
+  entries: readonly { counts: CommandCenterProgressCounts }[],
+): CommandCenterProgressCounts {
+  let ok = 0;
+  let run = 0;
+  let warn = 0;
+  let bad = 0;
+  entries.forEach((entry) => {
+    ok += entry.counts.ok;
+    run += entry.counts.run;
+    warn += entry.counts.warn;
+    bad += entry.counts.bad;
+  });
+  return computeProgressCounts({ ok, run, warn, bad });
+}
+
+function groupWorkspacesByProject(
+  entries: readonly CommandCenterWorkspaceEntry[],
+): CommandCenterProjectSubgroup[] {
+  const map = new Map<string, { label: string; items: CommandCenterWorkspaceEntry[] }>();
+  entries.forEach((entry) => {
+    const existing = map.get(entry.projectKey);
+    if (existing) {
+      existing.items.push(entry);
+    } else {
+      map.set(entry.projectKey, { label: entry.projectLabel, items: [entry] });
+    }
+  });
+  return Array.from(map.entries())
+    .map(([projectKey, group]) => {
+      const counts = sumCounts(group.items);
+      return {
+        projectKey,
+        projectLabel: group.label,
+        workspaces: [...group.items].sort((a, b) => {
+          const r = BUCKET_URGENCY_RANK[a.dominantBucket] - BUCKET_URGENCY_RANK[b.dominantBucket];
+          if (r !== 0) return r;
+          return a.workspaceLabel.localeCompare(b.workspaceLabel);
+        }),
+        counts,
+        dominantBucket: pickDominantBucket(counts),
+      };
+    })
+    .sort((a, b) => {
+      const r = BUCKET_URGENCY_RANK[a.dominantBucket] - BUCKET_URGENCY_RANK[b.dominantBucket];
+      if (r !== 0) return r;
+      return a.projectLabel.localeCompare(b.projectLabel);
+    });
+}
+
+export function buildCommandCenterGroups(params: {
+  topology: BotGraphTopologyPayload;
+  visibleBots: readonly BotGraphTopologyBotNode[];
+  visibleWorkspaces: readonly BotGraphTopologyWorkspaceGroup[];
+  groupBy: CommandCenterGroupBy;
+  fallbackWorkspaceLabel?: string;
+  statusGroupLabels?: Partial<Record<CommandCenterStatusBucket, string>>;
+}): {
+  groups: CommandCenterGroupEntry[];
+  allWorkspaces: CommandCenterWorkspaceEntry[];
+  totalCounts: CommandCenterProgressCounts;
+} {
+  const { topology, visibleBots, visibleWorkspaces, groupBy } = params;
+  const fallbackWs = params.fallbackWorkspaceLabel ?? "workspace";
+  const ownerBotById = new Map<string, BotGraphTopologyBotNode>();
+  topology.bots.forEach((bot) => {
+    ownerBotById.set(bot.botId, bot);
+  });
+  visibleBots.forEach((bot) => {
+    ownerBotById.set(bot.botId, bot);
+  });
+
+  const allWorkspaces = visibleWorkspaces.map((wg) =>
+    buildWorkspaceEntry(wg, ownerBotById, fallbackWs),
+  );
+  const totalCounts = sumCounts(allWorkspaces);
+
+  if (groupBy === "project") {
+    const projectSubs = groupWorkspacesByProject(allWorkspaces);
+    const groups: CommandCenterGroupEntry[] = projectSubs.map((sub) => ({
+      groupKey: `proj:${sub.projectKey}`,
+      groupKind: "project",
+      projectKey: sub.projectKey,
+      label: sub.projectLabel,
+      dominantBucket: sub.dominantBucket,
+      counts: sub.counts,
+      workspaceCount: sub.workspaces.length,
+      projectSubgroups: [sub],
+      workspaces: sub.workspaces,
+    }));
+    return { groups, allWorkspaces, totalCounts };
+  }
+
+  // `status`: outer groups by unified 4-color status, inner sub-groups by project -> workspaces -> agents
+  const byStatus: Record<CommandCenterStatusBucket, CommandCenterWorkspaceEntry[]> = {
+    bad: [],
+    warn: [],
+    run: [],
+    ok: [],
+  };
+  allWorkspaces.forEach((entry) => {
+    byStatus[entry.dominantBucket].push(entry);
+  });
+
+  const defaultLabels: Readonly<Record<CommandCenterStatusBucket, string>> = {
+    bad: "Blocked",
+    warn: "Needs attention",
+    run: "Running",
+    ok: "Settled",
+  };
+  const labels = params.statusGroupLabels ?? defaultLabels;
+
+  const groups: CommandCenterGroupEntry[] = COMMAND_CENTER_STATUS_ORDER.filter(
+    (bucket) => byStatus[bucket].length > 0,
+  ).map((bucket) => {
+    const items = byStatus[bucket];
+    const projectSubgroups = groupWorkspacesByProject(items);
+    return {
+      groupKey: `status:${bucket}`,
+      groupKind: "status",
+      statusBucket: bucket,
+      label: labels[bucket] ?? defaultLabels[bucket],
+      dominantBucket: bucket,
+      counts: sumCounts(items),
+      workspaceCount: items.length,
+      projectSubgroups,
+      workspaces: projectSubgroups.flatMap((s) => s.workspaces),
+    };
+  });
+
+  return { groups, allWorkspaces, totalCounts };
+}
+
+interface ExclusionBox {
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+}
+
+function evalQuadraticBezier(
+  sx: number,
+  sy: number,
+  cx: number,
+  cy: number,
+  ex: number,
+  ey: number,
+  t: number,
+): { x: number; y: number } {
+  const u = 1 - t;
+  return {
+    x: u * u * sx + 2 * u * t * cx + t * t * ex,
+    y: u * u * sy + 2 * u * t * cy + t * t * ey,
+  };
+}
+
+function isInsideAnyBox(x: number, y: number, boxes: readonly ExclusionBox[], pad = 10): boolean {
+  return boxes.some(
+    (b) => x + pad >= b.minX && x - pad <= b.maxX && y + pad >= b.minY && y - pad <= b.maxY,
+  );
+}
+
+function trimLineToNodePerimeter(
+  sx: number,
+  sy: number,
+  ex: number,
+  ey: number,
+  startMargin: number,
+  endMargin: number,
+): { sx: number; sy: number; ex: number; ey: number } {
+  const dx = ex - sx;
+  const dy = ey - sy;
+  const dist = Math.hypot(dx, dy);
+  if (dist <= startMargin + endMargin + 4) {
+    return { sx, sy, ex, ey };
+  }
+  const ux = dx / dist;
+  const uy = dy / dist;
+  return {
+    sx: sx + ux * startMargin,
+    sy: sy + uy * startMargin,
+    ex: ex - ux * endMargin,
+    ey: ey - uy * endMargin,
+  };
+}
+
+function pickSafeEdgeCapsulePoint(params: {
+  sx: number;
+  sy: number;
+  cx: number;
+  cy: number;
+  ex: number;
+  ey: number;
+  exclusionBoxes: readonly ExclusionBox[];
+  placedCapsules: readonly { x: number; y: number }[];
+  preferredTs: readonly number[];
+}): { x: number; y: number } {
+  const { sx, sy, cx, cy, ex, ey, exclusionBoxes, placedCapsules, preferredTs } = params;
+  const isClearOfCaps = (x: number, y: number) =>
+    placedCapsules.every((p) => Math.hypot(x - p.x, y - p.y) >= 24);
+
+  let fallbackPt = evalQuadraticBezier(sx, sy, cx, cy, ex, ey, preferredTs[0] ?? 0.5);
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  const candidatePts = preferredTs.map((t) => evalQuadraticBezier(sx, sy, cx, cy, ex, ey, t));
+  const perfect = candidatePts.find(
+    (pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11) && isClearOfCaps(pt.x, pt.y),
+  );
+  if (perfect) {
+    return perfect;
+  }
+
+  candidatePts.forEach((pt) => {
+    const inside = isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11);
+    const minCapDist = placedCapsules.reduce(
+      (min, p) => Math.min(min, Math.hypot(pt.x - p.x, pt.y - p.y)),
+      100,
+    );
+    const score = (inside ? 1000 : 0) + Math.max(0, 26 - minCapDist) * 10;
+    if (score < bestScore) {
+      bestScore = score;
+      fallbackPt = pt;
+    }
+  });
+
+  // If still inside an exclusion box (or colliding with another capsule), search outward along
+  // perpendicular normals and midpoint candidates until strictly outside all exclusion boxes.
+  if (isInsideAnyBox(fallbackPt.x, fallbackPt.y, exclusionBoxes, 11)) {
+    const dx = ex - sx;
+    const dy = ey - sy;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const offsets = [24, -24, 42, -42, 60, -60, 78, -78, 96, -96, 118, -118];
+    const baseCandidates = [
+      fallbackPt,
+      evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.5),
+      evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.32),
+      evalQuadraticBezier(sx, sy, cx, cy, ex, ey, 0.68),
+    ];
+    const clearPt = baseCandidates
+      .flatMap((base) => offsets.map((off) => ({ x: base.x + nx * off, y: base.y + ny * off })))
+      .find((pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11) && isClearOfCaps(pt.x, pt.y));
+    if (clearPt) {
+      return clearPt;
+    }
+    const nonOverlappingPt = baseCandidates
+      .flatMap((base) => offsets.map((off) => ({ x: base.x + nx * off, y: base.y + ny * off })))
+      .find((pt) => !isInsideAnyBox(pt.x, pt.y, exclusionBoxes, 11));
+    if (nonOverlappingPt) {
+      return nonOverlappingPt;
+    }
+  }
+  return fallbackPt;
+}
+
+function buildQuadraticCurve(
+  sx: number,
+  sy: number,
+  ex: number,
+  ey: number,
+  bend = 0.14,
+  labelT = 0.45,
+): { d: string; cx: number; cy: number; midX: number; midY: number } {
+  const dx = ex - sx;
+  const dy = ey - sy;
+  const mx = (sx + ex) / 2;
+  const my = (sy + ey) / 2;
+  const nx = -dy * bend;
+  const ny = dx * bend;
+  const cx = mx + nx;
+  const cy = my + ny;
+  const mid = evalQuadraticBezier(sx, sy, cx, cy, ex, ey, labelT);
+  return {
+    d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
+    cx,
+    cy,
+    midX: mid.x,
+    midY: mid.y,
+  };
+}
+
+export function computeMergedEdgeCount(
+  sourceEdges: ReadonlyArray<Pick<BotGraphTopologyEdge, "count" | "items">>,
+  dedupedCount: number,
+): number {
+  const rawTotal = sourceEdges.reduce((acc, se) => acc + Math.max(1, se.count), 0);
+  const rawItems = sourceEdges.reduce((acc, se) => acc + se.items.length, 0);
+  const duplicatesRemoved = Math.max(0, rawItems - dedupedCount);
+  return Math.max(dedupedCount, rawTotal - duplicatesRemoved);
+}
+
+/**
+ * Compute organic Galaxy / Ecosystem coordinates on a unified logical pixel grid
+ * so the SVG backdrop (rings/satellites/links) and HTML nodes share exact 1:1 coordinates.
+ *
+ * - `status` mode strictly separates the left Command Orbit (`x <= 360`) from all right-hand
+ *   Status nebula clusters (`x >= 398`), mathematically preventing cluster/Bot overlap.
+ * - `project` mode arranges Project nebula pods around the centered Command Orbit with wide
+ *   clearance for paired workspaces and outer viewport margins.
+ */
+export function computeEcosystemGalaxyLayout(params: {
+  topology: BotGraphTopologyPayload;
+  extraEdges?: readonly BotGraphTopologyEdge[];
+  visibleBots: readonly BotGraphTopologyBotNode[];
+  groups: readonly CommandCenterGroupEntry[];
+  show30dOverlay: boolean;
+  palette: CommandCenterPalette;
+  width?: number;
+  height?: number;
+}): EcoGalaxyLayout {
+  const { topology, extraEdges, visibleBots, groups, show30dOverlay, palette } = params;
+  const isProjectMode = groups[0]?.groupKind === "project";
+  const width = Math.max(1220, Math.round(params.width ?? 1260));
+  const baseHeight = Math.max(700, Math.round(params.height ?? 720));
+
+  const maxStatusSubCount = isProjectMode
+    ? 0
+    : groups.reduce((m, g) => Math.max(m, g.projectSubgroups.length), 0);
+  const height = !isProjectMode && maxStatusSubCount >= 5 ? Math.max(baseHeight, 756) : baseHeight;
+
+  const orbitCenterX = isProjectMode ? Math.round(width * 0.5) : 196;
+  const orbitCenterY = isProjectMode ? Math.round(height * 0.5) : Math.round(height * 0.45);
+  const orbitRadius = isProjectMode ? 102 : 112;
+
+  const primaryMember = topology.members[0] ?? null;
+  const ownerNode: EcoOwnerNode | null = primaryMember
+    ? {
+        member: primaryMember,
+        cx: orbitCenterX,
+        cy: orbitCenterY,
+        r: 34,
+        label: sanitizeLiveText(primaryMember.name) || primaryMember.memberId,
+      }
+    : null;
+  const extraOwners: EcoOwnerNode[] = topology.members.slice(1).map((m, idx) => ({
+    member: m,
+    cx: orbitCenterX - 68 - idx * 52,
+    cy: orbitCenterY + 132,
+    r: 22,
+    label: sanitizeLiveText(m.name) || m.memberId,
+  }));
+
+  const botNodes: EcoBotNode[] = visibleBots.map((bot, idx) => {
+    const total = Math.max(1, visibleBots.length);
+    const angle = -Math.PI / 2 + (idx / total) * Math.PI * 2;
+    return {
+      bot,
+      cx: Math.round(orbitCenterX + Math.cos(angle) * orbitRadius),
+      cy: Math.round(orbitCenterY + Math.sin(angle) * orbitRadius),
+      r: 26,
+      bucket: classifyBotStatusBucket(bot),
+      shortLabel: getBotDisplayShortLabel(bot),
+    };
+  });
+
+  const clusters: EcoClusterCircle[] = [];
+  const workspaceNodes: EcoWorkspaceNode[] = [];
+
+  const placeSubRowWorkspaces = (
+    sub: CommandCenterProjectSubgroup,
+    scx: number,
+    scy: number,
+    srx: number,
+    sry: number,
+    groupKey: string,
+    subClusters: EcoSubClusterCircle[],
+  ) => {
+    subClusters.push({
+      subKey: `${groupKey}:${sub.projectKey}`,
+      label: sub.projectLabel,
+      cx: Math.round(scx),
+      cy: Math.round(scy),
+      rx: Math.round(srx),
+      ry: Math.round(sry),
+      bucket: sub.dominantBucket,
+    });
+    const n = sub.workspaces.length;
+    const orbR = n >= 3 ? 22 : 24;
+    const orbCenterY = Math.round(scy + 8);
+    if (n === 1) {
+      workspaceNodes.push(
+        createEcoWorkspaceNode(sub.workspaces[0]!, Math.round(scx), orbCenterY, orbR, palette),
+      );
+      return;
+    }
+    const cols = Math.min(3, n);
+    const rows = Math.ceil(n / cols);
+    const pairGap =
+      cols === 2 ? Math.min(168, Math.max(150, srx * 0.92)) : Math.min(144, (srx * 1.6) / cols);
+    sub.workspaces.forEach((entry, wIdx) => {
+      const col = wIdx % cols;
+      const row = Math.floor(wIdx / cols);
+      const rowItems = row === rows - 1 ? n - row * cols : cols;
+      const wx = Math.round(scx + (col - (rowItems - 1) / 2) * pairGap);
+      const wy = Math.round(orbCenterY + (rows > 1 ? (row - (rows - 1) / 2) * 86 : 0));
+      workspaceNodes.push(createEcoWorkspaceNode(entry, wx, wy, orbR, palette));
+    });
+  };
+
+  const placeStatusCluster = (
+    group: CommandCenterGroupEntry,
+    cx: number,
+    cy: number,
+    rx: number,
+    ry: number,
+  ) => {
+    const subClusters: EcoSubClusterCircle[] = [];
+    const subs = group.projectSubgroups;
+
+    if (subs.length <= 1) {
+      const wsCount = group.workspaces.length;
+      const orbR = wsCount >= 4 ? 23 : 26;
+      const pairGap = Math.max(162, Math.min(198, (rx * 1.48) / Math.max(1, wsCount)));
+      const rowCount = Math.ceil(wsCount / 3);
+      group.workspaces.forEach((entry, wIdx) => {
+        const cols = Math.min(3, wsCount);
+        const col = wIdx % cols;
+        const row = Math.floor(wIdx / cols);
+        const rowItems = row === rowCount - 1 ? wsCount - row * cols : cols;
+        const wx = Math.round(cx + (col - (rowItems - 1) / 2) * pairGap);
+        const wy = Math.round(cy + 4 + (rowCount > 1 ? (row - (rowCount - 1) / 2) * 88 : 0));
+        workspaceNodes.push(createEcoWorkspaceNode(entry, wx, wy, orbR, palette));
+      });
+    } else {
+      // Pack paired-workspace projects on top sub-row and single-workspace projects on bottom sub-row
+      const sortedSubs = [...subs].sort((a, b) => b.workspaces.length - a.workspaces.length);
+      const rowBuckets: CommandCenterProjectSubgroup[][] = [];
+      let currentRow: CommandCenterProjectSubgroup[] = [];
+      let currentWeight = 0;
+      const maxRowWeight = 4;
+
+      sortedSubs.forEach((sub) => {
+        const weight = sub.workspaces.length >= 2 ? 2 : 1;
+        if (currentRow.length > 0 && currentWeight + weight > maxRowWeight) {
+          rowBuckets.push(currentRow);
+          currentRow = [sub];
+          currentWeight = weight;
+        } else {
+          currentRow.push(sub);
+          currentWeight += weight;
+        }
+      });
+      if (currentRow.length > 0) {
+        rowBuckets.push(currentRow);
+      }
+
+      const numRows = rowBuckets.length;
+      const innerTop = cy - ry + 32;
+      const innerBottom = cy + ry - 14;
+      const innerH = Math.max(120, innerBottom - innerTop);
+      const rowH = innerH / numRows;
+      const innerLeft = cx - rx + 18;
+      const innerW = Math.max(240, (rx - 18) * 2);
+
+      rowBuckets.forEach((rowItems, rIdx) => {
+        const totalWeight = rowItems.reduce(
+          (sum, s) => sum + (s.workspaces.length >= 2 ? 2 : 1),
+          0,
+        );
+        const scy = innerTop + rowH * (rIdx + 0.5);
+        const sry = Math.min(72, Math.max(58, rowH * 0.44));
+        let cursorX = innerLeft;
+        rowItems.forEach((sub) => {
+          const w = sub.workspaces.length >= 2 ? 2 : 1;
+          const cellW = (w / totalWeight) * innerW;
+          const scx = cursorX + cellW / 2;
+          const srx = Math.max(92, cellW * 0.465);
+          placeSubRowWorkspaces(sub, scx, scy, srx, sry, group.groupKey, subClusters);
+          cursorX += cellW;
+        });
+      });
+    }
+
+    clusters.push({
+      clusterKey: group.groupKey,
+      label: group.label,
+      groupKind: group.groupKind,
+      bucket: group.dominantBucket,
+      cx: Math.round(cx),
+      cy: Math.round(cy),
+      rx: Math.round(rx),
+      ry: Math.round(ry),
+      counts: group.counts,
+      workspaceCount: group.workspaceCount,
+      subClusters,
+    });
+  };
+
+  if (isProjectMode) {
+    // Wide perimeter ellipse surrounding the centered command orbit with extra bottom clearance
+    // so bottom cluster (e.g. docs-portal) stays cleanly clear of OPS "阻塞 1" pill.
+    const count = Math.max(1, groups.length);
+    const ringRx = 458;
+    const ringRy = 250;
+    groups.forEach((group, idx) => {
+      const startAngle = -Math.PI * 0.82;
+      const angle = startAngle + (idx / count) * Math.PI * 2;
+      const rawCx = orbitCenterX + Math.cos(angle) * ringRx;
+      let rawCy = orbitCenterY + Math.sin(angle) * ringRy;
+      let rx = 104;
+      let ry = 88;
+      if (group.workspaceCount >= 3) {
+        rx = 188;
+        ry = 112;
+      } else if (group.workspaceCount === 2) {
+        rx = 166;
+        ry = 94;
+      }
+      const cx = Math.max(rx + 18, Math.min(width - rx - 18, rawCx));
+      // Push any cluster sitting directly underneath the command orbit further down
+      if (Math.abs(cx - orbitCenterX) < 140 && rawCy > orbitCenterY) {
+        rawCy += 46;
+      }
+      const cy = Math.max(ry + 32, Math.min(height - ry - 26, rawCy));
+      const wsCount = group.workspaces.length;
+      const orbR = wsCount >= 3 ? 22 : 25;
+      const cols = wsCount <= 1 ? 1 : 2;
+      const rows = Math.ceil(wsCount / cols);
+      const spacingX = cols > 1 ? 152 : 0;
+      const spacingY = rows > 1 ? 82 : 0;
+
+      group.workspaces.forEach((entry, wIdx) => {
+        const wc = wIdx % cols;
+        const wr = Math.floor(wIdx / cols);
+        const rowItems = wr === rows - 1 ? wsCount - wr * cols : cols;
+        const wx = Math.round(cx + (rowItems > 1 ? (wc - (rowItems - 1) / 2) * spacingX : 0));
+        const wy = Math.round(cy + 4 + (rows > 1 ? (wr - (rows - 1) / 2) * spacingY : 0));
+        workspaceNodes.push(createEcoWorkspaceNode(entry, wx, wy, orbR, palette));
+      });
+
+      clusters.push({
+        clusterKey: group.groupKey,
+        label: group.label,
+        groupKind: group.groupKind,
+        bucket: group.dominantBucket,
+        cx: Math.round(cx),
+        cy: Math.round(cy),
+        rx: Math.round(rx),
+        ry: Math.round(ry),
+        counts: group.counts,
+        workspaceCount: group.workspaceCount,
+        subClusters: [],
+      });
+    });
+  } else {
+    // ALL status clusters live strictly inside the right hemisphere (x >= 398),
+    // with generous bottom breathing room so bottom "已停稳" pills never touch the edge.
+    const rightLeft = 398;
+    const rightRight = width - 22;
+    const rightCenterX = Math.round((rightLeft + rightRight) / 2);
+    const rightRx = Math.round((rightRight - rightLeft) / 2);
+
+    const rowWeight = (g: CommandCenterGroupEntry): number => {
+      if (g.projectSubgroups.length <= 1) return 1.05;
+      const hasMulti = g.projectSubgroups.some((s) => s.workspaces.length >= 2);
+      if (g.projectSubgroups.length >= 4 || (hasMulti && g.projectSubgroups.length >= 3)) {
+        return 2.55;
+      }
+      return 1.35;
+    };
+
+    const weights = groups.map((g) => rowWeight(g));
+    const totalWeight = Math.max(
+      1,
+      weights.reduce((s, w) => s + w, 0),
+    );
+    const gap = 22;
+    const usableH = Math.max(360, height - 86 - gap * Math.max(0, groups.length - 1));
+    let cursorY = 26;
+
+    groups.forEach((group, idx) => {
+      const bandH = (weights[idx]! / totalWeight) * usableH;
+      const ry = Math.max(66, Math.round(bandH / 2 - 4));
+      const cy = Math.round(cursorY + bandH / 2);
+      placeStatusCluster(group, rightCenterX, cy, rightRx, ry);
+      cursorY += bandH + gap;
+    });
+  }
+
+  // Build curved Bezier edges (Owner -> Bots, Bot -> Bot collab, Bot -> Workspace)
+  const botCoordByKey = new Map<string, EcoBotNode>();
+  botNodes.forEach((bn) => botCoordByKey.set(bn.bot.nodeKey, bn));
+  const wsCoordByKey = new Map<string, EcoWorkspaceNode>();
+  workspaceNodes.forEach((wn) => wsCoordByKey.set(wn.entry.workspace.nodeKey, wn));
+
+  const resolveNodeToBotKey = buildTopologyNodeToBotResolver(topology);
+  const combinedEdges = extraEdges ? [...topology.edges, ...extraEdges] : topology.edges;
+  const edgeSpecs: EcoEdgeSpec[] = [];
+  const seenEdgeKeys = new Set<string>();
+
+  if (ownerNode) {
+    botNodes.forEach((bn) => {
+      const curve = buildQuadraticCurve(ownerNode.cx, ownerNode.cy, bn.cx, bn.cy, 0.06, 0.5);
+      const isBlocked = bn.bucket === "bad";
+      edgeSpecs.push({
+        edgeKey: `owner:${ownerNode.member.memberId}->${bn.bot.botId}`,
+        fromNodeKey: ownerNode.member.nodeKey,
+        toNodeKey: bn.bot.nodeKey,
+        d: curve.d,
+        midX: curve.midX,
+        midY: curve.midY,
+        bucket: bn.bucket,
+        isHistory: false,
+        isBlocked,
+        count: 1,
+        sourceEdges: [],
+        animated: bn.bucket === "run" || bn.bucket === "warn" || bn.bucket === "bad",
+        pulseDurationSec: bn.bucket === "bad" ? 1.8 : 2.8,
+      });
+    });
+  }
+
+  const bucketedEdges = new Map<
+    string,
+    {
+      fromKey: string;
+      toKey: string;
+      isHistory: boolean;
+      isBlocked: boolean;
+      sourceEdges: BotGraphTopologyEdge[];
+    }
+  >();
+
+  combinedEdges.forEach((edge) => {
+    if (seenEdgeKeys.has(edge.edgeKey)) return;
+    seenEdgeKeys.add(edge.edgeKey);
+    if (
+      edge.kind === "trigger_bot" ||
+      edge.kind === "trigger_thread" ||
+      edge.fromNodeKey.startsWith("trig:")
+    ) {
+      return;
+    }
+    const isHistory = edge.layer === "history_30d" || edge.kind === "bot_bot_history_30d";
+    if (isHistory && !show30dOverlay) return;
+
+    const rawFrom = edge.fromNodeKey.trim();
+    const rawTo = edge.toNodeKey.trim();
+    const fromKey = botCoordByKey.has(rawFrom)
+      ? rawFrom
+      : (resolveNodeToBotKey(rawFrom) ?? rawFrom);
+    let toKey = resolveNodeToBotKey(rawTo) ?? rawTo;
+    if (wsCoordByKey.has(rawTo) || botCoordByKey.has(rawTo)) {
+      toKey = rawTo;
+    }
+
+    if (!fromKey || !toKey || fromKey === toKey) return;
+    const fromValid = botCoordByKey.has(fromKey);
+    const toValid = botCoordByKey.has(toKey) || wsCoordByKey.has(toKey);
+    if (!fromValid || !toValid) return;
+
+    const pairKey = `${fromKey}->${toKey}:${isHistory ? "h" : "a"}`;
+    const blocked =
+      !isHistory &&
+      (edge.items.some((item) => item.status.trim().toLowerCase() === "blocked") ||
+        (edge.severity === "danger" && edge.items.length === 0));
+    const prev = bucketedEdges.get(pairKey);
+    if (prev) {
+      prev.isBlocked = prev.isBlocked || blocked;
+      prev.sourceEdges.push(edge);
+    } else {
+      bucketedEdges.set(pairKey, {
+        fromKey,
+        toKey,
+        isHistory,
+        isBlocked: blocked,
+        sourceEdges: [edge],
+      });
+    }
+  });
+
+  workspaceNodes.forEach((wn) => {
+    const ownerBotId = wn.entry.ownerBotId;
+    if (!ownerBotId) return;
+    const fromKey = `bot:${ownerBotId}`;
+    const toKey = wn.entry.workspace.nodeKey;
+    const pairKey = `${fromKey}->${toKey}:a`;
+    if (botCoordByKey.has(fromKey) && !bucketedEdges.has(pairKey)) {
+      bucketedEdges.set(pairKey, {
+        fromKey,
+        toKey,
+        isHistory: false,
+        isBlocked: wn.entry.dominantBucket === "bad",
+        sourceEdges: [],
+      });
+    }
+  });
+
+  // Build no-fly exclusion boxes covering every Owner, Bot (+ bottom status capsule), and Workspace node
+  // so edge count capsules never overlap Bot labels, OPS "阻塞 1", or workspace captions.
+  const exclusionBoxes: ExclusionBox[] = [];
+  if (ownerNode) {
+    exclusionBoxes.push({
+      minX: ownerNode.cx - 46,
+      maxX: ownerNode.cx + 46,
+      minY: ownerNode.cy - ownerNode.r - 12,
+      maxY: ownerNode.cy + ownerNode.r + 14,
+    });
+  }
+  botNodes.forEach((bn) => {
+    exclusionBoxes.push({
+      minX: bn.cx - 56,
+      maxX: bn.cx + 56,
+      minY: bn.cy - bn.r - 20,
+      maxY: bn.cy + bn.r + 42,
+    });
+  });
+  workspaceNodes.forEach((wn) => {
+    exclusionBoxes.push({
+      minX: wn.cx - 60,
+      maxX: wn.cx + 60,
+      minY: wn.cy - wn.r - 10,
+      maxY: wn.cy + wn.r + 42,
+    });
+  });
+  // Protect every cluster and sub-cluster header pill from edge count capsule overlap
+  clusters.forEach((c) => {
+    const headerY = Math.max(8, c.cy - c.ry - 11);
+    exclusionBoxes.push({
+      minX: c.cx - 128,
+      maxX: c.cx + 128,
+      minY: headerY - 4,
+      maxY: headerY + 26,
+    });
+    c.subClusters.forEach((sc) => {
+      const subY = Math.max(20, sc.cy - sc.ry - 8);
+      exclusionBoxes.push({
+        minX: sc.cx - 74,
+        maxX: sc.cx + 74,
+        minY: subY - 4,
+        maxY: subY + 20,
+      });
+    });
+  });
+
+  const placedCapsules: Array<{ x: number; y: number }> = [];
+  let idx = 0;
+  bucketedEdges.forEach((be, pairKey) => {
+    const fromBot = botCoordByKey.get(be.fromKey)!;
+    const toBot = botCoordByKey.get(be.toKey);
+    const toWs = wsCoordByKey.get(be.toKey);
+    const rawTx = toBot ? toBot.cx : toWs!.cx;
+    const rawTy = toBot ? toBot.cy : toWs!.cy;
+
+    // Anchor line endpoints cleanly on node outer rims (never intersecting avatars/text inside circles).
+    // For downward left-side links (e.g. Curator -> docs-portal), start from the outer-left rim and
+    // sweep left around Curator's bottom "空闲待命" pill and CMO.
+    const isLeftDownwardSweep =
+      isProjectMode && !toBot && fromBot.cx < orbitCenterX - 20 && rawTy > fromBot.cy + 120;
+    const baseTrimmed = trimLineToNodePerimeter(
+      fromBot.cx,
+      fromBot.cy,
+      rawTx,
+      rawTy,
+      fromBot.r + 4,
+      (toBot ? toBot.r : toWs!.r) + (toBot ? 4 : 8),
+    );
+    const trimmed = isLeftDownwardSweep
+      ? {
+          sx: fromBot.cx - fromBot.r - 4,
+          sy: fromBot.cy + 4,
+          ex: rawTx - toWs!.r - 8,
+          ey: rawTy - 6,
+        }
+      : baseTrimmed;
+
+    // Curve left-side Bot edges gracefully around the command orbit so lines stay off Curator/CMO/OPS text
+    let bend = idx % 2 === 0 ? 0.14 : -0.14;
+    if (toBot) {
+      bend = idx % 2 === 0 ? 0.28 : -0.28;
+    } else if (isLeftDownwardSweep) {
+      bend = 0.46;
+    } else if (fromBot.cx < orbitCenterX - 30 && rawTx > orbitCenterX + 120) {
+      bend = rawTy >= orbitCenterY ? -0.3 : 0.3;
+    }
+    idx += 1;
+
+    const curve = buildQuadraticCurve(trimmed.sx, trimmed.sy, trimmed.ex, trimmed.ey, bend, 0.45);
+    const hasCapsule = be.sourceEdges.length > 0;
+    let midX = curve.midX;
+    let midY = curve.midY;
+    if (hasCapsule) {
+      const safePt = pickSafeEdgeCapsulePoint({
+        sx: trimmed.sx,
+        sy: trimmed.sy,
+        cx: curve.cx,
+        cy: curve.cy,
+        ex: trimmed.ex,
+        ey: trimmed.ey,
+        exclusionBoxes,
+        placedCapsules,
+        preferredTs: toBot
+          ? [0.5, 0.38, 0.62, 0.28, 0.72]
+          : [0.46, 0.56, 0.38, 0.66, 0.3, 0.74, 0.24],
+      });
+      midX = safePt.x;
+      midY = safePt.y;
+      placedCapsules.push(safePt);
+    }
+
+    let targetBucket: CommandCenterStatusBucket = toBot ? toBot.bucket : "ok";
+    if (be.isBlocked) {
+      targetBucket = "bad";
+    } else if (toWs) {
+      targetBucket = toWs.entry.dominantBucket;
+    }
+
+    let edgeCount = 0;
+    if (be.sourceEdges.length > 0) {
+      const deduped = dedupeCrossKindEdgeItems(be.sourceEdges);
+      edgeCount = computeMergedEdgeCount(be.sourceEdges, deduped.dedupedCount);
+    } else if (toWs) {
+      edgeCount = Math.max(1, toWs.entry.workspace.activeAgents.length);
+    }
+
+    edgeSpecs.push({
+      edgeKey: pairKey,
+      fromNodeKey: be.fromKey,
+      toNodeKey: be.toKey,
+      d: curve.d,
+      midX,
+      midY,
+      bucket: be.isHistory ? "ok" : targetBucket,
+      isHistory: be.isHistory,
+      isBlocked: be.isBlocked,
+      count: edgeCount,
+      sourceEdges: be.sourceEdges,
+      animated:
+        !be.isHistory &&
+        (targetBucket === "run" || targetBucket === "bad" || targetBucket === "warn"),
+      pulseDurationSec: be.isBlocked ? 2.1 : 3.2,
+    });
+  });
+
+  return {
+    width,
+    height,
+    owner: ownerNode,
+    extraOwners,
+    orbitCenterX,
+    orbitCenterY,
+    orbitRadius,
+    bots: botNodes,
+    clusters,
+    workspaceNodes,
+    edges: edgeSpecs,
+  };
+}
+
+function createEcoWorkspaceNode(
+  entry: CommandCenterWorkspaceEntry,
+  cx: number,
+  cy: number,
+  r: number,
+  palette: CommandCenterPalette,
+): EcoWorkspaceNode {
+  const arcs = buildSegmentedRingArcs(entry.counts, r + 4, palette);
+  // Distribute satellite agents cleanly around 4 quadrants (top-right, bottom-right, bottom-left, top-left)
+  const quadrantAngles: readonly number[] = [
+    -Math.PI / 4,
+    Math.PI / 4,
+    (3 * Math.PI) / 4,
+    (-3 * Math.PI) / 4,
+  ];
+  const satRadius = r + 13;
+  const satellites: EcoSatelliteDot[] = entry.agents.map((agEntry, idx) => {
+    const q = (idx % 4) as 0 | 1 | 2 | 3;
+    const rankInQuad = Math.floor(idx / 4);
+    const angle = quadrantAngles[q]! + rankInQuad * 0.34;
+    return {
+      nodeKey: agEntry.agent.nodeKey,
+      agent: agEntry.agent,
+      bucket: agEntry.bucket,
+      x: Math.round(cx + Math.cos(angle) * satRadius),
+      y: Math.round(cy + Math.sin(angle) * satRadius),
+      r: agEntry.bucket === "bad" || agEntry.bucket === "warn" ? 4.2 : 3.4,
+      quadrant: q,
+      title: agEntry.title,
+    };
+  });
+
+  return {
+    entry,
+    cx,
+    cy,
+    r,
+    label: formatGenerousWorkspaceLabel(entry.workspaceLabel, 24),
+    satellites,
+    arcs,
+  };
+}
+
+/**
+ * Compute crisp orthogonal right-angle elbow SVG paths between the left Command Ledger bots
+ * and the right-hand grouped matrix bands (zero diagonal crossings).
+ */
+export function computeFlowOrthogonalEdges(params: {
+  botRowCentersY: readonly { nodeKey: string; y: number; bucket: CommandCenterStatusBucket }[];
+  groupRowCentersY: readonly { groupKey: string; y: number; bucket: CommandCenterStatusBucket }[];
+  botToGroupLinks: readonly {
+    fromBotNodeKey: string;
+    toGroupKey: string;
+    isBlocked: boolean;
+    count: number;
+  }[];
+  width: number;
+}): FlowOrthogonalEdge[] {
+  const botMap = new Map(params.botRowCentersY.map((b) => [b.nodeKey, b]));
+  const groupMap = new Map(params.groupRowCentersY.map((g) => [g.groupKey, g]));
+  const count = Math.max(1, params.botToGroupLinks.length);
+  const w = Math.max(24, params.width);
+
+  const out: FlowOrthogonalEdge[] = [];
+  params.botToGroupLinks.forEach((link, idx) => {
+    const b = botMap.get(link.fromBotNodeKey);
+    const g = groupMap.get(link.toGroupKey);
+    if (!b || !g) return;
+    const laneOffset = ((idx + 1) / (count + 1)) * (w - 8) + 4;
+    const trunkX = Math.round(laneOffset);
+    const d = `M 0 ${b.y.toFixed(1)} H ${trunkX} V ${g.y.toFixed(1)} H ${w}`;
+    out.push({
+      edgeKey: `ortho:${link.fromBotNodeKey}->${link.toGroupKey}`,
+      fromBotNodeKey: link.fromBotNodeKey,
+      toGroupKey: link.toGroupKey,
+      d,
+      bucket: link.isBlocked ? "bad" : g.bucket,
+      isBlocked: link.isBlocked,
+      count: link.count,
+    });
+  });
+  return out;
+}

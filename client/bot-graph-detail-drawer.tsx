@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   openExternalUrl,
   type PluginHostProps,
@@ -3362,6 +3362,9 @@ export function BotGraphDetailDrawer({
   return (
     <View
       testID="bot-graph-detail-drawer"
+      accessibilityViewIsModal
+      accessibilityLabel={headerTitle}
+      {...(Platform.OS === "web" ? ({ role: "dialog", "aria-modal": true } as object) : {})}
       style={[
         styles.dockedDrawer,
         {
