@@ -316,8 +316,11 @@ export function BotCommandCenterDelegateModal({
                 })}
           </Text>
           <ScrollView
-            style={[styles.workspaceScroll, compact && styles.workspaceScrollCompact]}
-            contentContainerStyle={styles.chipWrap}
+            horizontal={compact}
+            nestedScrollEnabled={!compact}
+            showsHorizontalScrollIndicator={false}
+            style={compact ? styles.workspaceStrip : styles.workspaceScroll}
+            contentContainerStyle={compact ? styles.workspaceStripContent : styles.chipWrap}
           >
             <Pressable
               testID="cc-delegate-ws-auto"
@@ -392,54 +395,107 @@ export function BotCommandCenterDelegateModal({
         <Text style={[styles.label, { color: palette.textSecondary }]}>
           {t("botGraph.delegateIconLabel")}
         </Text>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          testID="cc-delegate-icon-grid"
-          contentContainerStyle={styles.iconStripContent}
-        >
-          {BOT_TASK_ICON_KEYS.map((key) => {
-            const meta = BOT_TASK_ICON_META[key];
-            const selected = iconKey === key;
-            const label = t(meta.labelKey);
-            return (
-              <Pressable
-                key={key}
-                testID={`cc-delegate-icon-${key}`}
-                accessibilityRole="button"
-                accessibilityLabel={label}
-                accessibilityState={{ selected }}
-                disabled={submitting}
-                onPress={() => setIconKey(key)}
-                style={[
-                  styles.iconOption,
-                  {
-                    backgroundColor: selected ? palette.accentSoft : palette.surface2,
-                    borderColor: selected ? palette.accent : palette.border,
-                  },
-                ]}
-              >
-                <Icon
-                  name={meta.lucideName}
-                  size={16}
-                  color={selected ? palette.accent : palette.textSecondary}
-                />
-                <Text
-                  numberOfLines={1}
+        {compact ? (
+          <View style={styles.iconStripOuter}>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              testID="cc-delegate-icon-grid"
+              contentContainerStyle={styles.iconStripContent}
+            >
+              {BOT_TASK_ICON_KEYS.map((key) => {
+                const meta = BOT_TASK_ICON_META[key];
+                const selected = iconKey === key;
+                const label = t(meta.labelKey);
+                return (
+                  <Pressable
+                    key={key}
+                    testID={`cc-delegate-icon-${key}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={label}
+                    accessibilityState={{ selected }}
+                    disabled={submitting}
+                    onPress={() => setIconKey(key)}
+                    style={[
+                      styles.iconOptionCompact,
+                      {
+                        backgroundColor: selected ? palette.accentSoft : palette.surface2,
+                        borderColor: selected ? palette.accent : palette.border,
+                      },
+                    ]}
+                  >
+                    <Icon
+                      name={meta.lucideName}
+                      size={16}
+                      color={selected ? palette.accent : palette.textSecondary}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.iconOptionLabel,
+                        {
+                          color: selected ? palette.accent : palette.textMuted,
+                          fontWeight: selected ? "600" : "400",
+                        },
+                      ]}
+                    >
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+            <View
+              testID="cc-delegate-icon-strip-fade"
+              pointerEvents="none"
+              style={[styles.iconStripFade, { backgroundColor: palette.surface1 }]}
+            />
+          </View>
+        ) : (
+          <View testID="cc-delegate-icon-grid" style={styles.iconGrid}>
+            {BOT_TASK_ICON_KEYS.map((key) => {
+              const meta = BOT_TASK_ICON_META[key];
+              const selected = iconKey === key;
+              const label = t(meta.labelKey);
+              return (
+                <Pressable
+                  key={key}
+                  testID={`cc-delegate-icon-${key}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={label}
+                  accessibilityState={{ selected }}
+                  disabled={submitting}
+                  onPress={() => setIconKey(key)}
                   style={[
-                    styles.iconOptionLabel,
+                    styles.iconOption,
                     {
-                      color: selected ? palette.accent : palette.textMuted,
-                      fontWeight: selected ? "600" : "400",
+                      backgroundColor: selected ? palette.accentSoft : palette.surface2,
+                      borderColor: selected ? palette.accent : palette.border,
                     },
                   ]}
                 >
-                  {label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
+                  <Icon
+                    name={meta.lucideName}
+                    size={16}
+                    color={selected ? palette.accent : palette.textSecondary}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.iconOptionLabel,
+                      {
+                        color: selected ? palette.accent : palette.textMuted,
+                        fontWeight: selected ? "600" : "400",
+                      },
+                    ]}
+                  >
+                    {label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        )}
       </View>
 
       <View style={styles.fieldGroup}>
@@ -573,11 +629,7 @@ export function BotCommandCenterDelegateModal({
     >
       <Modal.Content
         scrollable={false}
-        style={[
-          styles.modalBodyShell,
-          compact && styles.modalBodyShellCompact,
-          { backgroundColor: palette.surface1 },
-        ]}
+        style={[styles.modalBodyShell, { backgroundColor: palette.surface1 }]}
       >
         <KeyboardAvoidingView
           behavior={Platform.OS === "ios" ? "padding" : undefined}
@@ -599,16 +651,16 @@ export function BotCommandCenterDelegateModal({
 const styles = StyleSheet.create({
   modalBodyShell: {
     flexShrink: 1,
+    minHeight: 0,
     padding: 0,
-  },
-  modalBodyShellCompact: {
-    maxHeight: "85%",
   },
   keyboardAvoiding: {
     flexShrink: 1,
+    minHeight: 0,
   },
   formScroll: {
     flexShrink: 1,
+    minHeight: 0,
   },
   modalBody: {
     padding: 16,
@@ -641,8 +693,14 @@ const styles = StyleSheet.create({
   workspaceScroll: {
     maxHeight: 96,
   },
-  workspaceScrollCompact: {
-    maxHeight: 76,
+  workspaceStrip: {
+    flexGrow: 0,
+  },
+  workspaceStripContent: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingRight: 12,
   },
   botChip: {
     flexDirection: "row",
@@ -676,19 +734,47 @@ const styles = StyleSheet.create({
   smallChipText: {
     fontSize: 11,
   },
+  iconStripOuter: {
+    position: "relative",
+  },
   iconStripContent: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    paddingRight: 8,
+    paddingRight: 20,
+  },
+  iconStripFade: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    width: 14,
+    opacity: 0.72,
+  },
+  iconGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
   },
   iconOption: {
-    minWidth: 64,
+    width: "18%",
+    minWidth: 72,
+    flexGrow: 1,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingVertical: 8,
+    paddingHorizontal: 4,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+  },
+  iconOptionCompact: {
+    minWidth: 76,
     minHeight: 44,
     borderWidth: 1,
     borderRadius: 8,
     paddingVertical: 6,
-    paddingHorizontal: 8,
+    paddingHorizontal: 10,
     alignItems: "center",
     justifyContent: "center",
     gap: 4,

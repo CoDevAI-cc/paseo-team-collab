@@ -1220,7 +1220,7 @@ const styles = StyleSheet.create({
   listContentCompact: {
     paddingHorizontal: 6,
     paddingTop: 8,
-    paddingBottom: 88,
+    paddingBottom: 24,
   },
   emptyWrap: {
     paddingVertical: 24,

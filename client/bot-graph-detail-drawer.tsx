@@ -923,6 +923,9 @@ export function BotGraphDetailDrawer({
                               toast.show(t("botGraph.copiedRefToast"), { variant: "success" });
                             }
                           }}
+                          hitSlop={
+                            !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
+                          }
                           style={[
                             styles.smallBtn,
                             !wideDesktop && styles.compactTouchBtn,
@@ -1160,6 +1163,7 @@ export function BotGraphDetailDrawer({
                 testID="bot-graph-drawer-open-triggers-btn"
                 accessibilityRole="button"
                 onPress={onOpenTriggersTab}
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
                   !wideDesktop && styles.compactTouchBtn,
@@ -1393,6 +1397,7 @@ export function BotGraphDetailDrawer({
                   ...(actorMemberId ? { actorMemberId } : {}),
                 })
               }
+              hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.btn,
                 !wideDesktop && styles.compactTouchBtn,
@@ -1416,6 +1421,7 @@ export function BotGraphDetailDrawer({
                   ...(actorMemberId ? { actorMemberId } : {}),
                 })
               }
+              hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.btn,
                 !wideDesktop && styles.compactTouchBtn,
@@ -1437,6 +1443,7 @@ export function BotGraphDetailDrawer({
                     ...(b.name?.trim() ? { label: b.name.trim() } : {}),
                   })
                 }
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
                   !wideDesktop && styles.compactTouchBtn,
@@ -1652,6 +1659,7 @@ export function BotGraphDetailDrawer({
                       testID={`bot-graph-drawer-flow-btn-${rc.rootTaskId}`}
                       accessibilityRole="button"
                       onPress={() => onOpenTaskFlow(rc.rootTaskId, rc.rootTaskId)}
+                      hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                       style={[
                         styles.smallBtn,
                         !wideDesktop && styles.compactTouchBtn,
@@ -1722,6 +1730,7 @@ export function BotGraphDetailDrawer({
                     ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
                   })
                 }
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
                   !wideDesktop && styles.compactTouchBtn,
@@ -1747,6 +1756,7 @@ export function BotGraphDetailDrawer({
                     ...(wsName ? { label: wsName } : {}),
                   });
                 }}
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
                   !wideDesktop && styles.compactTouchBtn,
@@ -1763,6 +1773,7 @@ export function BotGraphDetailDrawer({
               <Pressable
                 accessibilityRole="button"
                 onPress={() => onOpenTaskFlow(ag.relatedTaskIds[0]!, ag.relatedTaskIds[0]!)}
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
                   !wideDesktop && styles.compactTouchBtn,
@@ -1837,6 +1848,7 @@ export function BotGraphDetailDrawer({
                           ...(wg.name?.trim() ? { label: wg.name.trim() } : {}),
                         })
                       }
+                      hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                       style={[
                         styles.smallBtn,
                         !wideDesktop && styles.compactTouchBtn,
@@ -1879,6 +1891,7 @@ export function BotGraphDetailDrawer({
                     ...(wg.name?.trim() ? { label: wg.name.trim() } : {}),
                   })
                 }
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
                   !wideDesktop && styles.compactTouchBtn,
@@ -1922,6 +1935,9 @@ export function BotGraphDetailDrawer({
                             serverId: hostId,
                             ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
                           })
+                        }
+                        hitSlop={
+                          !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
                         }
                         style={[
                           styles.smallBtn,
@@ -1982,6 +1998,9 @@ export function BotGraphDetailDrawer({
                             serverId: hostId,
                             ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
                           })
+                        }
+                        hitSlop={
+                          !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
                         }
                         style={[
                           styles.smallBtn,
@@ -2118,6 +2137,7 @@ export function BotGraphDetailDrawer({
                   ...(actorMemberId ? { actorMemberId } : {}),
                 });
               }}
+              hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.btn,
                 !wideDesktop && styles.compactTouchBtn,
@@ -2139,6 +2159,7 @@ export function BotGraphDetailDrawer({
                     ...(thr.title?.trim() ? { label: thr.title.trim() } : {}),
                   })
                 }
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
                   !wideDesktop && styles.compactTouchBtn,
@@ -2177,6 +2198,7 @@ export function BotGraphDetailDrawer({
                       testID={`bot-graph-drawer-thread-task-flow-${tk.taskId}`}
                       accessibilityRole="button"
                       onPress={() => onOpenTaskFlow(tk.rootTaskId, tk.taskId)}
+                      hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                       style={[
                         styles.smallBtn,
                         !wideDesktop && styles.compactTouchBtn,
@@ -2414,6 +2436,7 @@ export function BotGraphDetailDrawer({
               testID="bot-graph-drawer-topology-task-flow-btn"
               accessibilityRole="button"
               onPress={() => onOpenTaskFlow(task.rootTaskId, task.taskId)}
+              hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.btn,
                 !wideDesktop && styles.compactTouchBtn,
@@ -2439,6 +2462,7 @@ export function BotGraphDetailDrawer({
                   ...(actorMemberId ? { actorMemberId } : {}),
                 });
               }}
+              hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.btn,
                 !wideDesktop && styles.compactTouchBtn,
@@ -2464,6 +2488,7 @@ export function BotGraphDetailDrawer({
                     ...(actorMemberId ? { actorMemberId } : {}),
                   });
                 }}
+                hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.btn,
                   !wideDesktop && styles.compactTouchBtn,
@@ -2601,6 +2626,9 @@ export function BotGraphDetailDrawer({
                         testID={`bot-graph-drawer-handoff-flow-${item.rootTaskId}`}
                         accessibilityRole="button"
                         onPress={() => onOpenTaskFlow(item.rootTaskId!, null)}
+                        hitSlop={
+                          !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
+                        }
                         style={[
                           styles.smallBtn,
                           !wideDesktop && styles.compactTouchBtn,
@@ -2647,6 +2675,7 @@ export function BotGraphDetailDrawer({
                     <Pressable
                       accessibilityRole="button"
                       onPress={() => onOpenTaskFlow(rc.rootTaskId, rc.rootTaskId)}
+                      hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                       style={[
                         styles.smallBtn,
                         !wideDesktop && styles.compactTouchBtn,
@@ -2708,6 +2737,9 @@ export function BotGraphDetailDrawer({
                             ...(wg.name?.trim() ? { label: wg.name.trim() } : {}),
                           })
                         }
+                        hitSlop={
+                          !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
+                        }
                         style={[
                           styles.smallBtn,
                           !wideDesktop && styles.compactTouchBtn,
@@ -2762,6 +2794,7 @@ export function BotGraphDetailDrawer({
                       onPress={() =>
                         onOpenTaskFlow(item.rootTaskId!, item.kind === "task" ? item.id : null)
                       }
+                      hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                       style={[
                         styles.smallBtn,
                         !wideDesktop && styles.compactTouchBtn,
@@ -3157,6 +3190,7 @@ export function BotGraphDetailDrawer({
                 nodeKey: `bot:${task.ownerBotId}`,
               })
             }
+            hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
             style={[
               styles.btn,
               !wideDesktop && styles.compactTouchBtn,
@@ -3184,6 +3218,7 @@ export function BotGraphDetailDrawer({
                 ...(actorMemberId ? { actorMemberId } : {}),
               });
             }}
+            hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
             style={[
               styles.btn,
               !wideDesktop && styles.compactTouchBtn,
@@ -3349,6 +3384,7 @@ export function BotGraphDetailDrawer({
                           ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
                         })
                       }
+                      hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                       style={[
                         styles.smallBtn,
                         !wideDesktop && styles.compactTouchBtn,
@@ -3463,14 +3499,16 @@ const styles = StyleSheet.create({
   },
   mobileModalContent: {
     flexShrink: 1,
+    minHeight: 0,
     padding: 0,
   },
   mobileModalAvoiding: {
     flexShrink: 1,
-    maxHeight: "85%",
+    minHeight: 0,
   },
   mobileModalScroll: {
     flexShrink: 1,
+    minHeight: 0,
   },
   mobileModalScrollContent: {
     padding: 12,

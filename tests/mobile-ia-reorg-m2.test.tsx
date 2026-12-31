@@ -229,16 +229,18 @@ describe("PR-M2 mobile IA reorg, drawers, modals, and touch targets", () => {
       expect(menuBtnStyle.minWidth).toBeGreaterThanOrEqual(36);
       expect(menuBtnStyle.minHeight).toBeGreaterThanOrEqual(36);
 
-      // FAB rendered bottom-right
-      const fab = findByTestId(tree.root, "cc-delegate-open-btn");
-      const fabStyle = StyleSheet.flatten(fab.props.style) as {
+      // Non-floating compact '+' button sits inside Layer 2 controls row on native compact (36x36 + hitSlop=4)
+      const controlsRow = findByTestId(tree.root, "bot-graph-controls-row");
+      const plusBtn = findByTestId(controlsRow, "cc-delegate-open-btn");
+      const plusStyle = StyleSheet.flatten(plusBtn.props.style) as {
         position?: string;
-        width?: number;
-        height?: number;
+        minWidth?: number;
+        minHeight?: number;
       };
-      expect(fabStyle.position).toBe("absolute");
-      expect(fabStyle.width).toBeGreaterThanOrEqual(48);
-      expect(fabStyle.height).toBeGreaterThanOrEqual(48);
+      expect(plusStyle.position).not.toBe("absolute");
+      expect(plusStyle.minWidth).toBeGreaterThanOrEqual(36);
+      expect(plusStyle.minHeight).toBeGreaterThanOrEqual(36);
+      expect(plusBtn.props.hitSlop).toBe(4);
 
       // Live defaults to Tasks pane with NO canvas toolbar
       const tasksTab = findByTestId(tree.root, "cc-mobile-live-pane-tasks");
@@ -276,7 +278,21 @@ describe("PR-M2 mobile IA reorg, drawers, modals, and touch targets", () => {
       });
       const sheet = findByTestId(tree.root, "bot-graph-mobile-menu-sheet");
       expect(sheet).toBeDefined();
-      expect(findAllByTestId(tree.root, "cc-delegate-open-btn")).toHaveLength(0);
+      // Clicking truncation pill inside ⋯ menu toggles local list and NEVER leaves a main-screen backdrop
+      const truncPill = findByTestId(sheet, "bot-graph-truncated-pill");
+      expect(findByTestId(sheet, "bot-graph-truncated-popover")).toBeDefined();
+      await act(async () => {
+        truncPill.props.onPress();
+        await flush();
+      });
+      expect(findAllByTestId(tree.root, "bot-graph-truncated-backdrop")).toHaveLength(0);
+      expect(findAllByTestId(sheet, "bot-graph-truncated-popover")).toHaveLength(0);
+      await act(async () => {
+        truncPill.props.onPress();
+        await flush();
+      });
+      expect(findByTestId(sheet, "bot-graph-truncated-popover")).toBeDefined();
+      expect(findAllByTestId(tree.root, "bot-graph-truncated-backdrop")).toHaveLength(0);
 
       expect(findByTestId(sheet, "bot-graph-host-pill-mac-studio-01").props.hitSlop).toEqual({
         top: 10,
@@ -347,8 +363,25 @@ describe("PR-M2 mobile IA reorg, drawers, modals, and touch targets", () => {
         await flush();
         await flush();
       });
+      // Narrow Web compact: minimal 1-line title row with compact '+' button on the right (no 7-control jam)
       const titleRow = findByTestId(webCompactTree.root, "bot-graph-mobile-title-row");
-      expect(titleRow.findAll((n) => typeof n.props?.onPress === "function")).toHaveLength(0);
+      const titleActionIds = new Set(
+        titleRow
+          .findAll((n) => typeof n.props?.onPress === "function" && n.props?.testID)
+          .map((n) => String(n.props.testID)),
+      );
+      expect(Array.from(titleActionIds)).toEqual(["cc-delegate-open-btn"]);
+      const webPlus = findByTestId(titleRow, "cc-delegate-open-btn");
+      expect(webPlus.props.hitSlop).toBe(4);
+      // Short tab labels on mobile compact ("Tasks" instead of "Task Flow")
+      const controlsRow = findByTestId(webCompactTree.root, "bot-graph-controls-row");
+      expect(
+        controlsRow.findAll(
+          (n) =>
+            typeof n.props?.accessibilityLabel === "string" &&
+            n.props.accessibilityLabel.startsWith("Tasks"),
+        ).length,
+      ).toBeGreaterThanOrEqual(1);
       await act(async () => webCompactTree.unmount());
 
       // Narrow Web explicit Map mode hides micro edge-count note & shows readable tap hint
@@ -374,7 +407,11 @@ describe("PR-M2 mobile IA reorg, drawers, modals, and touch targets", () => {
         await flush();
       });
       expect(findAllByTestId(narrowMapTree.root, "cc-eco-edge-count-note")).toHaveLength(0);
-      expect(findByTestId(narrowMapTree.root, "cc-eco-map-tap-hint")).toBeDefined();
+      const tapHint = findByTestId(narrowMapTree.root, "cc-eco-map-tap-hint");
+      expect(tapHint).toBeDefined();
+      // Confirm tap hint sits OUTSIDE outerFrame (bot-live-canvas) so overflow:hidden cannot clip it
+      const outerFrame = findByTestId(narrowMapTree.root, "bot-live-canvas");
+      expect(findAllByTestId(outerFrame, "cc-eco-map-tap-hint")).toHaveLength(0);
       await act(async () => narrowMapTree.unmount());
 
       // Desktop >= 1020px preserves existing edge-count note and removes redundant outer <View>
@@ -458,14 +495,44 @@ describe("PR-M2 mobile IA reorg, drawers, modals, and touch targets", () => {
     expect(findByTestId(delTree.root, "cc-delegate-title-input").props.autoFocus).toBe(false);
     const iconStrip = findByTestId(delTree.root, "cc-delegate-icon-grid");
     expect(iconStrip.props.horizontal).toBe(true);
+    expect(findByTestId(delTree.root, "cc-delegate-icon-strip-fade")).toBeDefined();
     expect(delTree.root.findAllByType(KeyboardAvoidingView).length).toBeGreaterThanOrEqual(1);
+    const delKavStyle = StyleSheet.flatten(
+      delTree.root.findByType(KeyboardAvoidingView).props.style,
+    ) as { minHeight?: number; maxHeight?: number | string };
+    expect(delKavStyle.minHeight).toBe(0);
+    expect(delKavStyle.maxHeight).toBeUndefined();
     const cancelStyle = StyleSheet.flatten(
       findByTestId(delTree.root, "cc-delegate-cancel-btn").props.style,
     ) as { minHeight?: number };
     expect(cancelStyle.minHeight).toBeGreaterThanOrEqual(40);
     await act(async () => delTree.unmount());
 
-    // Detail drawer mobile modal: KeyboardAvoidingView + no hard maxHeight: 480
+    // Delegate modal desktop (compact={false}): preserves multi-row View iconGrid and nestedScrollEnabled workspace scroll
+    let deskDelTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      deskDelTree = TestRenderer.create(
+        <BotCommandCenterDelegateModal
+          open
+          compact={false}
+          hostId="mac-studio-01"
+          actorMemberId="acme-owner"
+          bots={topology.bots}
+          workspaces={topology.workspaceGroups}
+          palette={palette}
+          theme={DARK_THEME}
+          onClose={vi.fn()}
+          onDelegated={vi.fn()}
+        />,
+      );
+      await flush();
+    });
+    const deskIconGrid = findByTestId(deskDelTree.root, "cc-delegate-icon-grid");
+    expect(String(deskIconGrid.type)).not.toBe("MockScrollView");
+    expect(deskIconGrid.props.horizontal).toBeUndefined();
+    await act(async () => deskDelTree.unmount());
+
+    // Detail drawer mobile modal: KeyboardAvoidingView + minHeight: 0 + no inner maxHeight: 480 or 85%
     let drawerTree!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       drawerTree = TestRenderer.create(
@@ -486,11 +553,20 @@ describe("PR-M2 mobile IA reorg, drawers, modals, and touch targets", () => {
       );
       await flush();
     });
-    expect(drawerTree.root.findAllByType(KeyboardAvoidingView).length).toBeGreaterThanOrEqual(1);
+    const drawerKav = drawerTree.root.findByType(KeyboardAvoidingView);
+    const drawerKavStyle = StyleSheet.flatten(drawerKav.props.style) as {
+      minHeight?: number;
+      maxHeight?: number | string;
+    };
+    expect(drawerKavStyle.minHeight).toBe(0);
+    expect(drawerKavStyle.maxHeight).toBeUndefined();
     const scrollNodes = drawerTree.root.findAll((n) => String(n.type) === "MockScrollView");
     for (const sc of scrollNodes) {
-      const st = StyleSheet.flatten(sc.props.style) as { maxHeight?: number | string } | undefined;
+      const st = StyleSheet.flatten(sc.props.style) as
+        | { maxHeight?: number | string; minHeight?: number }
+        | undefined;
       expect(st?.maxHeight).not.toBe(480);
+      expect(st?.minHeight).toBe(0);
     }
     await act(async () => drawerTree.unmount());
 
@@ -564,5 +640,141 @@ describe("PR-M2 mobile IA reorg, drawers, modals, and touch targets", () => {
     expect(findByTestId(officeTree.root, "office-fallback-inline")).toBeDefined();
     expect(officeTree.root.findAll((n) => String(n.type) === "MockScrollView")).toHaveLength(0);
     await act(async () => officeTree.unmount());
+  });
+
+  it("opens bot permission drawer when only waiting-permission alerts exist and preserves tablet toolbar on non-mobile list modes", async () => {
+    setPlatformOs("ios");
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const permBot = {
+      ...baseTopo.bots[0]!,
+      waitingPermissionCount: 1,
+      status: "waiting_permission" as const,
+      pendingPermissions: [
+        {
+          requestId: "perm_r2_1",
+          kind: "tool" as const,
+          name: "Bash",
+          title: "Run deploy",
+          description: "Approve step",
+          command: "echo ok",
+          filePath: null,
+          canApproveInPlace: true,
+          actions: [
+            {
+              id: "allow",
+              label: "Allow",
+              behavior: "allow" as const,
+              variant: "primary" as const,
+              isPersistent: false,
+            },
+          ],
+        },
+      ],
+    };
+    const permOnlyTopo = {
+      ...baseTopo,
+      bots: [
+        permBot,
+        ...baseTopo.bots.slice(1).map((b) => ({
+          ...b,
+          waitingPermissionCount: 0,
+          pendingPermissions: [],
+          status: "idle" as const,
+        })),
+      ],
+      tasks: (baseTopo.tasks ?? []).map((tk) => ({ ...tk, status: "in_progress" as const })),
+      threads: (baseTopo.threads ?? []).map((thr) => ({
+        ...thr,
+        needsReply: false,
+        runtimeStatus: "running" as const,
+      })),
+      needsReplyBotCount: 0,
+      needsReplyThreadCount: 0,
+      waitingPermissionBotCount: 1,
+      waitingPermissionCount: 1,
+    };
+
+    const reg = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => permOnlyTopo,
+    });
+
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={DARK_THEME}
+            host={{ id: "mac-studio-01", label: "m4" } as never}
+            layout={{ compact: true, platform: "ios", width: 375, height: 812 } as never}
+            params={{ hostId: "mac-studio-01" }}
+            navigation={{ openAgent: vi.fn(), openWorkspace: vi.fn() } as never}
+          />,
+        );
+        await flush();
+        await flush();
+      });
+
+      const statusSummary = findByTestId(tree.root, "bot-graph-mobile-status-summary");
+      await act(async () => {
+        statusSummary.props.onPress();
+        await flush();
+      });
+      // Must open bot permission drawer (NOT empty bot_blocked drawer)
+      expect(findAllByTestId(tree.root, `bot-graph-blocked-drawer-${permBot.botId}`)).toHaveLength(
+        0,
+      );
+      expect(findByTestId(tree.root, "cc-mock-modal")).toBeDefined();
+      await act(async () => tree.unmount());
+
+      // Tablet/non-mobile native list mode keeps canvas toolbar with groupBy, hides legend/motion
+      let tabletTree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tabletTree = TestRenderer.create(
+          <BotGraphScreen
+            theme={DARK_THEME}
+            host={{ id: "mac-studio-01", label: "m4" } as never}
+            layout={{ compact: false, platform: "ios", width: 820, height: 1024 } as never}
+            params={{ hostId: "mac-studio-01" }}
+            navigation={{ openAgent: vi.fn(), openWorkspace: vi.fn() } as never}
+          />,
+        );
+        await flush();
+        await flush();
+      });
+      expect(findByTestId(tabletTree.root, "bot-live-canvas-header")).toBeDefined();
+      expect(findByTestId(tabletTree.root, "cc-groupby-status")).toBeDefined();
+      expect(findAllByTestId(tabletTree.root, "cc-legend-toggle")).toHaveLength(0);
+      expect(findAllByTestId(tabletTree.root, "cc-motion-toggle")).toHaveLength(0);
+      await act(async () => tabletTree.unmount());
+    } finally {
+      reg.dispose();
+    }
+
+    // No-host mobile state displays neutral dot, never green "All clear"
+    let noHostTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      noHostTree = TestRenderer.create(
+        <BotGraphScreen
+          theme={DARK_THEME}
+          host={{ id: "missing-host", label: "missing" } as never}
+          layout={{ compact: true, platform: "ios", width: 375, height: 812 } as never}
+          params={{ hostId: "missing-host" }}
+          navigation={{ openAgent: vi.fn(), openWorkspace: vi.fn() } as never}
+        />,
+      );
+      await flush();
+    });
+    const noHostBtn = findByTestId(noHostTree.root, "bot-graph-mobile-status-summary");
+    const noHostDot = noHostBtn.findAll((n) => StyleSheet.flatten(n.props?.style)?.width === 6)[0];
+    expect(StyleSheet.flatten(noHostDot?.props.style)?.backgroundColor).toBe(
+      DARK_THEME.colors.foregroundMuted,
+    );
+    expect(findAllByTestId(noHostTree.root, "cc-delegate-open-btn")).toHaveLength(0);
+    await act(async () => noHostTree.unmount());
   });
 });

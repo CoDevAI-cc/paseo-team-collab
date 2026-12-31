@@ -314,6 +314,21 @@ describe("PR-M1 mobile P0 topbar & Ecosystem fixes", () => {
     act(() => blockedBtn.props.onPress());
     expect(onOpenBotBlockedTasks).toHaveBeenCalledWith(opsBot);
 
+    // Blocked OPS row still shows right-aligned ChevronRight to the right of the red blocked badge
+    const opsOrder = botCard.findAll(
+      (n) =>
+        n.props?.testID === `cc-eco-list-bot-blocked-${opsBot.botId}` ||
+        n.props?.testID === `cc-eco-list-bot-chevron-${opsBot.botId}`,
+    );
+    const opsBlockedIdx = opsOrder.findIndex(
+      (n) => n.props?.testID === `cc-eco-list-bot-blocked-${opsBot.botId}`,
+    );
+    const opsChevronIdx = opsOrder.findIndex(
+      (n) => n.props?.testID === `cc-eco-list-bot-chevron-${opsBot.botId}`,
+    );
+    expect(opsBlockedIdx).toBeGreaterThanOrEqual(0);
+    expect(opsChevronIdx).toBeGreaterThan(opsBlockedIdx);
+
     // ChevronRight sits to the right of the schedule pill on non-blocked bot rows (never nested)
     const nonBlockedBot = visibleBots.find((b) => (b.outgoingSummary?.blockedCount ?? 0) === 0)!;
     expect(nonBlockedBot).toBeDefined();
@@ -335,9 +350,8 @@ describe("PR-M1 mobile P0 topbar & Ecosystem fixes", () => {
     const chevIdx = childIds.findIndex(
       (n) => n.props?.testID === `cc-eco-list-bot-chevron-${nonBlockedBot.botId}`,
     );
-    if (schedIdx >= 0) {
-      expect(chevIdx).toBeGreaterThan(schedIdx);
-    }
+    expect(schedIdx).toBeGreaterThanOrEqual(0);
+    expect(chevIdx).toBeGreaterThan(schedIdx);
 
     // Workspace & agent click
     const firstWs = groups[0]!.workspaces[0]!;
@@ -708,11 +722,11 @@ describe("PR-M1 mobile P0 topbar & Ecosystem fixes", () => {
       expect(findByTestId(tree.root, "cc-eco-list-view")).toBeDefined();
       expect(findAllByTestId(tree.root, "bot-live-canvas")).toHaveLength(0);
 
-      // Switching to Task Flow tab keeps ⋯ menu reachable
+      // Switching to Tasks tab keeps ⋯ menu reachable (short mobile label "Tasks")
       const taskFlowTab = tree.root.find(
         (n) =>
           typeof n.props?.accessibilityLabel === "string" &&
-          n.props.accessibilityLabel.startsWith("Task Flow"),
+          n.props.accessibilityLabel.startsWith("Tasks"),
       );
       await act(async () => {
         taskFlowTab.props.onPress();

@@ -288,11 +288,6 @@ export function BotGraphScreen({
     };
   }, []);
 
-  useEffect(() => {
-    return subscribeWebKeyShortcut("n", () => setDelegateModalOpen(true), {
-      disabled: delegateModalOpen,
-    });
-  }, [delegateModalOpen]);
   const hosts = useTeamCollabHosts();
   const paseoHosts = useHosts();
   const hostSettingsState = useSettings(teamCollabSettings);
@@ -332,6 +327,12 @@ export function BotGraphScreen({
     return undefined;
   });
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(() => params.mobileMenu === "1");
+  const [mobileTruncExpanded, setMobileTruncExpanded] = useState(true);
+  useEffect(() => {
+    return subscribeWebKeyShortcut("n", () => setDelegateModalOpen(true), {
+      disabled: delegateModalOpen || mobileMenuOpen,
+    });
+  }, [delegateModalOpen, mobileMenuOpen]);
   const [mobileLivePane, setMobileLivePane] = useState<MobileLivePane>(() => {
     const raw = params.livePane;
     if (raw === "tasks") return "tasks";
@@ -365,7 +366,7 @@ export function BotGraphScreen({
       toastTimerRef.current = null;
     }
     setToastState(null);
-  }, [futureViewMode]);
+  }, [futureViewMode, mobileLivePane]);
   const [historySubTab, setHistorySubTab] = useState<BotGraphHistorySubTab>(() =>
     params.tab === "archived" ? "archived" : "events_30d",
   );
@@ -1210,6 +1211,7 @@ export function BotGraphScreen({
   const droppedCounts = topology?.droppedCounts;
   const droppedActiveCount = topology?.droppedActiveCount ?? 0;
 
+  const isMobileCompact = layout.compact || containerWidth < 640;
   const viewOptions = useMemo(() => {
     const pendingBadge = needsReplySummary?.threadCount ?? 0;
     const flowBadge = topology?.rootTaskChoices.length ?? 0;
@@ -1220,27 +1222,34 @@ export function BotGraphScreen({
     return [
       {
         value: "topology" as const,
-        label: t("botGraph.tabTopology"),
+        label: t(isMobileCompact ? "botGraph.tabTopologyShort" : "botGraph.tabTopology"),
         badge: pendingBadge > 0 ? pendingBadge : undefined,
         badgeTone: pendingBadge > 0 ? ("warning" as const) : ("default" as const),
       },
       {
         value: "task_flow" as const,
-        label: t("botGraph.tabTaskFlow"),
+        label: t(isMobileCompact ? "botGraph.tabTaskFlowShort" : "botGraph.tabTaskFlow"),
         badge: flowBadge > 0 ? flowBadge : undefined,
       },
       {
         value: "triggers" as const,
-        label: t("botGraph.tabTriggers"),
+        label: t(isMobileCompact ? "botGraph.tabTriggersShort" : "botGraph.tabTriggers"),
         badge: triggersBadge > 0 ? triggersBadge : undefined,
       },
       {
         value: "history" as const,
-        label: t("botGraph.tabHistory"),
+        label: t(isMobileCompact ? "botGraph.tabHistoryShort" : "botGraph.tabHistory"),
         badge: historyBadge > 0 ? historyBadge : undefined,
       },
     ];
-  }, [t, needsReplySummary?.threadCount, topology, triggersTopology?.triggers, archivedTopology]);
+  }, [
+    t,
+    isMobileCompact,
+    needsReplySummary?.threadCount,
+    topology,
+    triggersTopology?.triggers,
+    archivedTopology,
+  ]);
 
   const handleJumpFromTruncation = useCallback(
     (key: BotGraphTruncationKey) => {
@@ -1308,14 +1317,34 @@ export function BotGraphScreen({
   }, [showTruncatedPopover, showFilterPopover]);
 
   useEffect(() => {
-    if (!selection || delegateModalOpen || showTruncatedPopover || showFilterPopover) {
+    if (isMobileCompact || mobileMenuOpen) {
+      setShowTruncatedPopover(false);
+      setShowFilterPopover(false);
+    }
+  }, [isMobileCompact, mobileMenuOpen]);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    return subscribeWebEscapeKey(() => {
+      setMobileMenuOpen(false);
+    });
+  }, [mobileMenuOpen]);
+
+  useEffect(() => {
+    if (
+      !selection ||
+      delegateModalOpen ||
+      mobileMenuOpen ||
+      showTruncatedPopover ||
+      showFilterPopover
+    ) {
       return;
     }
     return subscribeWebEscapeKey(() => {
       setSelection(null);
       setPendingHighlightTaskId(null);
     });
-  }, [selection, delegateModalOpen, showTruncatedPopover, showFilterPopover]);
+  }, [selection, delegateModalOpen, mobileMenuOpen, showTruncatedPopover, showFilterPopover]);
 
   const activeDrawerTopology = useMemo(() => {
     if (viewMode === "triggers") return triggersTopology ?? topology;
@@ -1551,7 +1580,6 @@ export function BotGraphScreen({
   }, [activeActorPendingRetries, resolvedSelection, topology?.tasks]);
 
   const wideDesktop = containerWidth >= 1100;
-  const isMobileCompact = layout.compact || containerWidth < 640;
   const isNarrowTopBar = layout.compact || containerWidth < 920;
   const isNativeCompact = Platform.OS !== "web" && layout.compact;
   const selectedKey = getSelectionKey(resolvedSelection);
@@ -1982,6 +2010,14 @@ export function BotGraphScreen({
     const replyThread = (topology.threads ?? []).find(
       (thr) => thr.needsReply || thr.runtimeStatus === "needs_input",
     );
+    const permBot =
+      liveP0Items.find((item) => item.kind === "permission")?.bot ??
+      topology.bots.find((b) => b.waitingPermissionCount > 0 || b.status === "waiting_permission");
+    // When only waiting-permission items exist (no blocked task or reply thread), open the bot drawer so InPlacePermissionPanel renders.
+    if (!blockedSubtask && !replyThread && permBot) {
+      setSelection({ kind: "bot", bot: permBot });
+      return;
+    }
     const targetBot =
       (blockedSubtask
         ? topology.bots.find((b) => b.botId === blockedSubtask.ownerBotId)
@@ -2483,7 +2519,28 @@ export function BotGraphScreen({
     });
   }, [openInBrowserUrl]);
 
+  const openMobileMenu = useCallback(() => {
+    setDelegateModalOpen(false);
+    setShowTruncatedPopover(false);
+    setShowFilterPopover(false);
+    setMobileMenuOpen(true);
+  }, []);
+
   const mobileStatusSummary = useMemo(() => {
+    if (!activeHostEntry || (loadingTopo && !topology)) {
+      return {
+        text: "—",
+        dotColor: theme.colors.foregroundMuted,
+        hasAlert: false,
+      };
+    }
+    if (errorMsg && !topology) {
+      return {
+        text: errorMsg,
+        dotColor: ccPalette.bad,
+        hasAlert: false,
+      };
+    }
     const parts: string[] = [];
     const permCount = waitingPermissionSummary?.permissionCount ?? 0;
     if (blockedTaskCount > 0) {
@@ -2515,14 +2572,19 @@ export function BotGraphScreen({
       hasAlert: blockedTaskCount > 0 || permCount > 0 || needsReplyThreadCount > 0,
     };
   }, [
+    activeHostEntry,
     blockedTaskCount,
     ccPalette.bad,
     ccPalette.ok,
     ccPalette.run,
     ccPalette.warn,
+    errorMsg,
     liveRunningCount,
+    loadingTopo,
     needsReplyThreadCount,
     t,
+    theme.colors.foregroundMuted,
+    topology,
     waitingPermissionSummary?.permissionCount,
   ]);
 
@@ -2555,14 +2617,14 @@ export function BotGraphScreen({
                   accessibilityLabel={t("botGraph.truncatedPillLabel", {
                     count: activeTruncationKeys.length,
                   })}
-                  accessibilityState={{ expanded: showTruncatedPopover }}
+                  accessibilityState={{ expanded: mobileTruncExpanded }}
                   hitSlop={COMPACT_TOGGLE_CHIP_HIT_SLOP}
-                  onPress={() => setShowTruncatedPopover((prev) => !prev)}
+                  onPress={() => setMobileTruncExpanded((prev) => !prev)}
                   style={[
                     styles.summaryPill,
                     styles.mobileMenuChip,
                     {
-                      backgroundColor: showTruncatedPopover
+                      backgroundColor: mobileTruncExpanded
                         ? theme.colors.surface2
                         : theme.colors.surface0,
                       borderColor: ccPalette.warnBorder,
@@ -2588,66 +2650,68 @@ export function BotGraphScreen({
                   </Text>
                 </View>
               ) : null}
-              <View testID="bot-graph-truncated-popover" style={styles.truncatedList}>
-                {activeTruncationKeys.map((key) => {
-                  const droppedCount = droppedCounts?.[key];
-                  return (
-                    <View
-                      key={key}
-                      testID={`bot-graph-truncated-item-${key}`}
-                      style={[
-                        styles.truncatedItemRow,
-                        {
-                          backgroundColor: theme.colors.surface0,
-                          borderColor: theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        numberOfLines={2}
-                        style={{
-                          fontSize: 12,
-                          fontWeight: "500",
-                          color: ccPalette.warn,
-                          flex: 1,
-                          flexShrink: 1,
-                        }}
-                      >
-                        {typeof droppedCount === "number" && droppedCount > 0
-                          ? `${t(TRUNCATION_LABEL_KEYS[key])} · ${t(
-                              "botGraph.truncatedDroppedCount",
-                              { count: droppedCount },
-                            )}`
-                          : t(TRUNCATION_LABEL_KEYS[key])}
-                      </Text>
-                      <Pressable
-                        testID={`bot-graph-truncated-jump-${key}`}
-                        accessibilityRole="button"
-                        hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
-                        onPress={() => {
-                          setMobileMenuOpen(false);
-                          handleJumpFromTruncation(key);
-                        }}
+              {mobileTruncExpanded ? (
+                <View testID="bot-graph-truncated-popover" style={styles.truncatedList}>
+                  {activeTruncationKeys.map((key) => {
+                    const droppedCount = droppedCounts?.[key];
+                    return (
+                      <View
+                        key={key}
+                        testID={`bot-graph-truncated-item-${key}`}
                         style={[
-                          styles.truncatedJumpBtn,
-                          styles.mobileMenuJumpBtn,
+                          styles.truncatedItemRow,
                           {
+                            backgroundColor: theme.colors.surface0,
                             borderColor: theme.colors.border,
-                            backgroundColor: theme.colors.surface1,
                           },
                         ]}
                       >
                         <Text
-                          style={{ fontSize: 11, fontWeight: "500", color: theme.colors.accent }}
+                          numberOfLines={2}
+                          style={{
+                            fontSize: 12,
+                            fontWeight: "500",
+                            color: ccPalette.warn,
+                            flex: 1,
+                            flexShrink: 1,
+                          }}
                         >
-                          {t("botGraph.truncatedViewDetailAction")}
+                          {typeof droppedCount === "number" && droppedCount > 0
+                            ? `${t(TRUNCATION_LABEL_KEYS[key])} · ${t(
+                                "botGraph.truncatedDroppedCount",
+                                { count: droppedCount },
+                              )}`
+                            : t(TRUNCATION_LABEL_KEYS[key])}
                         </Text>
-                        <Icon name="ArrowRight" size={11} color={theme.colors.accent} />
-                      </Pressable>
-                    </View>
-                  );
-                })}
-              </View>
+                        <Pressable
+                          testID={`bot-graph-truncated-jump-${key}`}
+                          accessibilityRole="button"
+                          hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+                          onPress={() => {
+                            setMobileMenuOpen(false);
+                            handleJumpFromTruncation(key);
+                          }}
+                          style={[
+                            styles.truncatedJumpBtn,
+                            styles.mobileMenuJumpBtn,
+                            {
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface1,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={{ fontSize: 11, fontWeight: "500", color: theme.colors.accent }}
+                          >
+                            {t("botGraph.truncatedViewDetailAction")}
+                          </Text>
+                          <Icon name="ArrowRight" size={11} color={theme.colors.accent} />
+                        </Pressable>
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
             </View>
           ) : null}
 
@@ -2995,33 +3059,70 @@ export function BotGraphScreen({
       >
         {isMobileCompact ? (
           <>
-            {/* Layer 1: Native compact relies on host CompactHeader; narrow Web renders a minimal 1-line title */}
+            {/* Layer 1: Native compact relies on host CompactHeader; narrow Web renders a minimal 1-line title + compact '+' */}
             {!isNativeCompact ? (
               <View testID="bot-graph-mobile-title-row" style={styles.mobileTitleRow}>
-                <Icon name="GitMerge" size={15} color={theme.colors.accent} />
-                <Text
-                  numberOfLines={1}
-                  style={[styles.compactScreenTitleText, { color: theme.colors.foreground }]}
-                >
-                  {t("botGraph.screenTitle")}
-                </Text>
+                <View style={styles.mobileTitleLeft}>
+                  <Icon name="GitMerge" size={15} color={theme.colors.accent} />
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.compactScreenTitleText, { color: theme.colors.foreground }]}
+                  >
+                    {t("botGraph.screenTitle")}
+                  </Text>
+                </View>
+                {activeHostEntry ? (
+                  <Pressable
+                    testID="cc-delegate-open-btn"
+                    accessibilityRole="button"
+                    accessibilityLabel={t("botGraph.delegateOpenButton")}
+                    hitSlop={4}
+                    onPress={() => setDelegateModalOpen(true)}
+                    style={[
+                      styles.mobileHeaderPlusBtn,
+                      { backgroundColor: ccPalette.text, borderColor: ccPalette.borderStrong },
+                    ]}
+                  >
+                    <Icon name="Plus" size={16} color={ccPalette.bg} />
+                  </Pressable>
+                ) : null}
               </View>
             ) : null}
 
-            {/* Layer 2: Primary 4 tabs stretched across full width with zero clipping */}
-            <View testID="bot-graph-controls-row" style={styles.mobileTabsRow}>
-              <SegmentedTabs<BotGraphScreenTab>
-                options={viewOptions}
-                value={viewMode}
-                onChange={(next) => {
-                  setViewMode(next);
-                  setSelection(null);
-                  setPendingHighlightTaskId(null);
-                }}
-                theme={theme}
-                compactLayout
-                stretch
-              />
+            {/* Layer 2: Primary 4 short tabs stretched across full width (+ inline '+' on native compact) */}
+            <View
+              testID="bot-graph-controls-row"
+              style={[styles.mobileTabsRow, isNativeCompact && styles.mobileTabsRowWithPlus]}
+            >
+              <View style={styles.mobileTabsStretchWrap}>
+                <SegmentedTabs<BotGraphScreenTab>
+                  options={viewOptions}
+                  value={viewMode}
+                  onChange={(next) => {
+                    setViewMode(next);
+                    setSelection(null);
+                    setPendingHighlightTaskId(null);
+                  }}
+                  theme={theme}
+                  compactLayout
+                  stretch
+                />
+              </View>
+              {isNativeCompact && activeHostEntry ? (
+                <Pressable
+                  testID="cc-delegate-open-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel={t("botGraph.delegateOpenButton")}
+                  hitSlop={4}
+                  onPress={() => setDelegateModalOpen(true)}
+                  style={[
+                    styles.mobileHeaderPlusBtn,
+                    { backgroundColor: ccPalette.text, borderColor: ccPalette.borderStrong },
+                  ]}
+                >
+                  <Icon name="Plus" size={16} color={ccPalette.bg} />
+                </Pressable>
+              ) : null}
             </View>
 
             {/* Layer 3: Single-row merged status strip + ⋯ overflow menu button */}
@@ -3093,7 +3194,7 @@ export function BotGraphScreen({
                   }
                   accessibilityState={{ expanded: mobileMenuOpen }}
                   hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
-                  onPress={() => setMobileMenuOpen(true)}
+                  onPress={openMobileMenu}
                   style={[
                     styles.mobileMenuBtn,
                     {
@@ -3381,7 +3482,8 @@ export function BotGraphScreen({
         ) : null}
       </View>
 
-      {(showTruncatedPopover && activeTruncationKeys.length > 0) || showFilterPopover ? (
+      {!isMobileCompact &&
+      ((showTruncatedPopover && activeTruncationKeys.length > 0) || showFilterPopover) ? (
         <Pressable
           testID="bot-graph-truncated-backdrop"
           accessibilityRole="button"
@@ -3669,7 +3771,9 @@ export function BotGraphScreen({
                     layoutMode={layoutMode}
                     selectedTaskId={selectedKey ?? pendingHighlightTaskId}
                     containerWidth={
-                      wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+                      wideDesktop && resolvedSelection
+                        ? containerWidth - 396
+                        : containerWidth - (isMobileCompact ? 8 : 24)
                     }
                     compactLayout={layout.compact}
                     theme={theme}
@@ -3688,7 +3792,9 @@ export function BotGraphScreen({
                     loading={loadingTab}
                     errorMsg={tabErrorMsg}
                     containerWidth={
-                      wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+                      wideDesktop && resolvedSelection
+                        ? containerWidth - 396
+                        : containerWidth - (isMobileCompact ? 8 : 24)
                     }
                     theme={theme}
                     onRetry={() => void loadTabTopology("triggers", { force: true })}
@@ -3705,7 +3811,9 @@ export function BotGraphScreen({
                     loading={loadingTab}
                     errorMsg={tabErrorMsg}
                     containerWidth={
-                      wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+                      wideDesktop && resolvedSelection
+                        ? containerWidth - 396
+                        : containerWidth - (isMobileCompact ? 8 : 24)
                     }
                     theme={theme}
                     onChangeSubTab={(next) => {
@@ -3767,24 +3875,6 @@ export function BotGraphScreen({
         />
       </View>
 
-      {isMobileCompact && !delegateModalOpen && !resolvedSelection && !mobileMenuOpen ? (
-        <Pressable
-          testID="cc-delegate-open-btn"
-          accessibilityRole="button"
-          accessibilityLabel={t("botGraph.delegateOpenButton")}
-          onPress={() => setDelegateModalOpen(true)}
-          style={[
-            styles.mobileFab,
-            {
-              backgroundColor: ccPalette.text,
-              borderColor: ccPalette.borderStrong,
-            },
-          ]}
-        >
-          <Icon name="Plus" size={22} color={ccPalette.bg} />
-        </Pressable>
-      ) : null}
-
       {isMobileCompact ? renderMobileMenuModal() : null}
 
       <BotCommandCenterDelegateModal
@@ -3835,6 +3925,7 @@ export function BotGraphScreen({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={t("botGraph.closeDrawerA11y")}
+                  hitSlop={12}
                   onPress={() => setToastState(null)}
                 >
                   <Icon name="X" size={12} color={ccPalette.textMuted} />
@@ -3878,8 +3969,25 @@ const styles = StyleSheet.create({
   mobileTitleRow: {
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    minHeight: 36,
+  },
+  mobileTitleLeft: {
+    flexDirection: "row",
+    alignItems: "center",
     gap: 6,
-    minHeight: 28,
+    flex: 1,
+    minWidth: 0,
+  },
+  mobileHeaderPlusBtn: {
+    minWidth: 36,
+    minHeight: 36,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   mobileTabsRow: {
     width: "100%",
@@ -3887,6 +3995,15 @@ const styles = StyleSheet.create({
     minWidth: 0,
     flexShrink: 1,
     flexWrap: "wrap",
+  },
+  mobileTabsRowWithPlus: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  mobileTabsStretchWrap: {
+    flex: 1,
+    minWidth: 0,
   },
   mobileStatusBar: {
     flexDirection: "row",
@@ -3961,11 +4078,11 @@ const styles = StyleSheet.create({
   mobileMenuChipGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 8,
+    gap: 6,
   },
   mobileMenuChip: {
     minHeight: 36,
-    paddingHorizontal: 10,
+    paddingHorizontal: 8,
     justifyContent: "center",
   },
   mobileMenuActionBtn: {
@@ -3987,18 +4104,6 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-  },
-  mobileFab: {
-    position: "absolute",
-    right: 16,
-    bottom: Platform.OS === "ios" ? 28 : 20,
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    borderWidth: 1,
-    alignItems: "center",
-    justifyContent: "center",
-    zIndex: 90,
   },
   canvasPaneMobileCompact: {
     paddingHorizontal: 4,

@@ -885,6 +885,7 @@ export function BotGraphBlockedDrawerBody({
       testID={`bot-graph-blocked-task-flow-${taskId}`}
       accessibilityRole="button"
       onPress={() => onOpenTaskFlow(rootTaskId, taskId)}
+      hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
       style={[
         styles.smallBtn,
         compactTouch && styles.compactTouchBtn,
@@ -1071,6 +1072,7 @@ export function BotGraphBlockedDrawerBody({
             testID="bot-graph-blocked-show-all-btn"
             accessibilityRole="button"
             onPress={() => setBlockedShowAllForBot(true)}
+            hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
             style={[
               styles.smallBtn,
               compactTouch && styles.compactTouchBtn,
@@ -1243,6 +1245,7 @@ export function BotGraphBlockedDrawerBody({
                     ...(activeActor ? { actorMemberId: activeActor } : {}),
                   })
                 }
+                hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.smallBtn,
                   compactTouch && styles.compactTouchBtn,
@@ -1260,6 +1263,7 @@ export function BotGraphBlockedDrawerBody({
                 accessibilityRole="button"
                 disabled={isBusy || isDraftEmpty}
                 onPress={() => void handleReplyAndDispatch(thr.threadId, thr.botId)}
+                hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.smallBtn,
                   compactTouch && styles.compactTouchBtn,
@@ -1323,6 +1327,7 @@ export function BotGraphBlockedDrawerBody({
                   ...(activeActor ? { actorMemberId: activeActor } : {}),
                 })
               }
+              hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.smallBtn,
                 compactTouch && styles.compactTouchBtn,
@@ -1393,6 +1398,7 @@ export function BotGraphBlockedDrawerBody({
                   accessibilityRole="button"
                   disabled={isBusy}
                   onPress={() => void handleBlockedRetryDispatch(entry)}
+                  hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                   style={[
                     styles.smallBtn,
                     compactTouch && styles.compactTouchBtn,
@@ -1428,6 +1434,7 @@ export function BotGraphBlockedDrawerBody({
                 accessibilityRole="button"
                 disabled={isBusy}
                 onPress={() => handleDismissRetry(entry)}
+                hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.smallBtn,
                   compactTouch && styles.compactTouchBtn,
@@ -1497,6 +1504,7 @@ export function BotGraphBlockedDrawerBody({
                   accessibilityRole="button"
                   disabled={isBusy}
                   onPress={() => void handleBlockedSetStatus(tk, "cancelled")}
+                  hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                   style={[
                     styles.smallBtn,
                     compactTouch && styles.compactTouchBtn,
@@ -1516,6 +1524,7 @@ export function BotGraphBlockedDrawerBody({
                   accessibilityRole="button"
                   disabled={isBusy}
                   onPress={() => setBlockedActionPanel(null)}
+                  hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                   style={[
                     styles.smallBtn,
                     compactTouch && styles.compactTouchBtn,
@@ -1610,6 +1619,7 @@ export function BotGraphBlockedDrawerBody({
                   accessibilityRole="button"
                   disabled={isBusy || !canSubmitHandoff}
                   onPress={() => void handleBlockedHandoffSubmit(tk)}
+                  hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                   style={[
                     styles.smallBtn,
                     compactTouch && styles.compactTouchBtn,
@@ -1632,6 +1642,7 @@ export function BotGraphBlockedDrawerBody({
                     setBlockedActionPanel(null);
                     setHandoffNote("");
                   }}
+                  hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                   style={[
                     styles.smallBtn,
                     compactTouch && styles.compactTouchBtn,
@@ -1661,6 +1672,7 @@ export function BotGraphBlockedDrawerBody({
                     setHandoffTargetBotId(tk.ownerBotId);
                     setHandoffNote("");
                   }}
+                  hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                   style={[
                     styles.smallBtn,
                     compactTouch && styles.compactTouchBtn,
@@ -1681,6 +1693,7 @@ export function BotGraphBlockedDrawerBody({
                 accessibilityRole="button"
                 disabled={isBusy}
                 onPress={() => void handleBlockedSetStatus(tk, "done")}
+                hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.smallBtn,
                   compactTouch && styles.compactTouchBtn,
@@ -1700,6 +1713,7 @@ export function BotGraphBlockedDrawerBody({
                 accessibilityRole="button"
                 disabled={isBusy}
                 onPress={() => setBlockedActionPanel({ taskId: tk.taskId, mode: "confirm_cancel" })}
+                hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
                 style={[
                   styles.smallBtn,
                   compactTouch && styles.compactTouchBtn,
@@ -1794,6 +1808,7 @@ export function BotGraphBlockedDrawerBody({
               testID={`bot-graph-blocked-root-flow-${rc.rootTaskId}`}
               accessibilityRole="button"
               onPress={() => onOpenTaskFlow(rc.rootTaskId, rc.rootTaskId)}
+              hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
               style={[
                 styles.smallBtn,
                 compactTouch && styles.compactTouchBtn,
@@ -1825,6 +1840,7 @@ export function BotGraphBlockedDrawerBody({
               ...(activeActor ? { actorMemberId: activeActor } : {}),
             })
           }
+          hitSlop={compactTouch ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined}
           style={[
             styles.btn,
             compactTouch && styles.compactTouchBtn,

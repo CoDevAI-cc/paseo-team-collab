@@ -729,6 +729,8 @@ function PreviewApp() {
     tab: view === "office" ? "topology" : graphTabParam,
     ...(initialGraphViewMode ? { viewMode: initialGraphViewMode } : {}),
     ...(ecoViewParam ? { ecoView: ecoViewParam } : {}),
+    ...(livePaneParam ? { livePane: livePaneParam } : {}),
+    ...(mobileMenuParam ? { mobileMenu: "1" } : {}),
     ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),
     ...(graphRootTaskIdsParam ? { rootTaskIds: graphRootTaskIdsParam } : {}),
     ...(graphTaskIdParam ? { taskId: graphTaskIdParam } : {}),

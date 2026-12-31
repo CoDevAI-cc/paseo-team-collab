@@ -489,7 +489,7 @@ export function SegmentedTabs<Value extends string>({
               <View
                 style={{
                   borderRadius: 999,
-                  paddingHorizontal: 5,
+                  paddingHorizontal: 4,
                   paddingVertical: 1,
                   backgroundColor:
                     opt.badgeTone === "warning"
@@ -920,7 +920,8 @@ const uiStyles = StyleSheet.create({
   segmentItemStretch: {
     flex: 1,
     minWidth: 0,
-    paddingHorizontal: 4,
+    paddingHorizontal: 3,
+    gap: 3,
   },
   segmentItemCompact: {
     paddingHorizontal: 7,

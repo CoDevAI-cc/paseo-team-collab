@@ -668,7 +668,7 @@ const styles = StyleSheet.create({
   matrixRootMobileCompact: {
     paddingHorizontal: 4,
     paddingVertical: 8,
-    paddingBottom: 88,
+    paddingBottom: 24,
     gap: 8,
   },
   ledgerCol: {

@@ -187,7 +187,11 @@ function PreviewModalContent({
       </RNScrollView>
     );
   }
-  return <View style={[style as never, contentContainerStyle as never]}>{children}</View>;
+  return (
+    <View style={[{ flexShrink: 1, minHeight: 0 }, style as never, contentContainerStyle as never]}>
+      {children}
+    </View>
+  );
 }
 
 export const Modal = Object.assign(PreviewModalRoot, {

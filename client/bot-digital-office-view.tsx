@@ -1121,7 +1121,7 @@ const styles = StyleSheet.create({
     paddingBottom: 12,
   },
   fallbackScrollContentCompact: {
-    paddingBottom: 88,
+    paddingBottom: 24,
   },
   fallbackList: {
     gap: 10,

@@ -273,7 +273,8 @@ export function BotGraphLiveView({
   const isOfficeFallbackList =
     effectiveDiagramMode === "office" &&
     (Platform.OS !== "web" || graphPanelWidth <= OFFICE_NARROW_BREAKPOINT);
-  const hideCanvasToolbar = mobileCompact || isEcoListMode || isOfficeFallbackList;
+  const isVisualCanvasMode = !isEcoListMode && !isOfficeFallbackList;
+  const hideCanvasToolbar = mobileCompact;
 
   const ecoUsesHorizontalScroll = Platform.OS === "web" && graphPanelWidth >= ECO_NARROW_BREAKPOINT;
 
@@ -405,33 +406,36 @@ export function BotGraphLiveView({
               </Pressable>
             </View>
 
-            {/* 4-color legend toggle */}
-            <Pressable
-              testID="cc-legend-toggle"
-              accessibilityRole="button"
-              accessibilityState={{ expanded: showLegend }}
-              onPress={handleToggleLegend}
-              style={[
-                styles.headBtn,
-                {
-                  backgroundColor: showLegend ? activePalette.accentSoft : activePalette.surface2,
-                  borderColor: showLegend ? activePalette.accentBorder : activePalette.border,
-                },
-              ]}
-            >
-              <Text
-                numberOfLines={1}
+            {/* 4-color legend toggle (visual canvas modes only) */}
+            {isVisualCanvasMode ? (
+              <Pressable
+                testID="cc-legend-toggle"
+                accessibilityRole="button"
+                accessibilityState={{ expanded: showLegend }}
+                onPress={handleToggleLegend}
                 style={[
-                  styles.headBtnText,
-                  { color: showLegend ? activePalette.accent : activePalette.textSecondary },
+                  styles.headBtn,
+                  {
+                    backgroundColor: showLegend ? activePalette.accentSoft : activePalette.surface2,
+                    borderColor: showLegend ? activePalette.accentBorder : activePalette.border,
+                  },
                 ]}
               >
-                {t("botGraph.ccLegendAction")}
-              </Text>
-            </Pressable>
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.headBtnText,
+                    { color: showLegend ? activePalette.accent : activePalette.textSecondary },
+                  ]}
+                >
+                  {t("botGraph.ccLegendAction")}
+                </Text>
+              </Pressable>
+            ) : null}
 
-            {/* Motion toggle (eco + office views, respects prefers-reduced-motion) */}
-            {effectiveDiagramMode === "eco" || effectiveDiagramMode === "office" ? (
+            {/* Motion toggle (visual canvas eco + office views, respects prefers-reduced-motion) */}
+            {isVisualCanvasMode &&
+            (effectiveDiagramMode === "eco" || effectiveDiagramMode === "office") ? (
               <Pressable
                 testID="cc-motion-toggle"
                 accessibilityRole="button"
@@ -504,7 +508,7 @@ export function BotGraphLiveView({
           </View>
 
           <View style={styles.toolbarRight}>
-            {!isCompactHeader && modeHintKey ? (
+            {!isCompactHeader && isVisualCanvasMode && modeHintKey ? (
               <View
                 style={[
                   styles.modeHintPill,
@@ -955,7 +959,7 @@ const styles = StyleSheet.create({
   },
   stackedContentCompact: {
     gap: 8,
-    paddingBottom: 88,
+    paddingBottom: 24,
   },
   mobilePaneTrack: {
     flexDirection: "row",
