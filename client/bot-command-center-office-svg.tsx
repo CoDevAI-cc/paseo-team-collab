@@ -12,6 +12,7 @@ import type {
   OfficeRoomLayout,
 } from "../shared/contracts.js";
 import { resolveIdentityForeground, type IdentityColorName } from "../shared/identity-palette.js";
+import { pickReadableForeground } from "./appearance.js";
 import { BOT_PRESET_SVGS } from "./bot-avatars.js";
 import {
   classifyAgentStatusBucket,
@@ -248,7 +249,7 @@ function buildWarmPalette(palette: CommandCenterPalette): OfficeWarmPalette {
     wbFrame: "#b09778",
     archiveBg: "#efe6d5",
     archiveCardBg: "#faf5ec",
-    bubbleBg: "#ffffff",
+    bubbleBg: "#fffdf8",
     bubbleBd: "rgba(128, 102, 70, 0.30)",
     laptop: "#64748b",
     laptopScreen: "#1e293b",
@@ -976,9 +977,9 @@ function renderCartoonEmployee(params: {
           x: -14,
           y: -18.5,
           textAnchor: "middle",
-          fontSize: 9.5,
+          fontSize: 10,
           fontWeight: 700,
-          fill: "#ffffff",
+          fill: pickReadableForeground(o.bad),
         },
         "!",
       ),
@@ -1010,7 +1011,7 @@ function renderCartoonEmployee(params: {
               x: 0,
               y: 3.3,
               textAnchor: "middle",
-              fontSize: 8.5,
+              fontSize: 10,
               fontWeight: 700,
               fill: "#1f1402",
             },
@@ -1037,7 +1038,7 @@ function renderCartoonEmployee(params: {
           el("path", {
             d: "M 0 -3.2 L 0 0 L 2.5 1.6",
             fill: "none",
-            stroke: "#ffffff",
+            stroke: pickReadableForeground(o.warn),
             strokeWidth: 1.4,
             strokeLinecap: "round",
             strokeLinejoin: "round",
@@ -1051,7 +1052,7 @@ function renderCartoonEmployee(params: {
       el("path", {
         d: "M -2.2 0 L -0.7 1.6 L 2.2 -1.6",
         fill: "none",
-        stroke: "#ffffff",
+        stroke: pickReadableForeground(o.ok),
         strokeWidth: 1.3,
         strokeLinecap: "round",
         strokeLinejoin: "round",
@@ -1240,7 +1241,7 @@ function renderCartoonEmployee(params: {
         x: 0,
         y: 33.5,
         textAnchor: "middle",
-        fontSize: 8.6,
+        fontSize: 10,
         fontWeight: 600,
         fill: st === "bad" ? o.badInk : o.textMain,
       },
@@ -1674,7 +1675,7 @@ export function CartoonDigitalOfficeSvg({
       tooltip.hint
         ? el(
             "text",
-            { x: 12, y: 52, fontSize: 9.4, fill: accent },
+            { x: 12, y: 52, fontSize: 10, fill: accent },
             truncateVisual(tooltip.hint, tipW - 22, 9.4),
           )
         : null,
@@ -1920,7 +1921,7 @@ export function CartoonDigitalOfficeSvg({
             x: dirX,
             y: dirY + 21,
             textAnchor: "middle",
-            fontSize: 9.4,
+            fontSize: 10,
             fill: o.ownerSub,
           },
           t("botGraph.officeOwnerSeatLabel"),
@@ -2044,7 +2045,7 @@ export function CartoonDigitalOfficeSvg({
                 x,
                 y: by + 13,
                 textAnchor: "middle",
-                fontSize: 9.2,
+                fontSize: 10,
                 fontWeight: 600,
                 fill: bubble.bucket === "ok" ? o.textSub : stInk,
               },
@@ -2157,7 +2158,7 @@ export function CartoonDigitalOfficeSvg({
                       x: lx + 49,
                       y: ly + 61,
                       textAnchor: "middle",
-                      fontSize: 9.8,
+                      fontSize: 10,
                       fontWeight: 600,
                       fill: o.textMain,
                     },
@@ -2170,7 +2171,7 @@ export function CartoonDigitalOfficeSvg({
                       x: lx + 49,
                       y: ly + 75,
                       textAnchor: "middle",
-                      fontSize: 8.6,
+                      fontSize: 10,
                       fill: o.textSub,
                     },
                     t("botGraph.officeArchiveWallBadge"),
@@ -2184,7 +2185,7 @@ export function CartoonDigitalOfficeSvg({
                       x: archX + archW - 12,
                       y: archY + 19,
                       textAnchor: "end",
-                      fontSize: 9.2,
+                      fontSize: 10,
                       fill: o.textSub,
                     },
                     `+${archivedBots.length - 2}`,
@@ -2212,7 +2213,7 @@ export function CartoonDigitalOfficeSvg({
         x: OFFICE_W / 2,
         y: cor1Y + 12.5,
         textAnchor: "middle",
-        fontSize: 9.5,
+        fontSize: 10,
         fill: o.textSub,
       },
       t("botGraph.officeCorridor1to2"),
@@ -2313,7 +2314,7 @@ export function CartoonDigitalOfficeSvg({
                   : null,
                 el(
                   "text",
-                  { x: innerX, y: rmY + 122, fontSize: 9.5, fill: o.textSub },
+                  { x: innerX, y: rmY + 122, fontSize: 10, fill: o.textSub },
                   t("botGraph.officeZoneCoordSummary", {
                     tasks: zone.bot?.activeTaskCount ?? 0,
                   }),
@@ -2408,7 +2409,7 @@ export function CartoonDigitalOfficeSvg({
                     ),
                     el(
                       "text",
-                      { x: px + 10, y: py + 45, fontSize: 9.2, fill: o.textSub },
+                      { x: px + 10, y: py + 45, fontSize: 10, fill: o.textSub },
                       truncateVisual(
                         t("botGraph.officeProjectRoomMeta", {
                           ws: pg.workspaces.length,
@@ -2479,7 +2480,7 @@ export function CartoonDigitalOfficeSvg({
         renderPlant("pantry-plant", rightColX + 176, rmY + 56, 0.72, o),
         el(
           "text",
-          { x: rightColX + 12, y: rmY + 75, fontSize: 9.1, fill: o.textSub },
+          { x: rightColX + 12, y: rmY + 75, fontSize: 10, fill: o.textSub },
           pantryRoom
             ? translateCount(
                 t,
@@ -2575,7 +2576,7 @@ export function CartoonDigitalOfficeSvg({
                 {
                   x: rightColX + 32,
                   y: privY + 69,
-                  fontSize: 8.8,
+                  fontSize: 10,
                   fill: o.textSub,
                 },
                 t("botGraph.officeRoomPrivateSubtitle"),
@@ -2587,7 +2588,7 @@ export function CartoonDigitalOfficeSvg({
                 {
                   x: rightColX + 32,
                   y: privY + 82,
-                  fontSize: 8.4,
+                  fontSize: 10,
                   fill: o.textSub,
                 },
                 t("botGraph.officeRoomPrivatePrivacyNote"),
@@ -2615,7 +2616,7 @@ export function CartoonDigitalOfficeSvg({
         x: OFFICE_W / 2,
         y: cor2Y + 12.5,
         textAnchor: "middle",
-        fontSize: 9.5,
+        fontSize: 10,
         fill: o.textSub,
       },
       t("botGraph.officeCorridor2to3", { count: allWorkers.length }),
@@ -2652,7 +2653,7 @@ export function CartoonDigitalOfficeSvg({
           x: OFFICE_W - 44,
           y: t3Y + 21,
           textAnchor: "end",
-          fontSize: 9.5,
+          fontSize: 10,
           fill: o.textSub,
         },
         o.isDark ? t("botGraph.officeThemeNoteDark") : t("botGraph.officeThemeNoteLight"),
@@ -2710,7 +2711,7 @@ export function CartoonDigitalOfficeSvg({
               x: x + w - 10,
               y: y + 17.5,
               textAnchor: "end",
-              fontSize: 9.8,
+              fontSize: 10,
               fontWeight: 700,
               fill: pg.hasBlocked ? o.badInk : o.textSub,
             },
@@ -2755,7 +2756,7 @@ export function CartoonDigitalOfficeSvg({
                   x: x + w - 12,
                   y: y + h - 8,
                   textAnchor: "end",
-                  fontSize: 9.2,
+                  fontSize: 10,
                   fill: o.textSub,
                 },
                 `+${pg.workers.length - 20}`,
@@ -2782,7 +2783,7 @@ export function CartoonDigitalOfficeSvg({
                       x: OFFICE_W - 44,
                       y: islandPlacements.endY + 25,
                       textAnchor: "end",
-                      fontSize: 9.4,
+                      fontSize: 10,
                       fontWeight: 600,
                       fill: o.textSub,
                     },
@@ -2897,7 +2898,7 @@ export function CartoonDigitalOfficeSvg({
                   x,
                   y: y + 57,
                   textAnchor: "middle",
-                  fontSize: 7.5,
+                  fontSize: 10,
                   fill: o.textSub,
                 },
                 truncateVisual(schedText, 46, 7.5),
@@ -2970,7 +2971,7 @@ export function CartoonDigitalOfficeSvg({
                 {
                   x: x + 27,
                   y: y + 28,
-                  fontSize: 7.4,
+                  fontSize: 10,
                   fontWeight: blockedCount > 0 ? 700 : 500,
                   fill: blockedCount > 0 ? o.badInk : o.textSub,
                 },
