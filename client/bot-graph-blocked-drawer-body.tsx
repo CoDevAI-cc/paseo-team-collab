@@ -1007,10 +1007,10 @@ export function BotGraphBlockedDrawerBody({
       onTaskMutated();
     } catch (err) {
       const errCode = extractCommandCenterErrorCode(err);
+      if (!mountedRef.current || blockedActorKeyRef.current !== actorKeyAtStart) return;
       if (errCode === "CONFLICT_IDEMPOTENCY_MISMATCH") {
         delete replyIdempRef.current[threadId];
       }
-      if (!mountedRef.current || blockedActorKeyRef.current !== actorKeyAtStart) return;
       if (errCode === "CONFLICT_ALREADY_SETTLED") {
         delete replyIdempRef.current[threadId];
         setSettledThreadIds((prev) => ({ ...prev, [threadId]: true }));
@@ -1027,7 +1027,9 @@ export function BotGraphBlockedDrawerBody({
       }
       setReplyErrorByThreadId((prev) => ({ ...prev, [threadId]: message }));
     } finally {
-      inFlightReplyThreadsRef.current.delete(threadId);
+      if (blockedActorKeyRef.current === actorKeyAtStart) {
+        inFlightReplyThreadsRef.current.delete(threadId);
+      }
       if (mountedRef.current && blockedActorKeyRef.current === actorKeyAtStart) {
         setReplyBusyByThreadId((prev) => {
           if (!prev[threadId]) return prev;

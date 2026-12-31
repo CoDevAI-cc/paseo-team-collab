@@ -307,7 +307,9 @@ export function BotCommandCenterDelegateModal({
         {selectableWorkspaces.length > 0 ? (
           <View style={styles.fieldGroup}>
             <Text style={[styles.label, { color: palette.textSecondary }]}>
-              {`${t("botGraph.delegateWorkspaceLabel")} (${selectableWorkspaces.length})`}
+              {workspaces.length > selectableWorkspaces.length
+                ? `${t("botGraph.delegateWorkspaceLabel")} (${selectableWorkspaces.length}/${workspaces.length})`
+                : `${t("botGraph.delegateWorkspaceLabel")} (${selectableWorkspaces.length})`}
             </Text>
             <ScrollView style={styles.workspaceScroll} contentContainerStyle={styles.chipWrap}>
               <Pressable

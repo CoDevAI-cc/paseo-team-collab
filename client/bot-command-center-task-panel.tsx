@@ -155,9 +155,16 @@ export function BotCommandCenterTaskPanel({
     return map;
   }, [topology.tasks]);
 
-  const sortedRootTasks = useMemo(
-    () =>
-      sortRootTasksByUrgency(topology.rootTaskChoices).map((item) => {
+  const sortedRootTasks = useMemo(() => {
+    const rank = (stage: LiveBusinessStage): number => {
+      if (stage === "blocked") return 0;
+      if (stage === "pending_confirm") return 1;
+      if (stage === "pending_review") return 2;
+      if (stage === "in_progress") return 3;
+      return 4;
+    };
+    return sortRootTasksByUrgency(topology.rootTaskChoices)
+      .map((item) => {
         if (
           (item.choice.status === "done" || item.choice.status === "cancelled") &&
           item.choice.blockedTasks === 0
@@ -165,9 +172,9 @@ export function BotCommandCenterTaskPanel({
           return { ...item, stage: "done" as LiveBusinessStage };
         }
         return item;
-      }),
-    [topology.rootTaskChoices],
-  );
+      })
+      .sort((a, b) => rank(a.stage) - rank(b.stage));
+  }, [topology.rootTaskChoices]);
 
   const stageCounts = useMemo(() => {
     const counts: Record<TaskPanelStatusFilter, number> = {
@@ -324,8 +331,13 @@ export function BotCommandCenterTaskPanel({
       });
       delete actionIdempRef.current[params.taskId];
       if (!mountedRef.current) return;
-      setTransferOpenTaskId((cur) => (cur === params.taskId ? null : cur));
-      setTransferTargetBotId("");
+      setTransferOpenTaskId((cur) => {
+        if (cur === params.taskId) {
+          setTransferTargetBotId("");
+          return null;
+        }
+        return cur;
+      });
       onTaskMutated();
       let toastKey = "botGraph.taskPanelToastClosed";
       if (params.action === "accept") toastKey = "botGraph.taskPanelToastAccepted";
@@ -529,11 +541,7 @@ export function BotCommandCenterTaskPanel({
           </View>
         </View>
 
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.filterRow}
-        >
+        <View style={styles.filterRow}>
           {filterChips.map((chip) => {
             const active = statusFilter === chip.key;
             let activeBg = palette.surface2;
@@ -585,7 +593,7 @@ export function BotCommandCenterTaskPanel({
               </Pressable>
             );
           })}
-        </ScrollView>
+        </View>
 
         {visibleBots.length > 1 ? (
           <ScrollView
@@ -1110,6 +1118,7 @@ const styles = StyleSheet.create({
   },
   filterRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     gap: 6,
     paddingVertical: 2,
