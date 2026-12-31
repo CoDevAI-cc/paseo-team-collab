@@ -3573,8 +3573,16 @@ export function BotWorkbenchScreen({
             ]}
           >
             <Icon name="Sparkles" size={12} color={theme.colors.accent} />
-            {!layout.compact ? (
-              <Text style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "500" }}>
+            {!useCompactSettingsNav ? (
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: 11,
+                  fontWeight: "500",
+                  flexShrink: 1,
+                }}
+              >
                 {t("bots.openInEvolutionCenterAction")}
               </Text>
             ) : null}
@@ -4778,6 +4786,8 @@ export function BotWorkbenchScreen({
 const styles = StyleSheet.create({
   screen: {
     flex: 1,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   emptyScreen: {
     flex: 1,
@@ -4808,6 +4818,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     minHeight: 48,
+    minWidth: 0,
+    maxWidth: "100%",
     gap: 10,
     paddingHorizontal: 14,
     paddingVertical: 8,
@@ -4826,10 +4838,13 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 8,
     minWidth: 0,
+    maxWidth: "100%",
     zIndex: 40,
   },
   headerLeftClusterNarrow: {
-    minWidth: 220,
+    flexBasis: 200,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   headerBarCompact: {
     flexDirection: "column",
@@ -4926,8 +4941,9 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    flexShrink: 0,
+    flexShrink: 1,
     minWidth: 0,
+    maxWidth: "100%",
   },
   headerRightWrap: {
     flexWrap: "wrap",
@@ -4937,8 +4953,11 @@ const styles = StyleSheet.create({
   },
   headerRightActions: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     gap: 6,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   mobileThreadsRow: {
     flexDirection: "row",
@@ -4952,6 +4971,7 @@ const styles = StyleSheet.create({
     height: 28,
     maxWidth: 220,
     minWidth: 0,
+    flexShrink: 1,
     paddingHorizontal: 10,
     borderRadius: 7,
     borderWidth: 1,
@@ -5079,6 +5099,7 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     borderWidth: 1,
     flexShrink: 0,
+    maxWidth: "100%",
   },
   settingsHeaderTitle: {
     flex: 1,
@@ -5280,11 +5301,14 @@ const styles = StyleSheet.create({
     flex: 1,
     flexDirection: "row",
     minHeight: 0,
+    minWidth: 0,
+    maxWidth: "100%",
     position: "relative",
   },
   desktopLeft: {
     flex: 1,
     minWidth: 0,
+    maxWidth: "100%",
   },
   desktopRight: {
     width: 380,
@@ -5358,6 +5382,8 @@ const styles = StyleSheet.create({
   chatPane: {
     flex: 1,
     minHeight: 0,
+    minWidth: 0,
+    maxWidth: "100%",
   },
   teamBanner: {
     flexDirection: "row",

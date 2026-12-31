@@ -60,6 +60,7 @@ import { collectTextContent, findByTestIdUnique, setPlatformOs } from "./helpers
 const TEST_THEME = previewHost.theme;
 
 vi.mock("../client/messages.js", () => ({
+  TEAM_BOT_GRAPH_SCREEN_ID: "team-collab-bot-graph",
   useTeamCollabTranslation: () => ({
     locale: "zh-CN",
     t: (key: string, params?: Record<string, unknown>) =>
@@ -171,7 +172,7 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       });
     });
 
-    // flat with isPrimaryPersonalBot: true still omits coordinator column
+    // 0 active collab edges with explicit isPrimaryPersonalBot: true preserves hub_spoke & coordinator column
     const flatBase = byArch.get("flat")!.payload;
     const flatWithPrimary = {
       ...flatBase,
@@ -184,8 +185,9 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       show30dOverlay: false,
       width: 1080,
     });
-    expect(flatPrimaryLayout.archetype).toBe("flat");
-    expect(flatPrimaryLayout.columnCount).toBe(3);
+    expect(flatPrimaryLayout.archetype).toBe("hub_spoke");
+    expect(flatPrimaryLayout.columnCount).toBe(4);
+    expect(flatPrimaryLayout.columns.map((c) => c.role)).toEqual(["owner", "coord", "exec", "ws"]);
   });
 
   it("traces multi-hop (3+ hops) upstream and downstream collaboration chains via traceConnectedChain", () => {

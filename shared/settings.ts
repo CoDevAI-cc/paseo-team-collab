@@ -1,3 +1,4 @@
+import { isValidPluginWebBaseUrl } from "./web-surface-url.js";
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
@@ -891,6 +892,12 @@ export const TeamCollabSettingsSchema = z.object({
     .catch(() => ({}))
     .default(() => ({})),
   prActivityWatchEnabled: z.boolean().catch(false).default(false),
+  webBaseUrl: z
+    .string()
+    .trim()
+    .refine((val) => !val || isValidPluginWebBaseUrl(val), "Invalid HTTP(S) web base URL")
+    .optional()
+    .catch(undefined),
 });
 export type TeamCollabSettings = z.infer<typeof TeamCollabSettingsSchema>;
 

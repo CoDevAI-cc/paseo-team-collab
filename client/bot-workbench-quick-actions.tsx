@@ -872,6 +872,7 @@ export function BotWorkbenchQuickActions({
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
+        style={styles.barScroll}
         contentContainerStyle={[styles.barContent, compact ? styles.barContentCompact : undefined]}
       >
         <Pressable
@@ -1085,6 +1086,13 @@ const styles = StyleSheet.create({
   barOuter: {
     borderTopWidth: 1,
     flexGrow: 0,
+    minWidth: 0,
+    maxWidth: "100%",
+    overflow: "hidden",
+  },
+  barScroll: {
+    minWidth: 0,
+    maxWidth: "100%",
   },
   barContent: {
     flexDirection: "row",

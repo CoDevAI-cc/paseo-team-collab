@@ -152,6 +152,58 @@ describe("shared/bot-graph-archetype", () => {
       expect(result.hasCycle).toBe(false);
     });
 
+    it("preserves hub_spoke when there are 0 active collab edges but 1 explicit primary hub and >= 2 visible bots", () => {
+      const result = inferOrgArchetype({
+        bots: [
+          makeBot("node-one", { isPrimaryPersonalBot: true }),
+          makeBot("node-two"),
+          makeBot("node-three"),
+          makeBot("node-hidden", { hidden: true }),
+        ],
+        edges: [
+          makeEdge("node-one", "node-two", "bot_bot_history_30d"),
+          makeEdge("node-one", "node-three", "delegation", { layer: "history_30d" }),
+          makeEdge("node-one", "node-hidden", "delegation"),
+          makeEdge("member:m1", "bot:node-one", "member_bot"),
+        ],
+      });
+      expect(result.archetype).toBe("hub_spoke");
+      expect(result.nonHiddenBotCount).toBe(3);
+      expect(result.hubBotNodeKeys).toEqual(["bot:node-one"]);
+      expect(result.collabEdgeCount).toBe(0);
+      expect(result.hasLateralEdge).toBe(false);
+      expect(result.hasCycle).toBe(false);
+      expect(result.reasons).toEqual(["single_primary_hub", "no_collab_edges"]);
+    });
+
+    it("returns single when there are 0 active collab edges and explicit primary hub has < 2 visible bots", () => {
+      const onlyPrimary = inferOrgArchetype({
+        bots: [
+          makeBot("node-one", { isPrimaryPersonalBot: true }),
+          makeBot("node-hidden", { hidden: true }),
+        ],
+        edges: [makeEdge("node-one", "node-hidden", "delegation")],
+      });
+      expect(onlyPrimary.archetype).toBe("single");
+      expect(onlyPrimary.nonHiddenBotCount).toBe(1);
+      expect(onlyPrimary.hubBotNodeKeys).toEqual([]);
+      expect(onlyPrimary.collabEdgeCount).toBe(0);
+    });
+
+    it("returns hybrid when there are 0 active collab edges and multiple explicit primary hubs", () => {
+      const twoPrimaryNoEdges = inferOrgArchetype({
+        bots: [
+          makeBot("node-one", { isPrimaryPersonalBot: true }),
+          makeBot("node-two", { isPrimaryPersonalBot: true }),
+        ],
+        edges: [],
+      });
+      expect(twoPrimaryNoEdges.archetype).toBe("hybrid");
+      expect(twoPrimaryNoEdges.hubBotNodeKeys).toEqual(["bot:node-one", "bot:node-two"]);
+      expect(twoPrimaryNoEdges.collabEdgeCount).toBe(0);
+      expect(twoPrimaryNoEdges.reasons).toEqual(["multiple_hubs", "no_collab_edges"]);
+    });
+
     it("returns hub_spoke for a single isPrimaryPersonalBot hub with star edges", () => {
       const result = inferOrgArchetype({
         bots: [makeBot("alpha", { isPrimaryPersonalBot: true }), makeBot("beta"), makeBot("gamma")],
@@ -558,10 +610,10 @@ describe("shared/bot-graph-archetype", () => {
       }
     });
 
-    it("places bots in coordinator column when hub_spoke has isPrimaryPersonalBot or active outgoing bot edge, omitting it for flat or history_30d", () => {
+    it("places bots in coordinator column when hub_spoke has isPrimaryPersonalBot or active outgoing bot edge, omitting it for true flat or single", () => {
       const botA = makeLiveBotNode("alpha", { isPrimaryPersonalBot: true });
       const botB = makeLiveBotNode("beta");
-      // Without collaboration edges, archetype is flat -> omits coordinator column
+      // Without collaboration edges but with explicit primary hub and >= 2 visible bots -> hub_spoke (4 columns)
       const flatPrimaryLayout = computeLiveGraphLayout({
         topology: makeLivePayload([botA, botB], []),
         visibleBots: [botA, botB],
@@ -569,9 +621,14 @@ describe("shared/bot-graph-archetype", () => {
         show30dOverlay: false,
         width: 960,
       });
-      expect(flatPrimaryLayout.archetype).toBe("flat");
-      expect(flatPrimaryLayout.columnCount).toBe(3);
-      expect(flatPrimaryLayout.columns.map((c) => c.role)).toEqual(["owner", "exec", "ws"]);
+      expect(flatPrimaryLayout.archetype).toBe("hub_spoke");
+      expect(flatPrimaryLayout.columnCount).toBe(4);
+      expect(flatPrimaryLayout.columns.map((c) => c.role)).toEqual([
+        "owner",
+        "coord",
+        "exec",
+        "ws",
+      ]);
 
       // With active collaboration edge + isPrimaryPersonalBot, archetype is hub_spoke -> 4 columns
       const primaryHubEdge: BotGraphTopologyEdge = {

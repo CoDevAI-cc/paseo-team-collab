@@ -31,6 +31,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 vi.mock("../client/messages.js", () => ({
+  TEAM_BOT_GRAPH_SCREEN_ID: "team-collab-bot-graph",
   useTeamCollabTranslation: () => ({
     locale: "zh-CN",
     t: (key: string, params?: Record<string, unknown>) =>
