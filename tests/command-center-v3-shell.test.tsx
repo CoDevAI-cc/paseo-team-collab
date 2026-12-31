@@ -429,7 +429,30 @@ describe("command-center-v3 PR-3 shell", () => {
   });
 
   it("supports accept, close, transfer and CONFLICT_STALE_VERSION refresh in full-height task panel", async () => {
-    const topo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const baseTopo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const topo: BotGraphTopologyPayload = {
+      ...baseTopo,
+      threads: (baseTopo.threads ?? []).map((thr) =>
+        (thr.relatedRootTaskIds ?? []).includes("tsk_cc_01")
+          ? { ...thr, needsReply: false, runtimeStatus: "idle" }
+          : thr,
+      ),
+      rootTaskChoices: baseTopo.rootTaskChoices.map((rc) =>
+        rc.rootTaskId === "tsk_cc_01"
+          ? {
+              ...rc,
+              status: "waiting",
+              blockedTasks: 0,
+              progress: rc.progress?.subtree
+                ? {
+                    ...rc.progress,
+                    subtree: { ...rc.progress.subtree, blocked: 0, failed: 0, stuck: false },
+                  }
+                : rc.progress,
+            }
+          : rc,
+      ),
+    };
     const taskAction = vi
       .fn()
       .mockRejectedValueOnce(new Error("CONFLICT_STALE_VERSION"))
@@ -466,7 +489,7 @@ describe("command-center-v3 PR-3 shell", () => {
 
     // Shows global commandCenterSummary root/subtask ratio
     expect(collectText(findByTestId(tree.root, "cc-task-panel-summary")).join(" ")).toContain(
-      "主任务 9/12 已结束 · 子任务 31/43",
+      "根线程可归档 9/12 · 子任务 31/43 已结束",
     );
 
     // First accept triggers CONFLICT_STALE_VERSION
@@ -607,21 +630,40 @@ describe("command-center-v3 PR-3 shell", () => {
     const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
     const topoWithStaleSubtree: BotGraphTopologyPayload = {
       ...base,
-      rootTaskChoices: base.rootTaskChoices.map((rc) =>
-        rc.rootTaskId === "tsk_cc_01"
-          ? {
-              ...rc,
-              status: "done",
-              blockedTasks: 0,
-              progress: rc.progress?.subtree
-                ? {
-                    ...rc.progress,
-                    subtree: { ...rc.progress.subtree, blocked: 1, stuck: true },
-                  }
-                : rc.progress,
-            }
-          : rc,
+      threads: (base.threads ?? []).map((thr) =>
+        (thr.relatedRootTaskIds ?? []).includes("tsk_cc_09")
+          ? { ...thr, needsReply: false, runtimeStatus: "idle" }
+          : thr,
       ),
+      rootTaskChoices: base.rootTaskChoices.map((rc) => {
+        if (rc.rootTaskId === "tsk_cc_01") {
+          return {
+            ...rc,
+            status: "done",
+            blockedTasks: 0,
+            progress: rc.progress?.subtree
+              ? {
+                  ...rc.progress,
+                  subtree: { ...rc.progress.subtree, blocked: 1, stuck: true },
+                }
+              : rc.progress,
+          };
+        }
+        if (rc.rootTaskId === "tsk_cc_09") {
+          return {
+            ...rc,
+            status: "waiting",
+            blockedTasks: 0,
+            progress: rc.progress?.subtree
+              ? {
+                  ...rc.progress,
+                  subtree: { ...rc.progress.subtree, blocked: 0, failed: 0, stuck: false },
+                }
+              : rc.progress,
+          };
+        }
+        return rc;
+      }),
     };
     let resolveTaskA!: () => void;
     let resolveTaskB!: () => void;

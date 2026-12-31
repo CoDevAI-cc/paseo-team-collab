@@ -253,6 +253,15 @@ export function BotGraphLiveView({
   const idleBotNames = silentIdleBots
     .map((b) => getBotDisplayShortLabel(b, fallbackBotLabel))
     .join(" / ");
+  let idleFooterLabel = t("botGraph.liveFooterIdleBots", { count: omittedIdleBotsCount });
+  if (showIdleBots) {
+    idleFooterLabel = t("botGraph.liveHideIdleBots", { count: omittedIdleBotsCount });
+  } else if (idleBotNames) {
+    idleFooterLabel = t("botGraph.liveFooterIdleBotsNamed", {
+      names: idleBotNames,
+      count: omittedIdleBotsCount,
+    });
+  }
 
   let modeHintKey:
     | "botGraph.ccFlowHintStatus"
@@ -555,39 +564,6 @@ export function BotGraphLiveView({
                 {t("botGraph.liveOverlay30d")}
               </Text>
             </Pressable>
-
-            {omittedIdleBotsCount > 0 ? (
-              <Pressable
-                testID="bot-live-idle-bots-toggle"
-                accessibilityRole="button"
-                accessibilityState={{ selected: showIdleBots }}
-                onPress={onToggleIdleBots}
-                style={[
-                  styles.headBtn,
-                  {
-                    backgroundColor: showIdleBots
-                      ? activePalette.accentSoft
-                      : activePalette.surface2,
-                    borderColor: showIdleBots ? activePalette.accentBorder : activePalette.border,
-                  },
-                ]}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.headBtnText,
-                    {
-                      color: showIdleBots ? activePalette.accent : activePalette.textSecondary,
-                      fontWeight: showIdleBots ? "600" : "500",
-                    },
-                  ]}
-                >
-                  {showIdleBots
-                    ? t("botGraph.liveHideIdleBots", { count: omittedIdleBotsCount })
-                    : t("botGraph.liveShowIdleBots", { count: omittedIdleBotsCount })}
-                </Text>
-              </Pressable>
-            ) : null}
           </View>
         </View>
       ) : null}
@@ -800,6 +776,7 @@ export function BotGraphLiveView({
             <Pressable
               testID="bot-live-footer-idle-bots"
               accessibilityRole="button"
+              accessibilityState={{ expanded: showIdleBots }}
               onPress={onToggleIdleBots}
               style={[
                 styles.foldPill,
@@ -815,12 +792,7 @@ export function BotGraphLiveView({
                   { color: showIdleBots ? activePalette.accent : activePalette.text },
                 ]}
               >
-                {idleBotNames
-                  ? t("botGraph.liveFooterIdleBotsNamed", {
-                      names: idleBotNames,
-                      count: omittedIdleBotsCount,
-                    })
-                  : t("botGraph.liveFooterIdleBots", { count: omittedIdleBotsCount })}
+                {idleFooterLabel}
               </Text>
             </Pressable>
           ) : null}
