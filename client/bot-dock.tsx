@@ -247,7 +247,7 @@ function resolveBotDockStatusMeta(
       dotColor: theme.colors.accent,
     };
   }
-  if ((item.blockedByCalleeCount ?? 0) > 0) {
+  if (item.status !== "paused" && (item.blockedByCalleeCount ?? 0) > 0) {
     return {
       label: t("bots.statusBlockedByCallee"),
       color: theme.colors.statusWarning,

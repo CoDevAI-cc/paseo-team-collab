@@ -3503,6 +3503,7 @@ describe("Team Bots UI safety, SVG avatars, Dock & Agent Composer", () => {
       );
 
       expect(collectTextContent(pausedTile).join(" ")).not.toContain("3");
+      expect(collectTextContent(pausedTile).join(" ")).toContain("bots.statusPaused");
 
       expect(collectTextContent(idleTile).join(" ")).toContain("2");
     } finally {
