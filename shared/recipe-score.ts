@@ -72,6 +72,7 @@ const SENSITIVE_MEMORY_REF_PATTERNS: readonly RegExp[] = [
   /\bMEMORY\.md\b/i,
   /\bUSER\.md\b/i,
   /(?:^|[^A-Za-z0-9_-])profiles[/\\]/i,
+  /(?:^|[^A-Za-z0-9_-])daily[/\\]/i,
   /\bmemory\/(?:daily|archive|private|shared)\b/i,
 ];
 

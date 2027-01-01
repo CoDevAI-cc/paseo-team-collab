@@ -58,6 +58,7 @@ import {
 import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-discovery.js";
 import { loadHubCredentials } from "./server/hub-credentials.js";
 import { HubLeaseBroker, maskLeaseIdForLog } from "./server/hub-lease-broker.js";
+import { doesHubMatchBinding } from "./server/hub-baseline-client.js";
 import { HubRecipeRunsReporter } from "./server/hub-recipe-runs-reporter.js";
 import { createTopologyReporter } from "./server/hub-topology-reporter.js";
 import { LabelColorsReader } from "./server/label-colors.js";
@@ -1908,9 +1909,25 @@ export default function contribute(
     })
     .catch(() => {});
 
+  const resolveTopologySyncDefaultEnabled = (
+    hubOverride?: ReturnType<typeof loadHubCredentials>,
+  ): boolean => {
+    const credResult = hubOverride ?? loadHubCredentials();
+    if (!credResult.ok) {
+      return false;
+    }
+    return botStore
+      .listBots()
+      .some(
+        (bot) =>
+          bot.hubBinding?.state === "attached" &&
+          doesHubMatchBinding(credResult.hub, bot.hubBinding),
+      );
+  };
+
   // 1. Roster & Policy Status RPC (auto-seeds host gt / tea logins when roster is empty and not removed)
   server.handle(teamCollabRosterStatusRpc, async () => {
-    await initialLegacyCleanupReady;
+    await Promise.allSettled([initialLegacyCleanupReady, initialSettingsReady]);
     const { discoveredAccounts } = await secretStore.seedHostAccountsIfNeeded(
       cachedSettings.members,
     );
@@ -1935,6 +1952,7 @@ export default function contribute(
       discoveredAccounts,
       discoveredSshKeys,
       detectedServerHint,
+      topologySyncDefaultEnabled: resolveTopologySyncDefaultEnabled(),
     };
   });
 
@@ -2847,6 +2865,13 @@ export default function contribute(
       topologySyncEnabled: cachedSettings.topologySyncEnabled,
       topologySyncPaseoUrl: cachedSettings.topologySyncPaseoUrl,
     }),
+    waitForReady: async () => {
+      await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
+    },
+    hasAttachedHubBinding: async (hub) => {
+      await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
+      return resolveTopologySyncDefaultEnabled({ ok: true, hub });
+    },
     getRoster: async () => {
       await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
       return secretStore.getEffectiveRoster(cachedSettings.members);

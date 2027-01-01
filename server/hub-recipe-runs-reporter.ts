@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { normalizeHubBaseUrl } from "../shared/bots.js";
 import {
+  decodePercentSegmentsTolerant,
   hasControlChar,
   isRecipeReviewOutcome,
   normalizeModelTierForStorage,
@@ -11,6 +12,8 @@ import {
   type RecipeReviewOutcome,
 } from "../shared/recipe-score.js";
 import {
+  compareSyncCursors,
+  HUB_SYNC_STREAM_WATERMARK_ENTITY_ID,
   joinDispatchesWithTurnUsage,
   type BotDispatchRecord,
   type BotDispatchStatus,
@@ -32,9 +35,23 @@ import type { UsageLedger } from "./usage-ledger.js";
 export const RECIPE_RUNS_INGEST_PATH =
   "/api/agent-hub/env-daemon/team-bots/expert-recipes/runs/ingest";
 export const HUB_SYNC_STREAM_RECIPE_RUNS = "recipe_runs" as const;
+export const HUB_SYNC_BACKFILL_STREAM_SUFFIX = ":backfill" as const;
+export const UNASSIGNED_RECIPE_ID = "__unassigned__" as const;
+export const HUB_UNSUPPORTED_RECIPE_NONE = "HUB_UNSUPPORTED_RECIPE_NONE" as const;
 export const MAX_RECIPE_RUNS_INGEST_BATCH_SIZE = 100;
 export const MAX_RECIPE_RUNS_INGEST_BODY_BYTES = 262_144;
 export const SAFE_RECIPE_RUNS_INGEST_BODY_BYTES = MAX_RECIPE_RUNS_INGEST_BODY_BYTES - 1;
+const MAX_BACKFILL_DELAY_MS = 60_000;
+const DEFAULT_BACKFILL_SAMPLE_COUNT = 5;
+const LEGACY_HUB_NONE_REJECTION_CODES = new Set([
+  "INVALID_FIELD",
+  "INVALID_RECIPE_ID",
+  "UNSUPPORTED_RECIPE_KIND",
+  "VALIDATION_ERROR",
+  "UNRECOGNIZED_KEYS",
+  "INVALID_INPUT",
+  "INVALID_REQUEST",
+]);
 const MAX_RESPONSE_BODY_BYTES = 2 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_BATCHES_PER_TICK = 5;
@@ -81,6 +98,7 @@ const SENSITIVE_TOKEN_PATTERNS: readonly RegExp[] = [
   /\bMEMORY\.md\b/i,
   /\bUSER\.md\b/i,
   /\bprofiles\//i,
+  /(?:^|[^A-Za-z0-9_-])daily[/\\]/i,
   /(?:^|[\s/\\])\.(?:env)(?:$|[.\s/\\])/i,
   /\bsecrets\.json\b/i,
   /\bbots\.sqlite\b/i,
@@ -94,13 +112,33 @@ const SENSITIVE_TOKEN_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----/,
 ];
 
-export function isSafeIdentifierToken(raw: string): boolean {
-  if (!raw || raw.includes("..") || raw.includes("\\") || hasControlChar(raw)) {
-    return false;
+function hasUnsafeIdentifierCharsOrPattern(candidate: string): boolean {
+  if (candidate.includes("..") || candidate.includes("\\") || hasControlChar(candidate)) {
+    return true;
   }
   for (const pattern of SENSITIVE_TOKEN_PATTERNS) {
-    if (pattern.test(raw)) {
-      return false;
+    if (pattern.test(candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isSafeIdentifierToken(raw: string): boolean {
+  if (!raw || hasUnsafeIdentifierCharsOrPattern(raw)) {
+    return false;
+  }
+  if (raw.includes("%")) {
+    let current = raw;
+    for (let round = 0; round < 2; round += 1) {
+      const decoded = decodePercentSegmentsTolerant(current);
+      if (decoded === current) {
+        break;
+      }
+      if (hasUnsafeIdentifierCharsOrPattern(decoded)) {
+        return false;
+      }
+      current = decoded;
     }
   }
   return true;
@@ -195,13 +233,33 @@ function toSafeCostUsd(raw: number | null | undefined): number | null {
   return Math.round(raw * 1e8) / 1e8;
 }
 
+export type RecipeRunKind = "formal" | "adhoc" | "none";
+
 function sanitizeRecipeIdForIngest(raw: string | null | undefined): {
+  recipeKind: RecipeRunKind;
   recipeId: string;
   isAdhoc: boolean;
+  isNone: boolean;
 } | null {
+  if (raw === null || raw === undefined) {
+    return {
+      recipeKind: "none",
+      recipeId: UNASSIGNED_RECIPE_ID,
+      isAdhoc: false,
+      isNone: true,
+    };
+  }
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 256 || !isSafeIdentifierToken(trimmed)) {
+  if (!trimmed) {
+    return {
+      recipeKind: "none",
+      recipeId: UNASSIGNED_RECIPE_ID,
+      isAdhoc: false,
+      isNone: true,
+    };
+  }
+  if (trimmed.length > 256 || !isSafeIdentifierToken(trimmed)) {
     return null;
   }
   const lower = trimmed.toLowerCase();
@@ -214,12 +272,22 @@ function sanitizeRecipeIdForIngest(raw: string | null | undefined): {
     ) {
       return null;
     }
-    return { recipeId: `adhoc:${suffix}`, isAdhoc: true };
+    return {
+      recipeKind: "adhoc",
+      recipeId: `adhoc:${suffix}`,
+      isAdhoc: true,
+      isNone: false,
+    };
   }
   if (!FORMAL_RECIPE_SLUG_RE.test(lower) || lower === "memory.md" || lower === "secrets.json") {
     return null;
   }
-  return { recipeId: lower, isAdhoc: false };
+  return {
+    recipeKind: "formal",
+    recipeId: lower,
+    isAdhoc: false,
+    isNone: false,
+  };
 }
 
 function sanitizeSafeLogCode(raw: string | undefined, secretCredential?: string): string {
@@ -259,6 +327,7 @@ export interface RecipeRunIngestItem {
   teamSlug: string | null;
   sourceBotId: string | null;
   targetBotId: null;
+  recipeKind: RecipeRunKind;
   recipeId: string;
   recipeVersion: string | null;
   recipeDigest: string | null;
@@ -393,11 +462,15 @@ export function buildRecipeRunIngestItem(
       ? rawSourceBotId
       : null;
 
-  // Enforce Hub invariant: adhoc:* recipes must always send recipeVersion = null.
-  const recipeVersion = recipeInfo.isAdhoc
+  // Enforce Hub invariants: adhoc:* and __unassigned__ (none) must always send recipeVersion = null;
+  // none must also force recipeDigest = null.
+  const recipeVersion =
+    recipeInfo.isAdhoc || recipeInfo.isNone
+      ? null
+      : normalizeRecipeVersionForStorage(dispatch.recipeVersion);
+  const recipeDigest = recipeInfo.isNone
     ? null
-    : normalizeRecipeVersionForStorage(dispatch.recipeVersion);
-  const recipeDigest = normalizeRecipeDigestForStorage(dispatch.recipeDigest);
+    : normalizeRecipeDigestForStorage(dispatch.recipeDigest);
   const normalizedTier = normalizeModelTierForStorage(dispatch.modelTier);
   const modelTier =
     normalizedTier && MODEL_TIER_RE.test(normalizedTier) && isSafeIdentifierToken(normalizedTier)
@@ -466,6 +539,7 @@ export function buildRecipeRunIngestItem(
     teamSlug: isTeamScope ? safeTeamSlug : null,
     sourceBotId: safeSourceBotId,
     targetBotId: null,
+    recipeKind: recipeInfo.recipeKind,
     recipeId: recipeInfo.recipeId,
     recipeVersion,
     recipeDigest,
@@ -490,6 +564,85 @@ export interface PackedIngestBatch {
   byteLength: number;
   fingerprints: Map<string, string>;
   updatedAtByDispatchId: Map<string, string>;
+}
+
+export interface GroupedPackedIngestBatch extends PackedIngestBatch {
+  batchKind: "recipe" | "none";
+}
+
+export function serializeItemsBodyWithoutRecipeKind(items: readonly RecipeRunIngestItem[]): string {
+  const legacyItems = items.map(({ recipeKind: _omit, ...rest }) => rest);
+  return JSON.stringify({ items: legacyItems });
+}
+
+export function packGroupedRecipeRunIngestBatches(
+  items: readonly RecipeRunIngestItem[],
+  options?: {
+    maxItems?: number;
+    maxBytes?: number;
+    updatedAtByDispatchId?: ReadonlyMap<string, string>;
+  },
+): {
+  batches: GroupedPackedIngestBatch[];
+  oversized: Array<{ dispatchId: string; fingerprint: string; byteLength: number }>;
+} {
+  const recipeItems: RecipeRunIngestItem[] = [];
+  const noneItems: RecipeRunIngestItem[] = [];
+  for (const item of items) {
+    if (item.recipeKind === "none") {
+      noneItems.push(item);
+    } else {
+      recipeItems.push(item);
+    }
+  }
+  const recipePacked = packRecipeRunIngestBatches(recipeItems, options);
+  const nonePacked = packRecipeRunIngestBatches(noneItems, options);
+  return {
+    batches: [
+      ...recipePacked.batches.map((b) => ({ ...b, batchKind: "recipe" as const })),
+      ...nonePacked.batches.map((b) => ({ ...b, batchKind: "none" as const })),
+    ],
+    oversized: [...recipePacked.oversized, ...nonePacked.oversized],
+  };
+}
+
+export function formatBackfillResumeCursor(createdAt: string, dispatchId: string): string {
+  return `${createdAt}|${dispatchId}`;
+}
+
+export function parseBackfillResumeCursor(
+  raw: string | null | undefined,
+): { createdAt: string; dispatchId: string } | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  const sep = trimmed.indexOf("|");
+  if (sep <= 0 || sep === trimmed.length - 1) return null;
+  const createdAt = trimmed.slice(0, sep).trim();
+  const dispatchId = trimmed.slice(sep + 1).trim();
+  if (!createdAt || !dispatchId) return null;
+  return { createdAt, dispatchId };
+}
+
+function isLegacyHubSchemaRejection(status: number, code: string | undefined): boolean {
+  if (status !== 400 && status !== 422) return false;
+  if (!code || code === "UNKNOWN") return false;
+  return LEGACY_HUB_NONE_REJECTION_CODES.has(code);
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (ms <= 0) return Promise.resolve(!signal.aborted);
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export function computeIngestItemFingerprint(item: RecipeRunIngestItem): string {
@@ -763,6 +916,7 @@ export interface HubRecipeRunsReporterOptions {
   memoryStore: BotMemoryStore;
   usageLedger: UsageLedger;
   streamKey?: string;
+  includeNonRecipe?: boolean;
   loadCredentials?: () => HubCredentialsLoadResult;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -771,6 +925,88 @@ export interface HubRecipeRunsReporterOptions {
   now?: () => number;
   warn?: (message: string) => void;
 }
+
+export interface BackfillHistoricalDispatchesOptions {
+  dryRun?: boolean;
+  includeNonRecipe?: boolean;
+  onlyNonRecipe?: boolean;
+  resumeFromWatermark?: boolean;
+  delayMs?: number;
+  maxBatches?: number;
+  maxItemsPerBatch?: number;
+  maxBytesPerBatch?: number;
+  sampleLimit?: number;
+  nowMs?: number;
+  sleep?: (ms: number, signal: AbortSignal) => Promise<boolean | void>;
+}
+
+export interface BackfillSkippedCounts {
+  deletedBot: number;
+  detachedOrMismatch: number;
+  invalid: number;
+  oversized: number;
+  suppressedOrAcked: number;
+}
+
+export interface BackfillBatchSummary {
+  batchKind: "recipe" | "none";
+  items: number;
+  bytes: number;
+}
+
+export type BackfillHistoricalDispatchesResult =
+  | { status: "disposed" }
+  | { status: "in_flight" }
+  | { status: "backoff"; nextAttemptAtMs: number; resumeCursor: string | null }
+  | { status: "skipped"; reason: "no_credentials" | "invalid_credentials" }
+  | {
+      status: "dry_run";
+      totalCandidates: number;
+      totalEligible: number;
+      estimatedBatches: number;
+      maxBatchItems: number;
+      maxBatchBytes: number;
+      batches: BackfillBatchSummary[];
+      samples: RecipeRunIngestItem[];
+      skipped: BackfillSkippedCounts;
+      resumeCursor: string | null;
+    }
+  | {
+      status: "ok";
+      totalCandidates: number;
+      totalEligible: number;
+      batchesSent: number;
+      maxBatchItems: number;
+      maxBatchBytes: number;
+      markedReported: number;
+      conflicts: number;
+      rejected: number;
+      skipped: BackfillSkippedCounts;
+      resumeCursor: string | null;
+    }
+  | {
+      status: "stopped";
+      reason:
+        | "rate_limited"
+        | "auth_error"
+        | "http_error"
+        | "network"
+        | "timeout"
+        | "invalid_response"
+        | "hub_needs_upgrade";
+      httpStatus?: number;
+      code?: string;
+      nextAttemptAtMs: number;
+      totalCandidates: number;
+      batchesSent: number;
+      maxBatchItems: number;
+      maxBatchBytes: number;
+      markedReported: number;
+      conflicts: number;
+      rejected: number;
+      skipped: BackfillSkippedCounts;
+      resumeCursor: string | null;
+    };
 
 export interface HubRecipeRunsSyncSummary {
   streamKey: string;
@@ -789,6 +1025,8 @@ export class HubRecipeRunsReporter {
   private readonly memoryStore: BotMemoryStore;
   private readonly usageLedger: UsageLedger;
   private readonly streamKey: string;
+  private readonly backfillStreamKey: string;
+  private readonly includeNonRecipe: boolean;
   private readonly loadCredentials: () => HubCredentialsLoadResult;
   private readonly fetchImpl?: typeof fetch;
   private readonly timeoutMs: number;
@@ -802,12 +1040,15 @@ export class HubRecipeRunsReporter {
   private activeAbort: AbortController | null = null;
   private nextAttemptAtMs = 0;
   private consecutiveFailures = 0;
+  private warnedLegacyRecipeKindStrip = false;
 
   constructor(options: HubRecipeRunsReporterOptions) {
     this.botStore = options.botStore;
     this.memoryStore = options.memoryStore;
     this.usageLedger = options.usageLedger;
     this.streamKey = options.streamKey?.trim() || HUB_SYNC_STREAM_RECIPE_RUNS;
+    this.backfillStreamKey = `${this.streamKey}${HUB_SYNC_BACKFILL_STREAM_SUFFIX}`;
+    this.includeNonRecipe = options.includeNonRecipe ?? true;
     this.loadCredentials = options.loadCredentials ?? loadHubCredentials;
     this.fetchImpl = options.fetchImpl;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
@@ -842,6 +1083,177 @@ export class HubRecipeRunsReporter {
     return Math.min(MAX_ERROR_BACKOFF_MS, BASE_ERROR_BACKOFF_MS * 2 ** exp);
   }
 
+  private recordRejectedNoneBatch(
+    batch: GroupedPackedIngestBatch,
+    attemptIso: string,
+    httpStatus: number,
+    safeCode: string,
+  ): number {
+    const states: UpsertHubSyncStateInput[] = batch.items.map((item) => ({
+      streamKey: this.streamKey,
+      entityId: item.dispatchId,
+      status: "rejected",
+      fingerprint: batch.fingerprints.get(item.dispatchId) ?? null,
+      sourceUpdatedAt: batch.updatedAtByDispatchId.get(item.dispatchId) ?? "",
+      lastAttemptAt: attemptIso,
+      lastErrorCode: HUB_UNSUPPORTED_RECIPE_NONE,
+      updatedAt: attemptIso,
+    }));
+    if (states.length > 0) {
+      this.memoryStore.upsertHubSyncStates(states);
+    }
+    this.warn(
+      `[TeamCollab] Hub rejected recipe_kind='none' batch (${UNASSIGNED_RECIPE_ID}) status=${httpStatus} code=${safeCode} count=${states.length}; upgrade Hub to support recipe_kind='none' (marked rejected in hub_sync_state for replay).`,
+    );
+    return states.length;
+  }
+
+  private applyIngestOkResponse(
+    batch: GroupedPackedIngestBatch,
+    body: RecipeRunsIngestResponse,
+    hub: HubCredentials,
+    attemptIso: string,
+    reportedAtIso: string,
+  ): {
+    markedReported: number;
+    conflicts: number;
+    rejected: number;
+    legacyNoneRejected: number;
+    unsettledCount: number;
+  } {
+    const reportedEntries: Array<{
+      dispatchId: string;
+      expectedUpdatedAt: string | null;
+      fingerprint: string;
+    }> = [];
+    const rejectedStates: UpsertHubSyncStateInput[] = [];
+    let conflicts = 0;
+    let rejected = 0;
+    let legacyNoneRejected = 0;
+
+    const itemById = new Map<string, RecipeRunIngestItem>();
+    for (const item of batch.items) {
+      itemById.set(item.dispatchId, item);
+    }
+
+    const seenResultIds = new Set<string>();
+    for (const itemResult of body.results) {
+      if (seenResultIds.has(itemResult.dispatchId)) {
+        continue;
+      }
+      const sentFingerprint = batch.fingerprints.get(itemResult.dispatchId);
+      if (!sentFingerprint) {
+        continue;
+      }
+      seenResultIds.add(itemResult.dispatchId);
+      const sampledUpdatedAt = batch.updatedAtByDispatchId.get(itemResult.dispatchId) ?? null;
+      if (
+        itemResult.status === "inserted" ||
+        itemResult.status === "updated" ||
+        itemResult.status === "duplicate"
+      ) {
+        reportedEntries.push({
+          dispatchId: itemResult.dispatchId,
+          expectedUpdatedAt: sampledUpdatedAt,
+          fingerprint: sentFingerprint,
+        });
+      } else if (itemResult.status === "conflict" || itemResult.status === "rejected") {
+        if (itemResult.status === "conflict") conflicts += 1;
+        else rejected += 1;
+        const safeCode = sanitizeSafeLogCode(itemResult.code, hub.envCredential);
+        const sentItem = itemById.get(itemResult.dispatchId);
+        const isLegacyNoneReject =
+          itemResult.status === "rejected" &&
+          sentItem?.recipeKind === "none" &&
+          isLegacyHubSchemaRejection(422, safeCode);
+        if (isLegacyNoneReject) {
+          legacyNoneRejected += 1;
+        }
+        const storedCode = isLegacyNoneReject ? HUB_UNSUPPORTED_RECIPE_NONE : safeCode;
+        rejectedStates.push({
+          streamKey: this.streamKey,
+          entityId: itemResult.dispatchId,
+          status: itemResult.status,
+          fingerprint: sentFingerprint,
+          sourceUpdatedAt: sampledUpdatedAt ?? "",
+          lastAttemptAt: attemptIso,
+          lastErrorCode: storedCode,
+          updatedAt: attemptIso,
+        });
+        if (isLegacyNoneReject) {
+          this.warn(
+            `[TeamCollab] Hub recipe runs ingest rejected recipe_kind='none' dispatchId=${formatSafeDispatchIdForLog(itemResult.dispatchId)} code=${safeCode}; upgrade Hub to support recipe_kind='none'.`,
+          );
+        } else {
+          this.warn(
+            `[TeamCollab] Hub recipe runs ingest item ${itemResult.status} dispatchId=${formatSafeDispatchIdForLog(itemResult.dispatchId)} code=${safeCode}`,
+          );
+        }
+      }
+    }
+
+    if (rejectedStates.length > 0) {
+      this.memoryStore.upsertHubSyncStates(rejectedStates);
+    }
+    let markedReported = 0;
+    if (reportedEntries.length > 0) {
+      markedReported = this.memoryStore.markDispatchesHubReportedWithSyncState(
+        reportedEntries,
+        reportedAtIso,
+        this.streamKey,
+      );
+    }
+    const nonLegacyRejected = rejected - legacyNoneRejected;
+    const unsettledCount = Math.max(
+      0,
+      batch.items.length - (markedReported + conflicts + nonLegacyRejected),
+    );
+    return { markedReported, conflicts, rejected, legacyNoneRejected, unsettledCount };
+  }
+
+  private async postGroupedBatchWithLegacyFallback(params: {
+    batch: GroupedPackedIngestBatch;
+    hub: HubCredentials;
+    nowMs: number;
+    signal: AbortSignal;
+  }): Promise<{ res: PostRecipeRunsIngestResult; retriedLegacy: boolean }> {
+    const first = await postRecipeRunsIngestBatch({
+      hub: params.hub,
+      body: params.batch.body,
+      nowMs: params.nowMs,
+      signal: params.signal,
+      timeoutMs: this.timeoutMs,
+      fetchImpl: this.fetchImpl,
+    });
+    if (
+      params.batch.batchKind === "recipe" &&
+      first.kind === "http" &&
+      isLegacyHubSchemaRejection(
+        first.status,
+        sanitizeSafeLogCode(first.code, params.hub.envCredential),
+      ) &&
+      !this.disposed
+    ) {
+      const legacyBody = serializeItemsBodyWithoutRecipeKind(params.batch.items);
+      const retry = await postRecipeRunsIngestBatch({
+        hub: params.hub,
+        body: legacyBody,
+        nowMs: params.nowMs,
+        signal: params.signal,
+        timeoutMs: this.timeoutMs,
+        fetchImpl: this.fetchImpl,
+      });
+      if (retry.kind === "ok" && !this.warnedLegacyRecipeKindStrip) {
+        this.warnedLegacyRecipeKindStrip = true;
+        this.warn(
+          "[TeamCollab] Hub rejected recipeKind field on formal/adhoc batch; retried in legacy mode without recipeKind. Upgrade Hub to support recipe_kind='none'.",
+        );
+      }
+      return { res: retry, retriedLegacy: true };
+    }
+    return { res: first, retriedLegacy: false };
+  }
+
   async flush(nowMs: number = this.now()): Promise<HubRecipeRunsFlushResult> {
     if (this.disposed) {
       return { status: "disposed" };
@@ -865,6 +1277,7 @@ export class HubRecipeRunsReporter {
 
     try {
       const hasAnyPending = this.memoryStore.listPendingHubReportDispatches(1, {
+        includeNonRecipe: this.includeNonRecipe,
         terminalOnly: true,
         excludeSyncedStreamKey: this.streamKey,
       });
@@ -895,6 +1308,7 @@ export class HubRecipeRunsReporter {
       }
 
       const pending = this.memoryStore.listPendingHubReportDispatches(this.queryLimit, {
+        includeNonRecipe: this.includeNonRecipe,
         terminalOnly: true,
         excludeSourceBotIds,
         excludeSyncedStreamKey: this.streamKey,
@@ -993,7 +1407,7 @@ export class HubRecipeRunsReporter {
         return { status: "idle" };
       }
 
-      const packed = packRecipeRunIngestBatches(candidateItems, { updatedAtByDispatchId });
+      const packed = packGroupedRecipeRunIngestBatches(candidateItems, { updatedAtByDispatchId });
       for (const over of packed.oversized) {
         skippedOversized += 1;
         this.persistSyncState({
@@ -1026,13 +1440,11 @@ export class HubRecipeRunsReporter {
           return { status: "disposed" };
         }
         batchesSent += 1;
-        const res = await postRecipeRunsIngestBatch({
+        const { res } = await this.postGroupedBatchWithLegacyFallback({
+          batch,
           hub,
-          body: batch.body,
           nowMs,
           signal: controller.signal,
-          timeoutMs: this.timeoutMs,
-          fetchImpl: this.fetchImpl,
         });
         if (this.disposed) {
           return { status: "disposed" };
@@ -1058,10 +1470,14 @@ export class HubRecipeRunsReporter {
         }
 
         if (res.kind === "http") {
+          const safeCode = sanitizeSafeLogCode(res.code, hub.envCredential);
+          if (batch.batchKind === "none" && isLegacyHubSchemaRejection(res.status, safeCode)) {
+            rejected += this.recordRejectedNoneBatch(batch, attemptIso, res.status, safeCode);
+            continue;
+          }
           const isAuth = res.status === 401 || res.status === 403;
           const backoffMs = this.computeBackoffMs(isAuth ? "auth" : "transient");
           this.nextAttemptAtMs = nowMs + backoffMs;
-          const safeCode = sanitizeSafeLogCode(res.code, hub.envCredential);
           this.warn(
             `[TeamCollab] Hub recipe runs ingest failed status=${res.status} code=${safeCode} batchSize=${batch.items.length} bytes=${batch.byteLength} backoffMs=${backoffMs}`,
           );
@@ -1097,58 +1513,16 @@ export class HubRecipeRunsReporter {
 
         this.consecutiveFailures = 0;
         this.nextAttemptAtMs = 0;
-        const reportedEntries: Array<{
-          dispatchId: string;
-          expectedUpdatedAt: string | null;
-          fingerprint: string;
-        }> = [];
-        const rejectedStates: UpsertHubSyncStateInput[] = [];
-        for (const itemResult of res.body.results) {
-          const sentFingerprint = batch.fingerprints.get(itemResult.dispatchId);
-          if (!sentFingerprint) {
-            continue;
-          }
-          const sampledUpdatedAt = batch.updatedAtByDispatchId.get(itemResult.dispatchId) ?? null;
-          if (
-            itemResult.status === "inserted" ||
-            itemResult.status === "updated" ||
-            itemResult.status === "duplicate"
-          ) {
-            reportedEntries.push({
-              dispatchId: itemResult.dispatchId,
-              expectedUpdatedAt: sampledUpdatedAt,
-              fingerprint: sentFingerprint,
-            });
-          } else if (itemResult.status === "conflict" || itemResult.status === "rejected") {
-            if (itemResult.status === "conflict") conflicts += 1;
-            else rejected += 1;
-            const safeCode = sanitizeSafeLogCode(itemResult.code, hub.envCredential);
-            rejectedStates.push({
-              streamKey: this.streamKey,
-              entityId: itemResult.dispatchId,
-              status: itemResult.status,
-              fingerprint: sentFingerprint,
-              sourceUpdatedAt: sampledUpdatedAt ?? "",
-              lastAttemptAt: attemptIso,
-              lastErrorCode: safeCode,
-              updatedAt: attemptIso,
-            });
-            this.warn(
-              `[TeamCollab] Hub recipe runs ingest item ${itemResult.status} dispatchId=${formatSafeDispatchIdForLog(itemResult.dispatchId)} code=${safeCode}`,
-            );
-          }
-        }
-        if (rejectedStates.length > 0) {
-          this.memoryStore.upsertHubSyncStates(rejectedStates);
-        }
-        if (reportedEntries.length > 0) {
-          const reportedAt = new Date(nowMs).toISOString();
-          markedReported += this.memoryStore.markDispatchesHubReportedWithSyncState(
-            reportedEntries,
-            reportedAt,
-            this.streamKey,
-          );
-        }
+        const applied = this.applyIngestOkResponse(
+          batch,
+          res.body,
+          hub,
+          attemptIso,
+          new Date(nowMs).toISOString(),
+        );
+        markedReported += applied.markedReported;
+        conflicts += applied.conflicts;
+        rejected += applied.rejected;
       }
 
       return {
@@ -1165,6 +1539,569 @@ export class HubRecipeRunsReporter {
         this.activeAbort = null;
       }
     }
+  }
+
+  /**
+   * Idempotently backfills historical terminal `bot_dispatches` (including non-recipe rows)
+   * with dual batch caps (`<= 100` items and UTF-8 body `<= 262144` bytes), inter-batch throttling,
+   * persistent resume watermark in `hub_sync_state`, and a zero-mutation `dryRun` preview mode.
+   */
+  async backfillHistoricalDispatches(
+    options: BackfillHistoricalDispatchesOptions = {},
+  ): Promise<BackfillHistoricalDispatchesResult> {
+    if (this.disposed) {
+      return { status: "disposed" };
+    }
+    const dryRun = options.dryRun === true;
+    const includeNonRecipe = options.includeNonRecipe ?? true;
+    const onlyNonRecipe = options.onlyNonRecipe === true;
+    const resumeFromWatermark = options.resumeFromWatermark ?? true;
+    const currentNowMs = (): number => options.nowMs ?? this.now();
+    const startNowMs = currentNowMs();
+    const delayMs = Math.max(0, Math.min(MAX_BACKFILL_DELAY_MS, Math.floor(options.delayMs ?? 0)));
+    const maxItemsPerBatch = Math.max(
+      1,
+      Math.min(
+        MAX_RECIPE_RUNS_INGEST_BATCH_SIZE,
+        Math.floor(options.maxItemsPerBatch ?? MAX_RECIPE_RUNS_INGEST_BATCH_SIZE),
+      ),
+    );
+    const maxBytesPerBatch = Math.max(
+      128,
+      Math.min(
+        SAFE_RECIPE_RUNS_INGEST_BODY_BYTES,
+        Math.floor(options.maxBytesPerBatch ?? SAFE_RECIPE_RUNS_INGEST_BODY_BYTES),
+      ),
+    );
+    const maxBatches =
+      options.maxBatches !== undefined && Number.isFinite(options.maxBatches)
+        ? Math.max(1, Math.floor(options.maxBatches))
+        : Number.POSITIVE_INFINITY;
+    const sampleLimit = Math.max(
+      0,
+      Math.min(20, Math.floor(options.sampleLimit ?? DEFAULT_BACKFILL_SAMPLE_COUNT)),
+    );
+    const sleepFn = options.sleep ?? sleepWithAbort;
+
+    const initialResumeCursor = resumeFromWatermark ? this.getBackfillWatermark() : null;
+
+    if (!dryRun) {
+      if (this.inFlight) {
+        return { status: "in_flight" };
+      }
+      if (startNowMs < this.nextAttemptAtMs) {
+        return {
+          status: "backoff",
+          nextAttemptAtMs: this.nextAttemptAtMs,
+          resumeCursor: initialResumeCursor,
+        };
+      }
+    }
+
+    const credResult = this.loadCredentials();
+    let hub: HubCredentials | null = null;
+    if (credResult.ok) {
+      hub = credResult.hub;
+    } else if (!dryRun) {
+      return {
+        status: "skipped",
+        reason: credResult.reason === "file_missing" ? "no_credentials" : "invalid_credentials",
+      };
+    }
+
+    const controller = new AbortController();
+    if (!dryRun) {
+      this.inFlight = true;
+      this.activeAbort = controller;
+    }
+
+    const skipped: BackfillSkippedCounts = {
+      deletedBot: 0,
+      detachedOrMismatch: 0,
+      invalid: 0,
+      oversized: 0,
+      suppressedOrAcked: 0,
+    };
+    let totalCandidates = 0;
+    let totalEligible = 0;
+    let batchesSent = 0;
+    let maxBatchItems = 0;
+    let maxBatchBytes = 0;
+    let markedReported = 0;
+    let conflicts = 0;
+    let rejected = 0;
+    let latestResumeCursor = initialResumeCursor;
+    const dryRunBatches: BackfillBatchSummary[] = [];
+    const samples: RecipeRunIngestItem[] = [];
+
+    try {
+      const allBots = this.botStore.listBots();
+      const botById = new Map<string, (typeof allBots)[number]>();
+      for (const bot of allBots) {
+        botById.set(bot.id, bot);
+      }
+
+      const attemptIso = new Date(startNowMs).toISOString();
+      let scanCursor = parseBackfillResumeCursor(initialResumeCursor);
+      const scanLimit = this.queryLimit;
+      let allSettledSoFar = true;
+
+      for (;;) {
+        if (!dryRun && this.disposed) {
+          return { status: "disposed" };
+        }
+        const chunk = this.memoryStore.listPendingHubReportDispatches(scanLimit, {
+          includeNonRecipe,
+          onlyNonRecipe,
+          terminalOnly: true,
+          excludeSyncedStreamKey: this.streamKey,
+          order: "asc",
+          afterCursor: scanCursor,
+        });
+        if (chunk.length === 0) {
+          break;
+        }
+        totalCandidates += chunk.length;
+
+        const lastScanned = chunk[chunk.length - 1]!;
+        const nextScanCursor = {
+          createdAt: lastScanned.createdAt,
+          dispatchId: lastScanned.dispatchId,
+        };
+        const persistedStates = this.loadSyncStateMap(chunk.map((dsp) => dsp.dispatchId));
+        const eligible: BotDispatchRecord[] = [];
+        const updatedAtByDispatchId = new Map<string, string>();
+        const cursorByDispatchId = new Map<string, string>();
+
+        for (const dsp of chunk) {
+          cursorByDispatchId.set(
+            dsp.dispatchId,
+            formatBackfillResumeCursor(dsp.createdAt, dsp.dispatchId),
+          );
+          const bot = botById.get(dsp.sourceBotId);
+          if (!bot) {
+            skipped.deletedBot += 1;
+            continue;
+          }
+          if (bot.hubBinding) {
+            if (bot.hubBinding.state === "detached") {
+              skipped.detachedOrMismatch += 1;
+              continue;
+            }
+            if (hub && !doesHubMatchBinding(hub, bot.hubBinding)) {
+              skipped.detachedOrMismatch += 1;
+              continue;
+            }
+          }
+          const persisted = persistedStates.get(dsp.dispatchId);
+          if (
+            persisted &&
+            (isSuppressedSyncStatus(persisted.status) || persisted.status === "acked") &&
+            persisted.sourceUpdatedAt === dsp.updatedAt
+          ) {
+            skipped.suppressedOrAcked += 1;
+            continue;
+          }
+          eligible.push(dsp);
+          updatedAtByDispatchId.set(dsp.dispatchId, dsp.updatedAt);
+        }
+
+        if (eligible.length > 0) {
+          const lookup = this.usageLedger.lookupTurnEventsForDispatches({
+            dispatchIds: eligible.map((d) => d.dispatchId),
+            agentTurns: eligible
+              .filter((d): d is BotDispatchRecord & { turnId: string } => Boolean(d.turnId))
+              .map((d) => ({ agentId: d.targetAgentId, turnId: d.turnId })),
+          });
+          const joinedRows = joinDispatchesWithTurnUsage(eligible, lookup);
+          const candidateItems: RecipeRunIngestItem[] = [];
+
+          for (const row of joinedRows) {
+            const bot = botById.get(row.dispatch.sourceBotId)!;
+            const built = buildRecipeRunIngestItem(row, {
+              scope: bot.scope,
+              ownerMemberId: bot.ownerMemberId,
+              teamSlug: bot.teamSlug,
+            });
+            const prev = persistedStates.get(row.dispatch.dispatchId);
+            if (!built.ok) {
+              skipped.invalid += 1;
+              if (!dryRun) {
+                const skipFingerprint = `local_invalid:${built.reason}`;
+                if (
+                  prev?.fingerprint !== skipFingerprint ||
+                  prev.sourceUpdatedAt !== row.dispatch.updatedAt
+                ) {
+                  this.persistSyncState({
+                    entityId: row.dispatch.dispatchId,
+                    status: "invalid",
+                    fingerprint: skipFingerprint,
+                    sourceUpdatedAt: row.dispatch.updatedAt,
+                    lastAttemptAt: attemptIso,
+                    lastErrorCode: sanitizeSafeLogCode(built.reason),
+                    updatedAt: attemptIso,
+                  });
+                  this.warn(
+                    `[TeamCollab] Hub backfill skipped dispatchId=${formatSafeDispatchIdForLog(row.dispatch.dispatchId)} reason=${built.reason}`,
+                  );
+                }
+              }
+              continue;
+            }
+            const fp = computeIngestItemFingerprint(built.item);
+            if (
+              prev &&
+              (isSuppressedSyncStatus(prev.status) || prev.status === "acked") &&
+              prev.fingerprint === fp
+            ) {
+              skipped.suppressedOrAcked += 1;
+              if (!dryRun) {
+                this.persistSyncState({
+                  entityId: built.item.dispatchId,
+                  status: prev.status,
+                  fingerprint: fp,
+                  sourceUpdatedAt: row.dispatch.updatedAt,
+                  ackedAt: prev.ackedAt,
+                  lastAttemptAt: attemptIso,
+                  lastErrorCode: prev.lastErrorCode,
+                  updatedAt: attemptIso,
+                });
+              }
+              continue;
+            }
+            candidateItems.push(built.item);
+            if (samples.length < sampleLimit) {
+              samples.push(built.item);
+            }
+          }
+
+          if (candidateItems.length > 0) {
+            const packed = packGroupedRecipeRunIngestBatches(candidateItems, {
+              maxItems: maxItemsPerBatch,
+              maxBytes: maxBytesPerBatch,
+              updatedAtByDispatchId,
+            });
+            for (const over of packed.oversized) {
+              skipped.oversized += 1;
+              if (!dryRun) {
+                this.persistSyncState({
+                  entityId: over.dispatchId,
+                  status: "oversized",
+                  fingerprint: over.fingerprint,
+                  sourceUpdatedAt: updatedAtByDispatchId.get(over.dispatchId) ?? "",
+                  lastAttemptAt: attemptIso,
+                  lastErrorCode: "OVERSIZED",
+                  updatedAt: attemptIso,
+                });
+                this.warn(
+                  `[TeamCollab] Hub backfill skipped oversized dispatchId=${formatSafeDispatchIdForLog(over.dispatchId)} bytes=${over.byteLength}`,
+                );
+              }
+            }
+
+            const eligiblePackedCount = packed.batches.reduce((sum, b) => sum + b.items.length, 0);
+            totalEligible += eligiblePackedCount;
+
+            if (dryRun) {
+              for (const batch of packed.batches) {
+                if (batch.items.length > maxBatchItems) maxBatchItems = batch.items.length;
+                if (batch.byteLength > maxBatchBytes) maxBatchBytes = batch.byteLength;
+                dryRunBatches.push({
+                  batchKind: batch.batchKind,
+                  items: batch.items.length,
+                  bytes: batch.byteLength,
+                });
+              }
+            } else {
+              const allRecipeOnlyOrPure =
+                onlyNonRecipe ||
+                packed.batches.every((b) => b.batchKind === packed.batches[0]!.batchKind);
+              for (const batch of packed.batches) {
+                if (batchesSent >= maxBatches) {
+                  return {
+                    status: "ok",
+                    totalCandidates,
+                    totalEligible,
+                    batchesSent,
+                    maxBatchItems,
+                    maxBatchBytes,
+                    markedReported,
+                    conflicts,
+                    rejected,
+                    skipped,
+                    resumeCursor: latestResumeCursor,
+                  };
+                }
+                if (batchesSent > 0 && delayMs > 0) {
+                  const keepGoing = await sleepFn(delayMs, controller.signal);
+                  if (keepGoing === false || this.disposed || controller.signal.aborted) {
+                    return { status: "disposed" };
+                  }
+                }
+                if (this.disposed) {
+                  return { status: "disposed" };
+                }
+
+                batchesSent += 1;
+                if (batch.items.length > maxBatchItems) maxBatchItems = batch.items.length;
+                if (batch.byteLength > maxBatchBytes) maxBatchBytes = batch.byteLength;
+
+                const reqNowMs = currentNowMs();
+                const { res } = await this.postGroupedBatchWithLegacyFallback({
+                  batch,
+                  hub: hub!,
+                  nowMs: reqNowMs,
+                  signal: controller.signal,
+                });
+                if (this.disposed) {
+                  return { status: "disposed" };
+                }
+                const resNowMs = currentNowMs();
+                const resAttemptIso = new Date(resNowMs).toISOString();
+
+                if (res.kind === "rate_limited") {
+                  this.nextAttemptAtMs = resNowMs + res.retryAfterMs;
+                  const safeCode = sanitizeSafeLogCode(res.code, hub!.envCredential);
+                  this.warn(
+                    `[TeamCollab] Hub backfill rate limited status=429 code=${safeCode} retryAfterMs=${res.retryAfterMs} resumeCursor=${latestResumeCursor ?? "start"}`,
+                  );
+                  return {
+                    status: "stopped",
+                    reason: "rate_limited",
+                    httpStatus: 429,
+                    code: safeCode,
+                    nextAttemptAtMs: this.nextAttemptAtMs,
+                    totalCandidates,
+                    batchesSent,
+                    maxBatchItems,
+                    maxBatchBytes,
+                    markedReported,
+                    conflicts,
+                    rejected,
+                    skipped,
+                    resumeCursor: latestResumeCursor,
+                  };
+                }
+
+                if (res.kind === "http") {
+                  const safeCode = sanitizeSafeLogCode(res.code, hub!.envCredential);
+                  if (
+                    batch.batchKind === "none" &&
+                    isLegacyHubSchemaRejection(res.status, safeCode)
+                  ) {
+                    rejected += this.recordRejectedNoneBatch(
+                      batch,
+                      resAttemptIso,
+                      res.status,
+                      safeCode,
+                    );
+                    const backoffMs = this.computeBackoffMs("transient");
+                    this.nextAttemptAtMs = resNowMs + backoffMs;
+                    return {
+                      status: "stopped",
+                      reason: "hub_needs_upgrade",
+                      httpStatus: res.status,
+                      code: safeCode,
+                      nextAttemptAtMs: this.nextAttemptAtMs,
+                      totalCandidates,
+                      batchesSent,
+                      maxBatchItems,
+                      maxBatchBytes,
+                      markedReported,
+                      conflicts,
+                      rejected,
+                      skipped,
+                      resumeCursor: latestResumeCursor,
+                    };
+                  }
+                  const isAuth = res.status === 401 || res.status === 403;
+                  const backoffMs = this.computeBackoffMs(isAuth ? "auth" : "transient");
+                  this.nextAttemptAtMs = resNowMs + backoffMs;
+                  this.warn(
+                    `[TeamCollab] Hub backfill failed status=${res.status} code=${safeCode} batchSize=${batch.items.length} bytes=${batch.byteLength} backoffMs=${backoffMs} resumeCursor=${latestResumeCursor ?? "start"}`,
+                  );
+                  return {
+                    status: "stopped",
+                    reason: isAuth ? "auth_error" : "http_error",
+                    httpStatus: res.status,
+                    code: safeCode,
+                    nextAttemptAtMs: this.nextAttemptAtMs,
+                    totalCandidates,
+                    batchesSent,
+                    maxBatchItems,
+                    maxBatchBytes,
+                    markedReported,
+                    conflicts,
+                    rejected,
+                    skipped,
+                    resumeCursor: latestResumeCursor,
+                  };
+                }
+
+                if (
+                  res.kind === "network" ||
+                  res.kind === "timeout" ||
+                  res.kind === "invalid_response"
+                ) {
+                  const backoffMs = this.computeBackoffMs("transient");
+                  this.nextAttemptAtMs = resNowMs + backoffMs;
+                  this.warn(
+                    `[TeamCollab] Hub backfill failed reason=${res.kind} batchSize=${batch.items.length} backoffMs=${backoffMs} resumeCursor=${latestResumeCursor ?? "start"}`,
+                  );
+                  return {
+                    status: "stopped",
+                    reason: res.kind,
+                    nextAttemptAtMs: this.nextAttemptAtMs,
+                    totalCandidates,
+                    batchesSent,
+                    maxBatchItems,
+                    maxBatchBytes,
+                    markedReported,
+                    conflicts,
+                    rejected,
+                    skipped,
+                    resumeCursor: latestResumeCursor,
+                  };
+                }
+
+                this.consecutiveFailures = 0;
+                this.nextAttemptAtMs = 0;
+                const applied = this.applyIngestOkResponse(
+                  batch,
+                  res.body,
+                  hub!,
+                  resAttemptIso,
+                  resAttemptIso,
+                );
+                markedReported += applied.markedReported;
+                conflicts += applied.conflicts;
+                rejected += applied.rejected;
+
+                if (applied.legacyNoneRejected > 0) {
+                  const backoffMs = this.computeBackoffMs("transient");
+                  this.nextAttemptAtMs = resNowMs + backoffMs;
+                  return {
+                    status: "stopped",
+                    reason: "hub_needs_upgrade",
+                    code: HUB_UNSUPPORTED_RECIPE_NONE,
+                    nextAttemptAtMs: this.nextAttemptAtMs,
+                    totalCandidates,
+                    batchesSent,
+                    maxBatchItems,
+                    maxBatchBytes,
+                    markedReported,
+                    conflicts,
+                    rejected,
+                    skipped,
+                    resumeCursor: latestResumeCursor,
+                  };
+                }
+
+                if (applied.unsettledCount > 0) {
+                  allSettledSoFar = false;
+                } else if (allRecipeOnlyOrPure && allSettledSoFar) {
+                  let batchMaxCursor: string | null = null;
+                  for (const item of batch.items) {
+                    const c = cursorByDispatchId.get(item.dispatchId);
+                    if (c && (!batchMaxCursor || compareSyncCursors(c, batchMaxCursor) > 0)) {
+                      batchMaxCursor = c;
+                    }
+                  }
+                  if (batchMaxCursor) {
+                    this.memoryStore.advanceHubSyncWatermark(
+                      this.backfillStreamKey,
+                      batchMaxCursor,
+                      resAttemptIso,
+                    );
+                    latestResumeCursor = this.getBackfillWatermark() ?? batchMaxCursor;
+                  }
+                }
+              }
+
+              if (!allRecipeOnlyOrPure && allSettledSoFar) {
+                const chunkEndCursor = formatBackfillResumeCursor(
+                  nextScanCursor.createdAt,
+                  nextScanCursor.dispatchId,
+                );
+                const endAttemptIso = new Date(currentNowMs()).toISOString();
+                this.memoryStore.advanceHubSyncWatermark(
+                  this.backfillStreamKey,
+                  chunkEndCursor,
+                  endAttemptIso,
+                );
+                latestResumeCursor = this.getBackfillWatermark() ?? chunkEndCursor;
+              }
+            }
+          }
+        }
+
+        scanCursor = nextScanCursor;
+        if (chunk.length < scanLimit) {
+          break;
+        }
+      }
+
+      if (dryRun) {
+        return {
+          status: "dry_run",
+          totalCandidates,
+          totalEligible,
+          estimatedBatches: dryRunBatches.length,
+          maxBatchItems,
+          maxBatchBytes,
+          batches: dryRunBatches,
+          samples,
+          skipped,
+          resumeCursor: latestResumeCursor,
+        };
+      }
+
+      return {
+        status: "ok",
+        totalCandidates,
+        totalEligible,
+        batchesSent,
+        maxBatchItems,
+        maxBatchBytes,
+        markedReported,
+        conflicts,
+        rejected,
+        skipped,
+        resumeCursor: latestResumeCursor,
+      };
+    } finally {
+      if (!dryRun) {
+        this.inFlight = false;
+        if (this.activeAbort === controller) {
+          this.activeAbort = null;
+        }
+      }
+    }
+  }
+
+  replayUnsupportedRecipeNoneRejections(): number {
+    const rejected = this.memoryStore.listHubSyncStates(this.streamKey, {
+      statuses: ["rejected"],
+    });
+    let cleared = 0;
+    for (const rec of rejected) {
+      if (rec.lastErrorCode === HUB_UNSUPPORTED_RECIPE_NONE) {
+        if (this.memoryStore.deleteHubSyncState(this.streamKey, rec.entityId)) {
+          cleared += 1;
+        }
+      }
+    }
+    if (cleared > 0) {
+      this.memoryStore.deleteHubSyncState(
+        this.backfillStreamKey,
+        HUB_SYNC_STREAM_WATERMARK_ENTITY_ID,
+      );
+    }
+    return cleared;
+  }
+
+  getBackfillWatermark(): string | null {
+    return this.memoryStore.getHubSyncWatermark(this.backfillStreamKey);
   }
 
   getSuppressedCount(): number {

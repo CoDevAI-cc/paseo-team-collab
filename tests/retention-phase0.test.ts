@@ -1207,4 +1207,62 @@ describe("Phase 0: UsageLedger hub_acked_at gate, standalone floor, and settings
     expect(row).toEqual({ turn_id: "t_old", hub_acked_at: null });
     ledger.close();
   });
+
+  it("Phase 0 R2 LOWs: guards non-ISO watermarks and clears acked_at on non-acked initial INSERT", () => {
+    const dataDir = makeTempDir("team-collab-p0-r2-low-");
+    const botStore = new BotStore({ dataDir });
+    const mem = new BotMemoryStore(botStore);
+
+    // LOW-2: initial INSERT with non-acked status must force acked_at = NULL
+    mem.upsertHubSyncStates([
+      {
+        streamKey: HUB_SYNC_STREAM_RECIPE_RUNS,
+        entityId: "dsp_init_rejected",
+        status: "rejected",
+        ackedAt: "2026-12-30T01:00:00.000Z",
+        lastErrorCode: "BAD",
+        updatedAt: "2026-12-30T01:00:00.000Z",
+      },
+      {
+        streamKey: HUB_SYNC_STREAM_RECIPE_RUNS,
+        entityId: "dsp_init_conflict",
+        status: "conflict",
+        ackedAt: "2026-12-30T01:00:00.000Z",
+        lastErrorCode: "CONFLICT",
+        updatedAt: "2026-12-30T01:00:00.000Z",
+      },
+      {
+        streamKey: HUB_SYNC_STREAM_RECIPE_RUNS,
+        entityId: "dsp_init_acked",
+        status: "acked",
+        ackedAt: "2026-12-30T01:00:00.000Z",
+        updatedAt: "2026-12-30T01:00:00.000Z",
+      },
+    ]);
+    expect(
+      mem.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_init_rejected")?.ackedAt,
+    ).toBeNull();
+    expect(
+      mem.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_init_conflict")?.ackedAt,
+    ).toBeNull();
+    expect(mem.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_init_acked")?.ackedAt).toBe(
+      "2026-12-30T01:00:00.000Z",
+    );
+
+    // LOW-1: non-ISO cursors fall back to lexicographical ordering instead of Date.parse heuristics
+    const nonIsoStream = "test_non_iso";
+    expect(mem.advanceHubSyncWatermark(nonIsoStream, "2026-01-01|dsp_0002")).toBe(true);
+    expect(mem.advanceHubSyncWatermark(nonIsoStream, "2026-01-01|dsp_0001")).toBe(false);
+    expect(mem.advanceHubSyncWatermark(nonIsoStream, "2026-01-01|dsp_0003")).toBe(true);
+    expect(mem.getHubSyncWatermark(nonIsoStream)).toBe("2026-01-01|dsp_0003");
+
+    // Full ISO timestamps compare chronologically across timezone offsets
+    const isoStream = "test_iso_tz";
+    expect(mem.advanceHubSyncWatermark(isoStream, "2026-12-30T10:00:00.000Z")).toBe(true);
+    expect(mem.advanceHubSyncWatermark(isoStream, "2026-12-30T17:00:00.000+08:00")).toBe(false);
+    expect(mem.advanceHubSyncWatermark(isoStream, "2026-12-30T19:00:00.000+08:00")).toBe(true);
+    expect(mem.getHubSyncWatermark(isoStream)).toBe("2026-12-30T19:00:00.000+08:00");
+
+    mem.close();
+  });
 });

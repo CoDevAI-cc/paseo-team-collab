@@ -979,6 +979,47 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
 
 export const BOT_MEMORY_SCHEMA_VERSION = 21;
 
+const ISO_FULL_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/;
+
+function compareOrdered<T extends number | string>(a: T, b: T): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function compareCursorTimestampPart(a: string, b: string): number {
+  if (ISO_FULL_TIMESTAMP_RE.test(a) && ISO_FULL_TIMESTAMP_RE.test(b)) {
+    const aMs = Date.parse(a);
+    const bMs = Date.parse(b);
+    if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
+      return compareOrdered(aMs, bMs);
+    }
+  }
+  return compareOrdered(a, b);
+}
+
+/**
+ * Compares sync cursors in exact keyset order:
+ * - Composite `<createdAt>|<dispatchId>` cursors compare `(createdAt, dispatchId)` as a 2-tuple
+ *   so mixed fractional precision (e.g. `Z` vs `.500Z`) never flips order on ASCII `|` (124) > `.` (46).
+ * - Full ISO-8601 cursors compare chronologically across timezone offsets.
+ */
+export function compareSyncCursors(a: string, b: string): number {
+  const aSep = a.indexOf("|");
+  const bSep = b.indexOf("|");
+  if (aSep > 0 && bSep > 0) {
+    const aTs = a.slice(0, aSep);
+    const bTs = b.slice(0, bSep);
+    const tsCmp = compareCursorTimestampPart(aTs, bTs);
+    if (tsCmp !== 0) return tsCmp;
+    const aId = a.slice(aSep + 1);
+    const bId = b.slice(bSep + 1);
+    return compareOrdered(aId, bId);
+  }
+  return compareCursorTimestampPart(a, b);
+}
+
 export const HUB_SYNC_STREAM_WATERMARK_ENTITY_ID = "__watermark__" as const;
 
 export type HubSyncStateStatus =
@@ -5435,18 +5476,26 @@ export class BotMemoryStore {
   listDispatchesByRecipe(options?: {
     recipeId?: string;
     recipeVersion?: string | null;
+    includeNonRecipe?: boolean;
+    onlyNonRecipe?: boolean;
     pendingHubReportOnly?: boolean;
     terminalOnly?: boolean;
     excludeSourceBotIds?: readonly string[];
     excludeSyncedStreamKey?: string;
+    order?: "desc" | "asc";
+    afterCursor?: { createdAt: string; dispatchId: string } | null;
     limit?: number;
   }): BotDispatchRecord[] {
     if (this.closed) return [];
-    const clauses: string[] = ["recipe_id IS NOT NULL"];
+    const clauses: string[] = [];
     const args: Array<string | number> = [];
-    if (options?.recipeId?.trim()) {
+    if (options?.onlyNonRecipe) {
+      clauses.push("recipe_id IS NULL");
+    } else if (options?.recipeId?.trim()) {
       clauses.push("recipe_id = ?");
       args.push(options.recipeId.trim());
+    } else if (!options?.includeNonRecipe) {
+      clauses.push("recipe_id IS NOT NULL");
     }
     if (options?.recipeVersion !== undefined) {
       if (options.recipeVersion === null) {
@@ -5486,15 +5535,32 @@ export class BotMemoryStore {
       );
       args.push(options.excludeSyncedStreamKey.trim());
     }
+    const order = options?.order === "asc" ? "asc" : "desc";
+    if (options?.afterCursor) {
+      const op = order === "asc" ? ">" : "<";
+      clauses.push(`(created_at ${op} ? OR (created_at = ? AND dispatch_id ${op} ?))`);
+      args.push(
+        options.afterCursor.createdAt,
+        options.afterCursor.createdAt,
+        options.afterCursor.dispatchId,
+      );
+    }
     const bounded = Number.isFinite(options?.limit)
       ? Math.max(1, Math.min(500, Math.floor(options!.limit!)))
       : 100;
     args.push(bounded);
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    let orderSql = "ORDER BY created_at DESC, rowid DESC";
+    if (order === "asc") {
+      orderSql = "ORDER BY created_at ASC, dispatch_id ASC";
+    } else if (options?.afterCursor) {
+      orderSql = "ORDER BY created_at DESC, dispatch_id DESC";
+    }
     const rows = this.db
       .prepare(
         `SELECT * FROM bot_dispatches
-         WHERE ${clauses.join(" AND ")}
-         ORDER BY created_at DESC, rowid DESC
+         ${whereSql}
+         ${orderSql}
          LIMIT ?`,
       )
       .all(...args) as Record<string, unknown>[];
@@ -5504,16 +5570,24 @@ export class BotMemoryStore {
   listPendingHubReportDispatches(
     limit = 100,
     options?: {
+      includeNonRecipe?: boolean;
+      onlyNonRecipe?: boolean;
       terminalOnly?: boolean;
       excludeSourceBotIds?: readonly string[];
       excludeSyncedStreamKey?: string;
+      order?: "desc" | "asc";
+      afterCursor?: { createdAt: string; dispatchId: string } | null;
     },
   ): BotDispatchRecord[] {
     return this.listDispatchesByRecipe({
+      includeNonRecipe: options?.includeNonRecipe,
+      onlyNonRecipe: options?.onlyNonRecipe,
       pendingHubReportOnly: true,
       terminalOnly: options?.terminalOnly,
       excludeSourceBotIds: options?.excludeSourceBotIds,
       excludeSyncedStreamKey: options?.excludeSyncedStreamKey,
+      order: options?.order,
+      afterCursor: options?.afterCursor,
       limit,
     });
   }
@@ -5817,13 +5891,15 @@ export class BotMemoryStore {
         const cleanStream = input.streamKey.trim();
         const cleanEntity = input.entityId.trim();
         if (!cleanStream || !cleanEntity) continue;
+        const normalizedStatus = normalizeHubSyncStateStatus(input.status);
+        const ackedAt = normalizedStatus === "acked" ? (input.ackedAt ?? null) : null;
         stmt.run(
           cleanStream,
           cleanEntity,
-          normalizeHubSyncStateStatus(input.status),
+          normalizedStatus,
           input.fingerprint ?? null,
           input.sourceUpdatedAt ?? null,
-          input.ackedAt ?? null,
+          ackedAt,
           input.lastAttemptAt ?? null,
           input.lastErrorCode ?? null,
           input.watermarkCursor ?? null,
@@ -5879,12 +5955,7 @@ export class BotMemoryStore {
 
   private isCursorStrictlyNewer(nextCursor: string, prevCursor: string | null): boolean {
     if (!prevCursor) return true;
-    const nextMs = Date.parse(nextCursor);
-    const prevMs = Date.parse(prevCursor);
-    if (Number.isFinite(nextMs) && Number.isFinite(prevMs)) {
-      return nextMs > prevMs;
-    }
-    return nextCursor > prevCursor;
+    return compareSyncCursors(nextCursor, prevCursor) > 0;
   }
 
   private advanceHubSyncWatermarkInner(

@@ -8,19 +8,25 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BOT_MEMORY_SCHEMA_VERSION,
   BotMemoryStore,
+  compareSyncCursors,
   type DispatchWithUsageRecord,
 } from "../server/bot-memory.js";
 import { BotStore } from "../server/bot-store.js";
 import type { HubCredentials } from "../server/hub-credentials.js";
 import {
   buildRecipeRunIngestItem,
+  HUB_SYNC_STREAM_RECIPE_RUNS,
+  HUB_UNSUPPORTED_RECIPE_NONE,
   HubRecipeRunsReporter,
+  isSafeIdentifierToken,
   MAX_RECIPE_RUNS_INGEST_BATCH_SIZE,
+  MAX_RECIPE_RUNS_INGEST_BODY_BYTES,
   packRecipeRunIngestBatches,
   parseRetryAfterMs,
   RECIPE_RUNS_INGEST_PATH,
   SAFE_RECIPE_RUNS_INGEST_BODY_BYTES,
   sanitizeIsoTimestamp,
+  UNASSIGNED_RECIPE_ID,
   type RecipeRunIngestItem,
 } from "../server/hub-recipe-runs-reporter.js";
 import { UsageLedger } from "../server/usage-ledger.js";
@@ -128,6 +134,7 @@ function makeSampleItem(index: number, missTags: string[] | null = null): Recipe
     teamSlug: null,
     sourceBotId: "bot-cto",
     targetBotId: null,
+    recipeKind: "formal",
     recipeId: "code-review",
     recipeVersion: "v1",
     recipeDigest: null,
@@ -1010,5 +1017,714 @@ describe("hub-recipe-runs-reporter (P3-3a)", () => {
     expect(sanitizeIsoTimestamp("2026-12-30T18:20:30.123456+08:00")).toBe(
       "2026-12-30T10:20:30.123Z",
     );
+  });
+
+  it("Phase 1: maps formal/adhoc/none recipeKind and blocks daily/ and double-encoded paths", () => {
+    const base = {
+      dispatchId: "dsp_kind_1",
+      sourceBotId: "bot-cto",
+      sourceThreadId: "thr_1",
+      targetAgentId: "ag_1",
+      workspaceId: "ws_1",
+      action: "create" as const,
+      status: "completed" as const,
+      notifyOnComplete: true,
+      callbackDelivered: true,
+      callbackDeliveredAt: null,
+      callbackAttempts: 1,
+      callbackLastError: null,
+      callbackRetryability: null,
+      callbackNextRetryAt: null,
+      promptPreview: "SECRET /Users/jerry/.paseo/bots.sqlite daily/2026-12-30.md",
+      resultSummary: "SECRET USER.md MEMORY.md profiles/bot-cto cdah_env_leak",
+      taskId: null,
+      turnId: null,
+      queuedBehindTurnId: null,
+      recipeDigest: null,
+      modelTier: "standard",
+      reviewScore: null,
+      reviewOutcome: null,
+      missTags: null,
+      hubReportedAt: null,
+      targetServerId: null,
+      originServerId: null,
+      createdAt: "2026-12-30T00:00:00.000Z",
+      updatedAt: "2026-12-30T00:01:00.000Z",
+      completedAt: "2026-12-30T00:01:00.000Z",
+    };
+
+    const formal = buildRecipeRunIngestItem(
+      {
+        dispatch: { ...base, recipeId: "code-review", recipeVersion: "v2" },
+        joinQuality: "unlinked",
+        joinSource: null,
+        usage: null,
+      },
+      { scope: "personal", ownerMemberId: "jerry" },
+    );
+    expect(formal.ok).toBe(true);
+    if (formal.ok) {
+      expect(formal.item.recipeKind).toBe("formal");
+      expect(formal.item.recipeId).toBe("code-review");
+      expect(formal.item.recipeVersion).toBe("v2");
+    }
+
+    const adhoc = buildRecipeRunIngestItem(
+      {
+        dispatch: { ...base, recipeId: "adhoc:QuickCheck", recipeVersion: "v7" },
+        joinQuality: "unlinked",
+        joinSource: null,
+        usage: null,
+      },
+      { scope: "personal", ownerMemberId: "jerry" },
+    );
+    expect(adhoc.ok).toBe(true);
+    if (adhoc.ok) {
+      expect(adhoc.item.recipeKind).toBe("adhoc");
+      expect(adhoc.item.recipeId).toBe("adhoc:quickcheck");
+      expect(adhoc.item.recipeVersion).toBeNull();
+    }
+
+    const none = buildRecipeRunIngestItem(
+      {
+        dispatch: { ...base, recipeId: null, recipeVersion: "v9" },
+        joinQuality: "unlinked",
+        joinSource: null,
+        usage: null,
+      },
+      { scope: "personal", ownerMemberId: "jerry" },
+    );
+    expect(none.ok).toBe(true);
+    if (none.ok) {
+      expect(none.item.recipeKind).toBe("none");
+      expect(none.item.recipeId).toBe(UNASSIGNED_RECIPE_ID);
+      expect(none.item.recipeVersion).toBeNull();
+    }
+
+    // Non-empty malformed / sensitive recipeId must fail closed (never downgraded to __unassigned__)
+    for (const badId of [
+      "daily/2026-12-30.md",
+      "daily%2F2026-12-30.md",
+      "daily%252F2026-12-30.md",
+      "%252FUsers%252Fjerry",
+      "MEMORY.md",
+      "USER.md",
+      "profiles/bot-cto",
+      "../secrets.json",
+    ]) {
+      expect(isSafeIdentifierToken(badId)).toBe(false);
+      expect(
+        buildRecipeRunIngestItem(
+          {
+            dispatch: { ...base, recipeId: badId, recipeVersion: null },
+            joinQuality: "unlinked",
+            joinSource: null,
+            usage: null,
+          },
+          { scope: "personal", ownerMemberId: "jerry" },
+        ),
+      ).toEqual({ ok: false, reason: "invalid_recipe_id" });
+    }
+  });
+
+  it("Phase 1: handles legacy Hub 400/422 rejections for none/__unassigned__ without blocking formal/adhoc uploads", async () => {
+    const { botStore, memoryStore, usageLedger } = setupStores();
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_formal_ok",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag_formal",
+      action: "create",
+      recipeId: "code-review",
+      recipeVersion: "v1",
+      createdAt: "2026-12-30T00:01:00.000Z",
+    });
+    memoryStore.updateBotDispatchStatus("dsp_formal_ok", { status: "completed" });
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_none_legacy",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag_none",
+      action: "create",
+      recipeId: null,
+      createdAt: "2026-12-30T00:02:00.000Z",
+    });
+    memoryStore.updateBotDispatchStatus("dsp_none_legacy", { status: "completed" });
+
+    const seenPayloads: Array<{ items: Array<Record<string, unknown>> }> = [];
+    let hubUpgraded = false;
+    const warnings: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+        items: Array<Record<string, unknown>>;
+      };
+      seenPayloads.push(parsed);
+      if (!hubUpgraded) {
+        if (parsed.items.some((i) => i.recipeId === UNASSIGNED_RECIPE_ID)) {
+          return jsonResponse({ ok: false, code: "INVALID_FIELD", error: "bad recipeId" }, 422);
+        }
+        if (parsed.items.some((i) => "recipeKind" in i)) {
+          return jsonResponse(
+            { ok: false, code: "INVALID_FIELD", error: "unknown recipeKind" },
+            400,
+          );
+        }
+      }
+      return jsonResponse(
+        makeOkBody(
+          parsed.items.map((item, index) => ({
+            index,
+            dispatchId: String(item.dispatchId),
+            status: "inserted" as const,
+          })),
+        ),
+      );
+    });
+
+    const reporter = new HubRecipeRunsReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchMock,
+      warn: (msg) => warnings.push(msg),
+    });
+
+    const res1 = await reporter.flush(Date.parse("2026-12-30T01:00:00.000Z"));
+    expect(res1).toEqual({
+      status: "ok",
+      batchesSent: 2,
+      markedReported: 1,
+      conflicts: 0,
+      rejected: 1,
+      skippedOversized: 0,
+    });
+    // Formal batch succeeded via legacy strip fallback; none batch was safely rejected without blocking
+    expect(memoryStore.getBotDispatch("dsp_formal_ok")?.hubReportedAt).not.toBeNull();
+    expect(memoryStore.getBotDispatch("dsp_none_legacy")?.hubReportedAt).toBeNull();
+    const syncRow = memoryStore.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_none_legacy");
+    expect(syncRow?.status).toBe("rejected");
+    expect(syncRow?.lastErrorCode).toBe(HUB_UNSUPPORTED_RECIPE_NONE);
+    expect(warnings.some((w) => w.includes("recipe_kind='none'"))).toBe(true);
+    // Verify legacy retry stripped recipeKind
+    expect(seenPayloads[1]?.items[0]).not.toHaveProperty("recipeKind");
+
+    // Once Hub upgrades and replay marker is cleared, the none dispatch uploads cleanly
+    hubUpgraded = true;
+    expect(reporter.replayUnsupportedRecipeNoneRejections()).toBe(1);
+    const res2 = await reporter.flush(Date.parse("2026-12-30T01:01:00.000Z"));
+    expect(res2).toMatchObject({ status: "ok", markedReported: 1, rejected: 0 });
+    expect(memoryStore.getBotDispatch("dsp_none_legacy")?.hubReportedAt).not.toBeNull();
+
+    reporter.dispose();
+    memoryStore.close();
+    usageLedger.close();
+  });
+
+  it("Phase 1: backfills 1894 dirty non-recipe dispatches with dryRun, dual caps, redaction, rate limit, backoff resume, and idempotency", async () => {
+    const { botStore, memoryStore, usageLedger } = setupStores();
+    const totalRows = 1894;
+    const baseMs = Date.parse("2026-10-01T00:00:00.000Z");
+    const dirtyPrompt = [
+      "SUPER_SECRET_PROMPT_MARKER",
+      "/Users/jerry/.paseo/bots.sqlite",
+      "/home/dev/.ssh/id_rsa",
+      "usage.sqlite",
+      "cdah_env_super_secret_999999",
+      "MEMORY.md",
+      "daily/2026-10-01.md",
+      "USER.md",
+      "profiles/bot-cto/SOUL.md",
+      "x".repeat(400),
+    ].join(" ");
+    const dirtySummary =
+      "SUPER_SECRET_SUMMARY_MARKER /Users/alice/secret ~/.paseo/secrets.json daily/2026-10-02.md MEMORY.md USER.md profiles/x";
+
+    for (let i = 0; i < totalRows; i += 1) {
+      const id = `dsp_hist_${String(i).padStart(4, "0")}`;
+      const ts = new Date(baseMs + i * 1_000).toISOString();
+      memoryStore.createBotDispatch({
+        dispatchId: id,
+        sourceBotId: "bot-cto",
+        targetAgentId: `ag_hist_${i}`,
+        action: "create",
+        promptPreview: dirtyPrompt,
+        recipeId: null,
+        createdAt: ts,
+      });
+      memoryStore.updateBotDispatchStatus(id, {
+        status: i % 5 === 0 ? "failed" : "completed",
+        resultSummary: dirtySummary,
+        completedAt: ts,
+        updatedAt: ts,
+      });
+    }
+
+    const forbiddenSubstrings = [
+      "SUPER_SECRET_PROMPT_MARKER",
+      "SUPER_SECRET_SUMMARY_MARKER",
+      "prompt_preview",
+      "promptPreview",
+      "result_summary",
+      "resultSummary",
+      "/Users/",
+      "/home/",
+      "~/.paseo",
+      "bots.sqlite",
+      "usage.sqlite",
+      "cdah_env_",
+      "MEMORY.md",
+      "daily/",
+      "USER.md",
+      "profiles/",
+      FAKE_CREDENTIAL,
+    ];
+
+    const sentBatches: Array<{ body: string; byteLength: number; items: RecipeRunIngestItem[] }> =
+      [];
+    const sleepCalls: number[] = [];
+    let fail429Once = true;
+
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = String(init?.body ?? "");
+      const byteLength = Buffer.byteLength(body, "utf8");
+      const parsed = JSON.parse(body) as { items: RecipeRunIngestItem[] };
+      if (fail429Once && sentBatches.length === 2) {
+        fail429Once = false;
+        return jsonResponse({ ok: false, code: "RATE_LIMITED", retry_after: 5 }, 429, {
+          "Retry-After": "5",
+        });
+      }
+      sentBatches.push({ body, byteLength, items: parsed.items });
+      return jsonResponse(
+        makeOkBody(
+          parsed.items.map((item, index) => ({
+            index,
+            dispatchId: item.dispatchId,
+            status: index % 17 === 0 ? ("duplicate" as const) : ("inserted" as const),
+          })),
+        ),
+      );
+    });
+
+    const reporter = new HubRecipeRunsReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchMock,
+      warn: () => {},
+    });
+
+    // 1. dryRun: zero HTTP calls, zero DB writes
+    const dryRun = await reporter.backfillHistoricalDispatches({
+      dryRun: true,
+      onlyNonRecipe: true,
+    });
+    expect(dryRun.status).toBe("dry_run");
+    if (dryRun.status === "dry_run") {
+      expect(dryRun.totalCandidates).toBe(totalRows);
+      expect(dryRun.totalEligible).toBe(totalRows);
+      expect(dryRun.estimatedBatches).toBeGreaterThanOrEqual(19);
+      expect(dryRun.maxBatchItems).toBeLessThanOrEqual(MAX_RECIPE_RUNS_INGEST_BATCH_SIZE);
+      expect(dryRun.maxBatchBytes).toBeLessThanOrEqual(MAX_RECIPE_RUNS_INGEST_BODY_BYTES);
+      expect(dryRun.samples.length).toBeGreaterThan(0);
+      expect(dryRun.samples.length).toBeLessThanOrEqual(5);
+      const samplesJson = JSON.stringify(dryRun.samples);
+      for (const bad of forbiddenSubstrings) {
+        expect(samplesJson).not.toContain(bad);
+      }
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(reporter.getAckedCount()).toBe(0);
+    expect(reporter.getBackfillWatermark()).toBeNull();
+
+    // 2. Real run hits 429 after 2 batches -> backs off and preserves watermark
+    const t0 = Date.parse("2026-12-30T10:00:00.000Z");
+    const firstAttempt = await reporter.backfillHistoricalDispatches({
+      onlyNonRecipe: true,
+      delayMs: 25,
+      nowMs: t0,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+        return true;
+      },
+    });
+    expect(firstAttempt).toMatchObject({
+      status: "stopped",
+      reason: "rate_limited",
+      httpStatus: 429,
+      batchesSent: 3,
+      markedReported: 200,
+    });
+    const savedWatermark = reporter.getBackfillWatermark();
+    expect(savedWatermark).toContain("|dsp_hist_0199");
+
+    // 3. Resume after Retry-After finishes remaining 1694 rows with zero duplicates
+    const resumed = await reporter.backfillHistoricalDispatches({
+      onlyNonRecipe: true,
+      delayMs: 25,
+      nowMs: t0 + 5_000,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+        return true;
+      },
+    });
+    expect(resumed.status).toBe("ok");
+    if (resumed.status === "ok") {
+      expect(resumed.markedReported).toBe(totalRows - 200);
+      expect(resumed.batchesSent).toBeGreaterThanOrEqual(17);
+      expect(resumed.maxBatchItems).toBeLessThanOrEqual(MAX_RECIPE_RUNS_INGEST_BATCH_SIZE);
+      expect(resumed.maxBatchBytes).toBeLessThanOrEqual(MAX_RECIPE_RUNS_INGEST_BODY_BYTES);
+    }
+
+    expect(sentBatches.length).toBeGreaterThanOrEqual(19);
+    const seenIds = new Set<string>();
+    for (const batch of sentBatches) {
+      expect(batch.items.length).toBeLessThanOrEqual(MAX_RECIPE_RUNS_INGEST_BATCH_SIZE);
+      expect(batch.byteLength).toBeLessThanOrEqual(MAX_RECIPE_RUNS_INGEST_BODY_BYTES);
+      for (const bad of forbiddenSubstrings) {
+        expect(batch.body).not.toContain(bad);
+      }
+      for (const item of batch.items) {
+        expect(item.recipeKind).toBe("none");
+        expect(item.recipeId).toBe(UNASSIGNED_RECIPE_ID);
+        expect(item.recipeVersion).toBeNull();
+        expect(seenIds.has(item.dispatchId)).toBe(false);
+        seenIds.add(item.dispatchId);
+      }
+    }
+    expect(seenIds.size).toBe(totalRows);
+    expect(sleepCalls.length).toBeGreaterThanOrEqual(17);
+    expect(sleepCalls.every((ms) => ms === 25)).toBe(true);
+
+    // 4. Second execution (both watermark-resumed and full rescan) is idempotent: 0 uploads
+    const callsAfterComplete = fetchMock.mock.calls.length;
+    const replay1 = await reporter.backfillHistoricalDispatches({
+      onlyNonRecipe: true,
+      nowMs: t0 + 10_000,
+    });
+    expect(replay1).toMatchObject({ status: "ok", batchesSent: 0, markedReported: 0 });
+    const replay2 = await reporter.backfillHistoricalDispatches({
+      onlyNonRecipe: true,
+      resumeFromWatermark: false,
+      nowMs: t0 + 11_000,
+    });
+    expect(replay2).toMatchObject({ status: "ok", batchesSent: 0, markedReported: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(callsAfterComplete);
+    expect(reporter.getAckedCount()).toBe(totalRows);
+
+    reporter.dispose();
+    memoryStore.close();
+    usageLedger.close();
+  });
+
+  it("R1 H1/M3/L5/L6: handles item-level legacy none rejection, unsettled rows, dynamic clock backoff, mixed-precision cursors, null digest, and non-JSON 400", async () => {
+    const { botStore, memoryStore, usageLedger } = setupStores();
+    const fakeDigest = crypto.createHash("sha256").update("formal-digest").digest("hex");
+
+    // L6: recipeKind="none" must force recipeDigest = null
+    const noneDigestBuilt = buildRecipeRunIngestItem(
+      {
+        dispatch: {
+          dispatchId: "dsp_none_digest",
+          sourceBotId: "bot-cto",
+          sourceThreadId: "thr_1",
+          targetAgentId: "ag_1",
+          workspaceId: "ws_1",
+          action: "create",
+          status: "completed",
+          notifyOnComplete: true,
+          callbackDelivered: true,
+          callbackDeliveredAt: null,
+          callbackAttempts: 0,
+          callbackLastError: null,
+          callbackRetryability: null,
+          callbackNextRetryAt: null,
+          promptPreview: "secret",
+          resultSummary: "secret",
+          taskId: null,
+          turnId: null,
+          queuedBehindTurnId: null,
+          recipeId: null,
+          recipeVersion: null,
+          recipeDigest: fakeDigest,
+          modelTier: null,
+          reviewScore: null,
+          reviewOutcome: null,
+          missTags: null,
+          hubReportedAt: null,
+          targetServerId: null,
+          originServerId: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+          updatedAt: "2026-10-01T00:00:01.000Z",
+          completedAt: "2026-10-01T00:00:01.000Z",
+        },
+        joinQuality: "unlinked",
+        joinSource: null,
+        usage: null,
+      },
+      { scope: "personal", ownerMemberId: "jerry" },
+    );
+    expect(noneDigestBuilt.ok).toBe(true);
+    if (noneDigestBuilt.ok) {
+      expect(noneDigestBuilt.item.recipeKind).toBe("none");
+      expect(noneDigestBuilt.item.recipeDigest).toBeNull();
+    }
+
+    // L5: composite cursor comparison handles mixed fractional precision chronologically
+    expect(
+      compareSyncCursors("2026-10-01T00:00:00.500Z|dsp_0", "2026-10-01T00:00:00Z|dsp_1"),
+    ).toBeGreaterThan(0);
+    expect(
+      compareSyncCursors("2026-10-01T00:00:00Z|dsp_2", "2026-10-01T00:00:00Z|dsp_1"),
+    ).toBeGreaterThan(0);
+    expect(
+      memoryStore.advanceHubSyncWatermark("test_mixed_cursor", "2026-10-01T00:00:00.500Z|dsp_0"),
+    ).toBe(true);
+    expect(
+      memoryStore.advanceHubSyncWatermark("test_mixed_cursor", "2026-10-01T00:00:00Z|dsp_9"),
+    ).toBe(false);
+    expect(memoryStore.getHubSyncWatermark("test_mixed_cursor")).toBe(
+      "2026-10-01T00:00:00.500Z|dsp_0",
+    );
+
+    // Seed 2 non-recipe dispatches
+    for (const [id, ts] of [
+      ["dsp_h1_0", "2026-10-01T00:00:01.000Z"],
+      ["dsp_h1_1", "2026-10-01T00:00:02.000Z"],
+    ] as const) {
+      memoryStore.createBotDispatch({
+        dispatchId: id,
+        sourceBotId: "bot-cto",
+        targetAgentId: `ag_${id}`,
+        action: "create",
+        recipeId: null,
+        createdAt: ts,
+      });
+      memoryStore.updateBotDispatchStatus(id, {
+        status: "completed",
+        completedAt: ts,
+        updatedAt: ts,
+      });
+    }
+
+    // L6: non-JSON gateway 400 must NOT be treated as legacy Hub schema rejection
+    let clockMs = Date.parse("2026-12-30T10:00:00.000Z");
+    let phase: "gw_400" | "item_legacy" | "unsettled" | "rate_limit" | "ok" = "gw_400";
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { items: RecipeRunIngestItem[] };
+      if (phase === "gw_400") {
+        return new Response("Bad Request from proxy", { status: 400 });
+      }
+      if (phase === "item_legacy") {
+        return jsonResponse(
+          makeOkBody(
+            parsed.items.map((item, index) =>
+              index === 0
+                ? { index, dispatchId: item.dispatchId, status: "inserted" as const }
+                : {
+                    index,
+                    dispatchId: item.dispatchId,
+                    status: "rejected" as const,
+                    code: "INVALID_RECIPE_ID",
+                    error: "unsupported",
+                  },
+            ),
+          ),
+        );
+      }
+      if (phase === "unsettled") {
+        // Omit second item from results to simulate unsettled item
+        return jsonResponse(
+          makeOkBody([
+            { index: 0, dispatchId: parsed.items[0]!.dispatchId, status: "inserted" as const },
+          ]),
+        );
+      }
+      if (phase === "rate_limit") {
+        clockMs += 120_000;
+        return jsonResponse({ ok: false, code: "RATE_LIMITED" }, 429, { "Retry-After": "10" });
+      }
+      return jsonResponse(
+        makeOkBody(
+          parsed.items.map((item, index) => ({
+            index,
+            dispatchId: item.dispatchId,
+            status: "inserted" as const,
+          })),
+        ),
+      );
+    });
+
+    const reporter = new HubRecipeRunsReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchMock,
+      now: () => clockMs,
+      warn: () => {},
+    });
+
+    // Non-JSON 400 stops with http_error (not hub_needs_upgrade) and writes no rejected sync state
+    const gwRes = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(gwRes).toMatchObject({ status: "stopped", reason: "http_error", httpStatus: 400 });
+    expect(memoryStore.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_h1_0")).toBeNull();
+    expect(memoryStore.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_h1_1")).toBeNull();
+
+    // H1: item-level 200 rejected INVALID_RECIPE_ID stops with hub_needs_upgrade without advancing watermark
+    clockMs = reporter.getNextAttemptAtMs();
+    phase = "item_legacy";
+    const legacyRes = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(legacyRes).toMatchObject({
+      status: "stopped",
+      reason: "hub_needs_upgrade",
+      code: HUB_UNSUPPORTED_RECIPE_NONE,
+      markedReported: 1,
+      rejected: 1,
+    });
+    expect(reporter.getBackfillWatermark()).toBeNull();
+    expect(
+      memoryStore.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_h1_1")?.lastErrorCode,
+    ).toBe(HUB_UNSUPPORTED_RECIPE_NONE);
+
+    // replayUnsupportedRecipeNoneRejections clears both rejected state and backfill watermark
+    memoryStore.advanceHubSyncWatermark(
+      `${HUB_SYNC_STREAM_RECIPE_RUNS}:backfill`,
+      "2026-10-01T00:00:02.000Z|dsp_h1_1",
+    );
+    expect(reporter.replayUnsupportedRecipeNoneRejections()).toBe(1);
+    expect(reporter.getBackfillWatermark()).toBeNull();
+
+    // M3: dynamic clock advances during in-flight request before 429 response
+    clockMs = reporter.getNextAttemptAtMs();
+    const beforeReqMs = clockMs;
+    phase = "rate_limit";
+    const rlRes = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(rlRes).toMatchObject({ status: "stopped", reason: "rate_limited", httpStatus: 429 });
+    expect(reporter.getNextAttemptAtMs()).toBe(beforeReqMs + 120_000 + 10_000);
+
+    // H1: partial unsettled response does NOT advance backfill watermark
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_h1_2",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag_dsp_h1_2",
+      action: "create",
+      recipeId: null,
+      createdAt: "2026-10-01T00:00:03.000Z",
+    });
+    memoryStore.updateBotDispatchStatus("dsp_h1_2", {
+      status: "completed",
+      completedAt: "2026-10-01T00:00:03.000Z",
+      updatedAt: "2026-10-01T00:00:03.000Z",
+    });
+    clockMs = reporter.getNextAttemptAtMs();
+    phase = "unsettled";
+    const unsettledRes = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(unsettledRes).toMatchObject({ status: "ok", markedReported: 1 });
+    expect(reporter.getBackfillWatermark()).toBeNull();
+
+    // Final run completes remaining unsettled row cleanly
+    phase = "ok";
+    const finalRes = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(finalRes).toMatchObject({ status: "ok", markedReported: 1 });
+    expect(reporter.getBackfillWatermark()).toBe("2026-10-01T00:00:03.000Z|dsp_h1_2");
+
+    reporter.dispose();
+    memoryStore.close();
+    usageLedger.close();
+  });
+
+  it("R2 F1 & F3b: keeps backfill watermark pinned across chunks when chunk 1 has unsettled or duplicate-masked results", async () => {
+    const { botStore, memoryStore, usageLedger } = setupStores();
+    const baseMs = Date.parse("2026-11-01T00:00:00.000Z");
+    // 5 rows with queryLimit = 2 -> 3 chunks: [0,1], [2,3], [4]
+    for (let i = 0; i < 5; i += 1) {
+      const id = `dsp_mc_${i}`;
+      const ts = new Date(baseMs + i * 1_000).toISOString();
+      memoryStore.createBotDispatch({
+        dispatchId: id,
+        sourceBotId: "bot-cto",
+        targetAgentId: `ag_mc_${i}`,
+        action: "create",
+        recipeId: null,
+        createdAt: ts,
+      });
+      memoryStore.updateBotDispatchStatus(id, {
+        status: "completed",
+        completedAt: ts,
+        updatedAt: ts,
+      });
+    }
+
+    let callIdx = 0;
+    let mode: "unsettled_chunk1" | "ok" = "unsettled_chunk1";
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { items: RecipeRunIngestItem[] };
+      callIdx += 1;
+      if (mode === "unsettled_chunk1" && callIdx === 1) {
+        // Return row 0 TWICE as conflict and omit row 1 -> F3b dedup must still report unsettledCount=1
+        const dupId = parsed.items[0]!.dispatchId;
+        return jsonResponse(
+          makeOkBody([
+            {
+              index: 0,
+              dispatchId: dupId,
+              status: "conflict" as const,
+              code: "CONFLICT_SCORE",
+              error: "dup-1",
+            },
+            {
+              index: 1,
+              dispatchId: dupId,
+              status: "conflict" as const,
+              code: "CONFLICT_SCORE",
+              error: "dup-2",
+            },
+          ]),
+        );
+      }
+      return jsonResponse(
+        makeOkBody(
+          parsed.items.map((item, index) => ({
+            index,
+            dispatchId: item.dispatchId,
+            status: "inserted" as const,
+          })),
+        ),
+      );
+    });
+
+    const reporter = new HubRecipeRunsReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchMock,
+      queryLimit: 2,
+      warn: () => {},
+    });
+
+    // Chunk 1 has unsettled dsp_mc_1; Chunks 2 & 3 succeed completely.
+    // Watermark must NOT advance past Chunk 1!
+    const run1 = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(run1).toMatchObject({
+      status: "ok",
+      batchesSent: 3,
+      markedReported: 3,
+      conflicts: 1,
+    });
+    expect(reporter.getBackfillWatermark()).toBeNull();
+    expect(memoryStore.getBotDispatch("dsp_mc_1")?.hubReportedAt).toBeNull();
+    expect(memoryStore.getBotDispatch("dsp_mc_4")?.hubReportedAt).not.toBeNull();
+
+    // Next run retries only dsp_mc_1 (all others already acked/conflicted) and advances watermark
+    mode = "ok";
+    const run2 = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(run2).toMatchObject({ status: "ok", batchesSent: 1, markedReported: 1 });
+    expect(reporter.getBackfillWatermark()).toBe("2026-11-01T00:00:01.000Z|dsp_mc_1");
+
+    reporter.dispose();
+    memoryStore.close();
+    usageLedger.close();
   });
 });

@@ -935,7 +935,7 @@ export const TeamCollabSettingsSchema = z.object({
     .refine((val) => !val || isValidPluginWebBaseUrl(val), "Invalid HTTP(S) web base URL")
     .optional()
     .catch(undefined),
-  topologySyncEnabled: z.boolean().catch(false).default(false),
+  topologySyncEnabled: z.boolean().optional().catch(false),
   topologySyncPaseoUrl: z
     .string()
     .trim()
@@ -970,7 +970,6 @@ export const DEFAULT_TEAM_COLLAB_SETTINGS: TeamCollabSettings = {
   hostAdminMemberIds: [],
   teamMetadata: {},
   prActivityWatchEnabled: false,
-  topologySyncEnabled: false,
   topologySyncPaseoUrl: "",
 };
 
