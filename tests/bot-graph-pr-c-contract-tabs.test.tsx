@@ -413,20 +413,22 @@ describe("PR-C: edge filter linkage, 4-tab drawer, desktop resize, and enriched 
     // Inject a malicious javascript: PR URL to ensure thread card drops it safely
     const modifiedOps = {
       ...opsBot,
-      threadSummaries: opsBot.threadSummaries.map((thr, idx) =>
-        idx === 0
-          ? {
-              ...thr,
-              lastReplySnippet: "Deploy check Bearer supersecret999\nline 2",
-              relatedPrUrl: "https://github.com/acme-corp/platform-hub/pull/412",
-            }
-          : idx === 1
-            ? {
-                ...thr,
-                relatedPrUrl: "javascript:alert(1)",
-              }
-            : thr,
-      ),
+      threadSummaries: opsBot.threadSummaries.map((thr, idx) => {
+        if (idx === 0) {
+          return {
+            ...thr,
+            lastReplySnippet: "Deploy check Bearer supersecret999\nline 2",
+            relatedPrUrl: "https://github.com/acme-corp/platform-hub/pull/412",
+          };
+        }
+        if (idx === 1) {
+          return {
+            ...thr,
+            relatedPrUrl: "javascript:alert(1)",
+          };
+        }
+        return thr;
+      }),
     };
 
     let tree!: TestRenderer.ReactTestRenderer;

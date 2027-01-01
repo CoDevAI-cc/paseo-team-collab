@@ -10873,23 +10873,21 @@ function buildShowcaseBotTopologyCommandCenterV3(
     const isEvent = idx % 6 === 5;
     const isAnomaly = idx === 5 || idx === 20 || idx === 8 || idx === 14;
     const botShort = owner.botId.replace("acme-", "").toUpperCase();
+    let triggerName = isEvent ? `Event hook #${num}` : `Scheduled check #${num}`;
+    let triggerLabel = isEvent
+      ? `Event hook #${num} (${botShort})`
+      : `Scheduled check #${num} (${botShort})`;
+    if (idx === 0) {
+      triggerName = "Staging health probe";
+      triggerLabel = `Staging health probe (${botShort})`;
+    }
     return {
       nodeKey: `trig:${isEvent ? "event" : "schedule"}:${owner.botId}:sch_${String(num).padStart(2, "0")}`,
       kind: isEvent ? "event" : "schedule",
       sourceKind: isEvent ? "event" : "schedule",
       triggerId: idx === 0 ? "sch_cc_ops_guard" : `trig_${String(num).padStart(2, "0")}`,
-      name:
-        idx === 0
-          ? "Staging health probe"
-          : isEvent
-            ? `Event hook #${num}`
-            : `Scheduled check #${num}`,
-      label:
-        idx === 0
-          ? `Staging health probe (${botShort})`
-          : isEvent
-            ? `Event hook #${num} (${botShort})`
-            : `Scheduled check #${num} (${botShort})`,
+      name: triggerName,
+      label: triggerLabel,
       botId: owner.botId,
       botName: botShort,
       schedule: isEvent ? null : `*/${((idx % 4) + 1) * 15} * * * *`,
