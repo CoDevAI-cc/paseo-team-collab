@@ -5117,4 +5117,283 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       expect(merged.map((d) => d.delegationId)).toEqual(["del_batch_new", "del_batch_old"]);
     });
   });
+
+  describe("PR-E1: read-only workspace card batch enrichment & zero N+1", () => {
+    it("enriches workspace cards with batch joins, single hosts.list call, listThreadsForBots, privacy guards, and strict PR URL sanitization", async () => {
+      const cto = makeTeamBot("bot-cto", "CTO", "alice");
+      const ops = makeTeamBot("bot-ops", "OPS", "alice");
+      const alicePriv = makeBotDefinition({
+        id: "bot-alice-secret",
+        name: "Alice Private Bot",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_secret_primary",
+      });
+      botStore.upsertBot(cto);
+      botStore.upsertBot(ops);
+      botStore.upsertBot(alicePriv);
+
+      const nowMs = Date.parse("2027-01-01T12:00:00.000Z");
+      const startedAtIso = "2027-01-01T11:42:00.000Z";
+
+      memoryStore.upsertThread({
+        threadId: "thr_cto",
+        botId: cto.id,
+        agentId: cto.primaryAgentId!,
+        title: "CTO main",
+        isPrimary: true,
+        createdByMemberId: "alice",
+        createdAt: "2027-01-01T10:00:00.000Z",
+        lastActivityAt: "2027-01-01T11:50:00.000Z",
+      });
+      memoryStore.upsertThread({
+        threadId: "thr_ops",
+        botId: ops.id,
+        agentId: ops.primaryAgentId!,
+        title: "OPS main",
+        isPrimary: true,
+        createdByMemberId: "alice",
+        createdAt: "2027-01-01T10:00:00.000Z",
+        lastActivityAt: "2027-01-01T11:50:00.000Z",
+      });
+
+      const longTitle = `Sync multi-host topology cards ${"detail ".repeat(24)}end`;
+      const visTask = memoryStore.createTask({
+        taskId: "tsk_ws_e1_a",
+        title: longTitle,
+        ownerBotId: ops.id,
+        requesterKind: "bot",
+        requesterId: `bot:${cto.id}`,
+        sourceThreadId: "thr_cto",
+        status: "in_progress",
+        nowIso: "2027-01-01T11:55:00.000Z",
+      });
+      memoryStore.addTaskLink({
+        taskId: visTask.taskId,
+        kind: "workspace",
+        targetId: "ws-e1-1",
+        workspaceId: "ws-e1-1",
+        relation: "executes",
+        nowIso: "2027-01-01T11:00:00.000Z",
+      });
+
+      const privTask = memoryStore.createTask({
+        taskId: "tsk_ws_e1_secret",
+        title: "TOP SECRET PRIVATE TASK",
+        ownerBotId: alicePriv.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        status: "in_progress",
+        nowIso: "2027-01-01T11:59:00.000Z",
+      });
+      memoryStore.addTaskLink({
+        taskId: privTask.taskId,
+        kind: "workspace",
+        targetId: "ws-e1-2",
+        workspaceId: "ws-e1-2",
+        relation: "executes",
+        nowIso: "2027-01-01T11:00:00.000Z",
+      });
+
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_e1_1",
+        sourceBotId: cto.id,
+        sourceThreadId: "thr_cto",
+        targetAgentId: "ag_worker_1",
+        workspaceId: "ws-e1-1",
+        targetServerId: "build-node-01",
+        originServerId: "mac-studio-01",
+        action: "create",
+        promptPreview: "Implement PR-E1",
+        createdAt: "2027-01-01T11:40:00.000Z",
+      });
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_e1_2",
+        sourceBotId: ops.id,
+        sourceThreadId: "thr_ops",
+        targetAgentId: "ag_worker_2",
+        workspaceId: "ws-e1-2",
+        targetServerId: "build-node-02",
+        originServerId: "mac-studio-01",
+        action: "create",
+        promptPreview: "Inspect offline host",
+        createdAt: "2027-01-01T11:45:00.000Z",
+      });
+
+      const listThreadsForBotsSpy = vi.spyOn(memoryStore, "listThreadsForBots");
+      const listThreadsSpy = vi.spyOn(memoryStore, "listThreads");
+      const listWsTasksSpy = vi.spyOn(memoryStore, "listTaskSummariesByWorkspaceIds");
+      const listWsDispatchesSpy = vi.spyOn(memoryStore, "listLatestDispatchesByWorkspaceIds");
+      const hostsListMock = vi.fn(async () => ({
+        self: { serverId: "mac-studio-01", label: "Mac Studio" },
+        hosts: [
+          { serverId: "build-node-01", label: "Node 1", status: "online" },
+          { serverId: "build-node-02", label: "Node 2", status: "offline" },
+        ],
+      }));
+
+      const graphService = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+        getPaseo: () => ({
+          hosts: { list: hostsListMock },
+          agents: {
+            list: async () => ({
+              entries: [
+                {
+                  id: "ag_worker_1",
+                  title: "Worker 1",
+                  status: "running",
+                  workspaceId: "ws-e1-1",
+                  provider: "antigravity",
+                  model: "gemini-helium",
+                  thinkingOptionId: "high",
+                  activeTurn: { id: "turn_1", startedAt: startedAtIso },
+                },
+                {
+                  id: "ag_worker_2",
+                  title: "Worker 2",
+                  status: "running",
+                  workspaceId: "ws-e1-2",
+                  provider: "codex",
+                  model: "gpt-5.4",
+                  thinkingOptionId: "medium",
+                  activeTurn: { id: "turn_2", startedAt: "2027-01-01T11:50:00.000Z" },
+                },
+              ],
+            }),
+          },
+          workspaces: {
+            list: async () => ({
+              entries: [
+                {
+                  id: "ws-e1-1",
+                  name: "platform-hub",
+                  projectDisplayName: "platform-hub",
+                  branch: "feat/ws-cards",
+                  hostId: "build-node-01",
+                  isDirty: true,
+                  changeRequest: {
+                    state: "open",
+                    url: "https://github.com/acme-corp/platform-hub/pull/412",
+                  },
+                },
+                {
+                  id: "ws-e1-2",
+                  name: "ops-runner",
+                  projectDisplayName: "ops-runner",
+                  branch: "fix/offline",
+                  hostId: "build-node-02",
+                  isDirty: false,
+                  changeRequest: {
+                    state: "draft",
+                    url: "javascript:alert(1)",
+                  },
+                },
+              ],
+            }),
+          },
+        }),
+      });
+
+      const topo = await graphService.getTopology({
+        actorMemberId: "bob",
+        mode: "live",
+        nowMs,
+      });
+
+      // Zero N+1 checks on getThreadsByBotMap, hosts.list, and workspace batch joins
+      expect(hostsListMock).toHaveBeenCalledTimes(1);
+      expect(listThreadsForBotsSpy).toHaveBeenCalled();
+      const batchedBotIds = listThreadsForBotsSpy.mock.calls.flatMap((args) => args[0] ?? []);
+      expect(batchedBotIds).toContain(cto.id);
+      expect(batchedBotIds).toContain(ops.id);
+      // Note: bot-task-service.ts TaskHydrationContext.getCachedThreadsForBot may call listThreads
+      // once per uncached bot task owner (outside getThreadsByBotMap).
+      expect(listThreadsSpy.mock.calls.length).toBeLessThanOrEqual(1);
+      expect(listWsTasksSpy).toHaveBeenCalledTimes(1);
+      expect(listWsDispatchesSpy).toHaveBeenCalledTimes(1);
+
+      const ws1 = topo.workspaceGroups.find((w) => w.workspaceId === "ws-e1-1");
+      const ws2 = topo.workspaceGroups.find((w) => w.workspaceId === "ws-e1-2");
+      expect(ws1).toBeDefined();
+      expect(ws2).toBeDefined();
+
+      expect(ws1!.hostId).toBe("build-node-01");
+      expect(ws1!.hostStatus).toBe("online");
+      expect(ws1!.callerBotId).toBe(cto.id);
+      expect(ws1!.requester).toBe("CTO");
+      expect(ws1!.sourceThreadId).toBe("thr_cto");
+      expect(ws1!.originServerId).toBe("mac-studio-01");
+      expect(ws1!.activeTaskTitle).toBeDefined();
+      expect(Array.from(ws1!.activeTaskTitle!).length).toBeLessThanOrEqual(120);
+      expect(ws1!.activeTaskTitle!.endsWith("…")).toBe(true);
+      expect(ws1!.activeTurnStartedAt).toBe(startedAtIso);
+      expect(ws1!.provider).toBe("antigravity");
+      expect(ws1!.model).toBe("gemini-helium");
+      expect(ws1!.thinkingOptionId).toBe("high");
+      expect(ws1!.concurrency).toEqual({ running: 1, total: 1, globalRunning: 2 });
+      expect(ws1!.relatedPrUrl).toBe("https://github.com/acme-corp/platform-hub/pull/412");
+      expect(ws1!.prState).toBe("open");
+      expect(ws1!.isDirty).toBe(true);
+
+      // Unsafe PR URL rejected & private task title NOT leaked to bob
+      expect(ws2!.hostStatus).toBe("offline");
+      expect(ws2!.relatedPrUrl).toBeUndefined();
+      expect(ws2!.prState).toBe("draft");
+      expect(ws2!.isDirty).toBe(false);
+      expect(ws2!.activeTaskTitle).not.toBe("TOP SECRET PRIVATE TASK");
+    });
+
+    it("degrades gracefully when paseo.hosts.list throws or is absent", async () => {
+      const ops = makeTeamBot("bot-ops-fallback", "OPS", "alice");
+      botStore.upsertBot(ops);
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_fb",
+        sourceBotId: ops.id,
+        sourceThreadId: null,
+        targetAgentId: "ag_fb",
+        workspaceId: "ws-fb",
+        targetServerId: "node-x",
+        originServerId: null,
+        action: "create",
+        promptPreview: "Fallback check",
+        createdAt: "2027-01-01T11:45:00.000Z",
+      });
+
+      const throwingHosts = vi.fn(async () => {
+        throw new Error("host directory unavailable");
+      });
+      const graphService = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+        getPaseo: () => ({
+          hosts: { list: throwingHosts },
+          agents: {
+            list: async () => ({
+              entries: [{ id: "ag_fb", title: "FB", status: "running", workspaceId: "ws-fb" }],
+            }),
+          },
+          workspaces: {
+            list: async () => ({
+              entries: [{ id: "ws-fb", name: "fallback-repo", branch: "main" }],
+            }),
+          },
+        }),
+      });
+
+      const topo = await graphService.getTopology({ actorMemberId: "alice", mode: "live" });
+      expect(throwingHosts).toHaveBeenCalledTimes(1);
+      const ws = topo.workspaceGroups.find((w) => w.workspaceId === "ws-fb");
+      expect(ws).toBeDefined();
+      expect(ws!.hostStatus).toBeUndefined();
+    });
+  });
 });

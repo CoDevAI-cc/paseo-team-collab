@@ -16,13 +16,20 @@ import {
   LIVE_NODE_PORT_BADGE_INSET_X,
   LIVE_NODE_PORT_BADGE_OVERHANG_Y,
   buildEdgePreviewDetail,
+  clampCanvasPan,
   clampCanvasZoom,
+  computeCanvasSpacerSize,
+  computeEdgePreviewPosition,
   computeLiveAnomalyFocus,
   computeLiveBottomPortBadgeMaxWidths,
   computeLiveGraphLayout,
+  computeLiveGraphMinWidth,
   computeLivePortBadgeMaxWidth,
+  computeZoomAroundPoint,
   filterLiveWorkspaces,
   formatClockHms,
+  formatCompactModelLabel,
+  formatLiveElapsedDuration,
 } from "../client/bot-graph-live-model.js";
 import { blendOpaqueColor } from "../client/appearance.js";
 import { BotGraphLiveView } from "../client/bot-graph-live-view.js";
@@ -660,6 +667,12 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
     });
     expect(ctrlWheelPrevent).toHaveBeenCalledTimes(1);
     expect(collectText(findByTestId(tree.root, "bot-live-zoom-label")).join("")).toBe("115%");
+    const wheelTransform = StyleSheet.flatten(
+      findByTestId(tree.root, "bot-live-canvas").props.style,
+    )?.transform as Array<Record<string, number>> | undefined;
+    const txAfterWheel = wheelTransform?.find((t) => "translateX" in t)?.translateX;
+    // Anchored zoom shifts pan smoothly from 0 to keep center stationary.
+    expect(txAfterWheel).toBeLessThan(0);
 
     // Drag on interactive button must NOT pan
     act(() => {
@@ -675,7 +688,7 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
     });
     let panTransform = StyleSheet.flatten(findByTestId(tree.root, "bot-live-canvas").props.style)
       ?.transform as Array<Record<string, number>>;
-    expect(panTransform.find((t) => "translateX" in t)?.translateX).toBe(0);
+    expect(panTransform.find((t) => "translateX" in t)?.translateX).toBe(txAfterWheel);
 
     // Drag on empty canvas pans cleanly and a SECOND consecutive drag accumulates instead of resetting
     const prevWin = (globalThis as { window?: unknown }).window;
@@ -979,13 +992,17 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
     expect(StyleSheet.flatten(curatorNode.parent?.props.style)?.opacity).toBe(1);
 
     // MED-2: spacer scales to canvasLayout * canvasZoom
+    const spacerWidthBefore = StyleSheet.flatten(
+      findByTestId(tree.root, "bot-live-canvas-spacer").props.style,
+    )?.width as number;
     act(() => {
       findByTestId(tree.root, "bot-live-zoom-in-btn").props.onPress?.();
     });
     const spacerStyle = StyleSheet.flatten(
       findByTestId(tree.root, "bot-live-canvas-spacer").props.style,
     );
-    expect(spacerStyle?.width).toBeGreaterThan(1000);
+    expect(spacerStyle?.width).toBeGreaterThan(spacerWidthBefore);
+    expect(spacerStyle?.width).toBeGreaterThanOrEqual(990);
     // LOW-3: preview lives outside bot-live-canvas-spacer
     act(() => {
       findByTestId(
@@ -1391,6 +1408,256 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
       });
       mockDoc.restore();
       reg.dispose();
+    }
+  });
+
+  it("PR-E1: fixes 1024px edge preview avoidance, LOW-2 transformOrigin/spacer/zoom-anchor/maxTopShift col sync, and local elapsed timer cleanup", async () => {
+    // 1. Narrow desktop min-width contracts
+    expect(computeLiveGraphMinWidth(4)).toBe(872);
+    expect(computeLiveGraphMinWidth(3)).toBe(618);
+
+    // 2. COO -> CTO edge preview at 1024x768 avoids overlapping adjacent nodes & accounts for scroll offset
+    const topo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const visibleWs = filterLiveWorkspaces(topo.workspaceGroups).visible;
+    const visibleBots = topo.bots.filter((b) => b.hidden !== true);
+    const layout1024 = computeLiveGraphLayout({
+      topology: topo,
+      visibleBots,
+      visibleWorkspaces: visibleWs,
+      show30dOverlay: false,
+      width: 998,
+    });
+    const cooToCto = layout1024.edgePaths.find(
+      (ep) => ep.fromNodeKey === "bot:acme-coo" && ep.toNodeKey === "bot:acme-cto",
+    );
+    expect(cooToCto).toBeDefined();
+    const allNodes = [
+      ...layout1024.ownerRects,
+      ...layout1024.botRects,
+      ...layout1024.workspaceRects,
+    ];
+    const previewHeight = 132;
+    const placementNoScroll = computeEdgePreviewPosition({
+      edgeMidX: cooToCto!.midX,
+      edgeMidY: cooToCto!.midY,
+      viewportWidth: 1000,
+      viewportHeight: 620,
+      scrollLeft: 0,
+      scrollTop: 0,
+      canvasZoom: 1,
+      canvasPan: { x: 0, y: 0 },
+      previewHeight,
+      nodeRects: allNodes,
+    });
+    expect(placementNoScroll.width).toBeLessThanOrEqual(220);
+    expect(placementNoScroll.left).toBeGreaterThanOrEqual(8);
+    expect(placementNoScroll.left + placementNoScroll.width).toBeLessThanOrEqual(992);
+    expect(placementNoScroll.top).toBeGreaterThanOrEqual(8);
+    expect(placementNoScroll.top + previewHeight).toBeLessThanOrEqual(612);
+
+    const calcOverlap = (p: { left: number; top: number; width: number }, scrollY: number) => {
+      let area = 0;
+      for (const n of allNodes) {
+        const ox = Math.min(p.left + p.width, n.x + n.width) - Math.max(p.left, n.x);
+        const oy =
+          Math.min(p.top + previewHeight, n.y - scrollY + n.height) -
+          Math.max(p.top, n.y - scrollY);
+        if (ox > 0 && oy > 0) area += ox * oy;
+      }
+      return area;
+    };
+    const placementScrolled = computeEdgePreviewPosition({
+      edgeMidX: cooToCto!.midX,
+      edgeMidY: cooToCto!.midY,
+      viewportWidth: 1000,
+      viewportHeight: 620,
+      scrollLeft: 0,
+      scrollTop: 80,
+      canvasZoom: 1,
+      canvasPan: { x: 0, y: 0 },
+      previewHeight,
+      nodeRects: allNodes,
+    });
+    expect(calcOverlap(placementScrolled, 80)).toBeLessThanOrEqual(
+      calcOverlap(placementNoScroll, 80),
+    );
+
+    // 3. LOW-2: zoom around pointer keeps world point under pointer anchored & clamps pan
+    const prevZoom = 1;
+    const prevPan = { x: 20, y: 10 };
+    const anchorX = 320;
+    const anchorY = 240;
+    const worldXBefore = (anchorX - prevPan.x) / prevZoom;
+    const worldYBefore = (anchorY - prevPan.y) / prevZoom;
+    const zoomed = computeZoomAroundPoint({
+      prevZoom,
+      nextZoom: 1.3,
+      prevPan,
+      anchorX,
+      anchorY,
+      layoutWidth: 1000,
+      layoutHeight: 700,
+      viewportWidth: 960,
+      viewportHeight: 600,
+    });
+    expect(zoomed.zoom).toBe(1.3);
+    const worldXAfter = (anchorX - zoomed.pan.x) / zoomed.zoom;
+    const worldYAfter = (anchorY - zoomed.pan.y) / zoomed.zoom;
+    expect(Math.abs(worldXAfter - worldXBefore)).toBeLessThan(1.5);
+    expect(Math.abs(worldYAfter - worldYBefore)).toBeLessThan(1.5);
+
+    const clampedFar = clampCanvasPan({
+      x: 99999,
+      y: -99999,
+      layoutWidth: 1000,
+      layoutHeight: 700,
+      zoom: 1,
+      viewportWidth: 960,
+      viewportHeight: 600,
+    });
+    expect(clampedFar.x).toBeLessThan(1000);
+    expect(clampedFar.y).toBeGreaterThan(-1000);
+
+    // Spacer expands with positive pan
+    const spacerNoPan = computeCanvasSpacerSize({
+      layoutWidth: 1000,
+      layoutHeight: 700,
+      zoom: 1.2,
+      pan: { x: 0, y: 0 },
+    });
+    const spacerWithPan = computeCanvasSpacerSize({
+      layoutWidth: 1000,
+      layoutHeight: 700,
+      zoom: 1.2,
+      pan: { x: 100, y: 50 },
+    });
+    expect(spacerWithPan.width).toBe(spacerNoPan.width + 100);
+    expect(spacerWithPan.height).toBe(spacerNoPan.height + 50);
+
+    // 4. maxTopShift synchronizes column headers with node rects
+    const bypassTopo = makeAllNormalTopology();
+    // Create a bypass edge Owner -> Workspace to trigger top bypass arc & maxTopShift if needed
+    const bypassWithEdge: BotGraphTopologyPayload = {
+      ...bypassTopo,
+      edges: [
+        ...bypassTopo.edges,
+        {
+          edgeKey: "member:alice->ws:ws_1:a",
+          kind: "bot_workspace",
+          fromNodeKey: bypassTopo.members[0]!.nodeKey,
+          toNodeKey: bypassTopo.workspaceGroups[0]!.nodeKey,
+          count: 1,
+          severity: "normal",
+          rootTaskIds: [],
+          items: [],
+        },
+      ],
+    };
+    const bypassLayout = computeLiveGraphLayout({
+      topology: bypassWithEdge,
+      visibleBots: bypassWithEdge.bots,
+      visibleWorkspaces: bypassWithEdge.workspaceGroups,
+      show30dOverlay: false,
+      width: 998,
+    });
+    bypassLayout.columns.forEach((col) => {
+      expect(col.y).toBe(12 + bypassLayout.topShift);
+    });
+
+    // 5. Duration & model formatters
+    const baseMs = Date.parse("2027-01-01T12:00:00.000Z");
+    expect(formatLiveElapsedDuration("2027-01-01T11:55:00.000Z", baseMs)).toBe("5m");
+    expect(formatLiveElapsedDuration(null, baseMs)).toBeNull();
+    expect(formatLiveElapsedDuration("invalid", baseMs)).toBeNull();
+    expect(formatCompactModelLabel("antigravity", "org/gemini-helium", "high")).toBe(
+      "gemini-helium · high",
+    );
+    expect(formatCompactModelLabel(null, null, null)).toBeNull();
+
+    // 6. First-frame transformOrigin === "0 0" on web, graceful empty omission, and local timer cleanup
+    const savedEnv = capturePlatformAndWindow();
+    setPlatformOs("web");
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2027-01-01T12:00:00.000Z"));
+    let tree: TestRenderer.ReactTestRenderer | undefined;
+    try {
+      const legacyTopo = makeAllNormalTopology();
+      // Remove all optional PR-E1 fields to verify zero empty placeholders
+      legacyTopo.workspaceGroups = legacyTopo.workspaceGroups.map((ws) => ({
+        ...ws,
+        activeTaskTitle: undefined,
+        callerBotId: undefined,
+        requester: undefined,
+        sourceThreadId: undefined,
+        originServerId: undefined,
+        provider: undefined,
+        model: undefined,
+        thinkingOptionId: undefined,
+        hostStatus: undefined,
+        relatedPrUrl: undefined,
+        prState: undefined,
+        isDirty: undefined,
+        concurrency: undefined,
+        activeAgents: ws.activeAgents.map((ag) => ({
+          ...ag,
+          runtimeStatus: "running",
+        })),
+        activeTurnStartedAt: "2027-01-01T11:58:00.000Z",
+      }));
+      act(() => {
+        tree = TestRenderer.create(
+          <BotGraphLiveView
+            topology={legacyTopo}
+            show30dOverlay={false}
+            showIdleBots={false}
+            selectedKey={null}
+            containerWidth={1024}
+            theme={DARK_THEME}
+            isActive
+            onToggle30dOverlay={vi.fn()}
+            onToggleIdleBots={vi.fn()}
+            onSelect={vi.fn()}
+            onOpenBotSchedules={vi.fn()}
+            onOpenRootTask={vi.fn()}
+            onJumpToTriggers={vi.fn()}
+            onJumpToArchivedWorkspaces={vi.fn()}
+          />,
+        );
+      });
+      const stageStyle = StyleSheet.flatten(
+        findByTestId(tree!.root, "bot-live-canvas").props.style,
+      ) as Record<string, unknown>;
+      expect(stageStyle.transformOrigin).toBe("0 0");
+      expect(vi.getTimerCount()).toBeGreaterThanOrEqual(1);
+
+      const wsId = legacyTopo.workspaceGroups[0]!.workspaceId!;
+      // No task title placeholder rendered when omitted
+      expect(tree!.root.findAll((n) => n.props?.testID === `ws-task-title-${wsId}`)).toHaveLength(
+        0,
+      );
+      // Elapsed ticks locally after 60s (2m -> 3m)
+      const metaBefore = findByTestId(tree!.root, `ws-meta-line-${wsId}`);
+      expect(metaBefore.props.children).toContain("2m");
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      const metaAfter = findByTestId(tree!.root, `ws-meta-line-${wsId}`);
+      expect(metaAfter.props.children).toContain("3m");
+
+      // Unmount cleans up local interval
+      await act(async () => {
+        tree?.unmount();
+      });
+      tree = undefined;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      if (tree) {
+        await act(async () => {
+          tree?.unmount();
+        });
+      }
+      vi.useRealTimers();
+      restorePlatformAndWindow(savedEnv);
     }
   });
 });

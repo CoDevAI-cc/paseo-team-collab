@@ -8,10 +8,12 @@ import {
   OfficeRoomPresenceSchema,
   BotGraphOutgoingSummarySchema,
   BotGraphRootTaskChoiceSchema,
+  BotGraphTopologyAgentSummarySchema,
   BotGraphTopologyModeSchema,
   BotGraphTopologyPayloadSchema,
   BotGraphTopologyTaskNodeSchema,
   BotGraphTopologyTruncatedSchema,
+  BotGraphTopologyWorkspaceGroupSchema,
   BotGraphUpcomingScheduleSchema,
   isBareTopologyId,
   isBareWorkspaceId,
@@ -1982,5 +1984,73 @@ describe("shared/bot-graph-model", () => {
     expect(sanitizeRelatedPrUrl("https://github.com/acme/web/pull/42\nEvil")).toBeNull();
     expect(sanitizeRelatedPrUrl("not-a-url")).toBeNull();
     expect(sanitizeRelatedPrUrl("")).toBeNull();
+  });
+
+  it("supports PR-E1 optional workspace and agent summary fields with backward compatibility and vbscript URL rejection", () => {
+    const legacyAgent = BotGraphTopologyAgentSummarySchema.parse({
+      nodeKey: "agent:ag_legacy",
+      agentId: "ag_legacy",
+      title: "Legacy agent",
+    });
+    expect(legacyAgent.provider).toBeUndefined();
+    expect(legacyAgent.model).toBeUndefined();
+    expect(legacyAgent.thinkingOptionId).toBeUndefined();
+    expect(legacyAgent.startedAt).toBeUndefined();
+    expect(legacyAgent.callerBotId).toBeUndefined();
+    expect(legacyAgent.requester).toBeUndefined();
+    expect(legacyAgent.sourceThreadId).toBeUndefined();
+    expect(legacyAgent.originServerId).toBeUndefined();
+    expect(legacyAgent.taskTitle).toBeUndefined();
+
+    const legacyWs = BotGraphTopologyWorkspaceGroupSchema.parse({
+      nodeKey: "ws:ws_legacy",
+      workspaceId: "ws_legacy",
+      name: "legacy-repo",
+    });
+    expect(legacyWs.hostId).toBeUndefined();
+    expect(legacyWs.hostStatus).toBeUndefined();
+    expect(legacyWs.callerBotId).toBeUndefined();
+    expect(legacyWs.requester).toBeUndefined();
+    expect(legacyWs.sourceThreadId).toBeUndefined();
+    expect(legacyWs.originServerId).toBeUndefined();
+    expect(legacyWs.activeTaskTitle).toBeUndefined();
+    expect(legacyWs.activeTurnStartedAt).toBeUndefined();
+    expect(legacyWs.provider).toBeUndefined();
+    expect(legacyWs.model).toBeUndefined();
+    expect(legacyWs.thinkingOptionId).toBeUndefined();
+    expect(legacyWs.concurrency).toBeUndefined();
+    expect(legacyWs.relatedPrUrl).toBeUndefined();
+    expect(legacyWs.prState).toBeUndefined();
+    expect(legacyWs.isDirty).toBeUndefined();
+
+    const enrichedWs = BotGraphTopologyWorkspaceGroupSchema.parse({
+      nodeKey: "ws:ws_e1",
+      workspaceId: "ws_e1",
+      name: "platform-hub",
+      hostId: "build-node-01",
+      hostStatus: "online",
+      callerBotId: "acme-cto",
+      requester: "CTO",
+      sourceThreadId: "thr_src_1",
+      originServerId: "mac-studio-01",
+      activeTaskTitle: "Enrich workspace card metadata",
+      activeTurnStartedAt: "2027-01-01T07:00:00.000Z",
+      provider: "antigravity",
+      model: "gemini-helium",
+      thinkingOptionId: "high",
+      concurrency: { running: 2, total: 3, globalRunning: 5 },
+      relatedPrUrl: "https://github.com/acme-corp/platform-hub/pull/412",
+      prState: "open",
+      isDirty: true,
+    });
+    expect(enrichedWs.hostStatus).toBe("online");
+    expect(enrichedWs.concurrency).toEqual({ running: 2, total: 3, globalRunning: 5 });
+    expect(enrichedWs.prState).toBe("open");
+    expect(enrichedWs.isDirty).toBe(true);
+
+    // Reject vbscript:, relative, and malformed URLs
+    expect(sanitizeRelatedPrUrl("vbscript:msgbox(1)")).toBeNull();
+    expect(sanitizeRelatedPrUrl("/pull/412")).toBeNull();
+    expect(sanitizeRelatedPrUrl("http://")).toBeNull();
   });
 });
