@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BOT_MEMORY_SCHEMA_VERSION,
   BotMemoryStore,
+  compareSyncCursors,
   type DispatchWithUsageRecord,
 } from "../server/bot-memory.js";
 import { BotStore } from "../server/bot-store.js";
@@ -1410,6 +1411,223 @@ describe("hub-recipe-runs-reporter (P3-3a)", () => {
     expect(replay2).toMatchObject({ status: "ok", batchesSent: 0, markedReported: 0 });
     expect(fetchMock).toHaveBeenCalledTimes(callsAfterComplete);
     expect(reporter.getAckedCount()).toBe(totalRows);
+
+    reporter.dispose();
+    memoryStore.close();
+    usageLedger.close();
+  });
+
+  it("R1 H1/M3/L5/L6: handles item-level legacy none rejection, unsettled rows, dynamic clock backoff, mixed-precision cursors, null digest, and non-JSON 400", async () => {
+    const { botStore, memoryStore, usageLedger } = setupStores();
+    const fakeDigest = crypto.createHash("sha256").update("formal-digest").digest("hex");
+
+    // L6: recipeKind="none" must force recipeDigest = null
+    const noneDigestBuilt = buildRecipeRunIngestItem(
+      {
+        dispatch: {
+          dispatchId: "dsp_none_digest",
+          sourceBotId: "bot-cto",
+          sourceThreadId: "thr_1",
+          targetAgentId: "ag_1",
+          workspaceId: "ws_1",
+          action: "create",
+          status: "completed",
+          notifyOnComplete: true,
+          callbackDelivered: true,
+          callbackDeliveredAt: null,
+          callbackAttempts: 0,
+          callbackLastError: null,
+          callbackRetryability: null,
+          callbackNextRetryAt: null,
+          promptPreview: "secret",
+          resultSummary: "secret",
+          taskId: null,
+          turnId: null,
+          queuedBehindTurnId: null,
+          recipeId: null,
+          recipeVersion: null,
+          recipeDigest: fakeDigest,
+          modelTier: null,
+          reviewScore: null,
+          reviewOutcome: null,
+          missTags: null,
+          hubReportedAt: null,
+          targetServerId: null,
+          originServerId: null,
+          createdAt: "2026-10-01T00:00:00.000Z",
+          updatedAt: "2026-10-01T00:00:01.000Z",
+          completedAt: "2026-10-01T00:00:01.000Z",
+        },
+        joinQuality: "unlinked",
+        joinSource: null,
+        usage: null,
+      },
+      { scope: "personal", ownerMemberId: "jerry" },
+    );
+    expect(noneDigestBuilt.ok).toBe(true);
+    if (noneDigestBuilt.ok) {
+      expect(noneDigestBuilt.item.recipeKind).toBe("none");
+      expect(noneDigestBuilt.item.recipeDigest).toBeNull();
+    }
+
+    // L5: composite cursor comparison handles mixed fractional precision chronologically
+    expect(
+      compareSyncCursors("2026-10-01T00:00:00.500Z|dsp_0", "2026-10-01T00:00:00Z|dsp_1"),
+    ).toBeGreaterThan(0);
+    expect(
+      compareSyncCursors("2026-10-01T00:00:00Z|dsp_2", "2026-10-01T00:00:00Z|dsp_1"),
+    ).toBeGreaterThan(0);
+    expect(
+      memoryStore.advanceHubSyncWatermark("test_mixed_cursor", "2026-10-01T00:00:00.500Z|dsp_0"),
+    ).toBe(true);
+    expect(
+      memoryStore.advanceHubSyncWatermark("test_mixed_cursor", "2026-10-01T00:00:00Z|dsp_9"),
+    ).toBe(false);
+    expect(memoryStore.getHubSyncWatermark("test_mixed_cursor")).toBe(
+      "2026-10-01T00:00:00.500Z|dsp_0",
+    );
+
+    // Seed 2 non-recipe dispatches
+    for (const [id, ts] of [
+      ["dsp_h1_0", "2026-10-01T00:00:01.000Z"],
+      ["dsp_h1_1", "2026-10-01T00:00:02.000Z"],
+    ] as const) {
+      memoryStore.createBotDispatch({
+        dispatchId: id,
+        sourceBotId: "bot-cto",
+        targetAgentId: `ag_${id}`,
+        action: "create",
+        recipeId: null,
+        createdAt: ts,
+      });
+      memoryStore.updateBotDispatchStatus(id, {
+        status: "completed",
+        completedAt: ts,
+        updatedAt: ts,
+      });
+    }
+
+    // L6: non-JSON gateway 400 must NOT be treated as legacy Hub schema rejection
+    let clockMs = Date.parse("2026-12-30T10:00:00.000Z");
+    let phase: "gw_400" | "item_legacy" | "unsettled" | "rate_limit" | "ok" = "gw_400";
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { items: RecipeRunIngestItem[] };
+      if (phase === "gw_400") {
+        return new Response("Bad Request from proxy", { status: 400 });
+      }
+      if (phase === "item_legacy") {
+        return jsonResponse(
+          makeOkBody(
+            parsed.items.map((item, index) =>
+              index === 0
+                ? { index, dispatchId: item.dispatchId, status: "inserted" as const }
+                : {
+                    index,
+                    dispatchId: item.dispatchId,
+                    status: "rejected" as const,
+                    code: "INVALID_RECIPE_ID",
+                    error: "unsupported",
+                  },
+            ),
+          ),
+        );
+      }
+      if (phase === "unsettled") {
+        // Omit second item from results to simulate unsettled item
+        return jsonResponse(
+          makeOkBody([
+            { index: 0, dispatchId: parsed.items[0]!.dispatchId, status: "inserted" as const },
+          ]),
+        );
+      }
+      if (phase === "rate_limit") {
+        clockMs += 120_000;
+        return jsonResponse({ ok: false, code: "RATE_LIMITED" }, 429, { "Retry-After": "10" });
+      }
+      return jsonResponse(
+        makeOkBody(
+          parsed.items.map((item, index) => ({
+            index,
+            dispatchId: item.dispatchId,
+            status: "inserted" as const,
+          })),
+        ),
+      );
+    });
+
+    const reporter = new HubRecipeRunsReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchMock,
+      now: () => clockMs,
+      warn: () => {},
+    });
+
+    // Non-JSON 400 stops with http_error (not hub_needs_upgrade) and writes no rejected sync state
+    const gwRes = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(gwRes).toMatchObject({ status: "stopped", reason: "http_error", httpStatus: 400 });
+    expect(memoryStore.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_h1_0")).toBeNull();
+    expect(memoryStore.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_h1_1")).toBeNull();
+
+    // H1: item-level 200 rejected INVALID_RECIPE_ID stops with hub_needs_upgrade without advancing watermark
+    clockMs = reporter.getNextAttemptAtMs();
+    phase = "item_legacy";
+    const legacyRes = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(legacyRes).toMatchObject({
+      status: "stopped",
+      reason: "hub_needs_upgrade",
+      code: HUB_UNSUPPORTED_RECIPE_NONE,
+      markedReported: 1,
+      rejected: 1,
+    });
+    expect(reporter.getBackfillWatermark()).toBeNull();
+    expect(
+      memoryStore.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_h1_1")?.lastErrorCode,
+    ).toBe(HUB_UNSUPPORTED_RECIPE_NONE);
+
+    // replayUnsupportedRecipeNoneRejections clears both rejected state and backfill watermark
+    memoryStore.advanceHubSyncWatermark(
+      `${HUB_SYNC_STREAM_RECIPE_RUNS}:backfill`,
+      "2026-10-01T00:00:02.000Z|dsp_h1_1",
+    );
+    expect(reporter.replayUnsupportedRecipeNoneRejections()).toBe(1);
+    expect(reporter.getBackfillWatermark()).toBeNull();
+
+    // M3: dynamic clock advances during in-flight request before 429 response
+    clockMs = reporter.getNextAttemptAtMs();
+    const beforeReqMs = clockMs;
+    phase = "rate_limit";
+    const rlRes = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(rlRes).toMatchObject({ status: "stopped", reason: "rate_limited", httpStatus: 429 });
+    expect(reporter.getNextAttemptAtMs()).toBe(beforeReqMs + 120_000 + 10_000);
+
+    // H1: partial unsettled response does NOT advance backfill watermark
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp_h1_2",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag_dsp_h1_2",
+      action: "create",
+      recipeId: null,
+      createdAt: "2026-10-01T00:00:03.000Z",
+    });
+    memoryStore.updateBotDispatchStatus("dsp_h1_2", {
+      status: "completed",
+      completedAt: "2026-10-01T00:00:03.000Z",
+      updatedAt: "2026-10-01T00:00:03.000Z",
+    });
+    clockMs = reporter.getNextAttemptAtMs();
+    phase = "unsettled";
+    const unsettledRes = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(unsettledRes).toMatchObject({ status: "ok", markedReported: 1 });
+    expect(reporter.getBackfillWatermark()).toBeNull();
+
+    // Final run completes remaining unsettled row cleanly
+    phase = "ok";
+    const finalRes = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(finalRes).toMatchObject({ status: "ok", markedReported: 1 });
+    expect(reporter.getBackfillWatermark()).toBe("2026-10-01T00:00:03.000Z|dsp_h1_2");
 
     reporter.dispose();
     memoryStore.close();

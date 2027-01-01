@@ -780,6 +780,7 @@ export const teamCollabRosterStatusRpc = definePermittedRpc({
     discoveredAccounts: z.array(DiscoveredHostAccountSchema).default([]),
     discoveredSshKeys: z.array(z.string()).default([]),
     detectedServerHint: DetectedServerHintSchema.nullable().default(null),
+    topologySyncDefaultEnabled: z.boolean().default(false),
   }),
 });
 

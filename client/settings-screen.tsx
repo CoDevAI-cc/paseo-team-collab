@@ -584,6 +584,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   const [selectedBindMemberId, setSelectedBindMemberId] = useState<string | null>(null);
   const [discoveredSshKeys, setDiscoveredSshKeys] = useState<string[]>([]);
   const [detectedServerHint, setDetectedServerHint] = useState<DetectedServerHint | null>(null);
+  const [topologySyncDefaultEnabled, setTopologySyncDefaultEnabled] = useState(false);
   const [syncingHostKey, setSyncingHostKey] = useState<OptionalSyncKey>(null);
   const [rpcPolicies, setRpcPolicies] = useState<TeamCollabPolicies>({
     enforceWorktreeOnCreate: DEFAULT_TEAM_COLLAB_SETTINGS.enforceWorktreeOnCreate,
@@ -644,6 +645,7 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
         setDiscoveredAccounts(res.discoveredAccounts ?? []);
         setDiscoveredSshKeys(res.discoveredSshKeys ?? []);
         setDetectedServerHint(res.detectedServerHint ?? null);
+        setTopologySyncDefaultEnabled(res.topologySyncDefaultEnabled === true);
         setLoadingRoster(false);
       })
       .catch((error) => {
@@ -3238,8 +3240,18 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
             </ResponsiveSettingsRow>
             <SettingsSwitch
               label={t("settings.policyTopologySync")}
-              hint={t("settings.policyTopologySyncHint")}
-              value={settings.status === "ready" && settings.values.topologySyncEnabled === true}
+              hint={
+                settings.status === "ready" &&
+                settings.values.topologySyncEnabled === undefined &&
+                topologySyncDefaultEnabled
+                  ? t("settings.policyTopologySyncDefaultOnHint")
+                  : t("settings.policyTopologySyncHint")
+              }
+              value={
+                settings.status === "ready"
+                  ? (settings.values.topologySyncEnabled ?? topologySyncDefaultEnabled)
+                  : false
+              }
               disabled={!policiesEditable}
               onValueChange={(val) => void updatePolicy({ topologySyncEnabled: val })}
             />

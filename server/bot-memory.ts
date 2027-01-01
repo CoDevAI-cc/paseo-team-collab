@@ -979,6 +979,47 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
 
 export const BOT_MEMORY_SCHEMA_VERSION = 21;
 
+const ISO_FULL_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/;
+
+function compareOrdered<T extends number | string>(a: T, b: T): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function compareCursorTimestampPart(a: string, b: string): number {
+  if (ISO_FULL_TIMESTAMP_RE.test(a) && ISO_FULL_TIMESTAMP_RE.test(b)) {
+    const aMs = Date.parse(a);
+    const bMs = Date.parse(b);
+    if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
+      return compareOrdered(aMs, bMs);
+    }
+  }
+  return compareOrdered(a, b);
+}
+
+/**
+ * Compares sync cursors in exact keyset order:
+ * - Composite `<createdAt>|<dispatchId>` cursors compare `(createdAt, dispatchId)` as a 2-tuple
+ *   so mixed fractional precision (e.g. `Z` vs `.500Z`) never flips order on ASCII `|` (124) > `.` (46).
+ * - Full ISO-8601 cursors compare chronologically across timezone offsets.
+ */
+export function compareSyncCursors(a: string, b: string): number {
+  const aSep = a.indexOf("|");
+  const bSep = b.indexOf("|");
+  if (aSep > 0 && bSep > 0) {
+    const aTs = a.slice(0, aSep);
+    const bTs = b.slice(0, bSep);
+    const tsCmp = compareCursorTimestampPart(aTs, bTs);
+    if (tsCmp !== 0) return tsCmp;
+    const aId = a.slice(aSep + 1);
+    const bId = b.slice(bSep + 1);
+    return compareOrdered(aId, bId);
+  }
+  return compareCursorTimestampPart(a, b);
+}
+
 export const HUB_SYNC_STREAM_WATERMARK_ENTITY_ID = "__watermark__" as const;
 
 export type HubSyncStateStatus =
@@ -5914,15 +5955,7 @@ export class BotMemoryStore {
 
   private isCursorStrictlyNewer(nextCursor: string, prevCursor: string | null): boolean {
     if (!prevCursor) return true;
-    const ISO_FULL_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/;
-    if (ISO_FULL_RE.test(nextCursor) && ISO_FULL_RE.test(prevCursor)) {
-      const nextMs = Date.parse(nextCursor);
-      const prevMs = Date.parse(prevCursor);
-      if (Number.isFinite(nextMs) && Number.isFinite(prevMs)) {
-        return nextMs > prevMs;
-      }
-    }
-    return nextCursor > prevCursor;
+    return compareSyncCursors(nextCursor, prevCursor) > 0;
   }
 
   private advanceHubSyncWatermarkInner(

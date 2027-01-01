@@ -55,6 +55,7 @@ const rpcState = vi.hoisted(() => ({
       discoveredAccounts: unknown[];
       discoveredSshKeys: string[];
       detectedServerHint: null;
+      topologySyncDefaultEnabled?: boolean;
     }>
   >(async () => ({
     members: [],
@@ -72,6 +73,7 @@ const rpcState = vi.hoisted(() => ({
     discoveredAccounts: [],
     discoveredSshKeys: [],
     detectedServerHint: null,
+    topologySyncDefaultEnabled: false,
   })),
   upsertHandler: vi.fn<
     (_input: unknown) => Promise<{ member: RosterMemberStatus | null; success: boolean }>
@@ -598,5 +600,104 @@ describe("member edit modal hubUserId save regression", () => {
     );
 
     await act(async () => tree.unmount());
+  });
+
+  it("R1 H2: renders topologySyncEnabled from default when unset and persists explicit false on one click", async () => {
+    const prevSave = stableSettingsState.save;
+    const prevVal = (stableSettingsState.values as Record<string, unknown>).topologySyncEnabled;
+    const saveMock = vi.fn(async () => true);
+    stableSettingsState.save = saveMock;
+
+    try {
+      // Case 1: unset (undefined) + Hub-attached default true -> switch ON, one click saves explicit false
+      delete (stableSettingsState.values as Record<string, unknown>).topologySyncEnabled;
+      rpcState.rosterHandler.mockResolvedValueOnce({
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+          auditRetentionDays: 180,
+          dailyMemberBudgetUsd: 0,
+          dailyWorkspaceBudgetUsd: 0,
+          botThreadTaskAutoArchiveHours: 24,
+          hostAdminMemberIds: [],
+        },
+        discoveredAccounts: [],
+        discoveredSshKeys: [],
+        detectedServerHint: null,
+        topologySyncDefaultEnabled: true,
+      });
+
+      let tree1!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree1 = TestRenderer.create(React.createElement(TeamCollabSettingsScreen, TEST_HOST_PROPS));
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      const swOn = tree1.root.findAll(
+        (n) =>
+          typeof n.props?.onValueChange === "function" &&
+          n.props?.label === enMessages.settings.policyTopologySync,
+      )[0];
+      expect(swOn).toBeDefined();
+      expect(swOn!.props.value).toBe(true);
+      expect(swOn!.props.hint).toBe(enMessages.settings.policyTopologySyncDefaultOnHint);
+      await act(async () => {
+        swOn!.props.onValueChange(false);
+        await Promise.resolve();
+      });
+      expect(saveMock).toHaveBeenCalledTimes(1);
+      expect((saveMock.mock.calls[0] as unknown[])[0]).toMatchObject({
+        topologySyncEnabled: false,
+      });
+      await act(async () => tree1.unmount());
+
+      // Case 2: explicit false + Hub-attached default true -> switch stays OFF
+      (stableSettingsState.values as Record<string, unknown>).topologySyncEnabled = false;
+      rpcState.rosterHandler.mockResolvedValueOnce({
+        members: [],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+          auditRetentionDays: 180,
+          dailyMemberBudgetUsd: 0,
+          dailyWorkspaceBudgetUsd: 0,
+          botThreadTaskAutoArchiveHours: 24,
+          hostAdminMemberIds: [],
+        },
+        discoveredAccounts: [],
+        discoveredSshKeys: [],
+        detectedServerHint: null,
+        topologySyncDefaultEnabled: true,
+      });
+
+      let tree2!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree2 = TestRenderer.create(React.createElement(TeamCollabSettingsScreen, TEST_HOST_PROPS));
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      const swOff = tree2.root.findAll(
+        (n) =>
+          typeof n.props?.onValueChange === "function" &&
+          n.props?.label === enMessages.settings.policyTopologySync,
+      )[0];
+      expect(swOff).toBeDefined();
+      expect(swOff!.props.value).toBe(false);
+      await act(async () => tree2.unmount());
+    } finally {
+      stableSettingsState.save = prevSave;
+      if (prevVal === undefined) {
+        delete (stableSettingsState.values as Record<string, unknown>).topologySyncEnabled;
+      } else {
+        (stableSettingsState.values as Record<string, unknown>).topologySyncEnabled = prevVal;
+      }
+    }
   });
 });

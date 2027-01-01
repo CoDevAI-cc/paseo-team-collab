@@ -1909,9 +1909,25 @@ export default function contribute(
     })
     .catch(() => {});
 
+  const resolveTopologySyncDefaultEnabled = (
+    hubOverride?: ReturnType<typeof loadHubCredentials>,
+  ): boolean => {
+    const credResult = hubOverride ?? loadHubCredentials();
+    if (!credResult.ok) {
+      return false;
+    }
+    return botStore
+      .listBots()
+      .some(
+        (bot) =>
+          bot.hubBinding?.state === "attached" &&
+          doesHubMatchBinding(credResult.hub, bot.hubBinding),
+      );
+  };
+
   // 1. Roster & Policy Status RPC (auto-seeds host gt / tea logins when roster is empty and not removed)
   server.handle(teamCollabRosterStatusRpc, async () => {
-    await initialLegacyCleanupReady;
+    await Promise.allSettled([initialLegacyCleanupReady, initialSettingsReady]);
     const { discoveredAccounts } = await secretStore.seedHostAccountsIfNeeded(
       cachedSettings.members,
     );
@@ -1936,6 +1952,7 @@ export default function contribute(
       discoveredAccounts,
       discoveredSshKeys,
       detectedServerHint,
+      topologySyncDefaultEnabled: resolveTopologySyncDefaultEnabled(),
     };
   });
 
@@ -2848,12 +2865,13 @@ export default function contribute(
       topologySyncEnabled: cachedSettings.topologySyncEnabled,
       topologySyncPaseoUrl: cachedSettings.topologySyncPaseoUrl,
     }),
-    hasAttachedHubBinding: (hub) =>
-      botStore
-        .listBots()
-        .some(
-          (bot) => bot.hubBinding?.state === "attached" && doesHubMatchBinding(hub, bot.hubBinding),
-        ),
+    waitForReady: async () => {
+      await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
+    },
+    hasAttachedHubBinding: async (hub) => {
+      await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
+      return resolveTopologySyncDefaultEnabled({ ok: true, hub });
+    },
     getRoster: async () => {
       await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
       return secretStore.getEffectiveRoster(cachedSettings.members);

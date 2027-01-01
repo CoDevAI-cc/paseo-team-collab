@@ -876,6 +876,7 @@ export type TopologyReportRunResult =
 
 export interface CreateTopologyReporterOptions {
   getSettings: () => TopologyReporterSettings;
+  waitForReady?: () => Promise<void>;
   hasAttachedHubBinding?: (hub: HubCredentials) => boolean | Promise<boolean>;
   getRoster?: () => readonly TopologyRosterMember[] | Promise<readonly TopologyRosterMember[]>;
   getTopology: (
@@ -900,6 +901,7 @@ export interface TopologyReporter {
 export function createTopologyReporter(options: CreateTopologyReporterOptions): TopologyReporter {
   const {
     getSettings,
+    waitForReady,
     hasAttachedHubBinding,
     getRoster,
     getTopology,
@@ -942,8 +944,7 @@ export function createTopologyReporter(options: CreateTopologyReporterOptions): 
     if (disposed) {
       return { status: "disposed" };
     }
-    const settings = getSettings();
-    if (settings.topologySyncEnabled === false) {
+    if (!waitForReady && getSettings().topologySyncEnabled === false) {
       return { status: "skipped", reason: "disabled" };
     }
     if (inFlight) {
@@ -953,20 +954,36 @@ export function createTopologyReporter(options: CreateTopologyReporterOptions): 
       return { status: "backoff", nextAttemptAtMs };
     }
 
-    const credResult = loadCredentials();
-    if (!credResult.ok) {
-      // Standalone silent skip: no network call, no error/warn log.
-      return {
-        status: "skipped",
-        reason: credResult.reason === "file_missing" ? "no_credentials" : "invalid_credentials",
-      };
-    }
-
     inFlight = true;
     const controller = new AbortController();
     activeAbort = controller;
 
     try {
+      if (waitForReady) {
+        try {
+          await waitForReady();
+        } catch {
+          // Proceed to re-read latest settings and fail closed on unbound/disabled state.
+        }
+        if (disposed) {
+          return { status: "disposed" };
+        }
+      }
+
+      const settings = getSettings();
+      if (settings.topologySyncEnabled === false) {
+        return { status: "skipped", reason: "disabled" };
+      }
+
+      const credResult = loadCredentials();
+      if (!credResult.ok) {
+        // Standalone silent skip: no network call, no error/warn log.
+        return {
+          status: "skipped",
+          reason: credResult.reason === "file_missing" ? "no_credentials" : "invalid_credentials",
+        };
+      }
+
       if (settings.topologySyncEnabled === undefined) {
         let attached = false;
         if (hasAttachedHubBinding) {

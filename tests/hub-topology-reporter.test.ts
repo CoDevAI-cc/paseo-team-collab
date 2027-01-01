@@ -1798,5 +1798,31 @@ describe("hub-topology-reporter", () => {
     expect(await reporterAsyncRace.runOnce(1_001)).toEqual({ status: "in_flight" });
     releaseBinding(true);
     expect(await first).toEqual({ status: "ok", httpStatus: 200 });
+
+    // 6. R1 M4: waitForReady re-reads settings after async init so persisted explicit false wins
+    let persistedSetting: boolean | undefined = undefined;
+    let releaseInit!: () => void;
+    const loadCredInit = vi.fn(() => ({ ok: true as const, hub: TEST_HUB }));
+    const postInit = vi.fn(async () => ({ kind: "ok" as const, status: 200 }));
+    const reporterWaitInit = createTopologyReporter({
+      getSettings: () => ({ topologySyncEnabled: persistedSetting }),
+      waitForReady: () =>
+        new Promise<void>((resolve) => {
+          releaseInit = resolve;
+        }),
+      hasAttachedHubBinding: () => true,
+      getTopology: emptyTopology,
+      loadCredentials: loadCredInit,
+      postSnapshot: postInit,
+      logger: { warn: vi.fn() },
+    });
+    const initRun = reporterWaitInit.runOnce(2_000);
+    await Promise.resolve();
+    expect(await reporterWaitInit.runOnce(2_001)).toEqual({ status: "in_flight" });
+    persistedSetting = false;
+    releaseInit();
+    expect(await initRun).toEqual({ status: "skipped", reason: "disabled" });
+    expect(loadCredInit).not.toHaveBeenCalled();
+    expect(postInit).not.toHaveBeenCalled();
   });
 });

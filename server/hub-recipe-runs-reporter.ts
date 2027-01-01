@@ -12,6 +12,8 @@ import {
   type RecipeReviewOutcome,
 } from "../shared/recipe-score.js";
 import {
+  compareSyncCursors,
+  HUB_SYNC_STREAM_WATERMARK_ENTITY_ID,
   joinDispatchesWithTurnUsage,
   type BotDispatchRecord,
   type BotDispatchStatus,
@@ -460,12 +462,15 @@ export function buildRecipeRunIngestItem(
       ? rawSourceBotId
       : null;
 
-  // Enforce Hub invariants: adhoc:* and __unassigned__ (none) must always send recipeVersion = null.
+  // Enforce Hub invariants: adhoc:* and __unassigned__ (none) must always send recipeVersion = null;
+  // none must also force recipeDigest = null.
   const recipeVersion =
     recipeInfo.isAdhoc || recipeInfo.isNone
       ? null
       : normalizeRecipeVersionForStorage(dispatch.recipeVersion);
-  const recipeDigest = normalizeRecipeDigestForStorage(dispatch.recipeDigest);
+  const recipeDigest = recipeInfo.isNone
+    ? null
+    : normalizeRecipeDigestForStorage(dispatch.recipeDigest);
   const normalizedTier = normalizeModelTierForStorage(dispatch.modelTier);
   const modelTier =
     normalizedTier && MODEL_TIER_RE.test(normalizedTier) && isSafeIdentifierToken(normalizedTier)
@@ -620,7 +625,7 @@ export function parseBackfillResumeCursor(
 
 function isLegacyHubSchemaRejection(status: number, code: string | undefined): boolean {
   if (status !== 400 && status !== 422) return false;
-  if (!code || code === "UNKNOWN") return true;
+  if (!code || code === "UNKNOWN") return false;
   return LEGACY_HUB_NONE_REJECTION_CODES.has(code);
 }
 
@@ -1109,7 +1114,13 @@ export class HubRecipeRunsReporter {
     hub: HubCredentials,
     attemptIso: string,
     reportedAtIso: string,
-  ): { markedReported: number; conflicts: number; rejected: number } {
+  ): {
+    markedReported: number;
+    conflicts: number;
+    rejected: number;
+    legacyNoneRejected: number;
+    unsettledCount: number;
+  } {
     const reportedEntries: Array<{
       dispatchId: string;
       expectedUpdatedAt: string | null;
@@ -1118,6 +1129,7 @@ export class HubRecipeRunsReporter {
     const rejectedStates: UpsertHubSyncStateInput[] = [];
     let conflicts = 0;
     let rejected = 0;
+    let legacyNoneRejected = 0;
 
     const itemById = new Map<string, RecipeRunIngestItem>();
     for (const item of batch.items) {
@@ -1149,6 +1161,9 @@ export class HubRecipeRunsReporter {
           itemResult.status === "rejected" &&
           sentItem?.recipeKind === "none" &&
           isLegacyHubSchemaRejection(422, safeCode);
+        if (isLegacyNoneReject) {
+          legacyNoneRejected += 1;
+        }
         const storedCode = isLegacyNoneReject ? HUB_UNSUPPORTED_RECIPE_NONE : safeCode;
         rejectedStates.push({
           streamKey: this.streamKey,
@@ -1183,7 +1198,12 @@ export class HubRecipeRunsReporter {
         this.streamKey,
       );
     }
-    return { markedReported, conflicts, rejected };
+    const nonLegacyRejected = rejected - legacyNoneRejected;
+    const unsettledCount = Math.max(
+      0,
+      batch.items.length - (markedReported + conflicts + nonLegacyRejected),
+    );
+    return { markedReported, conflicts, rejected, legacyNoneRejected, unsettledCount };
   }
 
   private async postGroupedBatchWithLegacyFallback(params: {
@@ -1531,7 +1551,8 @@ export class HubRecipeRunsReporter {
     const includeNonRecipe = options.includeNonRecipe ?? true;
     const onlyNonRecipe = options.onlyNonRecipe === true;
     const resumeFromWatermark = options.resumeFromWatermark ?? true;
-    const nowMs = options.nowMs ?? this.now();
+    const currentNowMs = (): number => options.nowMs ?? this.now();
+    const startNowMs = currentNowMs();
     const delayMs = Math.max(0, Math.min(MAX_BACKFILL_DELAY_MS, Math.floor(options.delayMs ?? 0)));
     const maxItemsPerBatch = Math.max(
       1,
@@ -1563,7 +1584,7 @@ export class HubRecipeRunsReporter {
       if (this.inFlight) {
         return { status: "in_flight" };
       }
-      if (nowMs < this.nextAttemptAtMs) {
+      if (startNowMs < this.nextAttemptAtMs) {
         return {
           status: "backoff",
           nextAttemptAtMs: this.nextAttemptAtMs,
@@ -1615,7 +1636,7 @@ export class HubRecipeRunsReporter {
         botById.set(bot.id, bot);
       }
 
-      const attemptIso = new Date(nowMs).toISOString();
+      const attemptIso = new Date(startNowMs).toISOString();
       let scanCursor = parseBackfillResumeCursor(initialResumeCursor);
       const scanLimit = this.queryLimit;
 
@@ -1789,6 +1810,7 @@ export class HubRecipeRunsReporter {
               const allRecipeOnlyOrPure =
                 onlyNonRecipe ||
                 packed.batches.every((b) => b.batchKind === packed.batches[0]!.batchKind);
+              let chunkAllSettled = true;
               for (const batch of packed.batches) {
                 if (batchesSent >= maxBatches) {
                   return {
@@ -1819,18 +1841,21 @@ export class HubRecipeRunsReporter {
                 if (batch.items.length > maxBatchItems) maxBatchItems = batch.items.length;
                 if (batch.byteLength > maxBatchBytes) maxBatchBytes = batch.byteLength;
 
+                const reqNowMs = currentNowMs();
                 const { res } = await this.postGroupedBatchWithLegacyFallback({
                   batch,
                   hub: hub!,
-                  nowMs,
+                  nowMs: reqNowMs,
                   signal: controller.signal,
                 });
                 if (this.disposed) {
                   return { status: "disposed" };
                 }
+                const resNowMs = currentNowMs();
+                const resAttemptIso = new Date(resNowMs).toISOString();
 
                 if (res.kind === "rate_limited") {
-                  this.nextAttemptAtMs = nowMs + res.retryAfterMs;
+                  this.nextAttemptAtMs = resNowMs + res.retryAfterMs;
                   const safeCode = sanitizeSafeLogCode(res.code, hub!.envCredential);
                   this.warn(
                     `[TeamCollab] Hub backfill rate limited status=429 code=${safeCode} retryAfterMs=${res.retryAfterMs} resumeCursor=${latestResumeCursor ?? "start"}`,
@@ -1861,12 +1886,12 @@ export class HubRecipeRunsReporter {
                   ) {
                     rejected += this.recordRejectedNoneBatch(
                       batch,
-                      attemptIso,
+                      resAttemptIso,
                       res.status,
                       safeCode,
                     );
                     const backoffMs = this.computeBackoffMs("transient");
-                    this.nextAttemptAtMs = nowMs + backoffMs;
+                    this.nextAttemptAtMs = resNowMs + backoffMs;
                     return {
                       status: "stopped",
                       reason: "hub_needs_upgrade",
@@ -1886,7 +1911,7 @@ export class HubRecipeRunsReporter {
                   }
                   const isAuth = res.status === 401 || res.status === 403;
                   const backoffMs = this.computeBackoffMs(isAuth ? "auth" : "transient");
-                  this.nextAttemptAtMs = nowMs + backoffMs;
+                  this.nextAttemptAtMs = resNowMs + backoffMs;
                   this.warn(
                     `[TeamCollab] Hub backfill failed status=${res.status} code=${safeCode} batchSize=${batch.items.length} bytes=${batch.byteLength} backoffMs=${backoffMs} resumeCursor=${latestResumeCursor ?? "start"}`,
                   );
@@ -1914,7 +1939,7 @@ export class HubRecipeRunsReporter {
                   res.kind === "invalid_response"
                 ) {
                   const backoffMs = this.computeBackoffMs("transient");
-                  this.nextAttemptAtMs = nowMs + backoffMs;
+                  this.nextAttemptAtMs = resNowMs + backoffMs;
                   this.warn(
                     `[TeamCollab] Hub backfill failed reason=${res.kind} batchSize=${batch.items.length} backoffMs=${backoffMs} resumeCursor=${latestResumeCursor ?? "start"}`,
                   );
@@ -1940,18 +1965,40 @@ export class HubRecipeRunsReporter {
                   batch,
                   res.body,
                   hub!,
-                  attemptIso,
-                  new Date(nowMs).toISOString(),
+                  resAttemptIso,
+                  resAttemptIso,
                 );
                 markedReported += applied.markedReported;
                 conflicts += applied.conflicts;
                 rejected += applied.rejected;
 
-                if (allRecipeOnlyOrPure) {
+                if (applied.legacyNoneRejected > 0) {
+                  const backoffMs = this.computeBackoffMs("transient");
+                  this.nextAttemptAtMs = resNowMs + backoffMs;
+                  return {
+                    status: "stopped",
+                    reason: "hub_needs_upgrade",
+                    code: HUB_UNSUPPORTED_RECIPE_NONE,
+                    nextAttemptAtMs: this.nextAttemptAtMs,
+                    totalCandidates,
+                    batchesSent,
+                    maxBatchItems,
+                    maxBatchBytes,
+                    markedReported,
+                    conflicts,
+                    rejected,
+                    skipped,
+                    resumeCursor: latestResumeCursor,
+                  };
+                }
+
+                if (applied.unsettledCount > 0) {
+                  chunkAllSettled = false;
+                } else if (allRecipeOnlyOrPure && chunkAllSettled) {
                   let batchMaxCursor: string | null = null;
                   for (const item of batch.items) {
                     const c = cursorByDispatchId.get(item.dispatchId);
-                    if (c && (!batchMaxCursor || c > batchMaxCursor)) {
+                    if (c && (!batchMaxCursor || compareSyncCursors(c, batchMaxCursor) > 0)) {
                       batchMaxCursor = c;
                     }
                   }
@@ -1959,22 +2006,23 @@ export class HubRecipeRunsReporter {
                     this.memoryStore.advanceHubSyncWatermark(
                       this.backfillStreamKey,
                       batchMaxCursor,
-                      attemptIso,
+                      resAttemptIso,
                     );
                     latestResumeCursor = this.getBackfillWatermark() ?? batchMaxCursor;
                   }
                 }
               }
 
-              if (!allRecipeOnlyOrPure) {
+              if (!allRecipeOnlyOrPure && chunkAllSettled) {
                 const chunkEndCursor = formatBackfillResumeCursor(
                   nextScanCursor.createdAt,
                   nextScanCursor.dispatchId,
                 );
+                const endAttemptIso = new Date(currentNowMs()).toISOString();
                 this.memoryStore.advanceHubSyncWatermark(
                   this.backfillStreamKey,
                   chunkEndCursor,
-                  attemptIso,
+                  endAttemptIso,
                 );
                 latestResumeCursor = this.getBackfillWatermark() ?? chunkEndCursor;
               }
@@ -2037,6 +2085,12 @@ export class HubRecipeRunsReporter {
           cleared += 1;
         }
       }
+    }
+    if (cleared > 0) {
+      this.memoryStore.deleteHubSyncState(
+        this.backfillStreamKey,
+        HUB_SYNC_STREAM_WATERMARK_ENTITY_ID,
+      );
     }
     return cleared;
   }
