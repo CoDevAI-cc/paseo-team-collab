@@ -365,6 +365,7 @@ export function BotGraphScreen({
   const [selection, setSelection] = useState<BotGraphSelection | null>(null);
   const [edgeFilter, setEdgeFilter] = useState<BotGraphEdgeFilterState | null>(null);
   const [drawerWidth, setDrawerWidth] = useState<number>(BOT_GRAPH_DRAWER_DEFAULT_WIDTH);
+  const tabRequestIdRef = useRef(0);
   const [drawerConfirmModalOpen, setDrawerConfirmModalOpen] = useState(false);
   const [pendingBlockedRetries, setPendingBlockedRetries] = useState<
     Record<string, PendingBlockedRetryEntry>
@@ -1510,12 +1511,23 @@ export function BotGraphScreen({
             kind: "bot",
             bot: fresh,
             ...(selection.initialTab ? { initialTab: selection.initialTab } : {}),
+            ...(selection.tabRequestId !== undefined
+              ? { tabRequestId: selection.tabRequestId }
+              : {}),
           }
         : null;
     }
     if (selection.kind === "bot_schedules") {
       const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
-      return fresh ? { kind: "bot_schedules", bot: fresh } : null;
+      return fresh
+        ? {
+            kind: "bot_schedules",
+            bot: fresh,
+            ...(selection.tabRequestId !== undefined
+              ? { tabRequestId: selection.tabRequestId }
+              : {}),
+          }
+        : null;
     }
     if (selection.kind === "bot_blocked") {
       const botPool = topology?.bots ?? activeDrawerTopology.bots;
@@ -1699,6 +1711,12 @@ export function BotGraphScreen({
 
   const wideDesktop = containerWidth >= 1100;
   const drawerInset = wideDesktop && resolvedSelection ? drawerWidth + 16 : 0;
+
+  useEffect(() => {
+    if (!resolvedSelection && edgeFilter) {
+      setEdgeFilter(null);
+    }
+  }, [resolvedSelection, edgeFilter]);
   const isNarrowTopBar = layout.compact || containerWidth < 920;
   const isNativeCompact = Platform.OS !== "web" && layout.compact;
   const selectedKey = getSelectionKey(resolvedSelection);
@@ -3622,7 +3640,12 @@ export function BotGraphScreen({
                     onSelect={handleSelectWithEdgeFilter}
                     onOpenBotSchedules={(bot) => {
                       setEdgeFilter(null);
-                      setSelection({ kind: "bot_schedules", bot });
+                      tabRequestIdRef.current += 1;
+                      setSelection({
+                        kind: "bot_schedules",
+                        bot,
+                        tabRequestId: tabRequestIdRef.current,
+                      });
                     }}
                     onOpenBotBlockedTasks={(bot) => {
                       setEdgeFilter(null);
@@ -3663,11 +3686,22 @@ export function BotGraphScreen({
                       onSelect={handleSelectWithEdgeFilter}
                       onOpenBotSchedules={(bot) => {
                         setEdgeFilter(null);
-                        setSelection({ kind: "bot_schedules", bot });
+                        tabRequestIdRef.current += 1;
+                        setSelection({
+                          kind: "bot_schedules",
+                          bot,
+                          tabRequestId: tabRequestIdRef.current,
+                        });
                       }}
                       onOpenBotWorkspaces={(bot) => {
                         setEdgeFilter(null);
-                        setSelection({ kind: "bot", bot, initialTab: "workspaces" });
+                        tabRequestIdRef.current += 1;
+                        setSelection({
+                          kind: "bot",
+                          bot,
+                          initialTab: "workspaces",
+                          tabRequestId: tabRequestIdRef.current,
+                        });
                       }}
                       onOpenBotBlockedTasks={(bot) => {
                         setEdgeFilter(null);
@@ -3835,7 +3869,13 @@ export function BotGraphScreen({
           }}
           onViewAllBotThreads={(bot) => {
             setEdgeFilter(null);
-            setSelection({ kind: "bot", bot, initialTab: "threads" });
+            tabRequestIdRef.current += 1;
+            setSelection({
+              kind: "bot",
+              bot,
+              initialTab: "threads",
+              tabRequestId: tabRequestIdRef.current,
+            });
           }}
           onDrawerWidthChange={setDrawerWidth}
           onPermissionCompleted={refreshActiveTab}

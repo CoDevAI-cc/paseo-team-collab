@@ -391,7 +391,7 @@ describe("PR-A collab graph bleed fix, copy alignment, trigger summary & showcas
       expect(detailText).toContain("触发失败 9");
       expect(detailText).toContain("规则触发回退 4");
       expect(detailText).toContain("待定 2");
-      expect(detailText).toContain("rate_limit_backoff ×3");
+      expect(detailText).toContain("限流退避重试 ×3");
 
       // Manual refresh clears stale triggersTopology and refetches updated summary (0 issues)
       const refreshBtn = tree.root.find(

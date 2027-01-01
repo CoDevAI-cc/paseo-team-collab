@@ -162,6 +162,22 @@ export interface LiveGraphLayout {
   readonly edgePaths: readonly LiveGraphEdgePath[];
 }
 
+export function formatTriggerFallbackReasonLabel(
+  reason: string,
+  t: (
+    key:
+      | "botGraph.fallbackReasonRateLimitBackoff"
+      | "botGraph.fallbackReasonProviderTimeoutRetry"
+      | "botGraph.fallbackReasonRedacted",
+  ) => string,
+): string {
+  const norm = reason.trim().toLowerCase();
+  if (norm === "rate_limit_backoff") return t("botGraph.fallbackReasonRateLimitBackoff");
+  if (norm === "provider_timeout_retry") return t("botGraph.fallbackReasonProviderTimeoutRetry");
+  if (norm === "redacted") return t("botGraph.fallbackReasonRedacted");
+  return reason;
+}
+
 export function sanitizeLiveText(raw: string | null | undefined): string {
   const clean = typeof raw === "string" ? raw.trim() : "";
   if (!clean) return "";

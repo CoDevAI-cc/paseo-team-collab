@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Platform } from "react-native";
+import { sanitizeRelatedPrUrl } from "../shared/contracts.js";
 import * as PaseoPluginClient from "@getpaseo/plugin/client";
 import type { SettingsState } from "@getpaseo/plugin/client";
 import {
@@ -393,10 +394,14 @@ export function renderWebSafeExternalLink(params: {
   if (Platform.OS !== "web") {
     return null;
   }
+  const safeHref = sanitizeRelatedPrUrl(params.href);
+  if (!safeHref) {
+    return null;
+  }
   return React.createElement(
     "a",
     {
-      href: params.href,
+      href: safeHref,
       target: "_blank",
       rel: "noopener noreferrer",
       ...(params.testID ? { "data-testid": params.testID } : {}),

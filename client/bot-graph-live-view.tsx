@@ -25,6 +25,7 @@ import {
   computeP1ScrollHintInfo,
   filterLiveWorkspaces,
   formatOutgoingSummaryLabel,
+  formatTriggerFallbackReasonLabel,
   getBotDisplayShortLabel,
   isSilentIdleBot,
   resolveOutgoingSummaryKind,
@@ -2079,7 +2080,7 @@ export function BotGraphLiveView({
                           fontVariant: ["tabular-nums"],
                         }}
                       >
-                        {`${entry.reason} ×${entry.count}`}
+                        {`${formatTriggerFallbackReasonLabel(entry.reason, t)} ×${entry.count}`}
                       </Text>
                     </View>
                   ))}

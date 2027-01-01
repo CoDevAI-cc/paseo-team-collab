@@ -15,6 +15,7 @@ import {
   type BotGraphTruncationKey,
 } from "../shared/contracts.js";
 import { withColorAlpha } from "./appearance.js";
+import { formatTriggerFallbackReasonLabel } from "./bot-graph-live-model.js";
 import {
   formatTriggerDisplayTitle,
   formatWorkspaceLabel,
@@ -629,7 +630,7 @@ export function BotTriggersTabView({
                 fontVariant: ["tabular-nums"],
               }}
             >
-              {`${entry.reason} ×${entry.count}`}
+              {`${formatTriggerFallbackReasonLabel(entry.reason, t)} ×${entry.count}`}
             </Text>
           ))}
         </View>

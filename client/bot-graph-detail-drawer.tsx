@@ -11,10 +11,7 @@ import {
   formatTaskDurationCompact,
   normalizeAcceptanceCriteria,
   resolveThreadWaitingDurationMs,
-  sanitizeRelatedPrUrl,
-  sanitizeThreadReplySnippet,
   SYSTEM_BOT_DEFAULT_EMAIL,
-  type BotGraphBotThreadSummary,
   type BotGraphPendingPermissionEntry,
   type BotGraphTaskFlowNode,
   type BotGraphTaskFlowPayload,
@@ -53,10 +50,11 @@ import {
   matchesThreadEdgeFilter,
   type BotGraphEdgeFilterState,
 } from "./bot-graph-drawer-threads-section.js";
-import { readLocalStorageItem, renderWebSafeExternalLink, writeLocalStorageItem } from "./web.js";
+import { readLocalStorageItem, writeLocalStorageItem } from "./web.js";
 import {
   formatScheduleClockBadge,
   filterCleanUpcomingSchedules,
+  formatTriggerFallbackReasonLabel,
   sanitizeLiveText,
 } from "./bot-graph-live-model.js";
 import {
@@ -94,15 +92,19 @@ export const BOT_GRAPH_DRAWER_MAX_WIDTH = 560;
 export const BOT_GRAPH_DRAWER_DEFAULT_WIDTH = 380;
 export const BOT_GRAPH_DRAWER_WIDTH_STORAGE_KEY = "team-collab:bot-graph-drawer-width";
 
-export function clampBotGraphDrawerWidth(raw: number, maxViewportWidth?: number): number {
-  if (!Number.isFinite(raw)) return BOT_GRAPH_DRAWER_DEFAULT_WIDTH;
+export function resolveEffectiveDrawerMaxWidth(maxViewportWidth?: number): number {
   const viewportCap =
     typeof maxViewportWidth === "number" &&
     Number.isFinite(maxViewportWidth) &&
     maxViewportWidth > 0
       ? Math.max(BOT_GRAPH_DRAWER_MIN_WIDTH, Math.floor(maxViewportWidth - 80))
       : BOT_GRAPH_DRAWER_MAX_WIDTH;
-  const effectiveMax = Math.min(BOT_GRAPH_DRAWER_MAX_WIDTH, viewportCap);
+  return Math.min(BOT_GRAPH_DRAWER_MAX_WIDTH, viewportCap);
+}
+
+export function clampBotGraphDrawerWidth(raw: number, maxViewportWidth?: number): number {
+  if (!Number.isFinite(raw)) return BOT_GRAPH_DRAWER_DEFAULT_WIDTH;
+  const effectiveMax = resolveEffectiveDrawerMaxWidth(maxViewportWidth);
   return Math.max(BOT_GRAPH_DRAWER_MIN_WIDTH, Math.min(effectiveMax, Math.round(raw)));
 }
 
@@ -121,8 +123,13 @@ function isTriggerFailureStatus(status: string | null | undefined): boolean {
 export type BotGraphSelection =
   | { kind: "member"; member: BotGraphTopologyMemberNode }
   | { kind: "trigger"; trigger: BotGraphTopologyTriggerNode }
-  | { kind: "bot"; bot: BotGraphTopologyBotNode; initialTab?: BotGraphDrawerBotTab }
-  | { kind: "bot_schedules"; bot: BotGraphTopologyBotNode }
+  | {
+      kind: "bot";
+      bot: BotGraphTopologyBotNode;
+      initialTab?: BotGraphDrawerBotTab;
+      tabRequestId?: number;
+    }
+  | { kind: "bot_schedules"; bot: BotGraphTopologyBotNode; tabRequestId?: number }
   | { kind: "bot_blocked"; bot: BotGraphTopologyBotNode; focusRootTaskId?: string | null }
   | { kind: "thread"; thread: BotGraphTopologyThreadNode }
   | { kind: "topology_task"; task: BotGraphTopologyTaskNode }
@@ -370,6 +377,11 @@ export function BotGraphDetailDrawer({
     scrollViewRef.current?.scrollTo?.({ y: 0, animated: false });
   }, [drawerSelectionKey]);
 
+  const selectionTabRequestId =
+    selection?.kind === "bot" || selection?.kind === "bot_schedules"
+      ? selection.tabRequestId
+      : undefined;
+
   useEffect(() => {
     if (selection?.kind === "bot_schedules") {
       setActiveBotTab("schedules");
@@ -380,7 +392,15 @@ export function BotGraphDetailDrawer({
     drawerSelectionKey,
     selection?.kind,
     selection?.kind === "bot" ? selection.initialTab : undefined,
+    selectionTabRequestId,
   ]);
+
+  useEffect(() => {
+    if (!wideDesktop || !selection) {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    }
+  }, [wideDesktop, selection]);
 
   useEffect(() => {
     if (Platform.OS !== "web" || !wideDesktop) return;
@@ -444,6 +464,7 @@ export function BotGraphDetailDrawer({
       g.removeEventListener?.("pointermove", handleMove);
       g.removeEventListener?.("pointerup", finish);
       g.removeEventListener?.("pointercancel", finish);
+      g.removeEventListener?.("blur", finish);
       if (bodyStyle) {
         bodyStyle.userSelect = prevUserSelect ?? "";
       }
@@ -454,6 +475,7 @@ export function BotGraphDetailDrawer({
     g.addEventListener?.("pointermove", handleMove);
     g.addEventListener?.("pointerup", finish);
     g.addEventListener?.("pointercancel", finish);
+    g.addEventListener?.("blur", finish);
     dragCleanupRef.current = finish;
   };
 
@@ -1183,6 +1205,7 @@ export function BotGraphDetailDrawer({
   const renderEdgeSourceFilterBar = (
     activeFilter: BotGraphEdgeFilterState,
     targetBot: BotGraphTopologyBotNode | null,
+    matchedCount?: number,
   ) => {
     const targetName = targetBot?.shortName?.trim() || targetBot?.name || activeFilter.toLabel;
     return (
@@ -1198,15 +1221,29 @@ export function BotGraphDetailDrawer({
       >
         <View style={styles.edgeFilterLabelRow}>
           <Icon name="GitBranch" size={12} color={theme.colors.accent} />
-          <Text
-            numberOfLines={1}
-            style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground, flex: 1 }}
-          >
-            {t("botGraph.edgeFilterSourceLabel", {
-              from: activeFilter.fromLabel,
-              to: activeFilter.toLabel,
-            })}
-          </Text>
+          <View style={{ flex: 1, gap: 2 }}>
+            <Text
+              numberOfLines={1}
+              style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foreground }}
+            >
+              {t("botGraph.edgeFilterSourceLabel", {
+                from: activeFilter.fromLabel,
+                to: activeFilter.toLabel,
+              })}
+            </Text>
+            {typeof matchedCount === "number" ? (
+              <Text
+                testID="bot-graph-drawer-edge-filter-count-note"
+                style={{
+                  fontSize: 10,
+                  color: theme.colors.foregroundMuted,
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {t("botGraph.edgeFilterMatchedCountNote", { count: matchedCount })}
+              </Text>
+            ) : null}
+          </View>
         </View>
         <View style={styles.edgeFilterActions}>
           <Pressable
@@ -1247,133 +1284,6 @@ export function BotGraphDetailDrawer({
               </Text>
             </Pressable>
           ) : null}
-        </View>
-      </View>
-    );
-  };
-
-  const renderEdgeMatchedThreadCard = (
-    thr: BotGraphBotThreadSummary,
-    targetBot: BotGraphTopologyBotNode,
-  ) => {
-    const safeSnippet = sanitizeThreadReplySnippet(thr.lastReplySnippet, 140);
-    const safePrUrl = sanitizeRelatedPrUrl(thr.relatedPrUrl);
-    const prLabel = t("botGraph.botThreadRelatedPr");
-    const prA11y = safePrUrl ? t("botGraph.botThreadRelatedPrA11y", { url: safePrUrl }) : "";
-    const webPrLink = safePrUrl
-      ? renderWebSafeExternalLink({
-          href: safePrUrl,
-          testID: `bot-graph-drawer-edge-thread-pr-${thr.threadId}`,
-          accessibilityLabel: prA11y,
-          style: {
-            borderWidth: 1,
-            borderStyle: "solid",
-            borderColor: theme.colors.border,
-            backgroundColor: theme.colors.surface1,
-            borderRadius: 6,
-            paddingLeft: 8,
-            paddingRight: 8,
-            paddingTop: 4,
-            paddingBottom: 4,
-            fontSize: 11,
-            color: theme.colors.accent,
-          },
-          children: (
-            <>
-              <Icon name="GitPullRequest" size={11} color={theme.colors.accent} />
-              <Text style={{ fontSize: 11, color: theme.colors.accent }}>{prLabel}</Text>
-            </>
-          ),
-        })
-      : null;
-
-    return (
-      <View
-        key={thr.threadId}
-        testID={`bot-graph-drawer-edge-thread-${thr.threadId}`}
-        style={[
-          styles.itemCard,
-          { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-        ]}
-      >
-        <View style={styles.rowBetween}>
-          <Text
-            numberOfLines={1}
-            style={{ fontSize: 12, fontWeight: "500", color: theme.colors.foreground, flex: 1 }}
-          >
-            {thr.title}
-          </Text>
-          {thr.waitingOnLabel?.trim() ? (
-            <View
-              testID={`bot-graph-drawer-edge-thread-waiting-${thr.threadId}`}
-              style={[
-                styles.pill,
-                {
-                  borderColor: withColorAlpha(theme.colors.statusWarning, 0.45),
-                  backgroundColor: theme.colors.surface1,
-                },
-              ]}
-            >
-              <Text style={{ fontSize: 10, color: theme.colors.statusWarning }}>
-                {t("botGraph.botThreadWaitingOn", { target: thr.waitingOnLabel.trim() })}
-              </Text>
-            </View>
-          ) : null}
-        </View>
-        {safeSnippet ? (
-          <Text
-            testID={`bot-graph-drawer-edge-thread-snippet-${thr.threadId}`}
-            numberOfLines={2}
-            style={{ fontSize: 11, lineHeight: 15, color: theme.colors.foregroundMuted }}
-          >
-            {safeSnippet}
-          </Text>
-        ) : null}
-        <View style={styles.actionRow}>
-          {safePrUrl
-            ? (webPrLink ?? (
-                <Pressable
-                  testID={`bot-graph-drawer-edge-thread-pr-${thr.threadId}`}
-                  accessibilityRole="link"
-                  accessibilityLabel={prA11y}
-                  hitSlop={4}
-                  onPress={() => {
-                    void openExternalUrl(safePrUrl);
-                  }}
-                  style={[
-                    styles.smallBtn,
-                    !wideDesktop && styles.compactTouchBtn,
-                    { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-                  ]}
-                >
-                  <Icon name="GitPullRequest" size={11} color={theme.colors.accent} />
-                  <Text style={{ fontSize: 11, color: theme.colors.accent }}>{prLabel}</Text>
-                </Pressable>
-              ))
-            : null}
-          <Pressable
-            accessibilityRole="button"
-            hitSlop={4}
-            onPress={() =>
-              openHostBotWorkbench({
-                hostId,
-                botId: targetBot.botId,
-                ...(targetBot.name?.trim() ? { botName: targetBot.name.trim() } : {}),
-                threadId: thr.threadId,
-                ...(actorMemberId ? { actorMemberId } : {}),
-              })
-            }
-            style={[
-              styles.smallBtn,
-              !wideDesktop && styles.compactTouchBtn,
-              { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
-            ]}
-          >
-            <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
-            <Text style={{ fontSize: 11, color: theme.colors.accent }}>
-              {t("botGraph.botThreadActionOpen")}
-            </Text>
-          </Pressable>
         </View>
       </View>
     );
@@ -1453,7 +1363,14 @@ export function BotGraphDetailDrawer({
                   >
                     {[
                       humanSched || rawSched || t(getTriggerSourceKindLabelKey(tr)),
-                      runs > 0 ? t("botGraph.drawerSchedulesRuns30d", { count: runs }) : null,
+                      runs > 0
+                        ? translateCount(
+                            t,
+                            runs,
+                            "botGraph.drawerSchedulesRuns30dOne",
+                            "botGraph.drawerSchedulesRuns30d",
+                          )
+                        : null,
                     ]
                       .filter(Boolean)
                       .join(" · ")}
@@ -1724,7 +1641,9 @@ export function BotGraphDetailDrawer({
             </View>
             <View style={styles.statsRow}>
               <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                {t("botGraph.drawerStatsSubtasks")}
+                {botOwnership
+                  ? t("botGraph.drawerStatsAssistantSubtasks")
+                  : t("botGraph.drawerStatsSubtasks")}
               </Text>
               <Text
                 style={{
@@ -1752,7 +1671,7 @@ export function BotGraphDetailDrawer({
             <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
               {t("botGraph.drawerStatsTriggersTitle")}
             </Text>
-            <View style={styles.metaChips}>
+            <View testID={`bot-graph-stats-trigger-metrics-${b.botId}`} style={styles.metaChips}>
               <Text
                 style={{
                   fontSize: 11,
@@ -1762,6 +1681,7 @@ export function BotGraphDetailDrawer({
               >
                 {t("botGraph.liveFooterTriggerSucceeded", { count: triggerSummary.succeeded })}
               </Text>
+              <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>·</Text>
               <Text
                 style={{
                   fontSize: 11,
@@ -1774,6 +1694,7 @@ export function BotGraphDetailDrawer({
               >
                 {t("botGraph.liveFooterTriggerFailed", { count: triggerSummary.failed })}
               </Text>
+              <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>·</Text>
               <Text
                 style={{
                   fontSize: 11,
@@ -1801,7 +1722,7 @@ export function BotGraphDetailDrawer({
                     style={styles.statsRow}
                   >
                     <Text style={{ fontSize: 11, color: theme.colors.statusWarning }}>
-                      {entry.reason}
+                      {formatTriggerFallbackReasonLabel(entry.reason, t)}
                     </Text>
                     <Text
                       style={{
@@ -1864,6 +1785,11 @@ export function BotGraphDetailDrawer({
     }, 0);
 
     const matchingEdgeFilter = edgeFilter && edgeFilter.toNodeKey === b.nodeKey ? edgeFilter : null;
+    const matchingEdgeThreadCount = matchingEdgeFilter
+      ? [...(b.threadSummaries ?? []), ...(b.extraThreads ?? [])].filter((thr) =>
+          matchesThreadEdgeFilter(thr, matchingEdgeFilter),
+        ).length
+      : undefined;
 
     const tabs: ReadonlyArray<{
       key: BotGraphDrawerBotTab;
@@ -1902,7 +1828,9 @@ export function BotGraphDetailDrawer({
 
     return (
       <View style={styles.bodyStack}>
-        {matchingEdgeFilter ? renderEdgeSourceFilterBar(matchingEdgeFilter, b) : null}
+        {matchingEdgeFilter
+          ? renderEdgeSourceFilterBar(matchingEdgeFilter, b, matchingEdgeThreadCount)
+          : null}
 
         <View
           testID="bot-graph-drawer-tabs"
@@ -3549,11 +3477,11 @@ export function BotGraphDetailDrawer({
       const targetBot = resolvedFilter.toNodeKey.startsWith("bot:")
         ? (topology?.bots.find((b) => b.nodeKey === resolvedFilter.toNodeKey) ?? null)
         : null;
-      const matchedTargetThreads: BotGraphBotThreadSummary[] = targetBot
+      const matchedTargetThreadCount = targetBot
         ? [...(targetBot.threadSummaries ?? []), ...(targetBot.extraThreads ?? [])].filter((thr) =>
             matchesThreadEdgeFilter(thr, resolvedFilter),
-          )
-        : [];
+          ).length
+        : undefined;
       let edgeBody: React.ReactNode;
       if (edge.items.length > 0) {
         edgeBody = (
@@ -3687,7 +3615,7 @@ export function BotGraphDetailDrawer({
       }
       return (
         <View style={styles.bodyStack}>
-          {renderEdgeSourceFilterBar(resolvedFilter, targetBot)}
+          {renderEdgeSourceFilterBar(resolvedFilter, targetBot, matchedTargetThreadCount)}
 
           <View style={styles.metaChips}>
             <View
@@ -3754,24 +3682,26 @@ export function BotGraphDetailDrawer({
 
           {targetBot ? (
             <View testID="bot-graph-drawer-edge-matched-threads" style={styles.sectionBlock}>
-              <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-                {`${t("botGraph.edgeFilterMatchedThreadsTitle")} (${matchedTargetThreads.length})`}
-              </Text>
-              {matchedTargetThreads.length === 0 ? (
-                <View
-                  testID="bot-graph-drawer-edge-filter-empty"
-                  style={[
-                    styles.itemCard,
-                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                  ]}
-                >
-                  <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
-                    {t("botGraph.edgeFilterEmptyThreads")}
-                  </Text>
-                </View>
-              ) : (
-                matchedTargetThreads.map((thr) => renderEdgeMatchedThreadCard(thr, targetBot))
-              )}
+              <BotGraphDrawerThreadsSection
+                bot={targetBot}
+                hostId={hostId}
+                actorMemberId={actorMemberId}
+                topology={topology}
+                wideDesktop={wideDesktop}
+                theme={theme}
+                edgeFilter={resolvedFilter}
+                onClearEdgeFilter={onClearEdgeFilter}
+                onViewAllThreads={() => {
+                  if (onViewAllBotThreads) {
+                    onViewAllBotThreads(targetBot);
+                  } else {
+                    onClearEdgeFilter?.();
+                  }
+                }}
+                onMutated={onPermissionCompleted}
+                onToast={onToast}
+                onConfirmModalOpenChange={onConfirmModalOpenChange}
+              />
             </View>
           ) : null}
         </View>
@@ -4316,7 +4246,7 @@ export function BotGraphDetailDrawer({
             role: "separator",
             "aria-orientation": "vertical",
             "aria-valuemin": BOT_GRAPH_DRAWER_MIN_WIDTH,
-            "aria-valuemax": BOT_GRAPH_DRAWER_MAX_WIDTH,
+            "aria-valuemax": resolveEffectiveDrawerMaxWidth(viewportWidth),
             "aria-valuenow": drawerWidth,
             tabIndex: 0,
             onPointerDown: handleResizePointerDown,

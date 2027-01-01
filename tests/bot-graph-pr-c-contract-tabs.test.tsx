@@ -14,6 +14,7 @@ import {
 } from "../client/bot-graph-detail-drawer.js";
 import { matchesThreadEdgeFilter } from "../client/bot-graph-drawer-threads-section.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
+import { renderWebSafeExternalLink } from "../client/web.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
 import { buildShowcaseBotTopology } from "../preview/showcase.js";
 import {
@@ -300,15 +301,27 @@ describe("PR-C: edge filter linkage, 4-tab drawer, desktop resize, and enriched 
       expect(matchedText).toContain("Approve token contrast audit");
       expect(matchedText).not.toContain("Blueprint import token decision");
 
-      // Valid PR URL renders safe <a target="_blank" rel="noopener noreferrer">
+      // Valid PR URL renders safe <a target="_blank" rel="noopener noreferrer"> via unified BotGraphDrawerThreadsSection
       const prAnchor = matchedSection.find(
         (n) =>
-          n.type === "a" &&
-          n.props?.["data-testid"] === "bot-graph-drawer-edge-thread-pr-thr-cc-cto-1",
+          n.type === "a" && n.props?.["data-testid"] === "bot-graph-drawer-thread-pr-thr-cc-cto-1",
       );
       expect(prAnchor.props.href).toBe("https://github.com/acme-corp/atlas-shell/pull/204");
       expect(prAnchor.props.target).toBe("_blank");
       expect(prAnchor.props.rel).toBe("noopener noreferrer");
+
+      // P2-2: count/scope subtitle clarifies source-edge filtered thread count
+      expect(
+        collectText(findByTestId(filterBar, "bot-graph-drawer-edge-filter-count-note")).join(" "),
+      ).toContain("按来源边过滤");
+
+      // LOW-1: renderWebSafeExternalLink drops unsafe URLs directly
+      expect(
+        renderWebSafeExternalLink({
+          href: "javascript:alert(1)",
+          children: React.createElement(Text, null, "bad"),
+        }),
+      ).toBeNull();
 
       // Click "查看 CTO 全部线程" -> switches to CTO bot drawer on Threads tab with full unfiltered list
       await act(async () => {
@@ -326,6 +339,22 @@ describe("PR-C: edge filter linkage, 4-tab drawer, desktop resize, and enriched 
       expect(findByTestId(tree.root, "bot-graph-drawer-panel-threads")).toBeDefined();
 
       // Clicking node agent-count badge (non-blocked CTO) jumps straight to Workspaces tab
+      await act(async () => {
+        (
+          findByTestId(tree.root, "bot-badge-out-acme-cto").props as { onPress: () => void }
+        ).onPress();
+        await flush();
+      });
+      expect(findByTestId(tree.root, "bot-graph-workspaces-drawer-acme-cto")).toBeDefined();
+
+      // MEDIUM-1: manually switch to Threads, then click same CTO badge again -> jumps back to Workspaces
+      await act(async () => {
+        (
+          findByTestId(tree.root, "bot-graph-drawer-tab-threads").props as { onPress: () => void }
+        ).onPress();
+        await flush();
+      });
+      expect(findByTestId(tree.root, "bot-graph-drawer-panel-threads")).toBeDefined();
       await act(async () => {
         (
           findByTestId(tree.root, "bot-badge-out-acme-cto").props as { onPress: () => void }
@@ -516,7 +545,7 @@ describe("PR-C: edge filter linkage, 4-tab drawer, desktop resize, and enriched 
     });
     expect(findByTestId(tree.root, "bot-graph-workspaces-drawer-acme-ops")).toBeDefined();
 
-    // Switch to Stats tab and verify 30d throughput + fallback reasons
+    // Switch to Stats tab and verify 30d global/assistant scope labels, dot separators, & readable fallback reasons
     await act(async () => {
       (
         findByTestId(tree.root, "bot-graph-drawer-tab-stats").props as { onPress: () => void }
@@ -526,8 +555,15 @@ describe("PR-C: edge filter linkage, 4-tab drawer, desktop resize, and enriched 
     const statsText = collectText(findByTestId(tree.root, "bot-graph-stats-drawer-acme-ops")).join(
       " ",
     );
-    expect(statsText).toContain("rate_limit_backoff");
-    expect(statsText).toContain("provider_timeout_retry");
+    expect(statsText).toContain("近 30 天全局统计");
+    expect(statsText).toContain("本助手子任务");
+    expect(statsText).toContain("全局触发执行与回退");
+    expect(statsText).toContain("限流退避重试");
+    expect(statsText).toContain("提供方超时重试");
+    const triggerMetricsText = collectText(
+      findByTestId(tree.root, "bot-graph-stats-trigger-metrics-acme-ops"),
+    ).join(" ");
+    expect(triggerMetricsText.split("·").length).toBe(3);
 
     await act(async () => tree.unmount());
   });
@@ -645,6 +681,99 @@ describe("PR-C: edge filter linkage, 4-tab drawer, desktop resize, and enriched 
       expect(store.get(BOT_GRAPH_DRAWER_WIDTH_STORAGE_KEY)).toBe("560");
       expect(widthChanges[widthChanges.length - 1]).toBe(560);
 
+      // HIGH-2: window blur cleans up active drag listeners and restores userSelect
+      await act(async () => {
+        (handle.props as { onPointerDown: (ev: { clientX: number }) => void }).onPointerDown({
+          clientX: 900,
+        });
+      });
+      expect(bodyStyle.userSelect).toBe("none");
+      expect(listeners.get("blur")?.size ?? 0).toBe(1);
+      await act(async () => {
+        listeners.get("blur")?.forEach((fn) => fn({}));
+        await flush();
+      });
+      expect(bodyStyle.userSelect).toBe("auto");
+      expect(listeners.get("pointermove")?.size ?? 0).toBe(0);
+      expect(listeners.get("blur")?.size ?? 0).toBe(0);
+
+      // LOW-2: aria-valuemax reflects viewport-clamped effectiveMax (viewportWidth=500 -> 420)
+      await act(async () => {
+        tree.update(
+          <BotGraphDetailDrawer
+            selection={{ kind: "bot", bot: opsBot }}
+            hostId="mac-studio-01"
+            actorMemberId="acme-owner"
+            topology={liveTopo}
+            flow={null}
+            wideDesktop
+            viewportWidth={500}
+            theme={DARK_THEME}
+            layout={{ compact: false, platform: "web" }}
+            onClose={() => {}}
+            onOpenTaskFlow={() => {}}
+            onLocateInTopology={() => {}}
+            onPermissionCompleted={() => {}}
+          />,
+        );
+        await flush();
+      });
+      const clampedHandle = findByTestId(tree.root, "bot-graph-drawer-resize-handle");
+      expect(clampedHandle.props["aria-valuemax"]).toBe(420);
+
+      // HIGH-2: switching wideDesktop -> false during active drag restores userSelect & removes listeners
+      await act(async () => {
+        (clampedHandle.props as { onPointerDown: (ev: { clientX: number }) => void }).onPointerDown(
+          { clientX: 400 },
+        );
+      });
+      expect(bodyStyle.userSelect).toBe("none");
+      await act(async () => {
+        tree.update(
+          <BotGraphDetailDrawer
+            selection={{ kind: "bot", bot: opsBot }}
+            hostId="mac-studio-01"
+            actorMemberId="acme-owner"
+            topology={liveTopo}
+            flow={null}
+            wideDesktop={false}
+            viewportWidth={500}
+            theme={DARK_THEME}
+            layout={{ compact: true, platform: "web" }}
+            onClose={() => {}}
+            onOpenTaskFlow={() => {}}
+            onLocateInTopology={() => {}}
+            onPermissionCompleted={() => {}}
+          />,
+        );
+        await flush();
+      });
+      expect(bodyStyle.userSelect).toBe("auto");
+      expect(listeners.get("pointermove")?.size ?? 0).toBe(0);
+
+      // Restore wideDesktop for remaining localStorage throwing check
+      await act(async () => {
+        tree.update(
+          <BotGraphDetailDrawer
+            selection={{ kind: "bot", bot: opsBot }}
+            hostId="mac-studio-01"
+            actorMemberId="acme-owner"
+            topology={liveTopo}
+            flow={null}
+            wideDesktop
+            viewportWidth={1440}
+            theme={DARK_THEME}
+            layout={{ compact: false, platform: "web" }}
+            onClose={() => {}}
+            onOpenTaskFlow={() => {}}
+            onLocateInTopology={() => {}}
+            onPermissionCompleted={() => {}}
+          />,
+        );
+        await flush();
+      });
+      const handleAgain = findByTestId(tree.root, "bot-graph-drawer-resize-handle");
+
       // Throwing localStorage must not crash
       Object.defineProperty(globalThis, "localStorage", {
         configurable: true,
@@ -659,7 +788,9 @@ describe("PR-C: edge filter linkage, 4-tab drawer, desktop resize, and enriched 
       });
       await act(async () => {
         (
-          handle.props as { onKeyDown: (ev: { key: string; preventDefault: () => void }) => void }
+          handleAgain.props as {
+            onKeyDown: (ev: { key: string; preventDefault: () => void }) => void;
+          }
         ).onKeyDown({
           key: "Home",
           preventDefault: () => {},
