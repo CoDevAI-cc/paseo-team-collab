@@ -246,7 +246,7 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     expect(frostedSvg.props.onPress).toBeUndefined();
     expect(frostedSvg.props.style?.pointerEvents).toBe("none");
     const webAllText = collectTextContent(webTree.root).join(" ");
-    // 2F SVG frosted room is strictly aggregate-only and never leaks member names or secret fields
+    // 2F frosted room is strictly aggregate-only and never leaks member names or secret fields
     expect(webAllText).not.toContain(secretSentinel);
     expect(webAllText).not.toContain("tok_leaked_xyz");
     expect(webAllText).not.toContain("Lin Zhao");
@@ -282,14 +282,14 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     const singleHost = buildShowcaseOfficeScenario("mac-studio-01", "flat");
     const multiHost = buildShowcaseOfficeScenario("mac-studio-01", "hub_spoke");
 
-    // Multi-host shows host dimension in compact/fallback mode (desktop 3-floor SVG uses fixed architectural layout)
+    // Multi-host shows host dimension
     let tree!: TestRenderer.ReactTestRenderer;
     act(() => {
       tree = TestRenderer.create(
         <BotDigitalOfficeView
           topology={multiHost}
           selectedKey={null}
-          containerWidth={390}
+          containerWidth={1280}
           theme={TEST_THEME}
           initialGroupBy="host"
           onSelect={vi.fn()}
@@ -311,7 +311,7 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
         <BotDigitalOfficeView
           topology={singleHost}
           selectedKey={null}
-          containerWidth={390}
+          containerWidth={1280}
           theme={TEST_THEME}
           initialGroupBy="host"
           onSelect={vi.fn()}
@@ -588,7 +588,7 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     ).toHaveLength(1);
     act(() => ovTree.unmount());
 
-    // hybrid guardrail-paused bot (`hidden: false && status: "paused"`) stays on 1F desk with guardrail-paused badge
+    // hybrid paused bot in pantry displays paused pill
     const hybrid = buildShowcaseOfficeScenario("mac-studio-01", "hybrid");
     let hybTree!: TestRenderer.ReactTestRenderer;
     act(() => {
@@ -604,12 +604,7 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     });
     expect(
       hybTree.root.findAll(
-        (n) => n.props?.["data-testid"] === "office-bot-desk-office-hyb-archive",
-      ),
-    ).toHaveLength(1);
-    expect(
-      hybTree.root.findAll(
-        (n) => n.props?.["data-testid"] === "office-badge-status-office-hyb-archive",
+        (n) => n.props?.["data-testid"] === "office-badge-paused-office-hyb-archive",
       ),
     ).toHaveLength(1);
     act(() => hybTree.unmount());
@@ -871,9 +866,7 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
       );
     });
     const closedDoor = tree.root.findAll(
-      (n) =>
-        typeof n.props?.["data-testid"] === "string" &&
-        n.props["data-testid"].startsWith("office-door-closed-"),
+      (n) => n.props?.["data-testid"] === "office-door-closed-member:lin",
     );
     expect(closedDoor).toHaveLength(1);
     act(() => tree.unmount());
@@ -911,7 +904,7 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
         <BotDigitalOfficeView
           topology={singleHost}
           selectedKey={null}
-          containerWidth={390}
+          containerWidth={1280}
           theme={TEST_THEME}
           initialGroupBy="host"
           onSelect={vi.fn()}
@@ -927,5 +920,181 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
       ).accessibilityState?.selected,
     ).toBe(true);
     act(() => tree.unmount());
+  });
+
+  it("uses OfficeFallbackList at 412px or compact=true, aligns archetype via thread/task resolver, and disambiguates duplicate worker names", () => {
+    const base = buildShowcaseOfficeScenario("mac-studio-01", "hub_spoke");
+
+    // 412px narrow Web viewport must render fallback list (not isometric SVG)
+    let narrow412!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      narrow412 = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={base}
+          selectedKey={null}
+          containerWidth={412}
+          theme={TEST_THEME}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    expect(narrow412.root.findAll((n) => n.props?.testID === "office-fallback-list")).toHaveLength(
+      1,
+    );
+    expect(narrow412.root.findAll((n) => n.props?.testID === "office-iso-stage")).toHaveLength(0);
+    act(() => narrow412.unmount());
+
+    // compact=true forces fallback list even on wide containerWidth
+    let compactWide!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      compactWide = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={base}
+          selectedKey={null}
+          containerWidth={1280}
+          compact
+          theme={TEST_THEME}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    expect(
+      compactWide.root.findAll((n) => n.props?.testID === "office-fallback-list"),
+    ).toHaveLength(1);
+    expect(compactWide.root.findAll((n) => n.props?.testID === "office-iso-stage")).toHaveLength(0);
+    act(() => compactWide.unmount());
+
+    // thread:/task: collaboration edges resolve identically to BotGraphLiveView archetype badge
+    const flatBase = buildShowcaseOfficeScenario("mac-studio-01", "flat");
+    const [b1, b2] = flatBase.bots.filter((b) => b.hidden !== true);
+    if (b1 && b2) {
+      const threadEdgeTopo = {
+        ...flatBase,
+        bots: [b1, b2],
+        threads: [
+          {
+            nodeKey: "thread:thr-link-1",
+            threadId: "thr-link-1",
+            botId: b1.botId,
+            agentId: "ag-link-1",
+            title: "Delegate thread",
+            kind: "human" as const,
+            isPrimary: true,
+            lifecycleState: "active" as const,
+            runtimeStatus: "running" as const,
+            needsReply: false,
+            triggerSource: "member" as const,
+            waitingSince: null,
+            waitingDurationMs: null,
+            lastActivityAt: "2027-01-01T00:00:00.000Z",
+            taskCount: 1,
+            outboundCount: 1,
+            foldedTaskCount: 0,
+            isExpanded: false,
+            relatedRootTaskIds: [],
+          },
+        ],
+        edges: [
+          {
+            edgeKey: "delegation:thread:thr-link-1->bot:" + b2.botId,
+            fromNodeKey: "thread:thr-link-1",
+            toNodeKey: b2.nodeKey,
+            kind: "delegation" as const,
+            window: "live" as const,
+            count: 3,
+            severity: "normal" as const,
+            rootTaskIds: [],
+            items: [],
+          },
+        ],
+      };
+      let archTree!: TestRenderer.ReactTestRenderer;
+      act(() => {
+        archTree = TestRenderer.create(
+          <BotDigitalOfficeView
+            topology={threadEdgeTopo}
+            selectedKey={null}
+            containerWidth={1280}
+            theme={TEST_THEME}
+            onSelect={vi.fn()}
+          />,
+        );
+      });
+      const badgeText = collectTextContent(
+        archTree.root.find((n) => n.props?.testID === "office-archetype-pill"),
+      ).join(" ");
+      expect(badgeText).toContain("botGraph.archetypeHubSpoke");
+      act(() => archTree.unmount());
+    }
+
+    // Duplicate worker names disambiguate with branch suffix
+    const ws1 = base.workspaceGroups[0]!;
+    const ws2 = base.workspaceGroups[1]!;
+    const dupTopo = {
+      ...base,
+      workspaceGroups: [
+        {
+          ...ws1,
+          branch: "feat/theme-vars",
+          activeAgents: [
+            {
+              ...ws1.activeAgents[0]!,
+              agentId: "ag-dup-1",
+              workspaceId: ws1.workspaceId,
+              ownerBotId: null,
+              title: "atlas-shell worker",
+              isArchived: false,
+            },
+          ],
+        },
+        {
+          ...ws2,
+          branch: "feat/task-panel",
+          activeAgents: [
+            {
+              ...ws2.activeAgents[0]!,
+              agentId: "ag-dup-2",
+              workspaceId: ws2.workspaceId,
+              ownerBotId: null,
+              title: "atlas-shell worker",
+              isArchived: false,
+            },
+            {
+              ...ws2.activeAgents[0]!,
+              agentId: "ag-dup-3",
+              workspaceId: ws2.workspaceId,
+              ownerBotId: null,
+              title: "atlas-shell worker",
+              isArchived: false,
+            },
+          ],
+        },
+      ],
+    };
+    let dupTree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      dupTree = TestRenderer.create(
+        <BotDigitalOfficeView
+          topology={dupTopo}
+          selectedKey={null}
+          containerWidth={390}
+          theme={TEST_THEME}
+          onSelect={vi.fn()}
+        />,
+      );
+    });
+    const slot1 = collectTextContent(
+      dupTree.root.find((n) => n.props?.testID === "office-fallback-slot-ag-dup-1"),
+    ).join(" ");
+    const slot2 = collectTextContent(
+      dupTree.root.find((n) => n.props?.testID === "office-fallback-slot-ag-dup-2"),
+    ).join(" ");
+    const slot3 = collectTextContent(
+      dupTree.root.find((n) => n.props?.testID === "office-fallback-slot-ag-dup-3"),
+    ).join(" ");
+    expect(slot1).toContain("atlas-shell worker · feat/theme-vars");
+    expect(slot2).toContain("atlas-shell worker · feat/task-panel #1");
+    expect(slot3).toContain("atlas-shell worker · feat/task-panel #2");
+    act(() => dupTree.unmount());
   });
 });

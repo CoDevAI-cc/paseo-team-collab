@@ -107,15 +107,12 @@ if (graphViewModeRaw === "indicator" || graphViewModeRaw === "office") {
 } else if (view === "office") {
   graphViewModeParam = "office";
 }
-const ecoViewRaw = search.get("ecoView")?.trim() || null;
-const ecoViewParam: "list" | "map" | null =
-  ecoViewRaw === "list" || ecoViewRaw === "map" ? ecoViewRaw : null;
 const livePaneRaw = search.get("livePane")?.trim() || null;
-let livePaneParam: "tasks" | "eco" | "flow" | "office" | null = null;
+let livePaneParam: "tasks" | "indicator" | "office" | null = null;
 if (livePaneRaw === "tasks") livePaneParam = "tasks";
-else if (livePaneRaw === "eco" || livePaneRaw === "views") livePaneParam = "eco";
-else if (livePaneRaw === "flow" || livePaneRaw === "hierarchy") livePaneParam = "flow";
-else if (livePaneRaw === "office") livePaneParam = "office";
+else if (livePaneRaw === "indicator" || livePaneRaw === "eco" || livePaneRaw === "views") {
+  livePaneParam = "indicator";
+} else if (livePaneRaw === "office") livePaneParam = "office";
 const mobileMenuParam = search.get("mobileMenu") === "1";
 const show30dParam = search.get("show30d") === "1";
 if (show30dParam) {
@@ -260,7 +257,6 @@ function SingleView({
     hostId: string;
     tab?: string;
     viewMode?: string;
-    ecoView?: string;
     livePane?: string;
     mobileMenu?: string;
     rootTaskId?: string;
@@ -436,7 +432,6 @@ function SingleView({
       hostId: "mac-studio-01",
       tab: activeView === "office" ? "topology" : graphTabParam,
       ...(graphViewModeParam ? { viewMode: graphViewModeParam } : {}),
-      ...(ecoViewParam ? { ecoView: ecoViewParam } : {}),
       ...(livePaneParam ? { livePane: livePaneParam } : {}),
       ...(mobileMenuParam ? { mobileMenu: "1" } : {}),
       ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),
@@ -721,7 +716,6 @@ function PreviewApp() {
     hostId: string;
     tab?: string;
     viewMode?: string;
-    ecoView?: string;
     livePane?: string;
     mobileMenu?: string;
     rootTaskId?: string;
@@ -732,7 +726,6 @@ function PreviewApp() {
     hostId: "mac-studio-01",
     tab: view === "office" ? "topology" : graphTabParam,
     ...(initialGraphViewMode ? { viewMode: initialGraphViewMode } : {}),
-    ...(ecoViewParam ? { ecoView: ecoViewParam } : {}),
     ...(livePaneParam ? { livePane: livePaneParam } : {}),
     ...(mobileMenuParam ? { mobileMenu: "1" } : {}),
     ...(graphRootTaskParam ? { rootTaskId: graphRootTaskParam } : {}),

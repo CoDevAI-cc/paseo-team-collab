@@ -1,42 +1,48 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type LayoutChangeEvent, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import {
-  inferOrgArchetype,
   type BotGraphOrgArchetype,
   type BotGraphRootTaskChoice,
   type BotGraphTopologyBotNode,
   type BotGraphTopologyEdge,
+  type BotGraphTopologyMemberNode,
   type BotGraphTopologyPayload,
+  type BotGraphTopologyWorkspaceGroup,
 } from "../shared/contracts.js";
-import { isDarkSurface } from "../shared/identity-palette.js";
-import { withColorAlpha } from "./appearance.js";
-import {
-  BotCommandCenterEcoView,
-  ECO_NARROW_BREAKPOINT,
-  type EcoViewMode,
-} from "./bot-command-center-eco-view.js";
-import { BotCommandCenterFlowView } from "./bot-command-center-flow-view.js";
-import { buildCommandCenterGroups, type CommandCenterGroupBy } from "./bot-command-center-model.js";
-import { BotCommandCenterTaskPanel } from "./bot-command-center-task-panel.js";
-import {
-  buildCommandCenterPalette,
-  type CommandCenterPalette,
-} from "./bot-command-center-theme.js";
-import { BotDigitalOfficeView, OFFICE_NARROW_BREAKPOINT } from "./bot-digital-office-view.js";
+import { ensureContrastColor, withColorAlpha } from "./appearance.js";
+import { BotDigitalOfficeView } from "./bot-digital-office-view.js";
 import type { BotGraphSelection } from "./bot-graph-detail-drawer.js";
 import {
-  buildTopologyNodeToBotResolver,
+  computeHistoryCountsByBot,
+  computeLiveBotCornerBadges,
+  computeLiveChainHighlight,
+  computeLiveGraphLayout,
+  computeLiveRunningAgentCount,
+  computeLiveWorkspaceStatus,
+  computeP1ScrollHintInfo,
   filterLiveWorkspaces,
+  formatOutgoingSummaryLabel,
   getBotDisplayShortLabel,
   isSilentIdleBot,
+  resolveOutgoingSummaryKind,
+  sanitizeLiveText,
+  shouldShowBotSubtitle,
+  sortRootTasksByUrgency,
+  type LiveBusinessStage,
+  type LiveEdgeSemantic,
+  type LiveGraphEdgePath,
 } from "./bot-graph-live-model.js";
-import { useTeamCollabTranslation, type TeamCollabTranslateFn } from "./messages.js";
-import { prefersReducedMotionWeb, subscribePrefersReducedMotionWeb } from "./web.js";
+import { formatWorkspaceLabel } from "./bot-topology-view.js";
+import {
+  translateCount,
+  useTeamCollabTranslation,
+  type TeamCollabTranslateFn,
+} from "./messages.js";
+import { GraphEdgeSvgOverlay, setWebElementTitle, type GraphSvgPathSpec } from "./web.js";
 
-export type CommandCenterDiagramMode = "eco" | "flow" | "office";
-export type MobileLivePane = "tasks" | "eco" | "flow" | "office";
+export type MobileLivePane = "tasks" | "indicator" | "office";
 
 export interface BotGraphLiveViewProps {
   topology: BotGraphTopologyPayload;
@@ -48,22 +54,9 @@ export interface BotGraphLiveViewProps {
   mobileCompact?: boolean;
   mobileLivePane?: MobileLivePane;
   onChangeMobileLivePane?(next: MobileLivePane): void;
-  groupBy?: CommandCenterGroupBy;
-  onChangeGroupBy?(next: CommandCenterGroupBy): void;
-  showLegend?: boolean;
-  onToggleLegend?(): void;
-  motionEnabled?: boolean;
-  onToggleMotion?(): void;
-  diagramMode?: CommandCenterDiagramMode;
-  ecoViewMode?: EcoViewMode;
-  onChangeEcoViewMode?(next: EcoViewMode): void;
-  defaultGroupBy?: CommandCenterGroupBy;
   selectedKey: string | null;
   containerWidth: number;
   theme: PluginHostProps["theme"];
-  hostId?: string;
-  actorMemberId?: string | null;
-  palette?: CommandCenterPalette;
   onToggle30dOverlay(): void;
   onToggleIdleBots(): void;
   onClearSelection?(): void;
@@ -74,9 +67,56 @@ export interface BotGraphLiveViewProps {
   onOpenRootTask(rootTaskId: string): void;
   onJumpToTriggers(): void;
   onJumpToArchivedWorkspaces(): void;
-  onOpenEmptyWorkspaces?(): void;
-  onTaskMutated?(): void;
-  onToast?(toast: { tone: "ok" | "warn" | "bad"; message: string }): void;
+}
+
+function getStageMeta(
+  stage: LiveBusinessStage,
+  t: TeamCollabTranslateFn,
+  theme: PluginHostProps["theme"],
+): {
+  label: string;
+  color: string;
+  softBg: string;
+  borderColor: string;
+} {
+  if (stage === "blocked") {
+    return {
+      label: t("botGraph.liveStageBlocked"),
+      color: theme.colors.statusDanger,
+      softBg: withColorAlpha(theme.colors.statusDanger, 0.12),
+      borderColor: withColorAlpha(theme.colors.statusDanger, 0.38),
+    };
+  }
+  if (stage === "pending_confirm") {
+    return {
+      label: t("botGraph.liveStagePendingConfirm"),
+      color: theme.colors.statusWarning,
+      softBg: withColorAlpha(theme.colors.statusWarning, 0.12),
+      borderColor: withColorAlpha(theme.colors.statusWarning, 0.38),
+    };
+  }
+  if (stage === "pending_review") {
+    return {
+      label: t("botGraph.liveStagePendingReview"),
+      color: theme.colors.foreground,
+      softBg: theme.colors.surface2,
+      borderColor: withColorAlpha(theme.colors.foreground, 0.35),
+    };
+  }
+  if (stage === "done") {
+    return {
+      label: t("botGraph.liveStageDone"),
+      color: theme.colors.statusSuccess,
+      softBg: withColorAlpha(theme.colors.statusSuccess, 0.12),
+      borderColor: withColorAlpha(theme.colors.statusSuccess, 0.38),
+    };
+  }
+  return {
+    label: t("botGraph.liveStageInProgress"),
+    color: theme.colors.accent,
+    softBg: withColorAlpha(theme.colors.accent, 0.12),
+    borderColor: withColorAlpha(theme.colors.accent, 0.38),
+  };
 }
 
 function getArchetypeLabel(archetype: BotGraphOrgArchetype, t: TeamCollabTranslateFn): string {
@@ -86,31 +126,167 @@ function getArchetypeLabel(archetype: BotGraphOrgArchetype, t: TeamCollabTransla
   return t("botGraph.archetypeHubSpoke");
 }
 
+function resolveLiveEdgeStyle(
+  isHistory: boolean,
+  semantic: LiveEdgeSemantic,
+  isBypass: boolean,
+  theme: PluginHostProps["theme"],
+): { stroke: string; strokeWidth: number; strokeDasharray?: string } {
+  if (isHistory) {
+    return {
+      stroke: theme.colors.foregroundMuted,
+      strokeWidth: 1.5,
+      strokeDasharray: "2 4",
+    };
+  }
+  if (semantic === "blocked") {
+    return {
+      stroke: theme.colors.statusDanger,
+      strokeWidth: isBypass ? 2.5 : 2.25,
+    };
+  }
+  if (semantic === "handoff") {
+    return {
+      stroke: theme.colors.statusWarning,
+      strokeWidth: isBypass ? 2 : 1.75,
+      strokeDasharray: "8 4",
+    };
+  }
+  if (semantic === "subagent") {
+    return {
+      stroke: theme.colors.foregroundMuted,
+      strokeWidth: 1.5,
+      strokeDasharray: "3 3",
+    };
+  }
+  return {
+    stroke: theme.colors.accent,
+    strokeWidth: isBypass ? 2 : 1.75,
+  };
+}
+
+function resolveBotStatusBadgeColors(
+  kind:
+    | "waiting_permission"
+    | "blocked"
+    | "pending"
+    | "downstream"
+    | "upstream"
+    | "unread"
+    | "running"
+    | "idle",
+  theme: PluginHostProps["theme"],
+): { bg: string; fg: string; border: string } {
+  if (kind === "waiting_permission") {
+    return {
+      bg: theme.colors.statusWarning,
+      fg: theme.colors.surface0,
+      border: theme.colors.statusWarning,
+    };
+  }
+  if (kind === "blocked") {
+    return {
+      bg: theme.colors.statusDanger,
+      fg: theme.colors.surface0,
+      border: theme.colors.statusDanger,
+    };
+  }
+  if (kind === "pending") {
+    return {
+      bg: withColorAlpha(theme.colors.statusWarning, 0.14),
+      fg: theme.colors.statusWarning,
+      border: withColorAlpha(theme.colors.statusWarning, 0.55),
+    };
+  }
+  if (kind === "downstream") {
+    return {
+      bg: withColorAlpha(theme.colors.statusWarning, 0.14),
+      fg: theme.colors.statusWarning,
+      border: withColorAlpha(theme.colors.statusWarning, 0.45),
+    };
+  }
+  if (kind === "unread") {
+    return {
+      bg: withColorAlpha(theme.colors.accent, 0.14),
+      fg: theme.colors.accent,
+      border: withColorAlpha(theme.colors.accent, 0.4),
+    };
+  }
+  if (kind === "running") {
+    return {
+      bg: theme.colors.statusSuccess,
+      fg: theme.colors.surface0,
+      border: theme.colors.statusSuccess,
+    };
+  }
+  return {
+    bg: theme.colors.surface2,
+    fg: theme.colors.foregroundMuted,
+    border: theme.colors.border,
+  };
+}
+
+function formatWorkspaceParts(
+  wg: BotGraphTopologyWorkspaceGroup,
+  fallbackWorkspaceLabel: string,
+): {
+  repo: string;
+  branch: string | null;
+  fullLabel: string;
+} {
+  const fullLabel = sanitizeLiveText(formatWorkspaceLabel(wg)) || fallbackWorkspaceLabel;
+  const repo = sanitizeLiveText(wg.projectName) || sanitizeLiveText(wg.name) || fullLabel;
+  const branch = sanitizeLiveText(wg.branch) || null;
+  if (branch && fullLabel.includes(" / ")) {
+    const idx = fullLabel.indexOf(" / ");
+    return {
+      repo: fullLabel.slice(0, idx),
+      branch: fullLabel.slice(idx + 3),
+      fullLabel,
+    };
+  }
+  return { repo, branch, fullLabel };
+}
+
+function synthesizeEdge(
+  edgeKey: string,
+  fromNodeKey: string,
+  toNodeKey: string,
+  count: number,
+  severity: BotGraphTopologyEdge["severity"],
+  sourceEdges: readonly BotGraphTopologyEdge[],
+): BotGraphTopologyEdge {
+  if (sourceEdges.length === 1) {
+    return sourceEdges[0]!;
+  }
+  const mergedItems = sourceEdges.flatMap((se) => se.items);
+  const mergedRoots = Array.from(new Set(sourceEdges.flatMap((se) => se.rootTaskIds)));
+  return {
+    edgeKey,
+    kind: sourceEdges[0]?.kind ?? "delegation",
+    layer: sourceEdges[0]?.layer ?? "active",
+    fromNodeKey,
+    toNodeKey,
+    count,
+    severity,
+    rootTaskIds: mergedRoots,
+    items: mergedItems,
+  };
+}
+
 export function BotGraphLiveView({
   topology,
   historyOverlayEdges,
   show30dOverlay,
   showIdleBots,
   hideRightRail = false,
+  isActive = true,
   mobileCompact = false,
   mobileLivePane,
   onChangeMobileLivePane,
-  groupBy: groupByProp,
-  onChangeGroupBy,
-  showLegend: showLegendProp,
-  onToggleLegend,
-  motionEnabled: motionEnabledProp,
-  onToggleMotion,
-  diagramMode = "eco",
-  ecoViewMode,
-  onChangeEcoViewMode,
-  defaultGroupBy = "status",
   selectedKey,
   containerWidth,
   theme,
-  hostId,
-  actorMemberId = null,
-  palette,
   onToggle30dOverlay,
   onToggleIdleBots,
   onClearSelection,
@@ -121,66 +297,76 @@ export function BotGraphLiveView({
   onOpenRootTask,
   onJumpToTriggers,
   onJumpToArchivedWorkspaces,
-  onOpenEmptyWorkspaces,
-  onTaskMutated,
-  onToast,
 }: BotGraphLiveViewProps) {
   const { t } = useTeamCollabTranslation();
-  const activePalette = useMemo(
-    () => palette ?? buildCommandCenterPalette(isDarkSurface(theme.colors.surface0)),
-    [palette, theme.colors.surface0],
-  );
   const fallbackBotLabel = t("botGraph.liveFallbackBot");
   const fallbackWorkspaceLabel = t("botGraph.liveFallbackWorkspace");
-
-  const [internalGroupBy, setInternalGroupBy] = useState<CommandCenterGroupBy>(defaultGroupBy);
-  const [internalShowLegend, setInternalShowLegend] = useState(false);
-  const [internalMobilePane, setInternalMobilePane] = useState<MobileLivePane>("tasks");
-  const [stageHeight, setStageHeight] = useState<number>(0);
-  const [systemReducedMotion, setSystemReducedMotion] = useState<boolean>(() =>
-    prefersReducedMotionWeb(),
+  const readableAccentOnSurface1 = useMemo(
+    () => ensureContrastColor(theme.colors.accent, theme.colors.surface1, 4.5),
+    [theme.colors.accent, theme.colors.surface1],
   );
-  const [userMotionOverride, setUserMotionOverride] = useState<boolean | null>(null);
-
-  const groupBy = groupByProp ?? internalGroupBy;
-  const setGroupBy = (next: CommandCenterGroupBy) => {
-    setInternalGroupBy(next);
-    onChangeGroupBy?.(next);
-  };
-  const showLegend = showLegendProp ?? internalShowLegend;
-  const handleToggleLegend = () => {
-    if (onToggleLegend) onToggleLegend();
-    else setInternalShowLegend((cur) => !cur);
-  };
+  const outgoingFormatters = useMemo(
+    () => ({
+      wsAgents: (ws: number, agents: number) =>
+        t(agents === 1 ? "botGraph.liveOutSummaryWsAgentsOne" : "botGraph.liveOutSummaryWsAgents", {
+          ws,
+          agents,
+        }),
+      agents: (agents: number) =>
+        translateCount(
+          t,
+          agents,
+          "botGraph.liveOutSummaryAgentsOne",
+          "botGraph.liveOutSummaryAgents",
+        ),
+      blocked: (count: number) => t("botGraph.liveOutSummaryBlocked", { count }),
+      activeTasks: (count: number) =>
+        translateCount(
+          t,
+          count,
+          "botGraph.liveOutSummaryActiveTasksOne",
+          "botGraph.liveOutSummaryActiveTasks",
+        ),
+    }),
+    [t],
+  );
+  const [hoveredEdgeKey, setHoveredEdgeKey] = useState<string | null>(null);
+  const [hoveredNodeKey, setHoveredNodeKey] = useState<string | null>(null);
+  const [internalMobilePane, setInternalMobilePane] = useState<MobileLivePane>("tasks");
+  const [mobileTaskFilter, setMobileTaskFilter] = useState<
+    "all" | "blocked" | "pending_confirm" | "in_progress"
+  >("all");
   const activeMobilePane: MobileLivePane = mobileLivePane ?? internalMobilePane;
-  const handleChangeMobilePane = (next: MobileLivePane) => {
+  const setActiveMobilePane = (next: MobileLivePane) => {
     setInternalMobilePane(next);
     onChangeMobileLivePane?.(next);
   };
-  const effectiveDiagramMode: CommandCenterDiagramMode =
-    mobileCompact && activeMobilePane !== "tasks" ? activeMobilePane : diagramMode;
+  const [p1ViewportHeight, setP1ViewportHeight] = useState(0);
+  const [p1ContentHeight, setP1ContentHeight] = useState(0);
+  const [p1NoteHeight, setP1NoteHeight] = useState(0);
+  const [p1CardHeights, setP1CardHeights] = useState<Record<string, number>>({});
+  const p1CardHeightsRef = useRef<Record<string, number>>({});
 
-  // Respect OS `prefers-reduced-motion` on mount and live changes, with guaranteed unmount cleanup
-  useEffect(() => {
-    setSystemReducedMotion(prefersReducedMotionWeb());
-    return subscribePrefersReducedMotionWeb((reduced) => {
-      setSystemReducedMotion(reduced);
-      if (reduced) {
-        setUserMotionOverride(null);
-      }
-    });
+  const recordP1CardHeight = useCallback((rootTaskId: string, rawHeight: number) => {
+    const h = Math.round(rawHeight);
+    if (h <= 0) return;
+    const prev = p1CardHeightsRef.current[rootTaskId];
+    if (prev !== undefined && Math.abs(prev - h) < 1) return;
+    p1CardHeightsRef.current = { ...p1CardHeightsRef.current, [rootTaskId]: h };
+    setP1CardHeights(p1CardHeightsRef.current);
   }, []);
 
-  const motionEnabled = motionEnabledProp ?? userMotionOverride ?? !systemReducedMotion;
-  const handleToggleMotion = () => {
-    if (onToggleMotion) onToggleMotion();
-    else setUserMotionOverride(!motionEnabled);
-  };
+  useEffect(() => {
+    if (!isActive) {
+      setHoveredEdgeKey(null);
+      setHoveredNodeKey(null);
+    }
+  }, [isActive]);
 
   const isWideSplit = containerWidth >= 1020 && !hideRightRail;
   const isCompactHeader = containerWidth < 760;
   const rightRailWidth = isWideSplit
-    ? Math.min(400, Math.max(320, Math.min(372, Math.round(containerWidth * 0.34))))
+    ? Math.min(400, Math.max(320, Math.round(containerWidth * 0.35)))
     : containerWidth;
   const graphPanelWidth = isWideSplit
     ? Math.max(580, containerWidth - rightRailWidth - 12)
@@ -191,54 +377,178 @@ export function BotGraphLiveView({
     [topology.workspaceGroups],
   );
 
+  const runningAgentCount = useMemo(
+    () => computeLiveRunningAgentCount(visibleWorkspaces),
+    [visibleWorkspaces],
+  );
+
   const silentIdleBots = useMemo(
-    () => topology.bots.filter((bot) => isSilentIdleBot(bot, visibleWorkspaces)),
+    () =>
+      topology.bots.filter((bot) => bot.hidden !== true && isSilentIdleBot(bot, visibleWorkspaces)),
     [topology.bots, visibleWorkspaces],
   );
 
   const visibleBots = useMemo(
     () =>
-      (showIdleBots
-        ? topology.bots
-        : topology.bots.filter((bot) => !isSilentIdleBot(bot, visibleWorkspaces))
-      ).filter((bot) => bot.hidden !== true),
+      topology.bots.filter(
+        (bot) => bot.hidden !== true && (showIdleBots || !isSilentIdleBot(bot, visibleWorkspaces)),
+      ),
     [topology.bots, visibleWorkspaces, showIdleBots],
   );
 
-  // Fold `thread:` / `task:` endpoints to `bot:` so live collab edges are never misclassified as `flat`
-  const archetypeInfo = useMemo(() => {
-    const resolveNodeToBotKey = buildTopologyNodeToBotResolver(topology);
-    return inferOrgArchetype({
-      bots: visibleBots,
-      edges: topology.edges,
-      threads: topology.threads,
-      tasks: topology.tasks,
-      resolveNodeToBotKey,
-    });
-  }, [topology, visibleBots]);
-
-  const statusGroupLabels = useMemo(
-    () => ({
-      bad: t("botGraph.ccGroupBlocked"),
-      warn: t("botGraph.ccGroupPending"),
-      run: t("botGraph.ccGroupRunning"),
-      ok: t("botGraph.ccGroupSettled"),
-    }),
-    [t],
+  const historyCountsByBot = useMemo(
+    () => computeHistoryCountsByBot(topology, show30dOverlay ? historyOverlayEdges : undefined),
+    [topology, historyOverlayEdges, show30dOverlay],
   );
 
-  const groupedData = useMemo(
+  const sortedRootTasks = useMemo(
+    () => sortRootTasksByUrgency(topology.rootTaskChoices),
+    [topology.rootTaskChoices],
+  );
+
+  useEffect(() => {
+    const activeIds = new Set(sortedRootTasks.map((item) => item.choice.rootTaskId));
+    const cur = p1CardHeightsRef.current;
+    let pruned = false;
+    const next: Record<string, number> = {};
+    for (const [id, h] of Object.entries(cur)) {
+      if (activeIds.has(id)) {
+        next[id] = h;
+      } else {
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      p1CardHeightsRef.current = next;
+      setP1CardHeights(next);
+    }
+  }, [sortedRootTasks]);
+
+  const stoppedMismatchCount = useMemo(
+    () => sortedRootTasks.filter((item) => item.progress.isRunsStoppedWithOpenTasks).length,
+    [sortedRootTasks],
+  );
+  const p1ScrollHint = useMemo(() => {
+    const measuredCardHeights = sortedRootTasks.map(
+      (item) => p1CardHeights[item.choice.rootTaskId] ?? 0,
+    );
+    const hasMeasuredCard = measuredCardHeights.some((h) => h > 0);
+    const headerHeight = p1NoteHeight > 0 ? 10 + p1NoteHeight + 8 : 10;
+    return computeP1ScrollHintInfo({
+      total: sortedRootTasks.length,
+      containerHeight: p1ViewportHeight,
+      contentHeight: p1ContentHeight,
+      headerHeight,
+      cardGap: 8,
+      ...(hasMeasuredCard ? { measuredCardHeights } : {}),
+    });
+  }, [sortedRootTasks, p1ViewportHeight, p1ContentHeight, p1NoteHeight, p1CardHeights]);
+
+  const graphLayoutWidth = isWideSplit
+    ? Math.max(760, graphPanelWidth - 2)
+    : Math.max(760, containerWidth - 2);
+  const canvasLayout = useMemo(
     () =>
-      buildCommandCenterGroups({
+      computeLiveGraphLayout({
         topology,
+        extraEdges: show30dOverlay ? historyOverlayEdges : undefined,
         visibleBots,
         visibleWorkspaces,
-        groupBy,
-        fallbackWorkspaceLabel,
-        statusGroupLabels,
+        show30dOverlay,
+        width: graphLayoutWidth,
       }),
-    [topology, visibleBots, visibleWorkspaces, groupBy, fallbackWorkspaceLabel, statusGroupLabels],
+    [
+      topology,
+      historyOverlayEdges,
+      visibleBots,
+      visibleWorkspaces,
+      show30dOverlay,
+      graphLayoutWidth,
+    ],
   );
+
+  const memberByKey = useMemo(
+    () => new Map<string, BotGraphTopologyMemberNode>(topology.members.map((m) => [m.nodeKey, m])),
+    [topology.members],
+  );
+  const botByKey = useMemo(
+    () => new Map<string, BotGraphTopologyBotNode>(topology.bots.map((b) => [b.nodeKey, b])),
+    [topology.bots],
+  );
+  const wsByKey = useMemo(
+    () =>
+      new Map<string, BotGraphTopologyWorkspaceGroup>(visibleWorkspaces.map((w) => [w.nodeKey, w])),
+    [visibleWorkspaces],
+  );
+
+  const selectedEdgeKey = useMemo(
+    () =>
+      selectedKey && canvasLayout.edgePaths.some((ep) => ep.edgeKey === selectedKey)
+        ? selectedKey
+        : null,
+    [selectedKey, canvasLayout.edgePaths],
+  );
+  const selectedNodeKey = useMemo(
+    () =>
+      selectedKey &&
+      (memberByKey.has(selectedKey) || botByKey.has(selectedKey) || wsByKey.has(selectedKey))
+        ? selectedKey
+        : null,
+    [selectedKey, memberByKey, botByKey, wsByKey],
+  );
+  const chainHighlight = useMemo(
+    () =>
+      computeLiveChainHighlight({
+        layout: canvasLayout,
+        focusNodeKey: hoveredNodeKey ?? (hoveredEdgeKey ? null : selectedNodeKey),
+        focusEdgeKey: hoveredEdgeKey ?? (hoveredNodeKey ? null : selectedEdgeKey),
+      }),
+    [canvasLayout, hoveredNodeKey, hoveredEdgeKey, selectedNodeKey, selectedEdgeKey],
+  );
+  const isNodeDimmed = (nodeKey: string): boolean =>
+    chainHighlight.active && !chainHighlight.highlightedNodeKeys.has(nodeKey);
+  const isNodeInChain = (nodeKey: string): boolean =>
+    chainHighlight.active && chainHighlight.highlightedNodeKeys.has(nodeKey);
+
+  const handleEdgePress = (ep: LiveGraphEdgePath) => {
+    if (ep.semantic === "blocked" && onOpenBotBlockedTasks) {
+      const fromBot = botByKey.get(ep.fromNodeKey);
+      const toBot = botByKey.get(ep.toNodeKey);
+      const botHasBlocked = (bot: BotGraphTopologyBotNode | undefined): boolean => {
+        if (!bot) return false;
+        const hasTask = (topology.tasks ?? []).some(
+          (tk) => tk.ownerBotId === bot.botId && tk.status === "blocked",
+        );
+        return hasTask || (bot.outgoingSummary?.blockedCount ?? 0) > 0;
+      };
+      const fromBlocked = botHasBlocked(fromBot);
+      const toBlocked = botHasBlocked(toBot);
+      let targetBot: BotGraphTopologyBotNode | undefined;
+      if (fromBlocked && !toBlocked) {
+        targetBot = fromBot;
+      } else if (toBlocked && !fromBlocked) {
+        targetBot = toBot;
+      } else {
+        targetBot = toBot ?? fromBot;
+      }
+      if (targetBot) {
+        onOpenBotBlockedTasks(targetBot);
+        return;
+      }
+    }
+    onSelect({
+      kind: "edge",
+      edge: synthesizeEdge(
+        ep.edgeKey,
+        ep.fromNodeKey,
+        ep.toNodeKey,
+        ep.count,
+        ep.severity,
+        ep.sourceEdges,
+      ),
+      ...(ep.sourceEdges.length > 1 ? { sourceEdges: ep.sourceEdges } : {}),
+    });
+  };
 
   const omittedTriggers = Math.max(
     topology.hiddenSummary?.omittedTriggers ?? 0,
@@ -249,293 +559,492 @@ export function BotGraphLiveView({
     locallyDroppedWs,
   );
   const omittedIdleBotsCount = silentIdleBots.length;
+  const totalWorkspaceCount = visibleWorkspaces.length + omittedEmptyWorkspaces;
   const showFooter = omittedTriggers > 0 || omittedEmptyWorkspaces > 0 || omittedIdleBotsCount > 0;
+
+  const ownerNameFallback = sanitizeLiveText(topology.hostName) || "";
+  const panelTitle = ownerNameFallback
+    ? t("botGraph.livePanelTitleWithHost", { host: ownerNameFallback })
+    : t("botGraph.livePanelTitle");
+
+  const svgPaths: GraphSvgPathSpec[] = canvasLayout.edgePaths.map((ep) => {
+    const edgeStyle = resolveLiveEdgeStyle(ep.isHistory, ep.semantic, ep.isBypass, theme);
+    const isDirectActive = hoveredEdgeKey === ep.edgeKey || selectedKey === ep.edgeKey;
+    const isInChain = chainHighlight.active && chainHighlight.highlightedEdgeKeys.has(ep.edgeKey);
+    const isDimmed = chainHighlight.active && !isInChain;
+    let opacity = 0.82;
+    if (isDirectActive || isInChain) {
+      opacity = 1;
+    } else if (isDimmed) {
+      opacity = 0.32;
+    } else if (ep.isHistory) {
+      opacity = 0.45;
+    }
+    return {
+      edgeKey: ep.edgeKey,
+      d: ep.d,
+      stroke: edgeStyle.stroke,
+      strokeWidth:
+        isDirectActive || isInChain ? edgeStyle.strokeWidth + 0.75 : edgeStyle.strokeWidth,
+      ...(edgeStyle.strokeDasharray ? { strokeDasharray: edgeStyle.strokeDasharray } : {}),
+      opacity,
+      arrowPoints: ep.arrowPoints,
+      onPress: () => handleEdgePress(ep),
+      onHoverIn: () => setHoveredEdgeKey(ep.edgeKey),
+      onHoverOut: () => setHoveredEdgeKey((cur) => (cur === ep.edgeKey ? null : cur)),
+    };
+  });
+
+  const renderColumnLabel = (
+    role: "owner" | "coord" | "exec" | "ws",
+    labelVariant?: "subagents" | "parallel_exec",
+  ): string => {
+    if (role === "owner") return t("botGraph.liveColOwner");
+    if (role === "coord") return t("botGraph.liveColCoord");
+    if (role === "exec") {
+      if (labelVariant === "parallel_exec") {
+        return t("botGraph.liveColParallelExec", { count: visibleBots.length });
+      }
+      return t("botGraph.liveColExec");
+    }
+    if (labelVariant === "subagents") {
+      return t("botGraph.liveColSubagents", { count: visibleWorkspaces.length });
+    }
+    return t("botGraph.liveColWorkspaces", { count: visibleWorkspaces.length });
+  };
+
+  const renderRootTaskCard = (
+    choice: BotGraphRootTaskChoice,
+    stage: LiveBusinessStage,
+    progress: ReturnType<typeof sortRootTasksByUrgency>[number]["progress"],
+  ) => {
+    const meta = getStageMeta(stage, t, theme);
+    const title = sanitizeLiveText(choice.title) || t("botGraph.liveP1TitleClean");
+    let runsLabel = t("botGraph.liveRunsEmpty");
+    if (progress.hasRunCounts) {
+      runsLabel =
+        progress.runsActive > 0
+          ? t("botGraph.liveRunsActive", { done: progress.runsDone, total: progress.runsTotal })
+          : t("botGraph.liveRunsStopped", { done: progress.runsDone, total: progress.runsTotal });
+    }
+    const tasksLabel = progress.hasTaskCounts
+      ? t("botGraph.liveTasksProgress", { done: progress.tasksDone, total: progress.tasksTotal })
+      : t("botGraph.liveTasksEmpty");
+
+    const isWarningCard = stage === "pending_confirm" || stage === "pending_review";
+    let barColor = theme.colors.accent;
+    if (stage === "blocked") {
+      barColor = theme.colors.statusDanger;
+    } else if (isWarningCard) {
+      barColor = theme.colors.statusWarning;
+    } else if (stage === "done") {
+      barColor = theme.colors.statusSuccess;
+    }
+
+    const cardContent = (
+      <>
+        <View style={styles.itemTop}>
+          <Text numberOfLines={1} style={[styles.itemTitle, { color: theme.colors.foreground }]}>
+            {title}
+          </Text>
+          <View
+            testID={`bot-live-root-stage-${choice.rootTaskId}`}
+            style={[
+              styles.stagePill,
+              { backgroundColor: meta.softBg, borderColor: meta.borderColor },
+            ]}
+          >
+            <Text style={[styles.stagePillText, { color: meta.color }]}>{meta.label}</Text>
+          </View>
+        </View>
+        <View style={styles.itemMetaRow}>
+          <Text
+            testID={`bot-live-root-runs-${choice.rootTaskId}`}
+            numberOfLines={1}
+            style={[styles.itemMetaText, { color: theme.colors.foregroundMuted }]}
+          >
+            {runsLabel}
+          </Text>
+          <Text
+            testID={`bot-live-root-tasks-${choice.rootTaskId}`}
+            numberOfLines={1}
+            style={[
+              styles.itemMetaText,
+              styles.tabular,
+              { color: theme.colors.foreground, fontWeight: "500" },
+            ]}
+          >
+            {tasksLabel}
+          </Text>
+        </View>
+        <View style={[styles.progressTrack, { backgroundColor: theme.colors.surface2 }]}>
+          <View
+            style={[
+              styles.progressFill,
+              { width: `${progress.taskPct}%`, backgroundColor: barColor },
+            ]}
+          />
+        </View>
+      </>
+    );
+
+    const handleCardLayout = (ev: LayoutChangeEvent) => {
+      recordP1CardHeight(choice.rootTaskId, ev.nativeEvent.layout.height);
+    };
+
+    if (stage === "blocked" && onOpenBlockedForRoot) {
+      return (
+        <View
+          key={choice.rootTaskId}
+          onLayout={handleCardLayout}
+          style={[
+            styles.itemCard,
+            {
+              backgroundColor: theme.colors.surface0,
+              borderColor: withColorAlpha(theme.colors.statusDanger, 0.35),
+            },
+          ]}
+        >
+          <Pressable
+            testID={`bot-live-root-card-${choice.rootTaskId}`}
+            accessibilityRole="button"
+            onPress={() => onOpenRootTask(choice.rootTaskId)}
+            style={({ pressed }) => [styles.itemCardBodyPress, pressed && { opacity: 0.8 }]}
+          >
+            {cardContent}
+          </Pressable>
+          <View style={styles.itemFooterActionRow}>
+            <Pressable
+              testID={`bot-live-root-handle-blocked-${choice.rootTaskId}`}
+              accessibilityRole="button"
+              hitSlop={mobileCompact ? { top: 8, bottom: 8, left: 6, right: 6 } : undefined}
+              onPress={() => onOpenBlockedForRoot(choice)}
+              style={({ pressed }) => [
+                styles.handleBlockedBtn,
+                mobileCompact && styles.handleBlockedBtnCompact,
+                {
+                  borderColor: withColorAlpha(theme.colors.statusDanger, 0.45),
+                  backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08),
+                },
+                pressed && { backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.16) },
+              ]}
+            >
+              <Icon name="AlertTriangle" size={11} color={theme.colors.statusDanger} />
+              <Text style={[styles.handleBlockedBtnText, { color: theme.colors.statusDanger }]}>
+                {t("botGraph.liveBlockedHandleAction")}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      );
+    }
+
+    return (
+      <Pressable
+        key={choice.rootTaskId}
+        testID={`bot-live-root-card-${choice.rootTaskId}`}
+        accessibilityRole="button"
+        onLayout={handleCardLayout}
+        onPress={() => onOpenRootTask(choice.rootTaskId)}
+        style={({ pressed }) => [
+          styles.itemCard,
+          {
+            backgroundColor: isWarningCard
+              ? withColorAlpha(theme.colors.statusWarning, 0.05)
+              : theme.colors.surface0,
+            borderColor: isWarningCard
+              ? withColorAlpha(theme.colors.statusWarning, 0.35)
+              : theme.colors.border,
+          },
+          pressed && { backgroundColor: theme.colors.surface2 },
+        ]}
+      >
+        {cardContent}
+      </Pressable>
+    );
+  };
+
+  const renderWorkspaceListCard = (wg: BotGraphTopologyWorkspaceGroup) => {
+    const wsStatus = computeLiveWorkspaceStatus(wg);
+    const { fullLabel } = formatWorkspaceParts(wg, fallbackWorkspaceLabel);
+    const ownerName = sanitizeLiveText(wg.ownerName);
+
+    let statusText = t("botGraph.liveStatusSettled");
+    let statusColor = theme.colors.foregroundMuted;
+    let statusBg = theme.colors.surface2;
+    let agentSummary = translateCount(
+      t,
+      wsStatus.totalAgents,
+      "botGraph.liveWsAgentsAllIdleOne",
+      "botGraph.liveWsAgentsAllIdle",
+    );
+    if (wsStatus.state === "attention") {
+      statusText = t("botGraph.liveStatusAttention");
+      statusColor = theme.colors.statusDanger;
+      statusBg = withColorAlpha(theme.colors.statusDanger, 0.12);
+      agentSummary = translateCount(
+        t,
+        wsStatus.totalAgents,
+        "botGraph.liveWsAgentsAttentionOne",
+        "botGraph.liveWsAgentsAttention",
+      );
+    } else if (wsStatus.state === "running") {
+      statusText = t("botGraph.liveStatusRunning");
+      statusColor = theme.colors.statusSuccess;
+      statusBg = withColorAlpha(theme.colors.statusSuccess, 0.12);
+      agentSummary = t("botGraph.liveWsAgentsRunning", {
+        running: wsStatus.runningCount,
+        total: wsStatus.totalAgents,
+      });
+    }
+
+    return (
+      <Pressable
+        key={wg.nodeKey}
+        testID={`bot-live-ws-card-${wg.workspaceId ?? wg.nodeKey}`}
+        accessibilityRole="button"
+        onPress={() => onSelect({ kind: "workspace", workspace: wg })}
+        style={({ pressed }) => [
+          styles.itemCard,
+          { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          pressed && { backgroundColor: theme.colors.surface2 },
+        ]}
+      >
+        <View style={styles.itemTop}>
+          <Text
+            numberOfLines={1}
+            style={[styles.itemTitle, styles.wsMonoTitle, { color: theme.colors.foreground }]}
+          >
+            {fullLabel}
+          </Text>
+          <View
+            style={[
+              styles.stagePill,
+              { backgroundColor: statusBg, borderColor: withColorAlpha(statusColor, 0.3) },
+            ]}
+          >
+            <Text style={[styles.stagePillText, { color: statusColor }]}>{statusText}</Text>
+          </View>
+        </View>
+        <View style={styles.itemMetaRow}>
+          <Text
+            numberOfLines={1}
+            style={[styles.itemMetaText, { color: theme.colors.foregroundMuted }]}
+          >
+            {ownerName ? t("botGraph.liveWsOwnerPrefix", { owner: ownerName }) : "—"}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={[styles.itemMetaText, styles.tabular, { color: theme.colors.foregroundMuted }]}
+          >
+            {agentSummary}
+          </Text>
+        </View>
+      </Pressable>
+    );
+  };
+
   const idleBotNames = silentIdleBots
     .map((b) => getBotDisplayShortLabel(b, fallbackBotLabel))
     .join(" / ");
-  let idleFooterLabel = t("botGraph.liveFooterIdleBots", { count: omittedIdleBotsCount });
-  if (showIdleBots) {
-    idleFooterLabel = t("botGraph.liveHideIdleBots", { count: omittedIdleBotsCount });
-  } else if (idleBotNames) {
-    idleFooterLabel = t("botGraph.liveFooterIdleBotsNamed", {
-      names: idleBotNames,
-      count: omittedIdleBotsCount,
-    });
-  }
-
-  let modeHintKey:
-    | "botGraph.ccFlowHintStatus"
-    | "botGraph.ccFlowHintProject"
-    | "botGraph.ccEcoHintStatus"
-    | "botGraph.ccEcoHintProject"
-    | null = null;
-  if (effectiveDiagramMode === "flow") {
-    modeHintKey = groupBy === "status" ? "botGraph.ccFlowHintStatus" : "botGraph.ccFlowHintProject";
-  } else if (effectiveDiagramMode === "eco") {
-    modeHintKey = groupBy === "status" ? "botGraph.ccEcoHintStatus" : "botGraph.ccEcoHintProject";
-  }
-
-  const isEcoListMode =
-    effectiveDiagramMode === "eco" &&
-    (Platform.OS !== "web" ||
-      (graphPanelWidth < ECO_NARROW_BREAKPOINT && (ecoViewMode ?? "list") === "list"));
-  const isOfficeFallbackList =
-    effectiveDiagramMode === "office" &&
-    (Platform.OS !== "web" || graphPanelWidth <= OFFICE_NARROW_BREAKPOINT);
-  const isVisualCanvasMode = !isEcoListMode && !isOfficeFallbackList;
-  const hideCanvasToolbar = mobileCompact;
-
-  const ecoUsesHorizontalScroll = Platform.OS === "web" && graphPanelWidth >= ECO_NARROW_BREAKPOINT;
-
-  const ecoInner = (
-    <BotCommandCenterEcoView
-      topology={topology}
-      extraEdges={show30dOverlay ? historyOverlayEdges : undefined}
-      visibleBots={visibleBots}
-      groups={groupedData.groups}
-      groupBy={groupBy}
-      show30dOverlay={show30dOverlay}
-      motionEnabled={motionEnabled}
-      ecoViewMode={ecoViewMode}
-      onChangeEcoViewMode={onChangeEcoViewMode}
-      selectedKey={selectedKey}
-      containerWidth={graphPanelWidth}
-      availableHeight={stageHeight}
-      palette={activePalette}
-      theme={theme}
-      onSelect={onSelect}
-      onOpenBotSchedules={onOpenBotSchedules}
-      onOpenBotBlockedTasks={onOpenBotBlockedTasks}
-    />
-  );
-
-  let ecoContent: React.ReactNode = null;
-  if (effectiveDiagramMode === "eco") {
-    ecoContent = mobileCompact ? (
-      ecoInner
-    ) : (
-      <ScrollView
-        style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
-        contentContainerStyle={styles.stageScrollVContent}
-      >
-        {ecoInner}
-      </ScrollView>
-    );
-  }
-
   const graphPanelContent = (
     <View
       testID="bot-live-graph-panel"
       style={[
         styles.panel,
         isWideSplit && styles.graphPanelWide,
-        { backgroundColor: activePalette.surface1, borderColor: activePalette.border },
+        { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
       ]}
     >
-      {/* Compact single-row canvas toolbar: hidden only in mobile compact (moved to ⋯ drawer) */}
-      {!hideCanvasToolbar ? (
-        <View
-          testID="bot-live-canvas-header"
-          style={[
-            isCompactHeader ? styles.panelHeadStacked : styles.panelHead,
-            {
-              borderBottomColor: activePalette.border,
-              backgroundColor: activePalette.surface1,
-            },
-          ]}
-        >
-          <View style={styles.toolbarLeft}>
-            {/* Dual grouping switcher: 按状态 / 按项目 */}
-            <View
-              testID="cc-groupby-toggle"
-              style={[
-                styles.segmentedWrap,
-                {
-                  backgroundColor: activePalette.surface2,
-                  borderColor: activePalette.border,
-                },
-              ]}
-            >
-              <Text style={[styles.segmentedPrefix, { color: activePalette.textMuted }]}>
-                {t("botGraph.ccGroupByLabel")}
-              </Text>
-              <Pressable
-                testID="cc-groupby-status"
-                accessibilityRole="button"
-                accessibilityState={{ selected: groupBy === "status" }}
-                onPress={() => setGroupBy("status")}
-                style={[
-                  styles.segmentedBtn,
-                  groupBy === "status" && {
-                    backgroundColor: activePalette.surface1,
-                    borderColor: activePalette.borderStrong,
-                    borderWidth: 1,
-                  },
-                ]}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.segmentedText,
-                    {
-                      color: groupBy === "status" ? activePalette.text : activePalette.textMuted,
-                      fontWeight: groupBy === "status" ? "600" : "500",
-                    },
-                  ]}
-                >
-                  {t("botGraph.ccGroupByStatus")}
-                </Text>
-              </Pressable>
-              <Pressable
-                testID="cc-groupby-project"
-                accessibilityRole="button"
-                accessibilityState={{ selected: groupBy === "project" }}
-                onPress={() => setGroupBy("project")}
-                style={[
-                  styles.segmentedBtn,
-                  groupBy === "project" && {
-                    backgroundColor: activePalette.surface1,
-                    borderColor: activePalette.borderStrong,
-                    borderWidth: 1,
-                  },
-                ]}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.segmentedText,
-                    {
-                      color: groupBy === "project" ? activePalette.text : activePalette.textMuted,
-                      fontWeight: groupBy === "project" ? "600" : "500",
-                    },
-                  ]}
-                >
-                  {t("botGraph.ccGroupByProject")}
-                </Text>
-              </Pressable>
-            </View>
-
-            {/* 4-color legend toggle (visual canvas modes only) */}
-            {isVisualCanvasMode ? (
-              <Pressable
-                testID="cc-legend-toggle"
-                accessibilityRole="button"
-                accessibilityState={{ expanded: showLegend }}
-                onPress={handleToggleLegend}
-                style={[
-                  styles.headBtn,
-                  {
-                    backgroundColor: showLegend ? activePalette.accentSoft : activePalette.surface2,
-                    borderColor: showLegend ? activePalette.accentBorder : activePalette.border,
-                  },
-                ]}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.headBtnText,
-                    { color: showLegend ? activePalette.accent : activePalette.textSecondary },
-                  ]}
-                >
-                  {t("botGraph.ccLegendAction")}
-                </Text>
-              </Pressable>
-            ) : null}
-
-            {/* Motion toggle (visual canvas eco + office views, respects prefers-reduced-motion) */}
-            {isVisualCanvasMode &&
-            (effectiveDiagramMode === "eco" || effectiveDiagramMode === "office") ? (
-              <Pressable
-                testID="cc-motion-toggle"
-                accessibilityRole="button"
-                accessibilityState={{ selected: motionEnabled }}
-                onPress={handleToggleMotion}
-                style={[
-                  styles.headBtn,
-                  {
-                    backgroundColor: motionEnabled
-                      ? activePalette.accentSoft
-                      : activePalette.surface2,
-                    borderColor: motionEnabled ? activePalette.accentBorder : activePalette.border,
-                  },
-                ]}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.headBtnText,
-                    {
-                      color: motionEnabled ? activePalette.accent : activePalette.textSecondary,
-                      fontWeight: motionEnabled ? "600" : "500",
-                    },
-                  ]}
-                >
-                  {motionEnabled ? t("botGraph.ccMotionOn") : t("botGraph.ccMotionOff")}
-                </Text>
-              </Pressable>
-            ) : null}
-
-            {selectedKey && onClearSelection ? (
-              <Pressable
-                testID="bot-live-chain-clear-btn"
-                accessibilityRole="button"
-                onPress={onClearSelection}
-                style={[
-                  styles.headBtn,
-                  {
-                    backgroundColor: activePalette.accentSoft,
-                    borderColor: activePalette.accentBorder,
-                  },
-                ]}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[styles.headBtnText, { color: activePalette.accent }]}
-                >
-                  {t("botGraph.liveChainClearAction")}
-                </Text>
-              </Pressable>
-            ) : null}
-
-            <View
-              testID="bot-live-archetype-badge"
-              style={[
-                styles.archetypePill,
-                {
-                  backgroundColor: activePalette.surface2,
-                  borderColor: activePalette.border,
-                },
-              ]}
-            >
+      {/* Minimal 1-line canvas header with corner badge key + 2 compact toggles */}
+      <View
+        testID="bot-live-canvas-header"
+        style={[
+          isCompactHeader ? styles.panelHeadStacked : styles.panelHead,
+          { borderBottomColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+        ]}
+      >
+        <View style={isCompactHeader ? styles.panelHeadLeftStacked : styles.panelHeadLeft}>
+          <View style={styles.panelHeadTitleRow}>
+            <View style={styles.panelTitleCluster}>
               <Text
                 numberOfLines={1}
-                style={[styles.archetypePillText, { color: activePalette.textMuted }]}
+                style={[styles.panelTitle, { color: theme.colors.foreground }]}
               >
-                {getArchetypeLabel(archetypeInfo.archetype, t)}
+                {panelTitle}
               </Text>
-            </View>
-          </View>
-
-          <View style={styles.toolbarRight}>
-            {!isCompactHeader && isVisualCanvasMode && modeHintKey ? (
               <View
+                testID="bot-live-archetype-badge"
                 style={[
-                  styles.modeHintPill,
+                  styles.archetypePill,
                   {
-                    backgroundColor: activePalette.surface2,
-                    borderColor: activePalette.border,
+                    backgroundColor: theme.colors.surface2,
+                    borderColor: theme.colors.border,
                   },
                 ]}
               >
                 <Text
                   numberOfLines={1}
-                  style={[styles.modeHintText, { color: activePalette.textMuted }]}
+                  style={[styles.archetypePillText, { color: theme.colors.foregroundMuted }]}
                 >
-                  {t(modeHintKey)}
+                  {getArchetypeLabel(canvasLayout.archetype, t)}
                 </Text>
               </View>
+            </View>
+            {isCompactHeader ? (
+              <View style={styles.panelHeadActions}>
+                <Pressable
+                  testID="bot-live-overlay-30d-toggle"
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: show30dOverlay }}
+                  onPress={onToggle30dOverlay}
+                  style={[
+                    styles.headBtn,
+                    {
+                      backgroundColor: show30dOverlay
+                        ? withColorAlpha(theme.colors.accent, 0.14)
+                        : theme.colors.surface0,
+                      borderColor: show30dOverlay ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.headBtnText,
+                      {
+                        color: show30dOverlay ? theme.colors.accent : theme.colors.foreground,
+                        fontWeight: show30dOverlay ? "600" : "500",
+                      },
+                    ]}
+                  >
+                    {t("botGraph.liveOverlay30d")}
+                  </Text>
+                </Pressable>
+                {omittedIdleBotsCount > 0 ? (
+                  <Pressable
+                    testID="bot-live-idle-bots-toggle"
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: showIdleBots }}
+                    onPress={onToggleIdleBots}
+                    style={[
+                      styles.headBtn,
+                      {
+                        backgroundColor: showIdleBots
+                          ? withColorAlpha(theme.colors.accent, 0.14)
+                          : theme.colors.surface0,
+                        borderColor: showIdleBots ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.headBtnText,
+                        {
+                          color: showIdleBots ? theme.colors.accent : theme.colors.foreground,
+                          fontWeight: showIdleBots ? "600" : "500",
+                        },
+                      ]}
+                    >
+                      {showIdleBots
+                        ? t("botGraph.liveHideIdleBots", { count: omittedIdleBotsCount })
+                        : t("botGraph.liveShowIdleBots", { count: omittedIdleBotsCount })}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
             ) : null}
+          </View>
+          <View testID="bot-live-badge-legend" style={styles.badgeKeyRow}>
+            <View style={styles.badgeKeyItem}>
+              <View
+                style={[styles.legendLineSolid, { backgroundColor: readableAccentOnSurface1 }]}
+              />
+              <Text style={[styles.badgeKeyLabel, { color: theme.colors.foregroundMuted }]}>
+                {t("botGraph.liveEdgeKindDelegate")}
+              </Text>
+            </View>
+            <View style={styles.badgeKeyItem}>
+              <View style={styles.legendLineSegmented}>
+                <View
+                  style={[styles.legendDashSeg, { backgroundColor: theme.colors.statusWarning }]}
+                />
+                <View
+                  style={[styles.legendDashSeg, { backgroundColor: theme.colors.statusWarning }]}
+                />
+              </View>
+              <Text style={[styles.badgeKeyLabel, { color: theme.colors.foregroundMuted }]}>
+                {t("botGraph.liveEdgeKindHandoff")}
+              </Text>
+            </View>
+            <View style={styles.badgeKeyItem}>
+              <View style={styles.legendLineSegmented}>
+                <View
+                  style={[styles.legendDotSeg, { backgroundColor: theme.colors.foregroundMuted }]}
+                />
+                <View
+                  style={[styles.legendDotSeg, { backgroundColor: theme.colors.foregroundMuted }]}
+                />
+                <View
+                  style={[styles.legendDotSeg, { backgroundColor: theme.colors.foregroundMuted }]}
+                />
+              </View>
+              <Text style={[styles.badgeKeyLabel, { color: theme.colors.foregroundMuted }]}>
+                {t("botGraph.liveEdgeKindSubagent")}
+              </Text>
+            </View>
+            <View style={styles.badgeKeyItem}>
+              <View
+                style={[styles.legendLineBlocked, { backgroundColor: theme.colors.statusDanger }]}
+              />
+              <Text style={[styles.badgeKeyLabel, { color: theme.colors.statusDanger }]}>
+                {t("botGraph.liveEdgeKindBlocked")}
+              </Text>
+            </View>
+            {chainHighlight.active ? (
+              <View
+                testID="bot-live-chain-banner"
+                style={[
+                  styles.chainBanner,
+                  {
+                    backgroundColor: withColorAlpha(theme.colors.accent, 0.12),
+                    borderColor: withColorAlpha(theme.colors.accent, 0.38),
+                  },
+                ]}
+              >
+                <Text style={[styles.chainBannerText, { color: readableAccentOnSurface1 }]}>
+                  {t("botGraph.liveChainHighlightSummary", {
+                    nodes: chainHighlight.nodeCount,
+                    edges: chainHighlight.edgeCount,
+                  })}
+                </Text>
+                {(selectedNodeKey || selectedEdgeKey) && onClearSelection ? (
+                  <Pressable
+                    testID="bot-live-chain-clear-btn"
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setHoveredNodeKey(null);
+                      setHoveredEdgeKey(null);
+                      onClearSelection();
+                    }}
+                    style={[
+                      styles.chainClearBtn,
+                      { borderColor: withColorAlpha(theme.colors.accent, 0.45) },
+                    ]}
+                  >
+                    <Text style={[styles.chainClearText, { color: readableAccentOnSurface1 }]}>
+                      {t("botGraph.liveChainClearAction")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+        </View>
 
+        {!isCompactHeader ? (
+          <View style={styles.panelHeadActions}>
             <Pressable
               testID="bot-live-overlay-30d-toggle"
               accessibilityRole="button"
@@ -545,9 +1054,9 @@ export function BotGraphLiveView({
                 styles.headBtn,
                 {
                   backgroundColor: show30dOverlay
-                    ? activePalette.accentSoft
-                    : activePalette.surface2,
-                  borderColor: show30dOverlay ? activePalette.accentBorder : activePalette.border,
+                    ? withColorAlpha(theme.colors.accent, 0.14)
+                    : theme.colors.surface0,
+                  borderColor: show30dOverlay ? theme.colors.accent : theme.colors.border,
                 },
               ]}
             >
@@ -556,7 +1065,7 @@ export function BotGraphLiveView({
                 style={[
                   styles.headBtnText,
                   {
-                    color: show30dOverlay ? activePalette.accent : activePalette.textSecondary,
+                    color: show30dOverlay ? theme.colors.accent : theme.colors.foreground,
                     fontWeight: show30dOverlay ? "600" : "500",
                   },
                 ]}
@@ -564,170 +1073,688 @@ export function BotGraphLiveView({
                 {t("botGraph.liveOverlay30d")}
               </Text>
             </Pressable>
+            {omittedIdleBotsCount > 0 ? (
+              <Pressable
+                testID="bot-live-idle-bots-toggle"
+                accessibilityRole="button"
+                accessibilityState={{ selected: showIdleBots }}
+                onPress={onToggleIdleBots}
+                style={[
+                  styles.headBtn,
+                  {
+                    backgroundColor: showIdleBots
+                      ? withColorAlpha(theme.colors.accent, 0.14)
+                      : theme.colors.surface0,
+                    borderColor: showIdleBots ? theme.colors.accent : theme.colors.border,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.headBtnText,
+                    {
+                      color: showIdleBots ? theme.colors.accent : theme.colors.foreground,
+                      fontWeight: showIdleBots ? "600" : "500",
+                    },
+                  ]}
+                >
+                  {showIdleBots
+                    ? t("botGraph.liveHideIdleBots", { count: omittedIdleBotsCount })
+                    : t("botGraph.liveShowIdleBots", { count: omittedIdleBotsCount })}
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
-        </View>
-      ) : null}
-
-      {/* Expandable 4-color legend strip (strictly aligned with #218 semantics) */}
-      {showLegend || (effectiveDiagramMode === "flow" && !mobileCompact) ? (
-        <View
-          testID="cc-legend-popover"
-          style={[
-            styles.legendBar,
-            {
-              backgroundColor: activePalette.surface2,
-              borderBottomColor: activePalette.border,
-            },
-          ]}
-        >
-          <View style={styles.legendItem}>
-            <View style={[styles.legendDot, { backgroundColor: activePalette.ok }]} />
-            <Text style={[styles.legendLabel, { color: activePalette.textSecondary }]}>
-              {t("botGraph.ccBucketSettled")}
-            </Text>
-          </View>
-          <View style={styles.legendItem}>
-            <View style={[styles.legendDot, { backgroundColor: activePalette.run }]} />
-            <Text style={[styles.legendLabel, { color: activePalette.textSecondary }]}>
-              {t("botGraph.ccBucketRunning")}
-            </Text>
-          </View>
-          <View style={styles.legendItem}>
-            <View style={[styles.legendDot, { backgroundColor: activePalette.warn }]} />
-            <Text style={[styles.legendLabel, { color: activePalette.textSecondary }]}>
-              {t("botGraph.ccBucketPending")}
-            </Text>
-          </View>
-          <View style={styles.legendItem}>
-            <View style={[styles.legendDot, { backgroundColor: activePalette.bad }]} />
-            <Text style={[styles.legendLabel, { color: activePalette.textSecondary }]}>
-              {t("botGraph.ccBucketBlocked")}
-            </Text>
-          </View>
-          {effectiveDiagramMode === "eco" && systemReducedMotion ? (
-            <Text
-              testID="cc-reduced-motion-hint"
-              style={[styles.reducedMotionHint, { color: activePalette.textMuted }]}
-            >
-              {t("botGraph.ccReducedMotionActive")}
-            </Text>
-          ) : null}
-        </View>
-      ) : null}
-
-      {/* Main diagram canvas: Ecosystem (default) vs Hierarchy Matrix */}
-      <View
-        style={styles.stageScrollWrap}
-        onLayout={(ev) => {
-          const h = Math.round(ev.nativeEvent?.layout?.height ?? 0);
-          if (h > 0 && h !== stageHeight) {
-            setStageHeight(h);
-          }
-        }}
-      >
-        {effectiveDiagramMode === "office" && mobileCompact ? (
-          <BotDigitalOfficeView
-            topology={topology}
-            selectedKey={selectedKey}
-            containerWidth={graphPanelWidth}
-            theme={theme}
-            palette={activePalette}
-            motionEnabled={motionEnabled}
-            embeddedInLiveView
-            onSelect={onSelect}
-            onOpenBotSchedules={onOpenBotSchedules}
-            onOpenBotBlockedTasks={onOpenBotBlockedTasks}
-          />
-        ) : null}
-        {effectiveDiagramMode === "office" && !mobileCompact ? (
-          <ScrollView
-            style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
-            contentContainerStyle={styles.stageScrollVContent}
-          >
-            <BotDigitalOfficeView
-              topology={topology}
-              selectedKey={selectedKey}
-              containerWidth={graphPanelWidth}
-              theme={theme}
-              palette={activePalette}
-              motionEnabled={motionEnabled}
-              embeddedInLiveView
-              onSelect={onSelect}
-              onOpenBotSchedules={onOpenBotSchedules}
-              onOpenBotBlockedTasks={onOpenBotBlockedTasks}
-            />
-          </ScrollView>
-        ) : null}
-        {effectiveDiagramMode === "flow" && mobileCompact ? (
-          <BotCommandCenterFlowView
-            topology={topology}
-            visibleBots={visibleBots}
-            groups={groupedData.groups}
-            groupBy={groupBy}
-            selectedKey={selectedKey}
-            containerWidth={graphPanelWidth}
-            palette={activePalette}
-            theme={theme}
-            onSelect={onSelect}
-            onOpenBotBlockedTasks={onOpenBotBlockedTasks}
-          />
-        ) : null}
-        {effectiveDiagramMode === "flow" && !mobileCompact ? (
-          <ScrollView
-            style={[styles.stageScrollV, { backgroundColor: activePalette.bg }]}
-            contentContainerStyle={styles.stageScrollVContent}
-          >
-            <BotCommandCenterFlowView
-              topology={topology}
-              visibleBots={visibleBots}
-              groups={groupedData.groups}
-              groupBy={groupBy}
-              selectedKey={selectedKey}
-              containerWidth={graphPanelWidth}
-              palette={activePalette}
-              theme={theme}
-              onSelect={onSelect}
-              onOpenBotBlockedTasks={onOpenBotBlockedTasks}
-            />
-          </ScrollView>
-        ) : null}
-        {effectiveDiagramMode === "eco" && !ecoUsesHorizontalScroll ? ecoContent : null}
-        {effectiveDiagramMode === "eco" && ecoUsesHorizontalScroll ? (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator
-            style={[styles.stageScrollH, { backgroundColor: activePalette.bg }]}
-            contentContainerStyle={styles.stageScrollHContent}
-          >
-            {ecoContent}
-          </ScrollView>
-        ) : null}
-
-        {ecoUsesHorizontalScroll && graphPanelWidth < 908 && effectiveDiagramMode === "eco" ? (
-          <View
-            testID="bot-live-canvas-scroll-fade"
-            pointerEvents="none"
-            style={[
-              styles.scrollFadeRight,
-              { backgroundColor: withColorAlpha(activePalette.bg, 0.72) },
-            ]}
-          />
         ) : null}
       </View>
 
-      {/* Transparent Hidden-Summary Footer (zero trigger nodes / empty workspaces on canvas) */}
+      {/* Canvas Stage (4 columns when coordinator exists, 3 columns otherwise; ZERO trigger nodes!) */}
+      <View style={styles.stageScrollWrap}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator
+          style={[styles.stageScrollH, { backgroundColor: theme.colors.surface0 }]}
+          contentContainerStyle={styles.stageScrollHContent}
+        >
+          <ScrollView
+            style={[styles.stageScrollV, { backgroundColor: theme.colors.surface0 }]}
+            contentContainerStyle={styles.stageScrollVContent}
+          >
+            <View
+              testID="bot-live-canvas"
+              style={[
+                styles.stage,
+                {
+                  width: canvasLayout.width,
+                  height: canvasLayout.height,
+                  backgroundColor: theme.colors.surface0,
+                },
+              ]}
+            >
+              {/* Hybrid Archetype Group Bands (quiet hairlines, no heavy nested cards) */}
+              {canvasLayout.groupBoxes.map((gb) => (
+                <View
+                  key={gb.groupKey}
+                  testID={`bot-live-group-${gb.kind}`}
+                  pointerEvents="none"
+                  style={[
+                    styles.hybridGroupBand,
+                    {
+                      left: gb.x,
+                      top: gb.y,
+                      width: gb.width,
+                      height: gb.height,
+                      borderColor: withColorAlpha(
+                        gb.kind === "team" ? theme.colors.accent : theme.colors.border,
+                        gb.kind === "team" ? 0.34 : 0.85,
+                      ),
+                      backgroundColor: withColorAlpha(
+                        gb.kind === "team" ? theme.colors.accent : theme.colors.surface2,
+                        gb.kind === "team" ? 0.04 : 0.32,
+                      ),
+                    },
+                  ]}
+                >
+                  <View style={styles.hybridGroupLabelRow}>
+                    <Icon
+                      name={gb.kind === "team" ? "Users" : "User"}
+                      size={11}
+                      color={
+                        gb.kind === "team" ? readableAccentOnSurface1 : theme.colors.foregroundMuted
+                      }
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.hybridGroupLabel,
+                        {
+                          color:
+                            gb.kind === "team"
+                              ? readableAccentOnSurface1
+                              : theme.colors.foregroundMuted,
+                        },
+                      ]}
+                    >
+                      {gb.kind === "team"
+                        ? t("botGraph.liveGroupTeamCount", { count: gb.count })
+                        : t("botGraph.liveGroupPersonalCount", { count: gb.count })}
+                    </Text>
+                  </View>
+                </View>
+              ))}
+
+              {/* Column Headers */}
+              {canvasLayout.columns.map((col) => (
+                <View
+                  key={`col:${col.col}`}
+                  testID={`bot-live-col-header-${col.col}`}
+                  style={[styles.colHeader, { left: col.x, width: col.width }]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.colHeaderText, { color: theme.colors.foregroundMuted }]}
+                  >
+                    {renderColumnLabel(col.role, col.labelVariant)}
+                  </Text>
+                </View>
+              ))}
+
+              {/* SVG Edges Overlay */}
+              <GraphEdgeSvgOverlay
+                width={canvasLayout.width}
+                height={canvasLayout.height}
+                paths={svgPaths}
+                zIndex={2}
+              />
+
+              {/* Edge Count Capsules (siblings, never nested) */}
+              {canvasLayout.edgePaths.map((ep) => {
+                const edgeStyle = resolveLiveEdgeStyle(
+                  ep.isHistory,
+                  ep.semantic,
+                  ep.isBypass,
+                  theme,
+                );
+                const isEdgeInChain =
+                  chainHighlight.active && chainHighlight.highlightedEdgeKeys.has(ep.edgeKey);
+                const isEdgeDimmed = chainHighlight.active && !isEdgeInChain;
+                return (
+                  <Pressable
+                    key={`cap:${ep.edgeKey}`}
+                    testID={`bot-live-edge-cap-${ep.edgeKey}`}
+                    accessibilityRole="button"
+                    onPress={() => handleEdgePress(ep)}
+                    onHoverIn={() => setHoveredEdgeKey(ep.edgeKey)}
+                    onHoverOut={() => setHoveredEdgeKey((cur) => (cur === ep.edgeKey ? null : cur))}
+                    style={[
+                      styles.edgeCap,
+                      {
+                        left: Math.max(4, ep.midX - 12),
+                        top: Math.max(4, ep.midY - 10),
+                        backgroundColor: theme.colors.surface1,
+                        borderColor: edgeStyle.stroke,
+                        opacity: isEdgeDimmed ? 0.36 : 1,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.edgeCapText, { color: edgeStyle.stroke }]}>
+                      {ep.count}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+
+              {/* Column 0: Owners / Members */}
+              {canvasLayout.ownerRects.map((rect) => {
+                const m = memberByKey.get(rect.nodeKey);
+                if (!m) return null;
+                const isSelected = selectedKey === m.nodeKey;
+                const inChain = isNodeInChain(m.nodeKey);
+                const dimmed = isNodeDimmed(m.nodeKey);
+                return (
+                  <View
+                    key={rect.nodeKey}
+                    style={[
+                      styles.nodeWrapper,
+                      {
+                        left: rect.x,
+                        top: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                        opacity: dimmed ? 0.38 : 1,
+                      },
+                    ]}
+                  >
+                    <Pressable
+                      testID={`graph-node-${m.nodeKey}`}
+                      accessibilityRole="button"
+                      onPress={() => onSelect({ kind: "member", member: m })}
+                      onHoverIn={() => setHoveredNodeKey(m.nodeKey)}
+                      onHoverOut={() =>
+                        setHoveredNodeKey((cur) => (cur === m.nodeKey ? null : cur))
+                      }
+                      style={[
+                        styles.nodeCard,
+                        {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor:
+                            isSelected || inChain ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.nodeTitle, { color: theme.colors.foreground }]}
+                      >
+                        {sanitizeLiveText(m.name) || m.memberId}
+                      </Text>
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
+                      >
+                        {t("botGraph.liveOwnerRole")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                );
+              })}
+
+              {/* Columns 1 & 2: Coordinator & Execution Bots with Four-Corner Port Badges */}
+              {canvasLayout.botRects.map((rect) => {
+                const bot = botByKey.get(rect.nodeKey);
+                if (!bot) return null;
+                const isSelected = selectedKey === bot.nodeKey;
+                const corners = computeLiveBotCornerBadges({
+                  bot,
+                  historyCount: historyCountsByBot.get(bot.botId) ?? 0,
+                  referenceIso: topology.generatedAt,
+                });
+                const statusColors = resolveBotStatusBadgeColors(corners.status.kind, theme);
+                const isWarnBorder =
+                  corners.status.kind === "waiting_permission" ||
+                  corners.status.kind === "pending" ||
+                  corners.status.kind === "blocked";
+                const inChain = isNodeInChain(bot.nodeKey);
+                const dimmed = isNodeDimmed(bot.nodeKey);
+                let botBorderColor = theme.colors.border;
+                if (isSelected || inChain) {
+                  botBorderColor = theme.colors.accent;
+                } else if (corners.status.kind === "blocked") {
+                  botBorderColor = withColorAlpha(theme.colors.statusDanger, 0.55);
+                } else if (isWarnBorder) {
+                  botBorderColor = withColorAlpha(theme.colors.statusWarning, 0.45);
+                }
+
+                let statusText = t("botGraph.liveStatusIdle");
+                if (corners.status.kind === "waiting_permission") {
+                  statusText = t(
+                    corners.status.count === 1
+                      ? "botGraph.officeBadgeApprovalShortOne"
+                      : "botGraph.officeBadgeApprovalShort",
+                    { count: corners.status.count },
+                  );
+                } else if (corners.status.kind === "blocked") {
+                  statusText = t("botGraph.liveStatusStuck");
+                } else if (corners.status.kind === "pending") {
+                  statusText = t("botGraph.liveStatusWaitingReply", {
+                    count: corners.status.count,
+                  });
+                } else if (corners.status.kind === "downstream") {
+                  statusText = t("botGraph.blockedByCalleeCount", {
+                    count: corners.status.count,
+                  });
+                } else if (corners.status.kind === "upstream") {
+                  statusText = t("botGraph.runtimeStatusDelegationWaiting");
+                } else if (corners.status.kind === "unread") {
+                  statusText = t("botGraph.liveStatusUnread", {
+                    count: corners.status.count,
+                  });
+                } else if (corners.status.kind === "running") {
+                  statusText = t("botGraph.liveStatusRunning");
+                }
+
+                const botShortLabel = getBotDisplayShortLabel(bot, fallbackBotLabel);
+                const showBotSub = shouldShowBotSubtitle(bot, fallbackBotLabel);
+                const botFullName = sanitizeLiveText(bot.name);
+                const outKind = resolveOutgoingSummaryKind(bot.outgoingSummary);
+                const outText = formatOutgoingSummaryLabel(bot.outgoingSummary, outgoingFormatters);
+                const isBlockedOut =
+                  outKind === "blocked" && (bot.outgoingSummary?.blockedCount ?? 0) > 0;
+
+                return (
+                  <View
+                    key={rect.nodeKey}
+                    style={[
+                      styles.nodeWrapper,
+                      {
+                        left: rect.x,
+                        top: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                        opacity: dimmed ? 0.38 : 1,
+                      },
+                    ]}
+                  >
+                    {/* Main Bot Card Body */}
+                    <Pressable
+                      testID={`graph-node-${bot.nodeKey}`}
+                      accessibilityRole="button"
+                      onPress={() => onSelect({ kind: "bot", bot })}
+                      onHoverIn={() => setHoveredNodeKey(bot.nodeKey)}
+                      onHoverOut={() =>
+                        setHoveredNodeKey((cur) => (cur === bot.nodeKey ? null : cur))
+                      }
+                      style={[
+                        styles.nodeCard,
+                        {
+                          backgroundColor: isWarnBorder
+                            ? withColorAlpha(theme.colors.statusWarning, 0.06)
+                            : theme.colors.surface1,
+                          borderColor: botBorderColor,
+                        },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.nodeTitle, { color: theme.colors.foreground }]}
+                      >
+                        {botShortLabel}
+                      </Text>
+                      {showBotSub ? (
+                        <Text
+                          testID={`bot-node-sub-${bot.botId}`}
+                          numberOfLines={1}
+                          style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
+                        >
+                          {botFullName}
+                        </Text>
+                      ) : null}
+                    </Pressable>
+
+                    {/* Top-Left Corner Badge: IN (upcoming schedule) */}
+                    {corners.firstScheduleTime
+                      ? (() => {
+                          const scheduleBadgeText =
+                            corners.extraScheduleCount > 0
+                              ? `${corners.firstScheduleTime} (${t("botGraph.liveScheduleMoreCount", { count: corners.extraScheduleCount })})`
+                              : corners.firstScheduleTime;
+                          const scheduleTooltip = t("botGraph.liveScheduleBadgeTooltip", {
+                            time: scheduleBadgeText,
+                          });
+                          return (
+                            <Pressable
+                              ref={(node) => setWebElementTitle(node, scheduleTooltip)}
+                              testID={`bot-badge-in-${bot.botId}`}
+                              accessibilityRole="button"
+                              accessibilityLabel={scheduleTooltip}
+                              onPress={() => onOpenBotSchedules(bot)}
+                              style={[
+                                styles.portBadge,
+                                styles.portTopLeft,
+                                {
+                                  backgroundColor: theme.colors.surface1,
+                                  borderColor: withColorAlpha(readableAccentOnSurface1, 0.7),
+                                },
+                              ]}
+                            >
+                              <Icon name="Clock" size={10} color={readableAccentOnSurface1} />
+                              <Text
+                                style={[styles.portBadgeText, { color: readableAccentOnSurface1 }]}
+                              >
+                                {scheduleBadgeText}
+                              </Text>
+                            </Pressable>
+                          );
+                        })()
+                      : null}
+
+                    {/* Top-Right Corner Badge: STATUS */}
+                    <Pressable
+                      testID={`bot-badge-status-${bot.botId}`}
+                      accessibilityRole="button"
+                      onPress={() => onSelect({ kind: "bot", bot })}
+                      style={[
+                        styles.portBadge,
+                        styles.portTopRight,
+                        {
+                          backgroundColor: statusColors.bg,
+                          borderColor: statusColors.border,
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.portBadgeText, { color: statusColors.fg }]}>
+                        {statusText}
+                      </Text>
+                    </Pressable>
+
+                    {/* Bottom-Right Corner Badge: OUT */}
+                    {outText ? (
+                      <Pressable
+                        testID={`bot-badge-out-${bot.botId}`}
+                        accessibilityRole="button"
+                        accessibilityLabel={
+                          isBlockedOut
+                            ? t("botGraph.liveOpenBotBlockedA11y", {
+                                name: botShortLabel,
+                                count: bot.outgoingSummary?.blockedCount ?? 0,
+                              })
+                            : outText
+                        }
+                        onPress={(ev?: { stopPropagation?: () => void }) => {
+                          ev?.stopPropagation?.();
+                          if (isBlockedOut && onOpenBotBlockedTasks) {
+                            onOpenBotBlockedTasks(bot);
+                          } else {
+                            onSelect({ kind: "bot", bot });
+                          }
+                        }}
+                        style={[
+                          styles.portBadge,
+                          styles.portBottomRight,
+                          {
+                            backgroundColor: isBlockedOut
+                              ? withColorAlpha(theme.colors.statusDanger, 0.14)
+                              : theme.colors.surface2,
+                            borderColor: isBlockedOut
+                              ? withColorAlpha(theme.colors.statusDanger, 0.55)
+                              : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Icon
+                          name="ArrowUpRight"
+                          size={10}
+                          color={isBlockedOut ? theme.colors.statusDanger : theme.colors.foreground}
+                        />
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.portBadgeText,
+                            {
+                              color: isBlockedOut
+                                ? theme.colors.statusDanger
+                                : theme.colors.foreground,
+                            },
+                          ]}
+                        >
+                          {outText}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+
+                    {/* Bottom-Left Corner Badge: 30d HISTORY (hidden by default!) */}
+                    {show30dOverlay ? (
+                      <View
+                        testID={`bot-badge-hist-${bot.botId}`}
+                        style={[
+                          styles.portBadge,
+                          styles.portBottomLeft,
+                          {
+                            backgroundColor: theme.colors.surface2,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[styles.portBadgeText, { color: theme.colors.foregroundMuted }]}
+                        >
+                          {t("botGraph.liveHistoryBadge", { count: corners.historyCount })}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+
+              {/* Outbound Column: Active / Pending Workspaces with Four-Corner Port Badges */}
+              {canvasLayout.workspaceRects.map((rect) => {
+                const wg = wsByKey.get(rect.nodeKey);
+                if (!wg) return null;
+                const isSelected = selectedKey === wg.nodeKey;
+                const wsStatus = computeLiveWorkspaceStatus(wg);
+                const { repo, branch } = formatWorkspaceParts(wg, fallbackWorkspaceLabel);
+                const ownerName = sanitizeLiveText(wg.ownerName);
+                let statusKind: "blocked" | "running" | "idle" = "idle";
+                let wsStatusText = t("botGraph.liveStatusSettled");
+                if (wsStatus.state === "attention") {
+                  statusKind = "blocked";
+                  wsStatusText = t("botGraph.liveStatusAttention");
+                } else if (wsStatus.state === "running") {
+                  statusKind = "running";
+                  wsStatusText = t("botGraph.liveStatusRunning");
+                }
+                const statusColors = resolveBotStatusBadgeColors(statusKind, theme);
+                const wsSubtitle = ownerName
+                  ? t("botGraph.liveWsOwnerPrefix", { owner: ownerName })
+                  : null;
+                const wsBlockedCount = wg.outgoingSummary?.blockedCount ?? 0;
+                const wsInChain = isNodeInChain(wg.nodeKey);
+                const wsDimmed = isNodeDimmed(wg.nodeKey);
+
+                return (
+                  <View
+                    key={rect.nodeKey}
+                    style={[
+                      styles.nodeWrapper,
+                      {
+                        left: rect.x,
+                        top: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                        opacity: wsDimmed ? 0.38 : 1,
+                      },
+                    ]}
+                  >
+                    <Pressable
+                      testID={`graph-node-${wg.nodeKey}`}
+                      accessibilityRole="button"
+                      onPress={() => onSelect({ kind: "workspace", workspace: wg })}
+                      onHoverIn={() => setHoveredNodeKey(wg.nodeKey)}
+                      onHoverOut={() =>
+                        setHoveredNodeKey((cur) => (cur === wg.nodeKey ? null : cur))
+                      }
+                      style={[
+                        styles.nodeCard,
+                        {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor:
+                            isSelected || wsInChain ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.wsRepoText, { color: theme.colors.foregroundMuted }]}
+                      >
+                        {repo}
+                      </Text>
+                      {branch ? (
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.wsBranchText, { color: theme.colors.foreground }]}
+                        >
+                          {branch}
+                        </Text>
+                      ) : null}
+                      {wsSubtitle ? (
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
+                        >
+                          {wsSubtitle}
+                        </Text>
+                      ) : null}
+                    </Pressable>
+
+                    {/* Top-Left: IN agents count */}
+                    <Pressable
+                      testID={`ws-badge-in-${wg.workspaceId ?? wg.nodeKey}`}
+                      accessibilityRole="button"
+                      onPress={() => onSelect({ kind: "workspace", workspace: wg })}
+                      style={[
+                        styles.portBadge,
+                        styles.portTopLeft,
+                        {
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: withColorAlpha(readableAccentOnSurface1, 0.7),
+                        },
+                      ]}
+                    >
+                      <Icon name="ArrowRight" size={10} color={readableAccentOnSurface1} />
+                      <Text style={[styles.portBadgeText, { color: readableAccentOnSurface1 }]}>
+                        {translateCount(
+                          t,
+                          wsStatus.totalAgents,
+                          "botGraph.liveWsIncomingAgentsOne",
+                          "botGraph.liveWsIncomingAgents",
+                        )}
+                      </Text>
+                    </Pressable>
+
+                    {/* Top-Right: STATUS */}
+                    <View
+                      testID={`ws-badge-status-${wg.workspaceId ?? wg.nodeKey}`}
+                      style={[
+                        styles.portBadge,
+                        styles.portTopRight,
+                        { backgroundColor: statusColors.bg, borderColor: statusColors.border },
+                      ]}
+                    >
+                      <Text style={[styles.portBadgeText, { color: statusColors.fg }]}>
+                        {wsStatusText}
+                      </Text>
+                    </View>
+
+                    {/* Bottom-Right: only render when workspace has blocked items (avoids duplicate agents pill) */}
+                    {wsBlockedCount > 0 ? (
+                      <Pressable
+                        testID={`ws-badge-out-${wg.workspaceId ?? wg.nodeKey}`}
+                        accessibilityRole="button"
+                        onPress={() => onSelect({ kind: "workspace", workspace: wg })}
+                        style={[
+                          styles.portBadge,
+                          styles.portBottomRight,
+                          {
+                            backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.14),
+                            borderColor: withColorAlpha(theme.colors.statusDanger, 0.55),
+                          },
+                        ]}
+                      >
+                        <Icon name="ArrowUpRight" size={10} color={theme.colors.statusDanger} />
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.portBadgeText, { color: theme.colors.statusDanger }]}
+                        >
+                          {t("botGraph.liveOutSummaryBlocked", { count: wsBlockedCount })}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+
+                    {/* Bottom-Left: 30d history (hidden by default) */}
+                    {show30dOverlay && wg.archivedCount > 0 ? (
+                      <View
+                        testID={`ws-badge-hist-${wg.workspaceId ?? wg.nodeKey}`}
+                        style={[
+                          styles.portBadge,
+                          styles.portBottomLeft,
+                          {
+                            backgroundColor: theme.colors.surface2,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[styles.portBadgeText, { color: theme.colors.foregroundMuted }]}
+                        >
+                          {t("botGraph.liveHistoryBadge", { count: wg.archivedCount })}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </View>
+          </ScrollView>
+        </ScrollView>
+        {graphPanelWidth < canvasLayout.width ? (
+          <View
+            testID="bot-live-canvas-scroll-fade"
+            pointerEvents="none"
+            style={styles.scrollFadeRight}
+          >
+            <View
+              style={[
+                styles.scrollFadeStep1,
+                { backgroundColor: withColorAlpha(theme.colors.surface0, 0.25) },
+              ]}
+            />
+            <View
+              style={[
+                styles.scrollFadeStep2,
+                { backgroundColor: withColorAlpha(theme.colors.surface0, 0.6) },
+              ]}
+            />
+            <View
+              style={[
+                styles.scrollFadeStep3,
+                { backgroundColor: withColorAlpha(theme.colors.surface0, 0.92) },
+              ]}
+            />
+          </View>
+        ) : null}
+      </View>
+
+      {/* Transparent Hidden-Summary Footer (reuses PR-A hiddenSummary) */}
       {showFooter ? (
         <View
           testID="bot-live-hidden-footer"
           style={[
             styles.graphFooter,
-            {
-              borderTopColor: activePalette.border,
-              backgroundColor: activePalette.surface1,
-            },
+            { borderTopColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
           ]}
         >
-          <Text style={[styles.footerPrefix, { color: activePalette.textMuted }]}>
+          <Text style={[styles.footerPrefix, { color: theme.colors.foregroundMuted }]}>
             {t("botGraph.liveFooterPrefix")}
           </Text>
           {omittedTriggers > 0 ? (
@@ -737,13 +1764,10 @@ export function BotGraphLiveView({
               onPress={onJumpToTriggers}
               style={[
                 styles.foldPill,
-                {
-                  borderColor: activePalette.border,
-                  backgroundColor: activePalette.surface2,
-                },
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
               ]}
             >
-              <Text style={[styles.foldPillText, { color: activePalette.text }]}>
+              <Text style={[styles.foldPillText, { color: theme.colors.foreground }]}>
                 {t("botGraph.liveFooterTriggers", { count: omittedTriggers })}
               </Text>
             </Pressable>
@@ -752,22 +1776,13 @@ export function BotGraphLiveView({
             <Pressable
               testID="bot-live-footer-empty-ws"
               accessibilityRole="button"
-              onPress={() => {
-                if (onOpenEmptyWorkspaces) {
-                  onOpenEmptyWorkspaces();
-                } else {
-                  onJumpToArchivedWorkspaces();
-                }
-              }}
+              onPress={onJumpToArchivedWorkspaces}
               style={[
                 styles.foldPill,
-                {
-                  borderColor: activePalette.border,
-                  backgroundColor: activePalette.surface2,
-                },
+                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
               ]}
             >
-              <Text style={[styles.foldPillText, { color: activePalette.text }]}>
+              <Text style={[styles.foldPillText, { color: theme.colors.foreground }]}>
                 {t("botGraph.liveFooterEmptyWs", { count: omittedEmptyWorkspaces })}
               </Text>
             </Pressable>
@@ -781,64 +1796,474 @@ export function BotGraphLiveView({
               style={[
                 styles.foldPill,
                 {
-                  borderColor: showIdleBots ? activePalette.accentBorder : activePalette.border,
-                  backgroundColor: showIdleBots ? activePalette.accentSoft : activePalette.surface2,
+                  borderColor: showIdleBots ? theme.colors.accent : theme.colors.border,
+                  backgroundColor: showIdleBots
+                    ? withColorAlpha(theme.colors.accent, 0.1)
+                    : theme.colors.surface0,
                 },
               ]}
             >
               <Text
                 style={[
                   styles.foldPillText,
-                  { color: showIdleBots ? activePalette.accent : activePalette.text },
+                  { color: showIdleBots ? theme.colors.accent : theme.colors.foreground },
                 ]}
               >
-                {idleFooterLabel}
+                {(() => {
+                  if (showIdleBots) {
+                    return t("botGraph.liveHideIdleBots", { count: omittedIdleBotsCount });
+                  }
+                  if (idleBotNames) {
+                    return t("botGraph.liveFooterIdleBotsNamed", {
+                      names: idleBotNames,
+                      count: omittedIdleBotsCount,
+                    });
+                  }
+                  return t("botGraph.liveFooterIdleBots", { count: omittedIdleBotsCount });
+                })()}
               </Text>
             </Pressable>
           ) : null}
-          <Icon name="Info" size={11} color={activePalette.textMuted} />
         </View>
       ) : null}
     </View>
   );
 
   const rightRailContent = (
-    <BotCommandCenterTaskPanel
-      topology={topology}
-      hostId={hostId ?? topology.hostId}
-      actorMemberId={actorMemberId}
-      palette={activePalette}
-      theme={theme}
-      width={isWideSplit ? rightRailWidth : undefined}
-      compact={mobileCompact}
-      onOpenRootTask={onOpenRootTask}
-      onOpenBlockedForRoot={onOpenBlockedForRoot}
-      onTaskMutated={() => onTaskMutated?.()}
-      onToast={onToast}
-    />
+    <View
+      testID="bot-live-right-rail"
+      style={[styles.sideStack, isWideSplit && { width: rightRailWidth }]}
+    >
+      {/* Card 1: P1 Root Task Progress */}
+      <View
+        testID="bot-live-p1-panel"
+        style={[
+          styles.panel,
+          styles.sideCardFlex,
+          { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+        ]}
+      >
+        <View style={[styles.panelHead, { borderBottomColor: theme.colors.border }]}>
+          <Text style={[styles.panelTitle, { color: theme.colors.foreground }]}>
+            {t("botGraph.liveP1TitleRankedClean")}
+          </Text>
+          <View style={[styles.countBadge, { backgroundColor: theme.colors.surface2 }]}>
+            <Text style={[styles.countBadgeText, { color: theme.colors.foregroundMuted }]}>
+              {sortedRootTasks.length}
+            </Text>
+          </View>
+        </View>
+        <View style={styles.p1ScrollWrap}>
+          <ScrollView
+            style={styles.sideScroll}
+            contentContainerStyle={styles.sideScrollContent}
+            onLayout={(ev) => {
+              const h = Math.round(ev.nativeEvent.layout.height);
+              if (h > 0) setP1ViewportHeight(h);
+            }}
+            onContentSizeChange={(_, h) => {
+              const rounded = Math.round(h);
+              if (rounded > 0) setP1ContentHeight(rounded);
+            }}
+          >
+            <View
+              testID="bot-live-p1-note"
+              onLayout={(ev) => {
+                const h = Math.round(ev.nativeEvent.layout.height);
+                if (h > 0 && Math.abs(h - p1NoteHeight) >= 1) {
+                  setP1NoteHeight(h);
+                }
+              }}
+              style={[
+                styles.stageNote,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text style={[styles.stageNoteText, { color: theme.colors.foregroundMuted }]}>
+                {`${t(
+                  runningAgentCount === 1
+                    ? "botGraph.liveP1NoteActiveOne"
+                    : "botGraph.liveP1NoteActive",
+                  { running: runningAgentCount },
+                )} ${
+                  stoppedMismatchCount > 0
+                    ? translateCount(
+                        t,
+                        stoppedMismatchCount,
+                        "botGraph.liveP1NoteStoppedMismatchOne",
+                        "botGraph.liveP1NoteStoppedMismatch",
+                      )
+                    : t("botGraph.liveP1NoteAllClear")
+                }`}
+              </Text>
+            </View>
+            {sortedRootTasks.length === 0 ? (
+              <Text style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}>
+                {t("botGraph.liveP1Empty")}
+              </Text>
+            ) : (
+              sortedRootTasks.map((item) =>
+                renderRootTaskCard(item.choice, item.stage, item.progress),
+              )
+            )}
+          </ScrollView>
+          {p1ScrollHint ? (
+            <View
+              testID="bot-live-p1-scroll-fade"
+              pointerEvents="none"
+              style={styles.p1ScrollFadeBottom}
+            >
+              <View
+                style={[
+                  styles.p1ScrollFadeStep,
+                  { backgroundColor: withColorAlpha(theme.colors.surface1, 0.25) },
+                ]}
+              />
+              <View
+                style={[
+                  styles.p1ScrollFadeStep,
+                  { backgroundColor: withColorAlpha(theme.colors.surface1, 0.62) },
+                ]}
+              />
+              <View
+                style={[
+                  styles.p1ScrollFadeStep,
+                  { backgroundColor: withColorAlpha(theme.colors.surface1, 0.94) },
+                ]}
+              />
+            </View>
+          ) : null}
+        </View>
+        {p1ScrollHint ? (
+          <View
+            testID="bot-live-p1-scroll-hint"
+            style={[
+              styles.p1ScrollHintBar,
+              { borderTopColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+            ]}
+          >
+            <Text style={[styles.p1ScrollHintText, { color: theme.colors.foregroundMuted }]}>
+              {t("botGraph.liveP1ScrollHint", {
+                shown: p1ScrollHint.shown,
+                total: p1ScrollHint.total,
+              })}
+            </Text>
+            <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+          </View>
+        ) : null}
+      </View>
+
+      {/* Card 2: Active / Settled Workspaces */}
+      <View
+        testID="bot-live-workspaces-panel"
+        style={[
+          styles.panel,
+          styles.sideCardFlex,
+          { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+        ]}
+      >
+        <View style={[styles.panelHead, { borderBottomColor: theme.colors.border }]}>
+          <View style={styles.wsHeadTextWrap}>
+            <Text style={[styles.panelTitle, { color: theme.colors.foreground }]}>
+              {t("botGraph.liveWsPanelTitle")}
+            </Text>
+            <Text style={[styles.panelSub, { color: theme.colors.foregroundMuted }]}>
+              {runningAgentCount > 0
+                ? t("botGraph.liveWsPanelSubRunning", { count: runningAgentCount })
+                : t("botGraph.liveWsPanelSubIdle")}
+            </Text>
+          </View>
+          <View style={[styles.countBadge, { backgroundColor: theme.colors.surface2 }]}>
+            <Text style={[styles.countBadgeText, { color: theme.colors.foregroundMuted }]}>
+              {`${visibleWorkspaces.length} / ${totalWorkspaceCount}`}
+            </Text>
+          </View>
+        </View>
+        <ScrollView style={styles.sideScroll} contentContainerStyle={styles.sideScrollContent}>
+          {visibleWorkspaces.length === 0 ? (
+            <Text style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}>
+              {t("botGraph.liveWsEmpty")}
+            </Text>
+          ) : (
+            visibleWorkspaces.map(renderWorkspaceListCard)
+          )}
+        </ScrollView>
+      </View>
+    </View>
   );
 
   if (mobileCompact) {
-    const mobilePaneOptions: { key: MobileLivePane; label: string }[] = [
+    const mobilePaneOptions: ReadonlyArray<{ key: MobileLivePane; label: string }> = [
       { key: "tasks", label: t("botGraph.mobileLivePaneTasks") },
-      { key: "eco", label: t("botGraph.mobileLivePaneEco") },
-      { key: "flow", label: t("botGraph.mobileLivePaneFlow") },
+      { key: "indicator", label: t("botGraph.mobileLivePaneIndicator") },
       { key: "office", label: t("botGraph.mobileLivePaneOffice") },
     ];
+    const mobileTaskFilterOptions: ReadonlyArray<{
+      key: "all" | "blocked" | "pending_confirm" | "in_progress";
+      label: string;
+      count: number;
+    }> = [
+      { key: "all", label: t("botGraph.taskPanelFilterAll"), count: sortedRootTasks.length },
+      {
+        key: "blocked",
+        label: t("botGraph.taskPanelFilterBlocked"),
+        count: sortedRootTasks.filter((it) => it.stage === "blocked").length,
+      },
+      {
+        key: "pending_confirm",
+        label: t("botGraph.taskPanelFilterPendingReply"),
+        count: sortedRootTasks.filter((it) => it.stage === "pending_confirm").length,
+      },
+      {
+        key: "in_progress",
+        label: t("botGraph.taskPanelFilterInProgress"),
+        count: sortedRootTasks.filter(
+          (it) => it.stage === "in_progress" || it.stage === "pending_review",
+        ).length,
+      },
+    ];
+    const filteredMobileTasks = sortedRootTasks.filter((item) => {
+      if (mobileTaskFilter === "all") return true;
+      if (mobileTaskFilter === "blocked") return item.stage === "blocked";
+      if (mobileTaskFilter === "pending_confirm") return item.stage === "pending_confirm";
+      return item.stage === "in_progress" || item.stage === "pending_review";
+    });
+    const listBots = visibleBots;
+    let mobilePaneContent: React.ReactNode;
+    if (activeMobilePane === "office") {
+      mobilePaneContent = (
+        <View style={styles.mobilePaneFill}>
+          <BotDigitalOfficeView
+            topology={topology}
+            selectedKey={selectedKey}
+            containerWidth={containerWidth}
+            compact
+            theme={theme}
+            onSelect={onSelect}
+            onOpenBotSchedules={onOpenBotSchedules}
+            onOpenBotBlockedTasks={onOpenBotBlockedTasks}
+          />
+        </View>
+      );
+    } else if (activeMobilePane === "indicator") {
+      mobilePaneContent = (
+        <ScrollView
+          testID="cc-indicator-list-view"
+          style={styles.rootScroll}
+          contentContainerStyle={styles.stackedContent}
+        >
+          <View
+            style={[
+              styles.panel,
+              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+            ]}
+          >
+            <View style={[styles.panelHead, { borderBottomColor: theme.colors.border }]}>
+              <Text style={[styles.panelTitle, { color: theme.colors.foreground }]}>
+                {t("botGraph.liveColExec")}
+              </Text>
+              <View style={[styles.countBadge, { backgroundColor: theme.colors.surface2 }]}>
+                <Text style={[styles.countBadgeText, { color: theme.colors.foregroundMuted }]}>
+                  {listBots.length}
+                </Text>
+              </View>
+            </View>
+            <View style={styles.mobileListBody}>
+              {listBots.map((bot) => {
+                const corners = computeLiveBotCornerBadges({
+                  bot,
+                  historyCount: historyCountsByBot.get(bot.botId) ?? 0,
+                  referenceIso: topology.generatedAt,
+                });
+                const statusColors = resolveBotStatusBadgeColors(corners.status.kind, theme);
+                let statusText = t("botGraph.liveStatusIdle");
+                if (corners.status.kind === "waiting_permission") {
+                  statusText = t(
+                    corners.status.count === 1
+                      ? "botGraph.officeBadgeApprovalShortOne"
+                      : "botGraph.officeBadgeApprovalShort",
+                    { count: corners.status.count },
+                  );
+                } else if (corners.status.kind === "blocked") {
+                  statusText = t("botGraph.liveStatusStuck");
+                } else if (corners.status.kind === "pending") {
+                  statusText = t("botGraph.liveStatusWaitingReply", {
+                    count: corners.status.count,
+                  });
+                } else if (corners.status.kind === "downstream") {
+                  statusText = t("botGraph.blockedByCalleeCount", {
+                    count: corners.status.count,
+                  });
+                } else if (corners.status.kind === "upstream") {
+                  statusText = t("botGraph.runtimeStatusDelegationWaiting");
+                } else if (corners.status.kind === "unread") {
+                  statusText = t("botGraph.liveStatusUnread", {
+                    count: corners.status.count,
+                  });
+                } else if (corners.status.kind === "running") {
+                  statusText = t("botGraph.liveStatusRunning");
+                }
+                const botShortLabel = getBotDisplayShortLabel(bot, fallbackBotLabel);
+                const outKind = resolveOutgoingSummaryKind(bot.outgoingSummary);
+                const outText = formatOutgoingSummaryLabel(bot.outgoingSummary, outgoingFormatters);
+                const isBlockedOut =
+                  outKind === "blocked" && (bot.outgoingSummary?.blockedCount ?? 0) > 0;
+                return (
+                  <Pressable
+                    key={bot.nodeKey}
+                    testID={`mobile-indicator-bot-${bot.botId}`}
+                    accessibilityRole="button"
+                    onPress={() => onSelect({ kind: "bot", bot })}
+                    style={[
+                      styles.mobileIndicatorRow,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor:
+                          selectedKey === bot.nodeKey ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <View style={styles.mobileIndicatorRowMain}>
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.mobileIndicatorTitle, { color: theme.colors.foreground }]}
+                      >
+                        {botShortLabel}
+                      </Text>
+                      <View
+                        style={[
+                          styles.mobileStatusBadge,
+                          {
+                            backgroundColor: statusColors.bg,
+                            borderColor: statusColors.border,
+                          },
+                        ]}
+                      >
+                        <Text style={[styles.portBadgeText, { color: statusColors.fg }]}>
+                          {statusText}
+                        </Text>
+                      </View>
+                    </View>
+                    {outText ? (
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.mobileIndicatorMeta,
+                          {
+                            color: isBlockedOut
+                              ? theme.colors.statusDanger
+                              : theme.colors.foregroundMuted,
+                          },
+                        ]}
+                      >
+                        {outText}
+                      </Text>
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+
+          <View
+            testID="bot-live-ws-panel"
+            style={[
+              styles.panel,
+              { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+            ]}
+          >
+            <View style={[styles.panelHead, { borderBottomColor: theme.colors.border }]}>
+              <Text style={[styles.panelTitle, { color: theme.colors.foreground }]}>
+                {t("botGraph.liveWsPanelTitle")}
+              </Text>
+              <View style={[styles.countBadge, { backgroundColor: theme.colors.surface2 }]}>
+                <Text style={[styles.countBadgeText, { color: theme.colors.foregroundMuted }]}>
+                  {`${visibleWorkspaces.length} / ${totalWorkspaceCount}`}
+                </Text>
+              </View>
+            </View>
+            <View style={styles.mobileListBody}>
+              {visibleWorkspaces.length === 0 ? (
+                <Text style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}>
+                  {t("botGraph.liveWsEmpty")}
+                </Text>
+              ) : (
+                visibleWorkspaces.map(renderWorkspaceListCard)
+              )}
+            </View>
+          </View>
+        </ScrollView>
+      );
+    } else {
+      mobilePaneContent = (
+        <View testID="bot-live-p1-panel" style={styles.mobilePaneFill}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.mobileFilterScroll}
+            contentContainerStyle={styles.mobileFilterRow}
+          >
+            {mobileTaskFilterOptions.map((opt) => {
+              const active = mobileTaskFilter === opt.key;
+              return (
+                <Pressable
+                  key={opt.key}
+                  testID={`cc-task-filter-${opt.key}`}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
+                  onPress={() => setMobileTaskFilter(opt.key)}
+                  style={[
+                    styles.mobileFilterChip,
+                    {
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.mobileFilterChipText,
+                      {
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        fontWeight: active ? "600" : "400",
+                      },
+                    ]}
+                  >
+                    {`${opt.label} ${opt.count}`}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+          <ScrollView style={styles.rootScroll} contentContainerStyle={styles.stackedContent}>
+            {filteredMobileTasks.length === 0 ? (
+              <Text
+                testID="mobile-task-empty-hint"
+                style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}
+              >
+                {mobileTaskFilter !== "all" && sortedRootTasks.length > 0
+                  ? t("botGraph.mobileTaskFilterEmpty")
+                  : t("botGraph.liveP1Empty")}
+              </Text>
+            ) : (
+              filteredMobileTasks.map((item) =>
+                renderRootTaskCard(item.choice, item.stage, item.progress),
+              )
+            )}
+          </ScrollView>
+        </View>
+      );
+    }
+
     return (
-      <ScrollView
-        testID="bot-live-view"
-        style={styles.rootScroll}
-        contentContainerStyle={[styles.stackedContent, styles.stackedContentCompact]}
-      >
+      <View testID="bot-live-view" style={styles.mobileRoot}>
         <View
           testID="cc-mobile-live-pane-toggle"
           style={[
-            styles.mobilePaneTrack,
-            {
-              backgroundColor: activePalette.surface1,
-              borderColor: activePalette.border,
-            },
+            styles.mobilePaneBar,
+            { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
           ]}
         >
           {mobilePaneOptions.map((opt) => {
@@ -847,16 +2272,15 @@ export function BotGraphLiveView({
               <Pressable
                 key={opt.key}
                 testID={`cc-mobile-live-pane-${opt.key}`}
-                accessibilityRole="button"
+                accessibilityRole="tab"
                 accessibilityState={{ selected: active }}
                 hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
-                onPress={() => handleChangeMobilePane(opt.key)}
+                onPress={() => setActiveMobilePane(opt.key)}
                 style={[
                   styles.mobilePaneBtn,
                   active && {
-                    backgroundColor: activePalette.surface2,
-                    borderColor: activePalette.borderStrong,
-                    borderWidth: 1,
+                    backgroundColor: theme.colors.surface2,
+                    borderColor: theme.colors.border,
                   },
                 ]}
               >
@@ -865,8 +2289,8 @@ export function BotGraphLiveView({
                   style={[
                     styles.mobilePaneBtnText,
                     {
-                      color: active ? activePalette.text : activePalette.textMuted,
-                      fontWeight: active ? "600" : "500",
+                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      fontWeight: active ? "600" : "400",
                     },
                   ]}
                 >
@@ -876,8 +2300,9 @@ export function BotGraphLiveView({
             );
           })}
         </View>
-        {activeMobilePane === "tasks" ? rightRailContent : graphPanelContent}
-      </ScrollView>
+
+        {mobilePaneContent}
+      </View>
     );
   }
 
@@ -929,29 +2354,6 @@ const styles = StyleSheet.create({
     minWidth: 0,
     maxWidth: "100%",
   },
-  stackedContentCompact: {
-    gap: 8,
-    paddingBottom: 24,
-  },
-  mobilePaneTrack: {
-    flexDirection: "row",
-    alignItems: "center",
-    borderWidth: 1,
-    borderRadius: 10,
-    padding: 3,
-    gap: 3,
-  },
-  mobilePaneBtn: {
-    flex: 1,
-    minHeight: 36,
-    borderRadius: 7,
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 6,
-  },
-  mobilePaneBtnText: {
-    fontSize: 12,
-  },
   panel: {
     borderWidth: 1,
     borderRadius: 12,
@@ -969,62 +2371,44 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     flexWrap: "wrap",
     gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
     borderBottomWidth: 1,
   },
   panelHeadStacked: {
     flexDirection: "column",
     alignItems: "stretch",
     gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
     borderBottomWidth: 1,
   },
-  toolbarLeft: {
+  panelHeadLeft: {
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
+    gap: 10,
+    flex: 1,
+    minWidth: 0,
+  },
+  panelHeadLeftStacked: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: 8,
+    width: "100%",
+  },
+  panelHeadTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     flexWrap: "wrap",
     gap: 8,
-    minWidth: 0,
   },
-  toolbarRight: {
+  panelTitleCluster: {
     flexDirection: "row",
     alignItems: "center",
-    flexWrap: "wrap",
-    gap: 6,
+    gap: 8,
     minWidth: 0,
-  },
-  segmentedWrap: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 2,
-    borderWidth: 1,
-    borderRadius: 8,
-    padding: 2,
-  },
-  segmentedPrefix: {
-    fontSize: 10,
-    fontWeight: "500",
-    paddingHorizontal: 6,
-  },
-  segmentedBtn: {
-    borderRadius: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-  },
-  segmentedText: {
-    fontSize: 11,
-  },
-  headBtn: {
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-  },
-  headBtnText: {
-    fontSize: 11,
-    fontWeight: "500",
   },
   archetypePill: {
     borderWidth: 1,
@@ -1037,90 +2421,508 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: "600",
   },
-  modeHintPill: {
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    maxWidth: 260,
+  panelTitle: {
+    fontSize: 12,
+    fontWeight: "600",
   },
-  modeHintText: {
-    fontSize: 10,
+  panelSub: {
+    fontSize: 11,
   },
-  legendBar: {
+  wsHeadTextWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flex: 1,
+    minWidth: 0,
+  },
+  badgeKeyRow: {
     flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
-    gap: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderBottomWidth: 1,
+    gap: 10,
   },
-  legendItem: {
+  badgeKeyItem: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
+    gap: 4,
   },
-  legendDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
+  legendLineSolid: {
+    width: 14,
+    height: 2,
+    borderRadius: 1,
   },
-  legendLabel: {
+  legendLineSegmented: {
+    width: 14,
+    height: 2,
+    overflow: "hidden",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  legendDashSeg: {
+    width: 5.5,
+    height: 2,
+    borderRadius: 1,
+  },
+  legendDotSeg: {
+    width: 2.5,
+    height: 2,
+    borderRadius: 1,
+  },
+  legendLineBlocked: {
+    width: 14,
+    height: 2.5,
+    borderRadius: 1,
+  },
+  chainBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  chainBannerText: {
+    fontSize: 10,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
+  },
+  chainClearBtn: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  chainClearText: {
+    fontSize: 10,
+    fontWeight: "600",
+  },
+  hybridGroupBand: {
+    position: "absolute",
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 10,
+    paddingTop: 6,
+    zIndex: 0,
+  },
+  hybridGroupLabelRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  hybridGroupLabel: {
+    fontSize: 10,
+    fontWeight: "600",
+  },
+  badgeKeyLabel: {
     fontSize: 11,
   },
-  reducedMotionHint: {
-    fontSize: 10,
-    marginLeft: "auto" as unknown as number,
+  panelHeadActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 0,
+  },
+  headBtn: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  headBtnText: {
+    fontSize: 11,
   },
   stageScrollWrap: {
     flex: 1,
     position: "relative",
-    minHeight: 0,
     minWidth: 0,
+    minHeight: 0,
   },
   stageScrollH: {
     flex: 1,
-    minHeight: 0,
-  },
-  stageScrollHContent: {
-    flexGrow: 1,
-  },
-  stageScrollV: {
-    flex: 1,
-    minHeight: 0,
-  },
-  stageScrollVContent: {
-    flexGrow: 1,
   },
   scrollFadeRight: {
     position: "absolute",
     top: 0,
     right: 0,
     bottom: 0,
-    width: 18,
+    width: 24,
+    flexDirection: "row",
+    zIndex: 8,
+  },
+  scrollFadeStep1: {
+    width: 8,
+    height: "100%",
+  },
+  scrollFadeStep2: {
+    width: 8,
+    height: "100%",
+  },
+  scrollFadeStep3: {
+    width: 8,
+    height: "100%",
+  },
+  stageScrollHContent: {
+    flexGrow: 1,
+    justifyContent: "center",
+  },
+  stageScrollV: {
+    flex: 1,
+  },
+  stageScrollVContent: {
+    flexGrow: 1,
+    justifyContent: "center",
+  },
+  stage: {
+    position: "relative",
+    minHeight: 420,
+  },
+  colHeader: {
+    position: "absolute",
+    top: 12,
+    alignItems: "center",
+  },
+  colHeaderText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  edgeCap: {
+    position: "absolute",
+    minWidth: 24,
+    height: 20,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    alignItems: "center",
+    justifyContent: "center",
+    zIndex: 4,
+  },
+  edgeCapText: {
+    fontSize: 10,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
+  },
+  nodeWrapper: {
+    position: "absolute",
+    zIndex: 5,
+  },
+  nodeCard: {
+    flex: 1,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    justifyContent: "center",
+    gap: 2,
+  },
+  nodeTitle: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  nodeSub: {
+    fontSize: 11,
+  },
+  wsRepoText: {
+    fontSize: 10,
+    fontVariant: ["tabular-nums"],
+  },
+  wsBranchText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  portBadge: {
+    position: "absolute",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    zIndex: 6,
+    maxWidth: 168,
+  },
+  portTopLeft: {
+    top: -11,
+    left: -6,
+  },
+  portTopRight: {
+    top: -11,
+    right: -6,
+  },
+  portBottomLeft: {
+    bottom: -11,
+    left: -6,
+  },
+  portBottomRight: {
+    bottom: -11,
+    right: -6,
+  },
+  portBadgeText: {
+    fontSize: 10,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
   },
   graphFooter: {
     flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
     gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
     borderTopWidth: 1,
   },
   footerPrefix: {
-    fontSize: 10,
-    fontWeight: "500",
+    fontSize: 11,
   },
   foldPill: {
     borderWidth: 1,
+    borderStyle: "dashed",
     borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
+    paddingHorizontal: 9,
+    paddingVertical: 3,
   },
   foldPillText: {
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: "500",
+  },
+  sideStack: {
+    gap: 12,
+    minHeight: 0,
+  },
+  sideCardFlex: {
+    flex: 1,
+  },
+  p1ScrollWrap: {
+    flex: 1,
+    position: "relative",
+    minHeight: 0,
+  },
+  sideScroll: {
+    flex: 1,
+  },
+  sideScrollContent: {
+    padding: 10,
+    paddingBottom: 18,
+    gap: 8,
+  },
+  countBadge: {
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  countBadgeText: {
+    fontSize: 11,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
+  },
+  stageNote: {
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  stageNoteText: {
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  itemCard: {
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    gap: 5,
+  },
+  itemCardBodyPress: {
+    gap: 5,
+  },
+  itemFooterActionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    paddingTop: 2,
+  },
+  handleBlockedBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  handleBlockedBtnCompact: {
+    minHeight: 34,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  handleBlockedBtnText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  itemTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  itemTitle: {
+    fontSize: 12,
+    fontWeight: "600",
+    flex: 1,
+    minWidth: 0,
+  },
+  wsMonoTitle: {
+    fontSize: 11,
+  },
+  stagePill: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    flexShrink: 0,
+  },
+  stagePillText: {
+    fontSize: 10,
+    fontWeight: "600",
+  },
+  itemMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  itemMetaText: {
+    fontSize: 11,
+  },
+  tabular: {
+    fontVariant: ["tabular-nums"],
+  },
+  progressTrack: {
+    height: 4,
+    borderRadius: 999,
+    overflow: "hidden",
+  },
+  progressFill: {
+    height: 4,
+    borderRadius: 999,
+  },
+  emptyHint: {
+    fontSize: 12,
+    paddingVertical: 12,
+    textAlign: "center",
+  },
+  p1ScrollFadeBottom: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 24,
+    flexDirection: "column",
+  },
+  p1ScrollFadeStep: {
+    flex: 1,
+    width: "100%",
+  },
+  p1ScrollHintBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderTopWidth: 1,
+  },
+  p1ScrollHintText: {
+    fontSize: 11,
+    fontVariant: ["tabular-nums"],
+  },
+  mobileRoot: {
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+    gap: 8,
+  },
+  mobilePaneBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 3,
+    gap: 4,
+  },
+  mobilePaneBtn: {
+    flex: 1,
+    minHeight: 36,
+    borderRadius: 7,
+    borderWidth: 1,
+    borderColor: "transparent",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 8,
+  },
+  mobilePaneBtnText: {
+    fontSize: 12,
+  },
+  mobilePaneFill: {
+    flex: 1,
+    minHeight: 0,
+    minWidth: 0,
+    gap: 8,
+  },
+  mobileFilterScroll: {
+    flexGrow: 0,
+    maxHeight: 42,
+  },
+  mobileFilterRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingVertical: 2,
+  },
+  mobileFilterChip: {
+    minHeight: 34,
+    paddingHorizontal: 10,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  mobileFilterChipText: {
+    fontSize: 12,
+    fontVariant: ["tabular-nums"],
+  },
+  mobileListBody: {
+    padding: 10,
+    gap: 8,
+  },
+  mobileIndicatorRow: {
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    minHeight: 44,
+    gap: 4,
+  },
+  mobileIndicatorRowMain: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  mobileIndicatorTitle: {
+    fontSize: 13,
+    fontWeight: "600",
+    flexShrink: 1,
+  },
+  mobileStatusBadge: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  mobileIndicatorMeta: {
+    fontSize: 12,
   },
 });

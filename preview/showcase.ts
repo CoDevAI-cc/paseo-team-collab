@@ -9876,7 +9876,7 @@ function buildShowcaseBotTopologyCommandCenterV3(
       avatar: { kind: "lucide", iconName: "FileText", color: "emerald" },
       avatarDataUri: null,
       status: "idle",
-      activeTaskCount: 1,
+      activeTaskCount: 4,
       driftAlertTaskCount: 0,
       pendingConfirmTaskCount: 0,
       waitingPermissionCount: 0,
@@ -9895,7 +9895,13 @@ function buildShowcaseBotTopologyCommandCenterV3(
       hostName: "Acme Studio",
       roomKey: "team:acme-docs",
       upcomingSchedules: [],
-      outgoingSummary: { label: "1 workspace", workspaceCount: 1, agentCount: 3, blockedCount: 0 },
+      outgoingSummary: {
+        label: "4 open tasks",
+        workspaceCount: 0,
+        agentCount: 0,
+        blockedCount: 0,
+        activeTaskCount: 4,
+      },
     },
     {
       nodeKey: "bot:acme-legacy-watch",

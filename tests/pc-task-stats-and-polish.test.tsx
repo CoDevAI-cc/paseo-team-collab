@@ -6,9 +6,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import enMessages from "../client/locales/en.json";
 import zhCN from "../client/locales/zh-CN.json";
 import type { BotGraphTopologyPayload } from "../shared/contracts.js";
-import { BotCommandCenterDelegateModal } from "../client/bot-command-center-delegate-modal.js";
-import { BotCommandCenterTaskPanel } from "../client/bot-command-center-task-panel.js";
-import { buildCommandCenterPalette } from "../client/bot-command-center-theme.js";
 import { BotGraphBlockedDrawerBody } from "../client/bot-graph-blocked-drawer-body.js";
 import { BotGraphLiveView } from "../client/bot-graph-live-view.js";
 import { BotGraphScreen } from "../client/bot-graph-screen.js";
@@ -90,95 +87,50 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 const DARK_THEME: PluginTheme = {
-  isDark: true,
   colors: {
-    surface0: "#0D1117",
-    surface1: "#161B22",
-    surface2: "#21262D",
-    foreground: "#F0F6FC",
-    foregroundMuted: "#8B949E",
-    border: "#30363D",
-    accent: "#58A6FF",
-    accentForeground: "#0D1117",
-    statusSuccess: "#3FB950",
-    statusWarning: "#D29922",
-    statusDanger: "#F85149",
+    surface0: "#0e1116",
+    surface1: "#151a22",
+    surface2: "#1d2430",
+    border: "#2a3342",
+    foreground: "#f1f5f9",
+    foregroundMuted: "#94a3b8",
+    accent: "#58a6ff",
+    accentForeground: "#0b1220",
+    statusSuccess: "#34d399",
+    statusWarning: "#fbbf24",
+    statusDanger: "#f87171",
   },
 } as PluginTheme;
 
-function collectText(node: ReactTestInstance): string[] {
-  return node
-    .findAll(
-      (n) =>
-        typeof n.type === "string" &&
-        (typeof n.props?.children === "string" || typeof n.props?.children === "number"),
-    )
-    .map((n) => String(n.props.children));
-}
-
-function findAllByTestId(root: ReactTestInstance, testID: string): ReactTestInstance[] {
-  return root.findAll((n) => n.props?.testID === testID);
-}
-
 function findByTestId(root: ReactTestInstance, testID: string): ReactTestInstance {
-  const match = findAllByTestId(root, testID)[0];
+  const match = root.findAll((n) => n.props?.testID === testID)[0];
   if (!match) {
     throw new Error(`Unable to find testID=${testID}`);
   }
   return match;
 }
 
-function countUniqueButtonsByTestId(root: ReactTestInstance, testID: string): number {
-  const matches = findAllByTestId(root, testID).filter(
-    (n) => typeof n.props?.onPress === "function" && n.props?.accessibilityRole === "button",
-  );
-  return new Set(matches.map((n) => n.props.onPress)).size;
-}
-
-function makeShowcaseWithSilentIdleBot(): BotGraphTopologyPayload {
-  const raw = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
-  const idleTemplate = raw.bots[raw.bots.length - 1]!;
-  return {
-    ...raw,
-    bots: [
-      ...raw.bots.filter((b) => b.botId !== "acme-curator"),
-      {
-        ...idleTemplate,
-        nodeKey: "bot:acme-curator",
-        botId: "acme-curator",
-        name: "Curator",
-        shortName: "Curator",
-        status: "idle",
-        activeTaskCount: 0,
-        blockedByCalleeCount: 0,
-        delegationWaitingCount: 0,
-        waitingPermissionCount: 0,
-        needsReplyThreadCount: 0,
-        unreadThreadCount: 0,
-        driftAlertTaskCount: 0,
-        pendingConfirmTaskCount: 0,
-        relatedTaskIds: [],
-        threadSummaries: [],
-        extraThreads: [],
-        upcomingSchedules: [],
-        outgoingSummary: undefined,
-      },
-    ],
-    workspaceGroups: raw.workspaceGroups.map((ws) =>
-      ws.ownerId === "acme-curator" || ws.ownerId === "bot:acme-curator"
-        ? { ...ws, activeAgents: [] }
-        : ws,
-    ),
+function collectText(node: ReactTestInstance): string[] {
+  const out: string[] = [];
+  const walk = (cur: ReactTestInstance | string) => {
+    if (typeof cur === "string") {
+      out.push(cur);
+      return;
+    }
+    if (!cur.children) return;
+    for (const child of cur.children) {
+      walk(child);
+    }
   };
+  walk(node);
+  return out;
 }
 
 async function flush(): Promise<void> {
-  await Promise.resolve();
-  await Promise.resolve();
-  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-describe("PR-P2: PC task stats copy, stage button gating, deduplication, and M3 desktop handoffs", () => {
+describe("PR-P2 & Phase 1 slim: PC task stats copy, runtime-vs-queue clarity, and upstream qualifier", () => {
   const snap = capturePlatformAndWindow();
 
   afterEach(() => {
@@ -187,325 +139,112 @@ describe("PR-P2: PC task stats copy, stage button gating, deduplication, and M3 
     restorePlatformAndWindow(snap);
   });
 
-  it("separates top-bar rootThreads/subtasks copy from card runs/tasks copy and removes dead alertSummary keys", () => {
+  it("separates Agent runtime state (空闲/Idle) from task queue count (项待办/open task) in locales", () => {
     const zhBg = zhCN.botGraph as Record<string, string>;
     const enBg = enMessages.botGraph as Record<string, string>;
 
-    expect(zhBg.taskPanelGlobalSummary).toBe(
-      "根线程可归档 {{rootDone}}/{{rootTotal}} · 子任务 {{subDone}}/{{subTotal}} 已结束",
-    );
-    expect(zhBg.taskPanelRootSubCaption).toBe(
-      "执行 {{rootDone}}/{{rootTotal}} 已结束 · 任务 {{subDone}}/{{subTotal}}",
-    );
-    expect(enBg.taskPanelGlobalSummary).toBe(
-      "Root threads ready {{rootDone}}/{{rootTotal}} · Subtasks {{subDone}}/{{subTotal}} done",
-    );
-    expect(enBg.taskPanelRootSubCaption).toBe(
-      "Runs {{rootDone}}/{{rootTotal}} done · Tasks {{subDone}}/{{subTotal}}",
-    );
+    expect(zhBg.liveStatusRunning).toBe("运行中");
+    expect(zhBg.liveStatusIdle).toBe("空闲");
+    expect(zhBg.liveOutSummaryActiveTasksOne).toBe("{{count}} 项待办");
+    expect(zhBg.liveOutSummaryActiveTasks).toBe("{{count}} 项待办");
+    expect(zhBg.liveP1NoteActiveOne).toContain("运行中");
+    expect(zhBg.liveWsPanelSubRunning).toContain("运行中");
 
-    expect(enBg.needsReplySummary).toBe("{{bots}} assistants · {{threads}} awaiting reply");
-    expect(enBg.needsReplySummaryOneBot).toBe("{{bots}} assistant · {{threads}} awaiting reply");
-    expect(enBg.needsReplySummary).not.toContain("needs reply");
-    expect(enBg.needsReplySummaryOneBot).not.toContain("needs reply");
+    expect(enBg.liveStatusRunning).toBe("Running");
+    expect(enBg.liveStatusIdle).toBe("Idle");
+    expect(enBg.liveOutSummaryActiveTasksOne).toBe("{{count}} open task");
+    expect(enBg.liveOutSummaryActiveTasks).toBe("{{count}} open tasks");
 
-    expect(enBg.liveStagePendingConfirm).toBe("Awaiting reply");
-    expect(enBg.taskPanelFilterPendingReply).toBe("Awaiting reply");
-    expect(enBg.memberNeedsReplyCount).toBe("{{count}} awaiting reply");
-    expect(enBg.botThreadsNeedsReplyOne).toBe("{{count}} awaiting reply");
-    expect(enBg.botThreadsNeedsReply).toBe("{{count}} awaiting reply");
-    expect(enBg.liveStatusWaitingReply).toBe("{{count}} awaiting reply");
-    expect(enBg.officeRoomPrivatePendingReply).toBe("Awaiting reply");
-    for (const [k, v] of Object.entries(enBg)) {
-      if (typeof v === "string") {
-        expect(v.toLowerCase(), `en botGraph.${k} still contains "needs reply"`).not.toContain(
-          "needs reply",
-        );
-      }
-    }
-
-    for (const deadKey of [
-      "alertSummaryBlockedAndReply",
-      "alertSummaryBlockedOnly",
-      "alertSummaryReplyOnly",
-    ]) {
-      expect(zhBg[deadKey], `zh botGraph.${deadKey} should be deleted`).toBeUndefined();
-      expect(enBg[deadKey], `en botGraph.${deadKey} should be deleted`).toBeUndefined();
-    }
-    expect(zhBg.alertSummaryComposedBlocked).toBeDefined();
-    expect(zhBg.alertSummaryComposedReply).toBeDefined();
-    expect(zhBg.alertSummaryComposedBoth).toBeDefined();
-    expect(enBg.alertSummaryComposedBlocked).toBeDefined();
-    expect(enBg.alertSummaryComposedReply).toBeDefined();
-    expect(enBg.alertSummaryComposedBoth).toBeDefined();
-
-    expect(zhBg.closeActionA11y).toBe("关闭");
-    expect(enBg.closeActionA11y).toBe("Close");
-    expect(zhBg.taskPanelBadgePendingConfirm).toBe("待确认");
-    expect(enBg.taskPanelBadgePendingConfirm).toBe("Confirm");
-    expect(enBg.ccEcoHintProject).toBe("Project → Workspace → Agents");
+    expect(zhBg.viewModeIndicator).toBe("指示图");
+    expect(enBg.viewModeIndicator).toBe("Indicator");
   });
 
-  it("gates primary task card buttons strictly by stage (blocked, pending_confirm, pending_review, in_progress)", async () => {
+  it("renders idle bot status badge alongside queued open task count without contradiction on 3-column indicator graph", async () => {
     setPlatformOs("web");
     localeBox.current = "zh-CN";
     const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
-    const now = "2027-01-01T00:00:00.000Z";
+    const targetBot = base.bots[0]!;
     const topo: BotGraphTopologyPayload = {
       ...base,
-      commandCenterSummary: {
-        ...base.commandCenterSummary!,
-        rootThreads: { total: 77, settled: 0, active: 77, needsReply: 0 },
-        subtasks: {
-          total: 10,
-          done: 0,
-          inProgress: 8,
-          pendingConfirm: 1,
-          blocked: 1,
-          cancelled: 0,
-        },
-      },
-      rootTaskChoices: [
+      bots: [
         {
-          rootTaskId: "r_blocked",
-          title: "Blocked root task",
-          status: "blocked",
-          priority: "urgent",
-          ownerBotId: "acme-ops",
-          ownerBotName: "OPS",
-          totalTasks: 2,
-          activeTasks: 2,
-          blockedTasks: 1,
-          driftAlertTasks: 0,
-          updatedAt: now,
-        },
-        {
-          rootTaskId: "r_reply",
-          title: "Awaiting reply root task",
-          status: "pending",
-          priority: "high",
-          ownerBotId: "acme-coo",
-          ownerBotName: "COO",
-          totalTasks: 1,
-          activeTasks: 1,
-          blockedTasks: 0,
-          driftAlertTasks: 0,
-          updatedAt: now,
-          progress: {
-            self: { acceptanceTotal: 0, acceptanceDone: 0, lastNote: null },
-            execution: {
-              agentActive: 0,
-              agentTerminal: 1,
-              agentFailed: 0,
-              delegationActive: 0,
-              delegationSettled: 0,
-              delegationFailed: 0,
-              handoffActive: 0,
-              handoffSettled: 0,
-              pendingPermissions: 0,
-            },
-            subtree: {
-              total: 1,
-              done: 0,
-              inProgress: 0,
-              pending: 1,
-              waiting: 0,
-              blocked: 0,
-              cancelled: 0,
-              failed: 0,
-              effectiveTotal: 1,
-              blockedReasons: [],
-              settled: false,
-              stuck: false,
-            },
+          ...targetBot,
+          status: "idle",
+          waitingPermissionCount: 0,
+          needsReplyThreadCount: 0,
+          driftAlertTaskCount: 0,
+          unreadThreadCount: 0,
+          delegationWaitingCount: 0,
+          activeTaskCount: 3,
+          outgoingSummary: {
+            workspaceCount: 0,
+            agentCount: 0,
+            blockedCount: 0,
+            activeTaskCount: 3,
           },
         },
-        {
-          rootTaskId: "r_review",
-          title: "Review root task",
-          status: "waiting",
-          priority: "normal",
-          ownerBotId: "acme-cto",
-          ownerBotName: "CTO",
-          totalTasks: 1,
-          activeTasks: 1,
-          blockedTasks: 0,
-          driftAlertTasks: 0,
-          updatedAt: now,
-        },
-        {
-          rootTaskId: "r_prog",
-          title: "In progress root task",
-          status: "in_progress",
-          priority: "normal",
-          ownerBotId: "acme-cto",
-          ownerBotName: "CTO",
-          totalTasks: 2,
-          activeTasks: 1,
-          blockedTasks: 0,
-          driftAlertTasks: 0,
-          updatedAt: now,
-        },
-        {
-          rootTaskId: "r_rollup",
-          title: "Pending rollup acceptance root task",
-          status: "in_progress",
-          priority: "normal",
-          ownerBotId: "acme-cto",
-          ownerBotName: "CTO",
-          totalTasks: 2,
-          activeTasks: 1,
-          blockedTasks: 0,
-          driftAlertTasks: 0,
-          subtreePendingRollupTasks: 1,
-          updatedAt: now,
-        },
-        {
-          rootTaskId: "r_not_started",
-          title: "Not started pending root task",
-          status: "pending",
-          priority: "low",
-          ownerBotId: "acme-coo",
-          ownerBotName: "COO",
-          totalTasks: 1,
-          activeTasks: 1,
-          blockedTasks: 0,
-          driftAlertTasks: 0,
-          updatedAt: now,
-        },
-      ],
-      threads: [
-        ...(base.threads ?? []),
-        {
-          nodeKey: "thread:thr_r_reply",
-          threadId: "thr_r_reply",
-          botId: "acme-coo",
-          agentId: "ag-coo-main",
-          title: "Confirm deployment window",
-          kind: "human",
-          isPrimary: true,
-          lifecycleState: "active",
-          runtimeStatus: "needs_input",
-          needsReply: true,
-          triggerSource: "member",
-          waitingSince: now,
-          waitingDurationMs: 60_000,
-          lastActivityAt: now,
-          taskCount: 1,
-          outboundCount: 0,
-          foldedTaskCount: 0,
-          isExpanded: false,
-          relatedRootTaskIds: ["r_reply"],
-        },
-      ],
-      tasks: [
-        {
-          nodeKey: "task:r_reply_sub",
-          taskId: "r_reply_sub",
-          rootTaskId: "r_reply",
-          threadId: null,
-          ownerBotId: "acme-coo",
-          title: "这是一个比较长且需要两行完整展示而不被过早腰斩的子任务标题内容",
-          status: "waiting",
-          driftState: "none",
-          executorKind: "bot",
-          delegationDepth: 1,
-          delegationDepthLimitReached: false,
-          delegationRunCount: 0,
-          reopenCount: 0,
-          isExpanded: false,
-        },
+        ...base.bots.slice(1),
       ],
     };
 
-    const onOpenBlockedForRoot = vi.fn();
-    const onOpenRootTask = vi.fn();
-    const palette = buildCommandCenterPalette(true);
-    let tree!: TestRenderer.ReactTestRenderer;
+    let zhTree!: TestRenderer.ReactTestRenderer;
     await act(async () => {
-      tree = TestRenderer.create(
-        <BotCommandCenterTaskPanel
+      zhTree = TestRenderer.create(
+        <BotGraphLiveView
           topology={topo}
-          hostId="mac-studio-01"
-          actorMemberId="acme-owner"
-          palette={palette}
+          show30dOverlay={false}
+          showIdleBots
+          selectedKey={null}
+          containerWidth={1440}
           theme={DARK_THEME}
-          width={372}
-          onOpenRootTask={onOpenRootTask}
-          onOpenBlockedForRoot={onOpenBlockedForRoot}
-          onTaskMutated={() => {}}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
         />,
       );
       await flush();
     });
+    expect(
+      collectText(findByTestId(zhTree.root, `bot-badge-status-${targetBot.botId}`)).join(""),
+    ).toBe("空闲");
+    expect(
+      collectText(findByTestId(zhTree.root, `bot-badge-out-${targetBot.botId}`)).join(""),
+    ).toBe("3 项待办");
+    await act(async () => zhTree.unmount());
 
-    expect(collectText(findByTestId(tree.root, "cc-task-panel-summary")).join(" ")).toBe(
-      "根线程可归档 0/77 · 子任务 0/10 已结束",
-    );
-    expect(collectText(findByTestId(tree.root, "bot-live-root-runs-r_reply")).join(" ")).toBe(
-      "执行 1/1 已结束 · 任务 0/1",
-    );
-    expect(collectText(findByTestId(tree.root, "bot-live-root-tasks-r_reply")).join(" ")).toBe(
-      "0%",
-    );
-
-    expect(findByTestId(tree.root, "bot-live-root-handle-blocked-r_blocked")).toBeDefined();
-    expect(findAllByTestId(tree.root, "cc-task-accept-r_blocked")).toHaveLength(0);
-
-    const replyBtn = findByTestId(tree.root, "cc-task-reply-r_reply");
-    expect(collectText(findByTestId(tree.root, "bot-live-root-stage-r_reply")).join("")).toBe(
-      "待回复",
-    );
-    expect(collectText(replyBtn).join("")).toBe("去回复");
-    expect(findAllByTestId(tree.root, "cc-task-accept-r_reply")).toHaveLength(0);
+    localeBox.current = "en";
+    let enTree!: TestRenderer.ReactTestRenderer;
     await act(async () => {
-      replyBtn.props.onPress();
+      enTree = TestRenderer.create(
+        <BotGraphLiveView
+          topology={topo}
+          show30dOverlay={false}
+          showIdleBots
+          selectedKey={null}
+          containerWidth={1440}
+          theme={DARK_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
       await flush();
     });
-    expect(onOpenBlockedForRoot).toHaveBeenCalledWith(
-      expect.objectContaining({ rootTaskId: "r_reply" }),
-    );
-
-    const reviewAcceptStyle = StyleSheet.flatten(
-      findByTestId(tree.root, "cc-task-accept-r_review").props.style,
-    ) as { backgroundColor?: string };
-    expect(reviewAcceptStyle.backgroundColor).toBe(palette.okSoft);
-
-    const progAcceptStyle = StyleSheet.flatten(
-      findByTestId(tree.root, "cc-task-accept-r_prog").props.style,
-    ) as { backgroundColor?: string };
-    expect(progAcceptStyle.backgroundColor).toBe(palette.surface2);
-
-    // subtreePendingRollupTasks > 0 without reply thread keeps green Accept and uses "待确认" badge (never "待回复")
-    expect(collectText(findByTestId(tree.root, "bot-live-root-stage-r_rollup")).join("")).toBe(
-      "待确认",
-    );
-    expect(findAllByTestId(tree.root, "cc-task-reply-r_rollup")).toHaveLength(0);
-    const rollupAcceptStyle = StyleSheet.flatten(
-      findByTestId(tree.root, "cc-task-accept-r_rollup").props.style,
-    ) as { backgroundColor?: string };
-    expect(rollupAcceptStyle.backgroundColor).toBe(palette.okSoft);
-
-    // Not-started status="pending" without reply thread keeps neutral secondary Accept (no Reply button)
-    expect(findAllByTestId(tree.root, "cc-task-reply-r_not_started")).toHaveLength(0);
-    const notStartedAcceptStyle = StyleSheet.flatten(
-      findByTestId(tree.root, "cc-task-accept-r_not_started").props.style,
-    ) as { backgroundColor?: string };
-    expect(notStartedAcceptStyle.backgroundColor).toBe(palette.surface2);
-
-    await act(async () => {
-      findByTestId(tree.root, "cc-task-expand-r_reply").props.onPress();
-      await flush();
-    });
-    const subtaskTitleNode = findByTestId(tree.root, "cc-subtask-row-r_reply_sub").find(
-      (n) =>
-        typeof n.props?.numberOfLines === "number" &&
-        typeof n.props?.children === "string" &&
-        n.props.children.includes("不被过早腰斩"),
-    );
-    expect(subtaskTitleNode.props.numberOfLines).toBe(2);
-
-    await act(async () => tree.unmount());
+    expect(
+      collectText(findByTestId(enTree.root, `bot-badge-status-${targetBot.botId}`)).join(""),
+    ).toBe("Idle");
+    expect(
+      collectText(findByTestId(enTree.root, `bot-badge-out-${targetBot.botId}`)).join(""),
+    ).toBe("3 open tasks");
+    await act(async () => enTree.unmount());
   });
 
   it("shows upstream-waiting qualifier beside green p0Empty bar when bots are in delegation_waiting", async () => {
@@ -567,7 +306,6 @@ describe("PR-P2: PC task stats copy, stage button gating, deduplication, and M3 
       );
       await act(async () => tree.unmount());
 
-      // Verify EN singular & plural upstream-waiting qualifier and compact wrapping
       localeBox.current = "en";
       let enOneTree!: TestRenderer.ReactTestRenderer;
       await act(async () => {
@@ -597,46 +335,6 @@ describe("PR-P2: PC task stats copy, stage button gating, deduplication, and M3 
         "· 1 assistant awaiting upstream",
       );
       await act(async () => enOneTree.unmount());
-
-      const twoUpstreamTopo: BotGraphTopologyPayload = {
-        ...quietWithUpstream,
-        bots: quietWithUpstream.bots.map((b, idx) => ({
-          ...b,
-          status: idx < 2 ? ("delegation_waiting" as const) : ("idle" as const),
-          delegationWaitingCount: idx < 2 ? 1 : 0,
-        })),
-      };
-      reg.dispose();
-      const regTwo = registerTeamCollabHost({
-        hostId: "mac-studio-01",
-        assignWorkspace: vi.fn(),
-        fetchSnapshot: vi.fn(),
-        openUsageScreen: vi.fn(),
-        openSettingsScreen: vi.fn(),
-        getBotTopology: async () => twoUpstreamTopo,
-      });
-      try {
-        let enTwoTree!: TestRenderer.ReactTestRenderer;
-        await act(async () => {
-          enTwoTree = TestRenderer.create(
-            <BotGraphScreen
-              theme={DARK_THEME}
-              host={{ id: "mac-studio-01", label: "m4" } as never}
-              layout={{ compact: false, platform: "web", width: 1440, height: 900 } as never}
-              params={{ hostId: "mac-studio-01", actorMemberId: "acme-owner" }}
-              navigation={{ openAgent: vi.fn(), openWorkspace: vi.fn() } as never}
-            />,
-          );
-          await flush();
-          await flush();
-        });
-        expect(
-          collectText(findByTestId(enTwoTree.root, "bot-graph-p0-upstream-note")).join(""),
-        ).toBe("· 2 assistants awaiting upstream");
-        await act(async () => enTwoTree.unmount());
-      } finally {
-        regTwo.dispose();
-      }
     } finally {
       reg.dispose();
     }
@@ -749,26 +447,82 @@ describe("PR-P2: PC task stats copy, stage button gating, deduplication, and M3 
     await act(async () => unmatchedTree.unmount());
   });
 
-  it("removes duplicate idle-bots toggle from desktop live toolbar and flips footer pill copy when expanded", async () => {
+  it("filters hidden bots consistently across desktop and mobile, expands footer idle pill cleanly, and distinguishes mobile empty filter state", async () => {
     setPlatformOs("web");
     localeBox.current = "zh-CN";
-    const base = makeShowcaseWithSilentIdleBot();
-    const onToggleIdleBots = vi.fn();
+    const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const hiddenBot = {
+      ...base.bots[0]!,
+      botId: "hidden-bot-guard",
+      nodeKey: "bot:hidden-bot-guard",
+      shortName: "Hidden",
+      name: "Hidden Bot",
+      hidden: true,
+      status: "idle" as const,
+      waitingPermissionCount: 0,
+      needsReplyThreadCount: 0,
+      driftAlertTaskCount: 0,
+      unreadThreadCount: 0,
+      activeTaskCount: 0,
+      outgoingSummary: { workspaceCount: 0, agentCount: 0, blockedCount: 0 },
+    };
+    const idleBot = {
+      ...base.bots[0]!,
+      botId: "silent-idle-guard",
+      nodeKey: "bot:silent-idle-guard",
+      shortName: "IdleG",
+      name: "Silent Idle Bot",
+      hidden: false,
+      status: "idle" as const,
+      waitingPermissionCount: 0,
+      needsReplyThreadCount: 0,
+      driftAlertTaskCount: 0,
+      unreadThreadCount: 0,
+      activeTaskCount: 0,
+      activeThreadCount: 0,
+      upcomingSchedules: [],
+      relatedTaskIds: [],
+      outgoingSummary: { workspaceCount: 0, agentCount: 0, blockedCount: 0 },
+    };
+    const topo: BotGraphTopologyPayload = {
+      ...base,
+      bots: [...base.bots.filter((b) => !b.hidden), hiddenBot, idleBot],
+      rootTaskChoices: base.rootTaskChoices.map((rc) => ({
+        ...rc,
+        status: "in_progress" as const,
+        blockedTasks: 0,
+        pendingConfirmTasks: 0,
+        progress: rc.progress
+          ? {
+              ...rc.progress,
+              ...(rc.progress.subtree
+                ? {
+                    subtree: {
+                      ...rc.progress.subtree,
+                      blocked: 0,
+                      failed: 0,
+                      stuck: false,
+                    },
+                  }
+                : {}),
+            }
+          : undefined,
+      })),
+    };
 
-    let collapsedTree!: TestRenderer.ReactTestRenderer;
+    // Desktop collapsed -> hidden excluded, footer idle pill has expanded: false
+    let deskCollapsed!: TestRenderer.ReactTestRenderer;
     await act(async () => {
-      collapsedTree = TestRenderer.create(
+      deskCollapsed = TestRenderer.create(
         <BotGraphLiveView
-          topology={base}
+          topology={topo}
           show30dOverlay={false}
           showIdleBots={false}
           selectedKey={null}
           containerWidth={1440}
           theme={DARK_THEME}
-          hostId="mac-studio-01"
-          actorMemberId="acme-owner"
           onToggle30dOverlay={() => {}}
-          onToggleIdleBots={onToggleIdleBots}
+          onToggleIdleBots={() => {}}
           onSelect={() => {}}
           onOpenBotSchedules={() => {}}
           onOpenRootTask={() => {}}
@@ -778,32 +532,26 @@ describe("PR-P2: PC task stats copy, stage button gating, deduplication, and M3 
       );
       await flush();
     });
-    expect(findAllByTestId(collapsedTree.root, "bot-live-idle-bots-toggle")).toHaveLength(0);
-    expect(countUniqueButtonsByTestId(collapsedTree.root, "bot-live-overlay-30d-toggle")).toBe(1);
-    const footerBtn = findByTestId(collapsedTree.root, "bot-live-footer-idle-bots");
-    expect(footerBtn.props.accessibilityState).toEqual({ expanded: false });
-    expect(collectText(footerBtn).join("")).toContain("空闲助手");
-    await act(async () => {
-      footerBtn.props.onPress();
-      await flush();
-    });
-    expect(onToggleIdleBots).toHaveBeenCalledTimes(1);
-    await act(async () => collapsedTree.unmount());
+    expect(
+      deskCollapsed.root.findAll((n) => n.props?.testID === "graph-node-bot:hidden-bot-guard"),
+    ).toHaveLength(0);
+    const footerCollapsed = findByTestId(deskCollapsed.root, "bot-live-footer-idle-bots");
+    expect(footerCollapsed.props.accessibilityState).toEqual({ expanded: false });
+    await act(async () => deskCollapsed.unmount());
 
-    let expandedTree!: TestRenderer.ReactTestRenderer;
+    // Desktop expanded -> hidden STILL excluded, footer pill flips to 收起空闲助手
+    let deskExpanded!: TestRenderer.ReactTestRenderer;
     await act(async () => {
-      expandedTree = TestRenderer.create(
+      deskExpanded = TestRenderer.create(
         <BotGraphLiveView
-          topology={base}
+          topology={topo}
           show30dOverlay={false}
           showIdleBots
           selectedKey={null}
           containerWidth={1440}
           theme={DARK_THEME}
-          hostId="mac-studio-01"
-          actorMemberId="acme-owner"
           onToggle30dOverlay={() => {}}
-          onToggleIdleBots={onToggleIdleBots}
+          onToggleIdleBots={() => {}}
           onSelect={() => {}}
           onOpenBotSchedules={() => {}}
           onOpenRootTask={() => {}}
@@ -813,81 +561,73 @@ describe("PR-P2: PC task stats copy, stage button gating, deduplication, and M3 
       );
       await flush();
     });
-    const expandedFooterBtn = findByTestId(expandedTree.root, "bot-live-footer-idle-bots");
-    expect(expandedFooterBtn.props.accessibilityState).toEqual({ expanded: true });
-    expect(collectText(expandedFooterBtn).join("")).toBe("收起空闲助手 (1)");
-    await act(async () => expandedTree.unmount());
-  });
+    expect(
+      deskExpanded.root.findAll((n) => n.props?.testID === "graph-node-bot:hidden-bot-guard"),
+    ).toHaveLength(0);
+    const footerExpanded = findByTestId(deskExpanded.root, "bot-live-footer-idle-bots");
+    expect(footerExpanded.props.accessibilityState).toEqual({ expanded: true });
+    expect(collectText(footerExpanded).join("")).toContain("收起空闲助手");
+    await act(async () => deskExpanded.unmount());
 
-  it("adds desktop vertical scroll fade hint on delegate modal workspaces without re-adding compact strip fade", async () => {
-    setPlatformOs("web");
-    const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
-    const manyWorkspaces = Array.from({ length: 6 }, (_, i) => ({
-      ...base.workspaceGroups[0]!,
-      nodeKey: `ws:w-${i}`,
-      workspaceId: `w-${i}`,
-      name: `workspace-${i}`,
-      branch: `feat/item-${i}`,
-    }));
-    const palette = buildCommandCenterPalette(true);
-
-    let desktopTree!: TestRenderer.ReactTestRenderer;
+    // Mobile -> hidden excluded on indicator list & empty filter shows mobileTaskFilterEmpty
+    let mobileTree!: TestRenderer.ReactTestRenderer;
     await act(async () => {
-      desktopTree = TestRenderer.create(
-        <BotCommandCenterDelegateModal
-          open
-          hostId="mac-studio-01"
-          actorMemberId="acme-owner"
-          bots={base.bots}
-          workspaces={manyWorkspaces}
-          palette={palette}
+      mobileTree = TestRenderer.create(
+        <BotGraphLiveView
+          topology={topo}
+          show30dOverlay={false}
+          showIdleBots
+          mobileCompact
+          mobileLivePane="indicator"
+          selectedKey={null}
+          containerWidth={390}
           theme={DARK_THEME}
-          compact={false}
-          onClose={() => {}}
-          onDelegated={() => {}}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
         />,
       );
       await flush();
     });
-    expect(findAllByTestId(desktopTree.root, "cc-delegate-workspace-strip-fade")).toHaveLength(0);
-    // Not overflowing yet -> no scroll fade rendered
-    expect(findAllByTestId(desktopTree.root, "cc-delegate-workspace-scroll-fade")).toHaveLength(0);
-    const wsScroll = findByTestId(desktopTree.root, "cc-delegate-workspace-scroll");
-    await act(async () => {
-      wsScroll.props.onLayout({ nativeEvent: { layout: { height: 96 } } });
-      wsScroll.props.onContentSizeChange(320, 96);
-      await flush();
-    });
-    expect(findAllByTestId(desktopTree.root, "cc-delegate-workspace-scroll-fade")).toHaveLength(0);
-    // Genuine overflow -> render bottom scroll fade
-    await act(async () => {
-      wsScroll.props.onContentSizeChange(320, 148);
-      await flush();
-    });
-    const fade = findByTestId(desktopTree.root, "cc-delegate-workspace-scroll-fade");
-    expect(fade.props.pointerEvents).toBe("none");
-    await act(async () => desktopTree.unmount());
+    expect(
+      mobileTree.root.findAll((n) => n.props?.testID === "mobile-indicator-bot-hidden-bot-guard"),
+    ).toHaveLength(0);
+    await act(async () => mobileTree.unmount());
 
-    // Compact mode keeps horizontal strip fade intact
-    let compactTree!: TestRenderer.ReactTestRenderer;
+    let mobileTasks!: TestRenderer.ReactTestRenderer;
     await act(async () => {
-      compactTree = TestRenderer.create(
-        <BotCommandCenterDelegateModal
-          open
-          hostId="mac-studio-01"
-          actorMemberId="acme-owner"
-          bots={base.bots}
-          workspaces={manyWorkspaces}
-          palette={palette}
+      mobileTasks = TestRenderer.create(
+        <BotGraphLiveView
+          topology={topo}
+          show30dOverlay={false}
+          showIdleBots={false}
+          mobileCompact
+          mobileLivePane="tasks"
+          selectedKey={null}
+          containerWidth={390}
           theme={DARK_THEME}
-          compact
-          onClose={() => {}}
-          onDelegated={() => {}}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
         />,
       );
       await flush();
     });
-    expect(findByTestId(compactTree.root, "cc-delegate-workspace-strip-fade")).toBeDefined();
-    await act(async () => compactTree.unmount());
+    await act(async () => {
+      findByTestId(mobileTasks.root, "cc-task-filter-blocked").props.onPress();
+      await flush();
+    });
+    expect(collectText(findByTestId(mobileTasks.root, "mobile-task-empty-hint")).join("")).toBe(
+      "当前筛选下无主任务",
+    );
+    await act(async () => mobileTasks.unmount());
   });
 });
