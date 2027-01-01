@@ -64,6 +64,7 @@ export interface BotGraphLiveViewProps {
   onClearSelection?(): void;
   onSelect(selection: BotGraphSelection): void;
   onOpenBotSchedules(bot: BotGraphTopologyBotNode): void;
+  onOpenBotWorkspaces?(bot: BotGraphTopologyBotNode): void;
   onOpenBotBlockedTasks?(bot: BotGraphTopologyBotNode): void;
   onOpenBlockedForRoot?(choice: BotGraphRootTaskChoice): void;
   onOpenRootTask(rootTaskId: string): void;
@@ -295,6 +296,7 @@ export function BotGraphLiveView({
   onClearSelection,
   onSelect,
   onOpenBotSchedules,
+  onOpenBotWorkspaces,
   onOpenBotBlockedTasks,
   onOpenBlockedForRoot,
   onOpenRootTask,
@@ -1594,6 +1596,12 @@ export function BotGraphLiveView({
                           ev?.stopPropagation?.();
                           if (isBlockedOut && onOpenBotBlockedTasks) {
                             onOpenBotBlockedTasks(bot);
+                          } else if (
+                            onOpenBotWorkspaces &&
+                            ((bot.outgoingSummary?.agentCount ?? 0) > 0 ||
+                              (bot.outgoingSummary?.workspaceCount ?? 0) > 0)
+                          ) {
+                            onOpenBotWorkspaces(bot);
                           } else {
                             onSelect({ kind: "bot", bot });
                           }

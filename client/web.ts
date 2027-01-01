@@ -357,6 +357,65 @@ export function removeSessionStorageItem(key: string): void {
   }
 }
 
+export function readLocalStorageItem(key: string): string | null {
+  const storage = getWebLocalStorage();
+  if (!storage) {
+    return null;
+  }
+  try {
+    return storage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function writeLocalStorageItem(key: string, value: string): boolean {
+  const storage = getWebLocalStorage();
+  if (!storage || typeof storage.setItem !== "function") {
+    return false;
+  }
+  try {
+    storage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function renderWebSafeExternalLink(params: {
+  href: string;
+  children: React.ReactNode;
+  testID?: string;
+  accessibilityLabel?: string;
+  style?: Record<string, unknown>;
+  onPressFallback?: () => void;
+}): React.ReactElement | null {
+  if (Platform.OS !== "web") {
+    return null;
+  }
+  return React.createElement(
+    "a",
+    {
+      href: params.href,
+      target: "_blank",
+      rel: "noopener noreferrer",
+      ...(params.testID ? { "data-testid": params.testID } : {}),
+      ...(params.accessibilityLabel ? { "aria-label": params.accessibilityLabel } : {}),
+      style: {
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 4,
+        textDecoration: "none",
+        ...params.style,
+      },
+      onClick: (ev: { stopPropagation?: () => void }) => {
+        ev?.stopPropagation?.();
+      },
+    },
+    params.children,
+  );
+}
+
 export function normalizeMemberId(raw: unknown): string | null {
   if (typeof raw !== "string") {
     return null;

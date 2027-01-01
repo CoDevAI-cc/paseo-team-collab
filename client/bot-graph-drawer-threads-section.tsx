@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
-import type { PluginHostProps } from "@getpaseo/plugin/client";
+import { openExternalUrl, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   formatTaskDurationCompact,
   isBotTaskTerminalStatus,
   resolveThreadWaitingDurationMs,
+  sanitizeRelatedPrUrl,
+  sanitizeThreadReplySnippet,
   type BotGraphBotThreadSummary,
   type BotGraphTopologyBotNode,
   type BotGraphTopologyPayload,
@@ -20,6 +22,47 @@ import {
 } from "./bot-topology-view.js";
 import { getTeamCollabHostEntry, openHostBotWorkbench } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
+import { renderWebSafeExternalLink } from "./web.js";
+
+export interface BotGraphEdgeFilterState {
+  readonly edgeKey: string;
+  readonly fromNodeKey: string;
+  readonly toNodeKey: string;
+  readonly fromLabel: string;
+  readonly toLabel: string;
+  readonly fromBotId?: string | null;
+  readonly fromMemberId?: string | null;
+  readonly sourceEdgeKeys?: readonly string[];
+}
+
+export function matchesThreadEdgeFilter(
+  thr: BotGraphBotThreadSummary,
+  filter: BotGraphEdgeFilterState,
+): boolean {
+  if (
+    thr.edgeKey &&
+    (thr.edgeKey === filter.edgeKey || filter.sourceEdgeKeys?.includes(thr.edgeKey))
+  ) {
+    return true;
+  }
+  const targetBotId = filter.toNodeKey.startsWith("bot:") ? filter.toNodeKey.slice(4) : null;
+  if (targetBotId && thr.botId !== targetBotId) {
+    return false;
+  }
+  const fromBotId =
+    filter.fromBotId ??
+    (filter.fromNodeKey.startsWith("bot:") ? filter.fromNodeKey.slice(4) : null);
+  if (fromBotId && thr.originBotId && thr.originBotId === fromBotId) {
+    return true;
+  }
+  const fromMemberId =
+    filter.fromMemberId ??
+    (filter.fromNodeKey.startsWith("member:") ? filter.fromNodeKey.slice(7) : null);
+  if (fromMemberId && thr.originMemberId && thr.originMemberId === fromMemberId) {
+    return true;
+  }
+  return false;
+}
 
 export type ThreadTriageGroup = "action_needed" | "running" | "archivable" | "other";
 export type ThreadTriageFilter = "all" | "action_needed" | "running" | "over_48h";
@@ -373,6 +416,9 @@ export interface BotGraphDrawerThreadsSectionProps {
   topology: BotGraphTopologyPayload | null;
   wideDesktop: boolean;
   theme: PluginHostProps["theme"];
+  edgeFilter?: BotGraphEdgeFilterState | null;
+  onClearEdgeFilter?(): void;
+  onViewAllThreads?(): void;
   onMutated(): void;
   onToast?(toast: { tone: "ok" | "warn" | "bad"; message: string }): void;
   onConfirmModalOpenChange?(open: boolean): void;
@@ -413,6 +459,9 @@ export function BotGraphDrawerThreadsSection({
   topology,
   wideDesktop,
   theme,
+  edgeFilter,
+  onClearEdgeFilter,
+  onViewAllThreads,
   onMutated,
   onToast,
   onConfirmModalOpenChange,
@@ -605,6 +654,15 @@ export function BotGraphDrawerThreadsSection({
         (thr) => !locallyArchivedIds[thr.threadId] && !metaById[thr.threadId]?.archivedAt,
       ),
     [rawCombinedThreads, locallyArchivedIds, metaById],
+  );
+
+  const isEdgeFilterActive = Boolean(edgeFilter && edgeFilter.toNodeKey === bot.nodeKey);
+  const effectiveThreads = useMemo(
+    () =>
+      isEdgeFilterActive && edgeFilter
+        ? allBotThreads.filter((thr) => matchesThreadEdgeFilter(thr, edgeFilter))
+        : allBotThreads,
+    [allBotThreads, isEdgeFilterActive, edgeFilter],
   );
 
   const hostEntry = hostId ? getTeamCollabHostEntry(hostId) : null;
@@ -848,20 +906,20 @@ export function BotGraphDrawerThreadsSection({
 
   const counts = useMemo(
     () =>
-      computeDrawerThreadCounts(allBotThreads, metaById, referenceMs, activeDelegationThreadIds),
-    [allBotThreads, metaById, referenceMs, activeDelegationThreadIds],
+      computeDrawerThreadCounts(effectiveThreads, metaById, referenceMs, activeDelegationThreadIds),
+    [effectiveThreads, metaById, referenceMs, activeDelegationThreadIds],
   );
 
   const visibleThreads = useMemo(
     () =>
-      filterAndSortDrawerThreads(allBotThreads, metaById, {
+      filterAndSortDrawerThreads(effectiveThreads, metaById, {
         query,
         filter,
         sort,
         referenceMs,
         linkedTaskByThreadId,
       }),
-    [allBotThreads, metaById, query, filter, sort, referenceMs, linkedTaskByThreadId],
+    [effectiveThreads, metaById, query, filter, sort, referenceMs, linkedTaskByThreadId],
   );
 
   const groupedVisible = useMemo(() => {
@@ -882,19 +940,26 @@ export function BotGraphDrawerThreadsSection({
     return buckets;
   }, [visibleThreads, metaById, activeDelegationThreadIds]);
 
-  const hasLoadedThreads = allBotThreads.length > 0;
+  const hasLoadedThreads = effectiveThreads.length > 0;
   // Only subtract locally archived IDs that are still present in the raw snapshot to prevent double deduction.
   const stillInSnapshotArchivedCount = rawCombinedThreads.filter(
     (thr) => locallyArchivedIds[thr.threadId],
   ).length;
-  const threadSectionCount = hasLoadedThreads
-    ? Math.max(bot.activeThreadCount - stillInSnapshotArchivedCount, allBotThreads.length)
-    : 0;
+  let threadSectionCount = 0;
+  if (isEdgeFilterActive) {
+    threadSectionCount = effectiveThreads.length;
+  } else if (hasLoadedThreads) {
+    threadSectionCount = Math.max(
+      bot.activeThreadCount - stillInSnapshotArchivedCount,
+      allBotThreads.length,
+    );
+  }
   const pendingHeaderCount = counts.actionNeeded;
   const archivableHeaderCount = counts.archivable;
-  const truncatedCount = hasLoadedThreads
-    ? Math.max(0, threadSectionCount - allBotThreads.length)
-    : 0;
+  const truncatedCount =
+    !isEdgeFilterActive && hasLoadedThreads
+      ? Math.max(0, threadSectionCount - allBotThreads.length)
+      : 0;
   const canEditBot = botCanEdit === true;
   const canBatchArchive =
     canEditBot &&
@@ -1559,14 +1624,99 @@ export function BotGraphDrawerThreadsSection({
               <Text style={{ fontSize: 11, color: statusColor }}> · {statusHint}</Text>
             ) : null}
           </Text>
-          {waitMs !== null ? (
-            <Text style={[styles.tabular, { fontSize: 10, color: statusColor }]}>
-              {t("botGraph.botThreadWaitingFor", { duration: formatTaskDurationCompact(waitMs) })}
-            </Text>
+          {waitMs !== null || thr.waitingOnLabel?.trim() ? (
+            <View style={styles.metaInlineRow}>
+              {waitMs !== null ? (
+                <Text style={[styles.tabular, { fontSize: 10, color: statusColor }]}>
+                  {t("botGraph.botThreadWaitingFor", {
+                    duration: formatTaskDurationCompact(waitMs),
+                  })}
+                </Text>
+              ) : null}
+              {thr.waitingOnLabel?.trim() ? (
+                <View
+                  testID={`bot-graph-drawer-thread-waiting-on-${thr.threadId}`}
+                  style={[
+                    styles.pill,
+                    {
+                      borderColor: withColorAlpha(theme.colors.statusWarning, 0.45),
+                      backgroundColor: theme.colors.surface1,
+                    },
+                  ]}
+                >
+                  <Text style={{ fontSize: 10, color: theme.colors.statusWarning }}>
+                    {t("botGraph.botThreadWaitingOn", { target: thr.waitingOnLabel.trim() })}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
           ) : null}
+          {(() => {
+            const safeSnippet = sanitizeThreadReplySnippet(thr.lastReplySnippet, 140);
+            if (!safeSnippet) return null;
+            return (
+              <Text
+                testID={`bot-graph-drawer-thread-snippet-${thr.threadId}`}
+                numberOfLines={2}
+                style={{ fontSize: 11, lineHeight: 15, color: theme.colors.foregroundMuted }}
+              >
+                {safeSnippet}
+              </Text>
+            );
+          })()}
         </View>
 
         <View style={styles.inlineActionRow}>
+          {(() => {
+            const safePrUrl = sanitizeRelatedPrUrl(thr.relatedPrUrl);
+            if (!safePrUrl) return null;
+            const prLabel = t("botGraph.botThreadRelatedPr");
+            const prA11y = t("botGraph.botThreadRelatedPrA11y", { url: safePrUrl });
+            const webLink = renderWebSafeExternalLink({
+              href: safePrUrl,
+              testID: `bot-graph-drawer-thread-pr-${thr.threadId}`,
+              accessibilityLabel: prA11y,
+              style: {
+                borderWidth: 1,
+                borderStyle: "solid",
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                borderRadius: 6,
+                paddingLeft: 8,
+                paddingRight: 8,
+                paddingTop: 4,
+                paddingBottom: 4,
+                fontSize: 11,
+                color: theme.colors.accent,
+              },
+              children: (
+                <>
+                  <Icon name="GitPullRequest" size={11} color={theme.colors.accent} />
+                  <Text style={{ fontSize: 11, color: theme.colors.accent }}>{prLabel}</Text>
+                </>
+              ),
+            });
+            if (webLink) return webLink;
+            return (
+              <Pressable
+                testID={`bot-graph-drawer-thread-pr-${thr.threadId}`}
+                accessibilityRole="link"
+                accessibilityLabel={prA11y}
+                hitSlop={4}
+                onPress={() => {
+                  void openExternalUrl(safePrUrl);
+                }}
+                style={[
+                  styles.smallBtn,
+                  !wideDesktop && styles.compactTouchBtn,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                ]}
+              >
+                <Icon name="GitPullRequest" size={11} color={theme.colors.accent} />
+                <Text style={{ fontSize: 11, color: theme.colors.accent }}>{prLabel}</Text>
+              </Pressable>
+            );
+          })()}
           <Pressable
             testID={`bot-graph-drawer-open-bot-thread-${thr.threadId}`}
             accessibilityRole="button"
@@ -1892,11 +2042,57 @@ export function BotGraphDrawerThreadsSection({
         </View>
       ) : null}
 
-      {allBotThreads.length === 0 ? (
+      {effectiveThreads.length === 0 && isEdgeFilterActive ? (
+        <View
+          testID="bot-graph-drawer-edge-filter-empty"
+          style={[
+            styles.emptyFilterCard,
+            { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+          ]}
+        >
+          <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+            {t("botGraph.edgeFilterEmptyThreads")}
+          </Text>
+          <View style={styles.inlineActionRow}>
+            {onClearEdgeFilter ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={onClearEdgeFilter}
+                style={[
+                  styles.smallBtn,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                  {t("botGraph.edgeFilterClearAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+            {onViewAllThreads ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={onViewAllThreads}
+                style={[
+                  styles.smallBtn,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
+                ]}
+              >
+                <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+                  {t("botGraph.edgeFilterViewAllBotThreads", {
+                    name: bot.shortName?.trim() || bot.name,
+                  })}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      ) : null}
+      {effectiveThreads.length === 0 && !isEdgeFilterActive ? (
         <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
           {t("botGraph.botThreadsEmptyHint")}
         </Text>
-      ) : (
+      ) : null}
+      {effectiveThreads.length > 0 ? (
         <>
           <View style={styles.controlsBlock}>
             <View
@@ -2160,7 +2356,7 @@ export function BotGraphDrawerThreadsSection({
             </View>
           )}
         </>
-      )}
+      ) : null}
 
       {truncatedCount > 0 ? (
         <Text
@@ -2312,7 +2508,13 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   metaStack: {
-    gap: 2,
+    gap: 4,
+  },
+  metaInlineRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
   },
   inlineActionRow: {
     flexDirection: "row",

@@ -1,4 +1,5 @@
 import {
+  formatLiveTopologyEdgeKey,
   inferOrgArchetype,
   isBareTopologyId,
   isBareWorkspaceId,
@@ -1313,7 +1314,7 @@ export function computeLiveGraphLayout(params: {
     const toKey = resolveLiveNodeKey(edge.toNodeKey);
     if (!fromKey || !toKey || fromKey === toKey) return;
 
-    const pairKey = `${fromKey}->${toKey}:${isHist ? "h" : "a"}`;
+    const pairKey = formatLiveTopologyEdgeKey(fromKey, toKey, isHist);
     const existing = bucketMap.get(pairKey);
     if (existing) {
       existing.count += Math.max(1, edge.count);
