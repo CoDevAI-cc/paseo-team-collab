@@ -11362,7 +11362,8 @@ export class BotMemoryStore {
                ELSE 4
              END ASC,
              t.updated_at DESC,
-             t.created_at DESC`,
+             t.created_at DESC,
+             t.task_id ASC`,
         )
         .all(...chunk) as Record<string, unknown>[];
 

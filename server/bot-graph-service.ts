@@ -3339,10 +3339,29 @@ export class BotGraphService {
     const dropArchivedAgents = mode === "live" || mode === "triggers";
     const delegationByTargetAgent = new Map<string, (typeof recentDelegations)[number]>();
     for (const del of recentDelegations) {
-      if (del.botAgentId && !delegationByTargetAgent.has(del.botAgentId)) {
-        delegationByTargetAgent.set(del.botAgentId, del);
-      }
+      if (!del.botAgentId || delegationByTargetAgent.has(del.botAgentId)) continue;
+      if (del.callerBotId && !visibleBotIdSet.has(del.callerBotId)) continue;
+      delegationByTargetAgent.set(del.botAgentId, del);
     }
+    const actorMemberLowerOuter = params.actorMemberId?.trim().toLowerCase() || null;
+    const actorTeamsOuter = new Set(
+      actorMemberLowerOuter
+        ? (rosterById.get(actorMemberLowerOuter)?.teams ?? [])
+            .map((t) => t.trim().toLowerCase())
+            .filter(Boolean)
+        : [],
+    );
+    const canViewMemberId = (memberId: string | null | undefined): boolean => {
+      const clean = memberId?.trim().toLowerCase();
+      if (!clean) return false;
+      if (actorMemberLowerOuter === null || clean === actorMemberLowerOuter) {
+        return true;
+      }
+      const memberProfile = rosterById.get(clean);
+      return Boolean(
+        memberProfile?.teams?.some((t) => actorTeamsOuter.has(t.trim().toLowerCase())),
+      );
+    };
     const resolveRequesterDisplayLabel = (params: {
       callerBotId: string | null;
       requesterKind?: string | null;
@@ -3355,10 +3374,26 @@ export class BotGraphService {
       }
       const reqId = params.requesterId?.trim();
       if (!reqId) return null;
-      if (params.requesterKind === "member") {
+      if (params.requesterKind === "member" && canViewMemberId(reqId)) {
         return rosterNameById.get(reqId) ?? reqId;
       }
       return null;
+    };
+    const isTaskSourceThreadVisible = (
+      task: {
+        ownerBotId: string;
+        requesterKind?: string | null;
+        requesterId?: string | null;
+        sourceThreadId?: string | null;
+      } | null,
+    ): boolean => {
+      if (!task?.sourceThreadId) return false;
+      if (!canViewThreadBot(task.ownerBotId)) return false;
+      if (task.requesterKind === "bot") {
+        const reqBotId = extractBotIdFromRequester(task.requesterId);
+        if (reqBotId && !visibleBotIdSet.has(reqBotId)) return false;
+      }
+      return true;
     };
     const resolveAgentDispatchMeta = (agentId: string, relatedIds: readonly string[]) => {
       const dispatch = dispatchByTargetAgent.get(agentId) ?? null;
@@ -3375,18 +3410,37 @@ export class BotGraphService {
           : null);
       const callerBotId =
         rawCallerBotId && visibleBotIdSet.has(rawCallerBotId) ? rawCallerBotId : null;
+      const safeDelegationMemberId =
+        delegation?.actorMemberId &&
+        (!delegation.callerBotId || visibleBotIdSet.has(delegation.callerBotId)) &&
+        canViewMemberId(delegation.actorMemberId)
+          ? delegation.actorMemberId
+          : null;
       const requester = resolveRequesterDisplayLabel({
         callerBotId,
         requesterKind:
-          visibleLinkedTask?.requesterKind ?? (delegation?.actorMemberId ? "member" : null),
-        requesterId: visibleLinkedTask?.requesterId ?? delegation?.actorMemberId ?? null,
+          visibleLinkedTask?.requesterKind ?? (safeDelegationMemberId ? "member" : null),
+        requesterId: visibleLinkedTask?.requesterId ?? safeDelegationMemberId,
       });
+      const safeDelegationThreadId =
+        delegation?.callerThreadId &&
+        delegation.callerBotId &&
+        visibleBotIdSet.has(delegation.callerBotId) &&
+        canViewThreadBot(delegation.callerBotId)
+          ? delegation.callerThreadId
+          : null;
+      const safeTaskThreadId = isTaskSourceThreadVisible(visibleLinkedTask)
+        ? (visibleLinkedTask?.sourceThreadId ?? null)
+        : null;
       const sourceThreadId =
-        dispatch?.sourceThreadId ??
-        delegation?.callerThreadId ??
-        visibleLinkedTask?.sourceThreadId ??
+        (dispatch && visibleBotIdSet.has(dispatch.sourceBotId) ? dispatch.sourceThreadId : null) ??
+        safeDelegationThreadId ??
+        safeTaskThreadId ??
         null;
-      const originServerId = dispatch?.originServerId?.trim() || null;
+      const originServerId =
+        dispatch && visibleBotIdSet.has(dispatch.sourceBotId)
+          ? dispatch.originServerId?.trim() || null
+          : null;
       const taskTitle = truncateWorkspaceTaskTitle(visibleLinkedTask?.title);
       return { callerBotId, requester, sourceThreadId, originServerId, taskTitle };
     };
@@ -3599,7 +3653,7 @@ export class BotGraphService {
       retainedWorkspaceIds.length > 0 &&
       typeof this.memoryStore.listTaskSummariesByWorkspaceIds === "function"
         ? this.memoryStore.listTaskSummariesByWorkspaceIds(retainedWorkspaceIds, {
-            perWorkspaceLimit: 5,
+            perWorkspaceLimit: 10,
           })
         : new Map();
     const latestDispatchByWsId: Map<string, BotDispatchRecord> =
@@ -3627,20 +3681,12 @@ export class BotGraphService {
       list.push(ref.task);
     }
     let globalRunningAgents = 0;
-    if (liveMap) {
-      for (const live of liveMap.values()) {
-        if (live.archivedAt) continue;
-        const status = live.status?.trim().toLowerCase() ?? "";
-        if (status === "running" || status === "initializing") {
+    for (const wg of retainedWorkspaceGroups) {
+      for (const ag of wg.activeAgents) {
+        if (invisibleAgentIds.has(ag.agentId)) continue;
+        if (ag.ownerBotId && !visibleBotIdSet.has(ag.ownerBotId)) continue;
+        if (ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing") {
           globalRunningAgents += 1;
-        }
-      }
-    } else {
-      for (const wg of retainedWorkspaceGroups) {
-        for (const ag of wg.activeAgents) {
-          if (ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing") {
-            globalRunningAgents += 1;
-          }
         }
       }
     }
@@ -3701,10 +3747,13 @@ export class BotGraphService {
             requesterKind: visibleWsTaskRow?.requesterKind ?? null,
             requesterId: visibleWsTaskRow?.requesterId ?? null,
           });
+        const safeWsTaskThreadId = isTaskSourceThreadVisible(visibleWsTaskRow)
+          ? (visibleWsTaskRow?.sourceThreadId ?? null)
+          : null;
         const sourceThreadId =
           primaryAgentWithOrigin?.sourceThreadId ??
           safeWsDispatch?.sourceThreadId ??
-          visibleWsTaskRow?.sourceThreadId ??
+          safeWsTaskThreadId ??
           null;
         const originServerId =
           primaryAgentWithOrigin?.originServerId ?? safeWsDispatch?.originServerId?.trim() ?? null;

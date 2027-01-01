@@ -519,18 +519,27 @@ export interface LiveAgentMetaProjection {
   activeTurnStartedAt?: string | null;
 }
 
-function normalizeActiveTurnStartedAt(raw: unknown): string | null {
-  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
-    return new Date(raw).toISOString();
-  }
-  if (typeof raw === "string") {
+const MAX_VALID_EPOCH_MS = 8_640_000_000_000_000;
+
+export function normalizeActiveTurnStartedAt(raw: unknown): string | null {
+  let ms = Number.NaN;
+  if (typeof raw === "number") {
+    ms = raw;
+  } else if (typeof raw === "string") {
     const trimmed = raw.trim();
     if (!trimmed) return null;
-    const ms = Date.parse(trimmed);
-    if (!Number.isFinite(ms)) return null;
-    return new Date(ms).toISOString();
+    ms = Date.parse(trimmed);
+  } else {
+    return null;
   }
-  return null;
+  if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_VALID_EPOCH_MS) {
+    return null;
+  }
+  const date = new Date(ms);
+  if (!Number.isFinite(date.getTime())) {
+    return null;
+  }
+  return date.toISOString();
 }
 
 export function toLiveAgentMeta(agent: NormalizedHostAgent): LiveAgentMetaProjection {
