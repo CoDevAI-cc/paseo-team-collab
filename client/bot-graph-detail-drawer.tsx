@@ -40,7 +40,7 @@ import {
   type DispatchedBlockedThreadEntry,
   type PendingBlockedRetryEntry,
 } from "./bot-graph-blocked-drawer-body.js";
-import { pickReadableForeground, withColorAlpha } from "./appearance.js";
+import { ensureContrastColor, pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotTaskDecisionsSection } from "./bot-task-decisions-section.js";
 import {
@@ -263,7 +263,8 @@ export function BotGraphDetailDrawer({
   onToast,
 }: BotGraphDetailDrawerProps) {
   const { t } = useTeamCollabTranslation();
-  const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
+  const accentBtnBg = ensureContrastColor(theme.colors.accent, theme.colors.accentForeground, 4.5);
+  const accentFg = pickReadableForeground(accentBtnBg, theme.colors.accentForeground);
   const toast = useToast();
 
   const [taskDetail, setTaskDetail] = useState<BotTaskDetail | null>(null);
@@ -1196,7 +1197,7 @@ export function BotGraphDetailDrawer({
                 style={[
                   styles.btn,
                   !wideDesktop && styles.compactTouchBtn,
-                  { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
+                  { backgroundColor: accentBtnBg, borderColor: accentBtnBg },
                 ]}
               >
                 <Icon name="Clock" size={12} color={accentFg} />
@@ -1430,7 +1431,7 @@ export function BotGraphDetailDrawer({
               style={[
                 styles.btn,
                 !wideDesktop && styles.compactTouchBtn,
-                { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
+                { backgroundColor: accentBtnBg, borderColor: accentBtnBg },
               ]}
             >
               <Icon name="ExternalLink" size={12} color={accentFg} />
@@ -1814,7 +1815,7 @@ export function BotGraphDetailDrawer({
                 style={[
                   styles.btn,
                   !wideDesktop && styles.compactTouchBtn,
-                  { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
+                  { backgroundColor: accentBtnBg, borderColor: accentBtnBg },
                 ]}
               >
                 <Icon name="Terminal" size={12} color={accentFg} />
@@ -1975,7 +1976,7 @@ export function BotGraphDetailDrawer({
                 style={[
                   styles.btn,
                   !wideDesktop && styles.compactTouchBtn,
-                  { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
+                  { backgroundColor: accentBtnBg, borderColor: accentBtnBg },
                 ]}
               >
                 <Icon name="ExternalLink" size={12} color={accentFg} />
@@ -2221,7 +2222,7 @@ export function BotGraphDetailDrawer({
               style={[
                 styles.btn,
                 !wideDesktop && styles.compactTouchBtn,
-                { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
+                { backgroundColor: accentBtnBg, borderColor: accentBtnBg },
               ]}
             >
               <Icon name="ExternalLink" size={12} color={accentFg} />
@@ -2520,7 +2521,7 @@ export function BotGraphDetailDrawer({
               style={[
                 styles.btn,
                 !wideDesktop && styles.compactTouchBtn,
-                { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
+                { backgroundColor: accentBtnBg, borderColor: accentBtnBg },
               ]}
             >
               <Icon name="GitBranch" size={12} color={accentFg} />
@@ -3274,7 +3275,7 @@ export function BotGraphDetailDrawer({
             style={[
               styles.btn,
               !wideDesktop && styles.compactTouchBtn,
-              { backgroundColor: theme.colors.accent, borderColor: theme.colors.accent },
+              { backgroundColor: accentBtnBg, borderColor: accentBtnBg },
             ]}
           >
             <Icon name="GitMerge" size={12} color={accentFg} />
@@ -3510,7 +3511,6 @@ export function BotGraphDetailDrawer({
               key={drawerSelectionKey ?? "empty"}
               ref={scrollViewRef}
               contentInsetAdjustmentBehavior={Platform.OS === "ios" ? "automatic" : undefined}
-              automaticallyAdjustKeyboardInsets={Platform.OS === "ios"}
               keyboardShouldPersistTaps="handled"
               style={styles.mobileModalScroll}
               contentContainerStyle={styles.mobileModalScrollContent}

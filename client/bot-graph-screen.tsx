@@ -86,6 +86,14 @@ export const BOT_GRAPH_REFRESH_DEBOUNCE_MS = 400;
 export const BOT_GRAPH_FALLBACK_POLL_MS = 20_000;
 export const BOT_GRAPH_FALLBACK_POLL_JITTER_MS = 2_000;
 
+const ALL_TRUNCATION_KEYS: readonly BotGraphTruncationKey[] = [
+  "tasks",
+  "dispatches",
+  "delegations",
+  "triggerRuns",
+  "taskEvents",
+];
+
 const TRUNCATION_LABEL_KEYS: Readonly<
   Record<
     BotGraphTruncationKey,
@@ -301,6 +309,8 @@ export function BotGraphScreen({
   const [viewMode, setViewMode] = useState<BotGraphScreenTab>(() =>
     parseInitialViewMode(params.tab),
   );
+  const viewModeRef = useRef<BotGraphScreenTab>(viewMode);
+  viewModeRef.current = viewMode;
   const [futureViewMode, setFutureViewMode] = useState<BotGraphFutureViewMode>(() =>
     BotGraphFutureViewModeSchema.catch("indicator").parse(params.viewMode),
   );
@@ -378,7 +388,12 @@ export function BotGraphScreen({
 
   const mountedRef = useRef(true);
   const topoSeqRef = useRef(0);
-  const tabSeqRef = useRef(0);
+  const tabSeqByModeRef = useRef<Record<"triggers" | "history_30d" | "archived", number>>({
+    triggers: 0,
+    history_30d: 0,
+    archived: 0,
+  });
+  const triggersBackfillKeyRef = useRef<string | null>(null);
   const flowSeqRef = useRef(0);
   const cacheEpochRef = useRef(0);
   const identityEpochRef = useRef(0);
@@ -495,7 +510,10 @@ export function BotGraphScreen({
     }
     clearFallbackTimerRef.current();
     topoSeqRef.current += 1;
-    tabSeqRef.current += 1;
+    tabSeqByModeRef.current.triggers += 1;
+    tabSeqByModeRef.current.history_30d += 1;
+    tabSeqByModeRef.current.archived += 1;
+    triggersBackfillKeyRef.current = null;
     flowSeqRef.current += 1;
     cacheEpochRef.current += 1;
     tabCacheRef.current.clear();
@@ -773,7 +791,9 @@ export function BotGraphScreen({
 
   const loadTabTopology = useCallback(
     async (mode: "triggers" | "history_30d" | "archived", options?: { force?: boolean }) => {
-      const seq = ++tabSeqRef.current;
+      const seq = ++tabSeqByModeRef.current[mode];
+      const isBackgroundTriggersBackfill =
+        mode === "triggers" && viewModeRef.current !== "triggers";
       const cacheKey = buildTabCacheKey(
         resolvedHostId,
         viewerHostId,
@@ -792,7 +812,9 @@ export function BotGraphScreen({
       };
       if (!activeHostEntry?.getBotTopology) {
         setTarget(null);
-        setLoadingTab(false);
+        if (!isBackgroundTriggersBackfill) {
+          setLoadingTab(false);
+        }
         return;
       }
       if (options?.force) {
@@ -801,8 +823,10 @@ export function BotGraphScreen({
         const cached = tabCacheRef.current.get(cacheKey);
         if (cached) {
           setTarget(cached);
-          setLoadingTab(false);
-          setTabErrorMsg(null);
+          if (!isBackgroundTriggersBackfill) {
+            setLoadingTab(false);
+            setTabErrorMsg(null);
+          }
           return;
         }
       }
@@ -811,8 +835,10 @@ export function BotGraphScreen({
       const epochAtStart = cacheEpochRef.current;
       const identityEpochAtStart = identityEpochRef.current;
       inFlightRefreshCountRef.current += 1;
-      setLoadingTab(true);
-      setTabErrorMsg(null);
+      if (!isBackgroundTriggersBackfill) {
+        setLoadingTab(true);
+        setTabErrorMsg(null);
+      }
       try {
         const payload = await activeHostEntry.getBotTopology({
           actorMemberId: effectiveActorMemberId,
@@ -821,7 +847,7 @@ export function BotGraphScreen({
           includeHidden,
           includeHistory30d: mode === "history_30d" || mode === "archived",
         });
-        if (!mountedRef.current || seq !== tabSeqRef.current) return;
+        if (!mountedRef.current || seq !== tabSeqByModeRef.current[mode]) return;
         if (
           epochAtStart === cacheEpochRef.current &&
           hostAtStart === prevHostIdRef.current &&
@@ -831,8 +857,10 @@ export function BotGraphScreen({
         }
         setTarget(payload);
       } catch (err) {
-        if (!mountedRef.current || seq !== tabSeqRef.current) return;
-        setTabErrorMsg(err instanceof Error ? err.message : String(err));
+        if (!mountedRef.current || seq !== tabSeqByModeRef.current[mode]) return;
+        if (!isBackgroundTriggersBackfill) {
+          setTabErrorMsg(err instanceof Error ? err.message : String(err));
+        }
       } finally {
         if (identityEpochAtStart === identityEpochRef.current) {
           inFlightRefreshCountRef.current = Math.max(0, inFlightRefreshCountRef.current - 1);
@@ -845,7 +873,11 @@ export function BotGraphScreen({
             }
           }
         }
-        if (mountedRef.current && seq === tabSeqRef.current) {
+        if (
+          !isBackgroundTriggersBackfill &&
+          mountedRef.current &&
+          seq === tabSeqByModeRef.current[mode]
+        ) {
           setLoadingTab(false);
         }
       }
@@ -913,6 +945,32 @@ export function BotGraphScreen({
     }
   }, [viewMode, historySubTab, show30dOverlay, loadTabTopology]);
 
+  // Real server omits triggerRunSummary in mode="live"; backfill once per snapshot identity
+  // when hiddenSummary.omittedTriggers > 0 so 1-RPC tests without hiddenSummary stay unaffected.
+  const currentTriggersBackfillKey = buildTabCacheKey(
+    resolvedHostId,
+    viewerHostId,
+    effectiveActorMemberId,
+    "triggers",
+    includeHidden,
+  );
+  useEffect(() => {
+    if (
+      viewMode !== "topology" ||
+      !topology ||
+      topology.triggerRunSummary ||
+      (topology.hiddenSummary?.omittedTriggers ?? 0) <= 0
+    ) {
+      return;
+    }
+    const key = `${currentTriggersBackfillKey}\0${topology.generatedAt}`;
+    if (triggersBackfillKeyRef.current === key) {
+      return;
+    }
+    triggersBackfillKeyRef.current = key;
+    void loadTabTopology("triggers");
+  }, [viewMode, topology, currentTriggersBackfillKey, loadTabTopology]);
+
   useEffect(() => {
     if (viewMode === "task_flow") {
       void loadTaskFlow(selectedRootTaskIdsRef.current);
@@ -927,6 +985,7 @@ export function BotGraphScreen({
     clearFallbackTimerRef.current();
     tabCacheRef.current.clear();
     cacheEpochRef.current += 1;
+    triggersBackfillKeyRef.current = null;
     if (viewMode === "triggers") {
       void loadTabTopology("triggers", { force: true });
       return;
@@ -937,6 +996,9 @@ export function BotGraphScreen({
       });
       return;
     }
+    // Clear stale triggersTopology on refresh so Live footer never retains outdated triggerRunSummary
+    setTriggersTopology(null);
+    tabSeqByModeRef.current.triggers += 1;
     void loadTopology({ force: true });
     if (viewMode === "topology" && show30dOverlay) {
       void loadTabTopology("history_30d", { force: true });
@@ -1184,22 +1246,19 @@ export function BotGraphScreen({
         : 0,
     [topology, liveWorkspacesResult.visible],
   );
-  const activeTruncationKeys = useMemo(
-    () => getActiveTopologyTruncationKeys(topology?.truncated),
-    [topology?.truncated],
-  );
   const droppedCounts = topology?.droppedCounts;
   const droppedActiveCount = topology?.droppedActiveCount ?? 0;
-  const droppedTotalCount = useMemo(() => {
-    if (!droppedCounts) return 0;
-    return (
-      Math.max(0, droppedCounts.tasks ?? 0) +
-      Math.max(0, droppedCounts.dispatches ?? 0) +
-      Math.max(0, droppedCounts.delegations ?? 0) +
-      Math.max(0, droppedCounts.triggerRuns ?? 0) +
-      Math.max(0, droppedCounts.taskEvents ?? 0)
+  const activeTruncationKeys = useMemo(() => {
+    const fromFlags = new Set(getActiveTopologyTruncationKeys(topology?.truncated));
+    return ALL_TRUNCATION_KEYS.filter(
+      (key) => fromFlags.has(key) || (droppedCounts?.[key] ?? 0) > 0,
     );
-  }, [droppedCounts]);
+  }, [topology?.truncated, droppedCounts]);
+  const droppedTotalCount = useMemo(
+    () =>
+      activeTruncationKeys.reduce((acc, key) => acc + Math.max(0, droppedCounts?.[key] ?? 0), 0),
+    [activeTruncationKeys, droppedCounts],
+  );
 
   const isMobileCompact = layout.compact || containerWidth < 640;
   const viewOptions = useMemo(() => {
@@ -2195,20 +2254,30 @@ export function BotGraphScreen({
       );
     }
 
+    const isNarrowDesktopP0 = containerWidth < 1200;
     return (
-      <View testID="bot-graph-p0-strip" style={styles.p0StripRow}>
+      <View
+        testID="bot-graph-p0-strip"
+        style={[styles.p0StripRow, isNarrowDesktopP0 && styles.p0StripRowWrap]}
+      >
         <View style={styles.p0LabelWrap}>
           <View style={[styles.summaryDot, { backgroundColor: alertAccentColor }]} />
           <Text style={[styles.p0LabelText, { color: alertAccentColor }]}>{alertSummaryText}</Text>
         </View>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={styles.p0ScrollFlex}
-          contentContainerStyle={styles.p0ChipsScroll}
-        >
-          {chips}
-        </ScrollView>
+        {isNarrowDesktopP0 ? (
+          <View style={styles.p0ScrollFlex}>
+            <View style={styles.p0ChipsWrapRow}>{chips}</View>
+          </View>
+        ) : (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.p0ScrollFlex}
+            contentContainerStyle={styles.p0ChipsScroll}
+          >
+            {chips}
+          </ScrollView>
+        )}
         {hasBlockedOrReply ? (
           <Pressable
             testID="cc-alert-primary-action-btn"
@@ -2372,13 +2441,12 @@ export function BotGraphScreen({
                 ]}
               >
                 <Text
-                  numberOfLines={2}
+                  numberOfLines={1}
                   style={{
                     fontSize: 12,
                     fontWeight: "500",
                     color: theme.colors.statusWarning,
-                    flex: 1,
-                    flexShrink: 1,
+                    flexShrink: 0,
                   }}
                 >
                   {typeof droppedCount === "number" && droppedCount > 0
@@ -2639,12 +2707,12 @@ export function BotGraphScreen({
                       backgroundColor: mobileTruncExpanded
                         ? theme.colors.surface2
                         : theme.colors.surface0,
-                      borderColor: withColorAlpha(theme.colors.statusWarning, 0.42),
+                      borderColor: theme.colors.border,
                     },
                   ]}
                 >
-                  <Icon name="Info" size={12} color={theme.colors.statusWarning} />
-                  <Text style={[styles.summaryPillText, { color: theme.colors.statusWarning }]}>
+                  <Icon name="Info" size={12} color={theme.colors.foregroundMuted} />
+                  <Text style={[styles.summaryPillText, { color: theme.colors.foregroundMuted }]}>
                     {droppedTotalCount > 0
                       ? t("botGraph.truncatedPillTotalLabel", { count: droppedTotalCount })
                       : t("botGraph.truncatedPillLabel", { count: activeTruncationKeys.length })}
@@ -4080,6 +4148,9 @@ const styles = StyleSheet.create({
   },
   summaryPillCompactWrap: {
     flexShrink: 1,
+    flexWrap: "wrap",
+    borderRadius: 12,
+    rowGap: 2,
     maxWidth: "100%",
   },
   summaryDot: {
@@ -4119,12 +4190,17 @@ const styles = StyleSheet.create({
     width: "100%",
     minWidth: 0,
   },
+  p0StripRowWrap: {
+    flexWrap: "wrap",
+    rowGap: 6,
+  },
   p0StripRowCompact: {
     flexWrap: "wrap",
     rowGap: 4,
   },
   p0ScrollFlex: {
-    flex: 1,
+    flexGrow: 1,
+    flexShrink: 1,
     minWidth: 0,
   },
   p0StripCompact: {
@@ -4162,6 +4238,13 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+  },
+  p0ChipsWrapRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    rowGap: 6,
+    columnGap: 6,
   },
   p0ChipsCompactStack: {
     flexDirection: "column",
@@ -4202,7 +4285,8 @@ const styles = StyleSheet.create({
     top: "100%",
     right: 0,
     marginTop: 4,
-    minWidth: 232,
+    minWidth: 300,
+    maxWidth: 420,
     borderWidth: 1,
     borderRadius: 8,
     paddingHorizontal: 12,
@@ -4212,7 +4296,7 @@ const styles = StyleSheet.create({
   },
   truncatedPopoverCompact: {
     right: 0,
-    minWidth: 236,
+    minWidth: 268,
     maxWidth: 320,
   },
   truncatedPopoverHeader: {

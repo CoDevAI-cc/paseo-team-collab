@@ -415,31 +415,44 @@ export function BotGraphLiveView({
     return map;
   }, [visibleWorkspaces]);
 
-  const formatBotOutgoingLabel = useCallback(
-    (bot: BotGraphTopologyBotNode): string | null => {
+  const resolveBotOutgoing = useCallback(
+    (bot: BotGraphTopologyBotNode): { text: string; isBlocked: boolean } | null => {
       const liveStats = botLiveRunningStats.get(bot.botId);
       const blocked =
         typeof bot.outgoingSummary?.blockedCount === "number"
           ? bot.outgoingSummary.blockedCount
           : 0;
-      const wsCount =
+      const explicitWsCount =
         typeof bot.outgoingSummary?.workspaceCount === "number" &&
         bot.outgoingSummary.workspaceCount > 0
           ? bot.outgoingSummary.workspaceCount
-          : (liveStats?.wsIds.size ?? 0);
+          : 0;
+      const wsCount = explicitWsCount > 0 ? explicitWsCount : (liveStats?.wsIds.size ?? 0);
       const runningAgents = liveStats?.runningAgents ?? 0;
+      if (blocked > 0 && explicitWsCount === 0) {
+        return {
+          text: outgoingFormatters.blocked(blocked),
+          isBlocked: true,
+        };
+      }
       if (wsCount > 0 && runningAgents > 0) {
-        return t(
-          runningAgents === 1
-            ? "botGraph.liveOutSummaryWsRunningAgentsOne"
-            : "botGraph.liveOutSummaryWsRunningAgents",
-          { ws: wsCount, running: runningAgents },
-        );
+        return {
+          text: t(
+            runningAgents === 1
+              ? "botGraph.liveOutSummaryWsRunningAgentsOne"
+              : "botGraph.liveOutSummaryWsRunningAgents",
+            { ws: wsCount, running: runningAgents },
+          ),
+          isBlocked: false,
+        };
       }
-      if (blocked > 0 && runningAgents === 0 && wsCount === 0) {
-        return outgoingFormatters.blocked(blocked);
-      }
-      return formatOutgoingSummaryLabel(bot.outgoingSummary, outgoingFormatters);
+      const text = formatOutgoingSummaryLabel(bot.outgoingSummary, outgoingFormatters);
+      if (!text) return null;
+      const outKind = resolveOutgoingSummaryKind(bot.outgoingSummary);
+      return {
+        text,
+        isBlocked: outKind === "blocked" && blocked > 0,
+      };
     },
     [botLiveRunningStats, outgoingFormatters, t],
   );
@@ -626,8 +639,7 @@ export function BotGraphLiveView({
   );
   const omittedIdleBotsCount = silentIdleBots.length;
   const totalWorkspaceCount = visibleWorkspaces.length + omittedEmptyWorkspaces;
-  const showFooter =
-    omittedTriggers > 0 || omittedEmptyWorkspaces > 0 || Boolean(triggerRunSummary);
+  const showFooter = omittedTriggers > 0 || omittedEmptyWorkspaces > 0 || triggerAnomalyCount > 0;
 
   const ownerNameFallback = sanitizeLiveText(topology.hostName) || "";
   const panelTitle = ownerNameFallback
@@ -1455,10 +1467,9 @@ export function BotGraphLiveView({
                 const botShortLabel = getBotDisplayShortLabel(bot, fallbackBotLabel);
                 const showBotSub = shouldShowBotSubtitle(bot, fallbackBotLabel);
                 const botFullName = sanitizeLiveText(bot.name);
-                const outKind = resolveOutgoingSummaryKind(bot.outgoingSummary);
-                const outText = formatBotOutgoingLabel(bot);
-                const isBlockedOut =
-                  outKind === "blocked" && (bot.outgoingSummary?.blockedCount ?? 0) > 0;
+                const botOutgoing = resolveBotOutgoing(bot);
+                const outText = botOutgoing?.text ?? null;
+                const isBlockedOut = botOutgoing?.isBlocked ?? false;
 
                 return (
                   <View
@@ -1856,24 +1867,28 @@ export function BotGraphLiveView({
             <Text style={[styles.footerPrefix, { color: theme.colors.foregroundMuted }]}>
               {t("botGraph.liveFooterPrefix")}
             </Text>
-            {omittedTriggers > 0 || triggerRunSummary ? (
+            {omittedTriggers > 0 || (triggerRunSummary && triggerAnomalyCount > 0) ? (
               <View style={styles.triggerFooterGroup}>
-                <Pressable
-                  testID="bot-live-footer-triggers"
-                  accessibilityRole="button"
-                  onPress={onJumpToTriggers}
-                  style={[
-                    styles.foldPill,
-                    { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-                  ]}
-                >
-                  <Text style={[styles.foldPillText, { color: theme.colors.foreground }]}>
-                    {t("botGraph.liveFooterTriggersCompact", {
-                      count:
-                        omittedTriggers > 0 ? omittedTriggers : (triggerRunSummary?.total ?? 0),
-                    })}
+                {omittedTriggers > 0 ? (
+                  <Pressable
+                    testID="bot-live-footer-triggers"
+                    accessibilityRole="button"
+                    onPress={onJumpToTriggers}
+                    style={[
+                      styles.foldPill,
+                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                    ]}
+                  >
+                    <Text style={[styles.foldPillText, { color: theme.colors.foreground }]}>
+                      {t("botGraph.liveFooterTriggersCompact", { count: omittedTriggers })}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {omittedTriggers > 0 && triggerRunSummary && triggerAnomalyCount > 0 ? (
+                  <Text style={[styles.footerPrefix, { color: theme.colors.foregroundMuted }]}>
+                    ·
                   </Text>
-                </Pressable>
+                ) : null}
                 {triggerRunSummary && triggerAnomalyCount > 0 ? (
                   <Pressable
                     testID="bot-live-footer-trigger-anomalies"
@@ -2353,10 +2368,9 @@ export function BotGraphLiveView({
                   statusText = t("botGraph.liveStatusRunning");
                 }
                 const botShortLabel = getBotDisplayShortLabel(bot, fallbackBotLabel);
-                const outKind = resolveOutgoingSummaryKind(bot.outgoingSummary);
-                const outText = formatBotOutgoingLabel(bot);
-                const isBlockedOut =
-                  outKind === "blocked" && (bot.outgoingSummary?.blockedCount ?? 0) > 0;
+                const botOutgoing = resolveBotOutgoing(bot);
+                const outText = botOutgoing?.text ?? null;
+                const isBlockedOut = botOutgoing?.isBlocked ?? false;
                 return (
                   <Pressable
                     key={bot.nodeKey}

@@ -193,7 +193,7 @@ describe("PR-M1 mobile P0 topbar fixes", () => {
         await flush();
       });
       const truncPill = findByTestId(tree.root, "bot-graph-truncated-pill");
-      expect(truncPill.props.accessibilityLabel).toContain("30d omitted 72");
+      expect(truncPill.props.accessibilityLabel).toContain("72 omitted (30d)");
       expect(truncPill.props.hitSlop).toEqual({ top: 9, bottom: 9, left: 4, right: 4 });
       expect(findByTestId(tree.root, "bot-graph-truncated-popover")).toBeDefined();
 

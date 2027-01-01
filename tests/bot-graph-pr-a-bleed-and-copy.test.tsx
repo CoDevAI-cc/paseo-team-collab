@@ -1,5 +1,5 @@
 import React, { act } from "react";
-import { StyleSheet } from "react-native";
+import { StyleSheet, Text } from "react-native";
 import TestRenderer, { type ReactTestInstance } from "react-test-renderer";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -146,8 +146,12 @@ describe("PR-A collab graph bleed fix, copy alignment, trigger summary & showcas
     restorePlatformAndWindow(snap);
   });
 
-  it("verifies sanitized cc_v3 showcase scale: >=96 threads (5 pending), 13 edges, 29 triggers, 2 ws / 2 running agents, droppedCounts=4120", () => {
+  it("verifies sanitized cc_v3 showcase scale: >=96 threads (5 pending), 13 edges, 29 triggers, 2 ws / 2 running agents, droppedCounts=4120, and triggerRunSummary omitted in live mode", () => {
     const topo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const triggersTopo = buildShowcaseBotTopology("mac-studio-01", {
+      density: "cc_v3",
+      mode: "triggers",
+    });
     const threads = topo.threads ?? [];
     expect(threads.length).toBeGreaterThanOrEqual(96);
     expect(threads.filter((thr) => thr.needsReply).length).toBe(5);
@@ -156,7 +160,8 @@ describe("PR-A collab graph bleed fix, copy alignment, trigger summary & showcas
     expect(
       topo.triggers.some((tr) => tr.status === "warning" || tr.lastRunStatus === "failed"),
     ).toBe(true);
-    expect(topo.triggerRunSummary?.failed).toBeGreaterThan(0);
+    expect(topo.triggerRunSummary).toBeUndefined();
+    expect(triggersTopo.triggerRunSummary?.failed).toBeGreaterThan(0);
 
     const opsWorkspaces = topo.workspaceGroups.filter((wg) => wg.ownerId === "bot:acme-ops");
     expect(opsWorkspaces.length).toBe(2);
@@ -276,17 +281,46 @@ describe("PR-A collab graph bleed fix, copy alignment, trigger summary & showcas
     await act(async () => tree.unmount());
   });
 
-  it("renders merged topbar status pill, 30d omitted 4120 popover with live-safe note, 30d history legend, and triggerRunSummary breakdown", async () => {
+  it("renders merged topbar status pill, 30d omitted 4120 popover with live-safe note, 30d history legend, backfills triggerRunSummary from mode=triggers, and invalidates stale summary on refresh", async () => {
     setPlatformOs("web");
     localeBox.current = "zh-CN";
-    const topo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const liveTopo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const triggersTopo = buildShowcaseBotTopology("mac-studio-01", {
+      density: "cc_v3",
+      mode: "triggers",
+    });
+    const requestedModes: string[] = [];
+    let triggersFetchCount = 0;
     const reg = registerTeamCollabHost({
       hostId: "mac-studio-01",
       assignWorkspace: vi.fn(),
       fetchSnapshot: vi.fn(),
       openUsageScreen: vi.fn(),
       openSettingsScreen: vi.fn(),
-      getBotTopology: async () => topo,
+      getBotTopology: async (input) => {
+        const mode = input?.mode ?? "live";
+        requestedModes.push(mode);
+        if (mode === "triggers") {
+          triggersFetchCount += 1;
+          if (triggersFetchCount === 1) return triggersTopo;
+          return {
+            ...triggersTopo,
+            generatedAt: "2026-12-31T08:05:00.000Z",
+            triggerRunSummary: {
+              total: 372,
+              succeeded: 372,
+              failed: 0,
+              unsettled: 0,
+              fallbackCount: 0,
+              topFallbackReasons: [],
+            },
+          };
+        }
+        return {
+          ...liveTopo,
+          generatedAt: triggersFetchCount === 0 ? liveTopo.generatedAt : "2026-12-31T08:05:00.000Z",
+        };
+      },
     });
 
     try {
@@ -301,7 +335,10 @@ describe("PR-A collab graph bleed fix, copy alignment, trigger summary & showcas
           />,
         );
         await flush();
+        await flush();
       });
+
+      expect(requestedModes).toEqual(["live", "triggers"]);
 
       const mergedPill = findByTestId(tree.root, "bot-graph-running-summary");
       const mergedText = collectText(mergedPill).join(" ");
@@ -317,7 +354,7 @@ describe("PR-A collab graph bleed fix, copy alignment, trigger summary & showcas
         await flush();
       });
       const safeNote = findByTestId(tree.root, "bot-graph-truncated-safe-note");
-      expect(collectText(safeNote).join("")).toBe("不影响实时运行态与连线");
+      expect(collectText(safeNote).join("")).toBe("不影响实时运行状态与连线");
 
       // 30d history toggle + micro legend
       expect(collectText(findByTestId(tree.root, "bot-live-overlay-30d-toggle")).join("")).toBe(
@@ -326,10 +363,13 @@ describe("PR-A collab graph bleed fix, copy alignment, trigger summary & showcas
       const layerLegend = findByTestId(tree.root, "bot-live-layer-legend");
       expect(layerLegend.props.accessibilityLabel).toBe("实线 实时 · 虚线 历史");
 
-      // OPS node displays 2 工作区 · 2 代理运行
-      expect(collectText(findByTestId(tree.root, "bot-badge-out-acme-ops")).join("")).toBe(
-        "2 工作区 · 2 代理运行",
-      );
+      // OPS node displays 2 工作区 · 2 代理运行 (neutral style matches text semantic)
+      const opsOutBadge = findByTestId(tree.root, "bot-badge-out-acme-ops");
+      expect(collectText(opsOutBadge).join("")).toBe("2 工作区 · 2 代理运行");
+      const opsOutStyle = StyleSheet.flatten(opsOutBadge.props.style) as {
+        backgroundColor?: string;
+      };
+      expect(opsOutStyle.backgroundColor).toBe(DARK_THEME.colors.surface2);
 
       // Duplicate footer idle button removed
       expect(
@@ -350,7 +390,22 @@ describe("PR-A collab graph bleed fix, copy alignment, trigger summary & showcas
       const detailText = collectText(detail).join(" ");
       expect(detailText).toContain("触发失败 9");
       expect(detailText).toContain("规则触发回退 4");
+      expect(detailText).toContain("待定 2");
       expect(detailText).toContain("rate_limit_backoff ×3");
+
+      // Manual refresh clears stale triggersTopology and refetches updated summary (0 issues)
+      const refreshBtn = tree.root.find(
+        (n) => n.props?.accessibilityLabel === "刷新" && typeof n.props?.onPress === "function",
+      );
+      await act(async () => {
+        refreshBtn.props.onPress();
+        await flush();
+        await flush();
+      });
+      expect(triggersFetchCount).toBe(2);
+      expect(
+        tree.root.findAll((n) => n.props?.testID === "bot-live-footer-trigger-anomalies"),
+      ).toHaveLength(0);
 
       await act(async () => tree.unmount());
     } finally {
@@ -358,16 +413,22 @@ describe("PR-A collab graph bleed fix, copy alignment, trigger summary & showcas
     }
   });
 
-  it("hides trigger anomaly segment when failed=0 and fallbackCount=0", async () => {
+  it("hides trigger anomaly segment when failed=0 and fallbackCount=0, and does not render 定时 0 when omittedTriggers=0", async () => {
     setPlatformOs("web");
     localeBox.current = "zh-CN";
     const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
-    const cleanTopo: BotGraphTopologyPayload = {
+    const zeroTriggersTopo: BotGraphTopologyPayload = {
       ...base,
+      triggers: [],
+      hiddenSummary: {
+        omittedTriggers: 0,
+        omittedEmptyWorkspaces: 0,
+        omittedIdleBots: 0,
+      },
       triggerRunSummary: {
         total: 40,
-        succeeded: 40,
-        failed: 0,
+        succeeded: 38,
+        failed: 2,
         unsettled: 0,
         fallbackCount: 0,
         topFallbackReasons: [],
@@ -377,7 +438,7 @@ describe("PR-A collab graph bleed fix, copy alignment, trigger summary & showcas
     await act(async () => {
       tree = TestRenderer.create(
         <BotGraphLiveView
-          topology={cleanTopo}
+          topology={zeroTriggersTopo}
           show30dOverlay={false}
           showIdleBots={false}
           selectedKey={null}
@@ -394,9 +455,132 @@ describe("PR-A collab graph bleed fix, copy alignment, trigger summary & showcas
       );
       await flush();
     });
-    expect(
-      tree.root.findAll((n) => n.props?.testID === "bot-live-footer-trigger-anomalies"),
-    ).toHaveLength(0);
+    expect(tree.root.findAll((n) => n.props?.testID === "bot-live-footer-triggers")).toHaveLength(
+      0,
+    );
+    expect(findByTestId(tree.root, "bot-live-footer-trigger-anomalies")).toBeDefined();
     await act(async () => tree.unmount());
+  });
+
+  it("ensures Light mode primary drawer button uses readable white-on-deepened-accent contrast and checks CMO copy updates", async () => {
+    const enBg = enMessages.botGraph as Record<string, string>;
+    const zhBg = zhCN.botGraph as Record<string, string>;
+    expect(enBg.runningSummaryPartWaiting).toBe("To confirm {{waiting}}");
+    expect(enBg.truncatedPillTotalLabel).toBe("{{count}} omitted (30d)");
+    expect(enBg.truncatedLiveSafeNote).toBe("Does not affect live status or links");
+    expect(zhBg.truncatedLiveSafeNote).toBe("不影响实时运行状态与连线");
+    expect(enBg.liveFooterTriggerUnsettled).toBe("Unresolved {{count}}");
+    expect(zhBg.liveFooterTriggerUnsettled).toBe("待定 {{count}}");
+    expect(enBg.liveFooterTriggerAnomalies).toBe("Issues {{count}}");
+    expect(enBg.runningSummaryTotalAgentsTooltip).toBe(
+      "Total {{total}} counts all unarchived agents in active workspaces",
+    );
+    expect((zhBg as Record<string, string | undefined>).liveFooterIdleBots).toBeUndefined();
+    expect((enBg as Record<string, string | undefined>).liveFooterIdleBotsNamed).toBeUndefined();
+
+    setPlatformOs("web");
+    localeBox.current = "zh-CN";
+    const topo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const opsBot = topo.bots.find((b) => b.botId === "acme-ops")!;
+    const LIGHT_THEME: PluginTheme = {
+      colors: {
+        surface0: "#f8fafc",
+        surface1: "#ffffff",
+        surface2: "#f1f5f9",
+        border: "#cbd5e1",
+        foreground: "#0f172a",
+        foregroundMuted: "#475569",
+        accent: "#0284c7",
+        accentForeground: "#ffffff",
+        statusSuccess: "#059669",
+        statusWarning: "#d97706",
+        statusDanger: "#dc2626",
+      },
+    } as PluginTheme;
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: opsBot }}
+          hostId="mac-studio-01"
+          actorMemberId="acme-owner"
+          topology={topo}
+          flow={null}
+          wideDesktop
+          theme={LIGHT_THEME}
+          layout={{ compact: false, platform: "web" }}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    const openBtn = findByTestId(tree.root, "bot-graph-drawer-open-thread-btn");
+    const openBtnStyle = StyleSheet.flatten(openBtn.props.style) as { backgroundColor?: string };
+    expect(openBtnStyle.backgroundColor).toBeDefined();
+    expect(openBtnStyle.backgroundColor).not.toBe("#0284c7");
+    const labelText = openBtn.find((n) => n.type === Text);
+    expect((StyleSheet.flatten(labelText.props.style) as { color?: string }).color).toBe("#ffffff");
+    await act(async () => tree.unmount());
+  });
+
+  it("unifies droppedCounts sum and popover list over truncated flags OR droppedCounts > 0", async () => {
+    setPlatformOs("web");
+    localeBox.current = "zh-CN";
+    const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const flagMismatchTopo: BotGraphTopologyPayload = {
+      ...base,
+      truncated: {
+        tasks: true,
+        dispatches: false,
+        delegations: false,
+        triggerRuns: false,
+        taskEvents: false,
+      },
+      droppedCounts: {
+        tasks: 100,
+        dispatches: 25,
+        delegations: 0,
+        triggerRuns: 0,
+        taskEvents: 0,
+      },
+    };
+    const reg = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => flagMismatchTopo,
+    });
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={DARK_THEME}
+            host={{ id: "mac-studio-01", label: "Acme Studio" } as never}
+            layout={{ compact: false, platform: "web" }}
+            params={{ hostId: "mac-studio-01", actorMemberId: "acme-owner" }}
+          />,
+        );
+        await flush();
+        await flush();
+      });
+      const truncPill = findByTestId(tree.root, "bot-graph-truncated-pill");
+      expect(collectText(truncPill).join("")).toBe("近 30 天省略 125 条");
+      await act(async () => {
+        truncPill.props.onPress();
+        await flush();
+      });
+      expect(findByTestId(tree.root, "bot-graph-truncated-item-tasks")).toBeDefined();
+      expect(findByTestId(tree.root, "bot-graph-truncated-item-dispatches")).toBeDefined();
+      await act(async () => tree.unmount());
+    } finally {
+      reg.dispose();
+    }
   });
 });

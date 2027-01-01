@@ -10793,17 +10793,21 @@ function buildShowcaseBotTopologyCommandCenterV3(
       taskEvents: 0,
     },
     droppedActiveCount: 0,
-    triggerRunSummary: {
-      total: 371,
-      succeeded: 356,
-      failed: 9,
-      unsettled: 2,
-      fallbackCount: 4,
-      topFallbackReasons: [
-        { reason: "rate_limit_backoff", count: 3 },
-        { reason: "provider_timeout_retry", count: 1 },
-      ],
-    },
+    ...(isLive
+      ? {}
+      : {
+          triggerRunSummary: {
+            total: 371,
+            succeeded: 356,
+            failed: 9,
+            unsettled: 2,
+            fallbackCount: 4,
+            topFallbackReasons: [
+              { reason: "rate_limit_backoff", count: 3 },
+              { reason: "provider_timeout_retry", count: 1 },
+            ],
+          },
+        }),
     commandCenterSummary: {
       rootThreads: { total: 96, settled: 91, active: 5, needsReply: 5 },
       rootTasks: { total: 16, done: 7, inProgress: 4, pendingConfirm: 3, blocked: 2, cancelled: 0 },
