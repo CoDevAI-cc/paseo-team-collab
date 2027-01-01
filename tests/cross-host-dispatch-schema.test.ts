@@ -76,12 +76,12 @@ describe("bots.sqlite v20 cross-host dispatch schema migration", () => {
     `);
     legacy.close();
 
-    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(20);
+    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(21);
     const store = new BotMemoryStore(botStore);
 
     const backups = fs
       .readdirSync(botStore.botsRootDir)
-      .filter((name) => name.startsWith("bots.sqlite.pre-v20-") && name.endsWith(".bak"));
+      .filter((name) => name.startsWith("bots.sqlite.pre-v21-") && name.endsWith(".bak"));
     expect(backups).toHaveLength(1);
     const bakPath = path.join(botStore.botsRootDir, backups[0]!);
     if (process.platform !== "win32") {
@@ -110,7 +110,7 @@ describe("bots.sqlite v20 cross-host dispatch schema migration", () => {
     try {
       expect(
         (inspect.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
-      ).toBe(20);
+      ).toBe(21);
       const cols = new Set(
         (inspect.prepare("PRAGMA table_info(bot_dispatches)").all() as Array<{ name: string }>).map(
           (c) => c.name,
@@ -210,10 +210,10 @@ describe("bots.sqlite v20 cross-host dispatch schema migration", () => {
 
     const backupsAfterFirst = fs
       .readdirSync(botStore.botsRootDir)
-      .filter((name) => name.startsWith("bots.sqlite.pre-v20-") && name.endsWith(".bak"));
+      .filter((name) => name.startsWith("bots.sqlite.pre-v21-") && name.endsWith(".bak"));
     expect(backupsAfterFirst).toHaveLength(1);
 
-    // Reopen at v20: idempotent, no extra backup, icon_key intact
+    // Reopen at v21: idempotent, no extra backup, icon_key intact
     const store2 = new BotMemoryStore(botStore);
     expect(store2.getBotDispatch("dsp_remote_ez1")?.targetServerId).toBe("ez-dev1");
     expect(store2.getBotDispatch("dsp_local_only")?.targetServerId).toBeNull();
@@ -221,7 +221,7 @@ describe("bots.sqlite v20 cross-host dispatch schema migration", () => {
 
     const backupsAfterSecond = fs
       .readdirSync(botStore.botsRootDir)
-      .filter((name) => name.startsWith("bots.sqlite.pre-v20-") && name.endsWith(".bak"));
+      .filter((name) => name.startsWith("bots.sqlite.pre-v21-") && name.endsWith(".bak"));
     expect(backupsAfterSecond).toHaveLength(1);
 
     const check = new DatabaseSync(dbPath, { readOnly: true });
@@ -232,7 +232,7 @@ describe("bots.sqlite v20 cross-host dispatch schema migration", () => {
       expect(row?.icon_key).toBe("rocket");
       expect(
         (check.prepare("PRAGMA user_version").get() as { user_version: number }).user_version,
-      ).toBe(20);
+      ).toBe(21);
     } finally {
       check.close();
     }

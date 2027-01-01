@@ -241,6 +241,8 @@ describe("persisted settings schemas & evolution guards", () => {
       blockUnclaimedGitCommitPush: true,
       allowSharedLocalCheckoutCommit: true,
       retentionDays: 90,
+      hubRetentionDays: 30,
+      requireHubAckBeforePrune: false,
       auditRetentionDays: 180,
       dailyMemberBudgetUsd: 0,
       dailyWorkspaceBudgetUsd: 42.5,

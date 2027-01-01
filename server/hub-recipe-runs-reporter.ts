@@ -16,6 +16,9 @@ import {
   type BotDispatchStatus,
   type BotMemoryStore,
   type DispatchWithUsageRecord,
+  type HubSyncStateRecord,
+  type HubSyncStateStatus,
+  type UpsertHubSyncStateInput,
 } from "./bot-memory.js";
 import type { BotStore } from "./bot-store.js";
 import { doesHubMatchBinding, extractSafeErrorCode } from "./hub-baseline-client.js";
@@ -28,6 +31,7 @@ import type { UsageLedger } from "./usage-ledger.js";
 
 export const RECIPE_RUNS_INGEST_PATH =
   "/api/agent-hub/env-daemon/team-bots/expert-recipes/runs/ingest";
+export const HUB_SYNC_STREAM_RECIPE_RUNS = "recipe_runs" as const;
 export const MAX_RECIPE_RUNS_INGEST_BATCH_SIZE = 100;
 export const MAX_RECIPE_RUNS_INGEST_BODY_BYTES = 262_144;
 export const SAFE_RECIPE_RUNS_INGEST_BODY_BYTES = MAX_RECIPE_RUNS_INGEST_BODY_BYTES - 1;
@@ -42,9 +46,20 @@ const BASE_ERROR_BACKOFF_MS = 30_000;
 const MAX_ERROR_BACKOFF_MS = 15 * 60_000;
 const BASE_AUTH_BACKOFF_MS = 5 * 60_000;
 const MAX_AUTH_BACKOFF_MS = 30 * 60_000;
-const MAX_SUPPRESSED_ENTRIES = 2_000;
 const MAX_INT32 = 2_147_483_647;
 const MAX_COST_USD = 100_000;
+const SUPPRESSED_SYNC_STATUSES: readonly HubSyncStateStatus[] = [
+  "conflict",
+  "rejected",
+  "invalid",
+  "oversized",
+];
+
+function isSuppressedSyncStatus(status: HubSyncStateStatus): boolean {
+  return (
+    status === "conflict" || status === "rejected" || status === "invalid" || status === "oversized"
+  );
+}
 
 const DISPATCH_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const MEMBER_OR_BOT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
@@ -747,6 +762,7 @@ export interface HubRecipeRunsReporterOptions {
   botStore: BotStore;
   memoryStore: BotMemoryStore;
   usageLedger: UsageLedger;
+  streamKey?: string;
   loadCredentials?: () => HubCredentialsLoadResult;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -756,10 +772,23 @@ export interface HubRecipeRunsReporterOptions {
   warn?: (message: string) => void;
 }
 
+export interface HubRecipeRunsSyncSummary {
+  streamKey: string;
+  acked: number;
+  conflict: number;
+  rejected: number;
+  invalid: number;
+  oversized: number;
+  error: number;
+  pending: number;
+  watermark: string | null;
+}
+
 export class HubRecipeRunsReporter {
   private readonly botStore: BotStore;
   private readonly memoryStore: BotMemoryStore;
   private readonly usageLedger: UsageLedger;
+  private readonly streamKey: string;
   private readonly loadCredentials: () => HubCredentialsLoadResult;
   private readonly fetchImpl?: typeof fetch;
   private readonly timeoutMs: number;
@@ -773,18 +802,12 @@ export class HubRecipeRunsReporter {
   private activeAbort: AbortController | null = null;
   private nextAttemptAtMs = 0;
   private consecutiveFailures = 0;
-  // In-memory suppression map keyed by dispatchId -> { fingerprint, updatedAt }.
-  // Keeps SQLite schema unchanged at v18, prevents retry loops on unchanged payloads,
-  // and short-circuits unchanged rows before querying usage.sqlite.
-  private readonly suppressedByDispatchId = new Map<
-    string,
-    { fingerprint: string; updatedAt: string }
-  >();
 
   constructor(options: HubRecipeRunsReporterOptions) {
     this.botStore = options.botStore;
     this.memoryStore = options.memoryStore;
     this.usageLedger = options.usageLedger;
+    this.streamKey = options.streamKey?.trim() || HUB_SYNC_STREAM_RECIPE_RUNS;
     this.loadCredentials = options.loadCredentials ?? loadHubCredentials;
     this.fetchImpl = options.fetchImpl;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
@@ -794,16 +817,20 @@ export class HubRecipeRunsReporter {
     this.warn = options.warn ?? ((msg) => console.warn(msg));
   }
 
-  private suppress(dispatchId: string, fingerprint: string, updatedAt: string): void {
-    if (this.suppressedByDispatchId.has(dispatchId)) {
-      this.suppressedByDispatchId.delete(dispatchId);
-    } else if (this.suppressedByDispatchId.size >= MAX_SUPPRESSED_ENTRIES) {
-      const oldestKey = this.suppressedByDispatchId.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.suppressedByDispatchId.delete(oldestKey);
-      }
+  private persistSyncState(input: Omit<UpsertHubSyncStateInput, "streamKey">): void {
+    this.memoryStore.upsertHubSyncState({
+      streamKey: this.streamKey,
+      ...input,
+    });
+  }
+
+  private loadSyncStateMap(entityIds: readonly string[]): Map<string, HubSyncStateRecord> {
+    const map = new Map<string, HubSyncStateRecord>();
+    if (entityIds.length === 0) return map;
+    for (const rec of this.memoryStore.listHubSyncStates(this.streamKey, { entityIds })) {
+      map.set(rec.entityId, rec);
     }
-    this.suppressedByDispatchId.set(dispatchId, { fingerprint, updatedAt });
+    return map;
   }
 
   private computeBackoffMs(kind: "auth" | "transient"): number {
@@ -839,6 +866,7 @@ export class HubRecipeRunsReporter {
     try {
       const hasAnyPending = this.memoryStore.listPendingHubReportDispatches(1, {
         terminalOnly: true,
+        excludeSyncedStreamKey: this.streamKey,
       });
       if (hasAnyPending.length === 0) {
         return { status: "idle" };
@@ -869,11 +897,14 @@ export class HubRecipeRunsReporter {
       const pending = this.memoryStore.listPendingHubReportDispatches(this.queryLimit, {
         terminalOnly: true,
         excludeSourceBotIds,
+        excludeSyncedStreamKey: this.streamKey,
       });
       if (pending.length === 0) {
         return { status: "idle" };
       }
 
+      const attemptIso = new Date(nowMs).toISOString();
+      const persistedStates = this.loadSyncStateMap(pending.map((dsp) => dsp.dispatchId));
       const eligible: BotDispatchRecord[] = [];
       const updatedAtByDispatchId = new Map<string, string>();
       for (const dsp of pending) {
@@ -884,9 +915,13 @@ export class HubRecipeRunsReporter {
           if (bot.hubBinding.state === "detached") continue;
           if (!doesHubMatchBinding(hub, bot.hubBinding)) continue;
         }
-        // Short-circuit unchanged suppressed rows before querying usage.sqlite.
-        const suppressed = this.suppressedByDispatchId.get(dsp.dispatchId);
-        if (suppressed && suppressed.updatedAt === dsp.updatedAt) {
+        // Short-circuit unchanged suppressed/acked rows from persistent hub_sync_state before querying usage.sqlite.
+        const persisted = persistedStates.get(dsp.dispatchId);
+        if (
+          persisted &&
+          (isSuppressedSyncStatus(persisted.status) || persisted.status === "acked") &&
+          persisted.sourceUpdatedAt === dsp.updatedAt
+        ) {
           continue;
         }
         eligible.push(dsp);
@@ -912,11 +947,22 @@ export class HubRecipeRunsReporter {
           ownerMemberId: bot.ownerMemberId,
           teamSlug: bot.teamSlug,
         });
+        const prev = persistedStates.get(row.dispatch.dispatchId);
         if (!built.ok) {
           const skipFingerprint = `local_invalid:${built.reason}`;
-          const prev = this.suppressedByDispatchId.get(row.dispatch.dispatchId);
-          if (prev?.fingerprint !== skipFingerprint || prev.updatedAt !== row.dispatch.updatedAt) {
-            this.suppress(row.dispatch.dispatchId, skipFingerprint, row.dispatch.updatedAt);
+          if (
+            prev?.fingerprint !== skipFingerprint ||
+            prev.sourceUpdatedAt !== row.dispatch.updatedAt
+          ) {
+            this.persistSyncState({
+              entityId: row.dispatch.dispatchId,
+              status: "invalid",
+              fingerprint: skipFingerprint,
+              sourceUpdatedAt: row.dispatch.updatedAt,
+              lastAttemptAt: attemptIso,
+              lastErrorCode: sanitizeSafeLogCode(built.reason),
+              updatedAt: attemptIso,
+            });
             this.warn(
               `[TeamCollab] Hub recipe runs ingest skipped dispatchId=${formatSafeDispatchIdForLog(row.dispatch.dispatchId)} reason=${built.reason}`,
             );
@@ -924,9 +970,21 @@ export class HubRecipeRunsReporter {
           continue;
         }
         const fp = computeIngestItemFingerprint(built.item);
-        const prev = this.suppressedByDispatchId.get(built.item.dispatchId);
-        if (prev?.fingerprint === fp) {
-          this.suppress(built.item.dispatchId, fp, row.dispatch.updatedAt);
+        if (
+          prev &&
+          (isSuppressedSyncStatus(prev.status) || prev.status === "acked") &&
+          prev.fingerprint === fp
+        ) {
+          this.persistSyncState({
+            entityId: built.item.dispatchId,
+            status: prev.status,
+            fingerprint: fp,
+            sourceUpdatedAt: row.dispatch.updatedAt,
+            ackedAt: prev.ackedAt,
+            lastAttemptAt: attemptIso,
+            lastErrorCode: prev.lastErrorCode,
+            updatedAt: attemptIso,
+          });
           continue;
         }
         candidateItems.push(built.item);
@@ -938,11 +996,15 @@ export class HubRecipeRunsReporter {
       const packed = packRecipeRunIngestBatches(candidateItems, { updatedAtByDispatchId });
       for (const over of packed.oversized) {
         skippedOversized += 1;
-        this.suppress(
-          over.dispatchId,
-          over.fingerprint,
-          updatedAtByDispatchId.get(over.dispatchId) ?? "",
-        );
+        this.persistSyncState({
+          entityId: over.dispatchId,
+          status: "oversized",
+          fingerprint: over.fingerprint,
+          sourceUpdatedAt: updatedAtByDispatchId.get(over.dispatchId) ?? "",
+          lastAttemptAt: attemptIso,
+          lastErrorCode: "OVERSIZED",
+          updatedAt: attemptIso,
+        });
         this.warn(
           `[TeamCollab] Hub recipe runs ingest skipped oversized dispatchId=${formatSafeDispatchIdForLog(over.dispatchId)} bytes=${over.byteLength}`,
         );
@@ -1035,7 +1097,12 @@ export class HubRecipeRunsReporter {
 
         this.consecutiveFailures = 0;
         this.nextAttemptAtMs = 0;
-        const reportedEntries: Array<{ dispatchId: string; expectedUpdatedAt: string | null }> = [];
+        const reportedEntries: Array<{
+          dispatchId: string;
+          expectedUpdatedAt: string | null;
+          fingerprint: string;
+        }> = [];
+        const rejectedStates: UpsertHubSyncStateInput[] = [];
         for (const itemResult of res.body.results) {
           const sentFingerprint = batch.fingerprints.get(itemResult.dispatchId);
           if (!sentFingerprint) {
@@ -1050,21 +1117,37 @@ export class HubRecipeRunsReporter {
             reportedEntries.push({
               dispatchId: itemResult.dispatchId,
               expectedUpdatedAt: sampledUpdatedAt,
+              fingerprint: sentFingerprint,
             });
-            this.suppressedByDispatchId.delete(itemResult.dispatchId);
           } else if (itemResult.status === "conflict" || itemResult.status === "rejected") {
             if (itemResult.status === "conflict") conflicts += 1;
             else rejected += 1;
-            this.suppress(itemResult.dispatchId, sentFingerprint, sampledUpdatedAt ?? "");
             const safeCode = sanitizeSafeLogCode(itemResult.code, hub.envCredential);
+            rejectedStates.push({
+              streamKey: this.streamKey,
+              entityId: itemResult.dispatchId,
+              status: itemResult.status,
+              fingerprint: sentFingerprint,
+              sourceUpdatedAt: sampledUpdatedAt ?? "",
+              lastAttemptAt: attemptIso,
+              lastErrorCode: safeCode,
+              updatedAt: attemptIso,
+            });
             this.warn(
               `[TeamCollab] Hub recipe runs ingest item ${itemResult.status} dispatchId=${formatSafeDispatchIdForLog(itemResult.dispatchId)} code=${safeCode}`,
             );
           }
         }
+        if (rejectedStates.length > 0) {
+          this.memoryStore.upsertHubSyncStates(rejectedStates);
+        }
         if (reportedEntries.length > 0) {
           const reportedAt = new Date(nowMs).toISOString();
-          markedReported += this.memoryStore.markDispatchesHubReported(reportedEntries, reportedAt);
+          markedReported += this.memoryStore.markDispatchesHubReportedWithSyncState(
+            reportedEntries,
+            reportedAt,
+            this.streamKey,
+          );
         }
       }
 
@@ -1085,7 +1168,37 @@ export class HubRecipeRunsReporter {
   }
 
   getSuppressedCount(): number {
-    return this.suppressedByDispatchId.size;
+    return this.memoryStore.countHubSyncStates(this.streamKey, {
+      statuses: SUPPRESSED_SYNC_STATUSES,
+    });
+  }
+
+  getAckedCount(): number {
+    return this.memoryStore.countHubSyncStates(this.streamKey, {
+      statuses: ["acked"],
+    });
+  }
+
+  getWatermark(): string | null {
+    return this.memoryStore.getHubSyncWatermark(this.streamKey);
+  }
+
+  setWatermark(cursor: string, updatedAt?: string): boolean {
+    return this.memoryStore.advanceHubSyncWatermark(this.streamKey, cursor, updatedAt);
+  }
+
+  getSyncStateSummary(): HubRecipeRunsSyncSummary {
+    return {
+      streamKey: this.streamKey,
+      acked: this.memoryStore.countHubSyncStates(this.streamKey, { statuses: ["acked"] }),
+      conflict: this.memoryStore.countHubSyncStates(this.streamKey, { statuses: ["conflict"] }),
+      rejected: this.memoryStore.countHubSyncStates(this.streamKey, { statuses: ["rejected"] }),
+      invalid: this.memoryStore.countHubSyncStates(this.streamKey, { statuses: ["invalid"] }),
+      oversized: this.memoryStore.countHubSyncStates(this.streamKey, { statuses: ["oversized"] }),
+      error: this.memoryStore.countHubSyncStates(this.streamKey, { statuses: ["error"] }),
+      pending: this.memoryStore.countHubSyncStates(this.streamKey, { statuses: ["pending"] }),
+      watermark: this.getWatermark(),
+    };
   }
 
   getNextAttemptAtMs(): number {
@@ -1098,6 +1211,5 @@ export class HubRecipeRunsReporter {
       this.activeAbort.abort();
       this.activeAbort = null;
     }
-    this.suppressedByDispatchId.clear();
   }
 }

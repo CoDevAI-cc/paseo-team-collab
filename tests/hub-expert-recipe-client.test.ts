@@ -1239,15 +1239,15 @@ describe("hub-expert-recipe-client (P2-3)", () => {
     expect(futurePermRes.permissionTemplate).toEqual({ readonly: true, maxToolCalls: 25 });
   });
 
-  it("uses SQLite schema user_version 20 (cross-host dispatch columns)", () => {
-    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(20);
+  it("uses SQLite schema user_version 21 (hub_sync_state)", () => {
+    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(21);
     const memStore = new BotMemoryStore(botStore);
     memStore.close();
     const dbPath = path.join(botStore.botsRootDir, "bots.sqlite");
     const db = new DatabaseSync(dbPath, { open: true });
     try {
       const row = db.prepare("PRAGMA user_version").get() as { user_version: number };
-      expect(row.user_version).toBe(20);
+      expect(row.user_version).toBe(21);
     } finally {
       db.close();
     }

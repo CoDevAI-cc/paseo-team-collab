@@ -60,14 +60,14 @@ describe("OneShotDeliveryGate", () => {
     vi.useRealTimers();
   });
 
-  it("uses user_version 20 with 33 bot_delegations columns", () => {
+  it("uses user_version 21 with 33 bot_delegations columns", () => {
     const db = new DatabaseSync(path.join(botStore.botsRootDir, "bots.sqlite"), {
       readOnly: true,
     });
     try {
       const version = (db.prepare("PRAGMA user_version").get() as { user_version: number })
         .user_version;
-      expect(version).toBe(20);
+      expect(version).toBe(21);
       const cols = db.prepare("PRAGMA table_info(bot_delegations)").all() as Array<{
         name: string;
       }>;

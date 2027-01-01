@@ -483,6 +483,8 @@ export default function contribute(
     blockUnclaimedGitCommitPush: cachedSettings.blockUnclaimedGitCommitPush,
     allowSharedLocalCheckoutCommit: cachedSettings.allowSharedLocalCheckoutCommit,
     retentionDays: cachedSettings.retentionDays,
+    hubRetentionDays: cachedSettings.hubRetentionDays,
+    requireHubAckBeforePrune: cachedSettings.requireHubAckBeforePrune,
     auditRetentionDays: cachedSettings.auditRetentionDays,
     dailyMemberBudgetUsd: cachedSettings.dailyMemberBudgetUsd,
     dailyWorkspaceBudgetUsd: cachedSettings.dailyWorkspaceBudgetUsd,
@@ -688,7 +690,12 @@ export default function contribute(
   const usageLedger = new UsageLedger({
     dataDir: secretStore.dataDir,
     getRetentionDays: () => cachedSettings.retentionDays,
+    getHubRetentionDays: () => cachedSettings.hubRetentionDays,
     getAuditRetentionDays: () => cachedSettings.auditRetentionDays,
+    getRequireHubAckBeforePrune: () => cachedSettings.requireHubAckBeforePrune,
+    // Phase 0: keep live host retention in standalone floor (90d) until Phase 1/2/3 uploads
+    // turn_events to Hub and enables requireHubAckBeforePrune.
+    getHubBindingState: () => "standalone",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     estimateTurnCost: (input) => modelsDevPricing.estimateTurnCost(input),
   });
@@ -700,6 +707,8 @@ export default function contribute(
       "blockUnclaimedGitCommitPush",
       "allowSharedLocalCheckoutCommit",
       "retentionDays",
+      "hubRetentionDays",
+      "requireHubAckBeforePrune",
       "auditRetentionDays",
       "dailyMemberBudgetUsd",
       "dailyWorkspaceBudgetUsd",

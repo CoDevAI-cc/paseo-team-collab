@@ -977,7 +977,185 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
   return undefined;
 }
 
-export const BOT_MEMORY_SCHEMA_VERSION = 20;
+export const BOT_MEMORY_SCHEMA_VERSION = 21;
+
+export const HUB_SYNC_STREAM_WATERMARK_ENTITY_ID = "__watermark__" as const;
+
+export type HubSyncStateStatus =
+  | "pending"
+  | "acked"
+  | "conflict"
+  | "rejected"
+  | "invalid"
+  | "oversized"
+  | "error"
+  | "watermark";
+
+export interface HubSyncStateRecord {
+  streamKey: string;
+  entityId: string;
+  status: HubSyncStateStatus;
+  fingerprint: string | null;
+  sourceUpdatedAt: string | null;
+  ackedAt: string | null;
+  lastAttemptAt: string | null;
+  lastErrorCode: string | null;
+  watermarkCursor: string | null;
+  updatedAt: string;
+}
+
+export interface UpsertHubSyncStateInput {
+  streamKey: string;
+  entityId: string;
+  status: HubSyncStateStatus;
+  fingerprint?: string | null;
+  sourceUpdatedAt?: string | null;
+  ackedAt?: string | null;
+  lastAttemptAt?: string | null;
+  lastErrorCode?: string | null;
+  watermarkCursor?: string | null;
+  updatedAt?: string;
+}
+
+const VALID_HUB_SYNC_STATE_STATUSES: ReadonlySet<string> = new Set<HubSyncStateStatus>([
+  "pending",
+  "acked",
+  "conflict",
+  "rejected",
+  "invalid",
+  "oversized",
+  "error",
+  "watermark",
+]);
+
+function normalizeHubSyncStateStatus(raw: unknown): HubSyncStateStatus {
+  if (typeof raw === "string" && VALID_HUB_SYNC_STATE_STATUSES.has(raw)) {
+    return raw as HubSyncStateStatus;
+  }
+  return "pending";
+}
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractBackupTimestampKey(name: string): string {
+  const match = /(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3}Z)?)/.exec(name);
+  return match ? match[1]! : "";
+}
+
+export function isPreMigrationBackupFilename(name: string, dbBase: string): boolean {
+  if (name.endsWith("-wal") || name.endsWith("-shm")) {
+    return false;
+  }
+  const escaped = escapeRegExp(dbBase);
+  const preVPattern = new RegExp(`^${escaped}\\.pre-v\\d+(?:[-.].*)?\\.bak$`);
+  const legacyBakPreVPattern = new RegExp(`^${escaped}\\.bak-pre-v\\d+(?:[-.].*)?$`);
+  return preVPattern.test(name) || legacyBakPreVPattern.test(name);
+}
+
+/**
+ * Globally rotates pre-migration SQLite backups across all schema versions
+ * (`<dbBase>.pre-v*.bak` and legacy `<dbBase>.bak-pre-v*`), retaining only
+ * the newest `maxRetain` entries and best-effort removing stale `-wal`/`-shm` sidecars.
+ */
+export function rotatePreMigrationBackups(
+  dbDir: string,
+  dbBase: string,
+  maxRetain = 2,
+  options?: { protectNames?: ReadonlySet<string> },
+): { kept: string[]; deleted: string[]; deletedSidecars: string[] } {
+  const keepCount = Math.max(0, Math.floor(maxRetain));
+  const protectNames = options?.protectNames;
+  const entries = fs.readdirSync(dbDir);
+  const candidates: Array<{ name: string; fullPath: string; mtimeMs: number; stampKey: string }> =
+    [];
+
+  for (const name of entries) {
+    if (!isPreMigrationBackupFilename(name, dbBase)) {
+      continue;
+    }
+    const fullPath = path.join(dbDir, name);
+    let mtimeMs = 0;
+    try {
+      const st = fs.statSync(fullPath);
+      if (!st.isFile()) continue;
+      mtimeMs = Number.isFinite(st.mtimeMs) ? st.mtimeMs : 0;
+    } catch {
+      continue;
+    }
+    candidates.push({
+      name,
+      fullPath,
+      mtimeMs,
+      stampKey: extractBackupTimestampKey(name),
+    });
+  }
+
+  candidates.sort((a, b) => {
+    if (b.mtimeMs !== a.mtimeMs) {
+      return b.mtimeMs - a.mtimeMs;
+    }
+    if (b.stampKey !== a.stampKey) {
+      return b.stampKey.localeCompare(a.stampKey);
+    }
+    return b.name.localeCompare(a.name);
+  });
+
+  // Always retain explicitly protected names (e.g. a backup just created before NTP clock skew).
+  const protectedKept = protectNames ? candidates.filter((c) => protectNames.has(c.name)) : [];
+  const unprotected = protectNames
+    ? candidates.filter((c) => !protectNames.has(c.name))
+    : candidates;
+  const remainingSlots = Math.max(0, keepCount - protectedKept.length);
+  const kept = [...protectedKept, ...unprotected.slice(0, remainingSlots)];
+  const keptSet = new Set(kept.map((c) => c.name));
+  const stale = unprotected.slice(remainingSlots);
+  const deleted: string[] = [];
+  const deletedSidecars: string[] = [];
+
+  for (const entry of stale) {
+    try {
+      fs.unlinkSync(entry.fullPath);
+      deleted.push(entry.name);
+    } catch {
+      // Best-effort backup rotation
+    }
+    for (const suffix of ["-wal", "-shm"] as const) {
+      const sidecarName = `${entry.name}${suffix}`;
+      const sidecarPath = `${entry.fullPath}${suffix}`;
+      if (!fs.existsSync(sidecarPath)) continue;
+      try {
+        fs.unlinkSync(sidecarPath);
+        deletedSidecars.push(sidecarName);
+      } catch {
+        // Best-effort sidecar cleanup
+      }
+    }
+  }
+
+  // Best-effort cleanup of orphan -wal/-shm sidecars whose parent backup is gone/stale.
+  for (const name of entries) {
+    for (const suffix of ["-wal", "-shm"] as const) {
+      if (!name.endsWith(suffix)) continue;
+      const baseName = name.slice(0, -suffix.length);
+      if (!isPreMigrationBackupFilename(baseName, dbBase) || keptSet.has(baseName)) {
+        continue;
+      }
+      if (deletedSidecars.includes(name)) {
+        continue;
+      }
+      try {
+        fs.unlinkSync(path.join(dbDir, name));
+        deletedSidecars.push(name);
+      } catch {
+        // Best-effort orphan sidecar cleanup
+      }
+    }
+  }
+
+  return { kept: kept.map((c) => c.name), deleted, deletedSidecars };
+}
 
 export class BotMemoryStore {
   readonly dbPath: string;
@@ -1010,25 +1188,24 @@ export class BotMemoryStore {
     this.initializeSchema();
   }
 
-  private createPreMigrationBackupIfNeeded(currentUserVersion: number): void {
+  private createPreMigrationBackupIfNeeded(currentUserVersion: number): string | null {
     if (currentUserVersion <= 0 || currentUserVersion >= BOT_MEMORY_SCHEMA_VERSION) {
-      return;
+      return null;
     }
     if (!fs.existsSync(this.dbPath)) {
-      return;
+      return null;
     }
     let size = 0;
     try {
       size = fs.statSync(this.dbPath).size;
     } catch {
-      return;
+      return null;
     }
     if (size <= 0) {
-      return;
+      return null;
     }
     const dbDir = path.dirname(this.dbPath);
     const dbBase = path.basename(this.dbPath);
-    const backupPrefix = `${dbBase}.pre-v${BOT_MEMORY_SCHEMA_VERSION}-`;
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     const rand = globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 12);
     let backupPath = `${this.dbPath}.pre-v${BOT_MEMORY_SCHEMA_VERSION}-${stamp}.bak`;
@@ -1039,6 +1216,7 @@ export class BotMemoryStore {
     }
     const tmpDir = path.join(dbDir, `.${dbBase}.bak-tmp-${process.pid}-${rand}`);
     const tmpFile = path.join(tmpDir, "snapshot.sqlite");
+    let createdName: string | null = null;
     try {
       fs.mkdirSync(tmpDir, { mode: 0o700 });
       try {
@@ -1054,20 +1232,7 @@ export class BotMemoryStore {
         // Ignore chmod error on non-POSIX filesystems
       }
       fs.renameSync(tmpFile, backupPath);
-
-      // Retain at most the 2 newest pre-vN backups to prevent crash-loop disk growth.
-      const backups = fs
-        .readdirSync(dbDir)
-        .filter((name) => name.startsWith(backupPrefix) && name.endsWith(".bak"))
-        .sort()
-        .reverse();
-      for (const stale of backups.slice(2)) {
-        try {
-          fs.unlinkSync(path.join(dbDir, stale));
-        } catch {
-          // Best-effort backup rotation
-        }
-      }
+      createdName = path.basename(backupPath);
     } catch (err) {
       // All additive schema changes are nullable columns/indexes; warn without blocking daemon startup.
       console.warn(
@@ -1081,6 +1246,7 @@ export class BotMemoryStore {
         // Best-effort temp directory cleanup
       }
     }
+    return createdName;
   }
 
   private initializeSchema(): void {
@@ -1093,7 +1259,19 @@ export class BotMemoryStore {
       | { user_version?: number }
       | undefined;
     const preMigrationVersion = Number(preMigrationVersionRow?.user_version ?? 0);
-    this.createPreMigrationBackupIfNeeded(preMigrationVersion);
+    const createdBackupName = this.createPreMigrationBackupIfNeeded(preMigrationVersion);
+    // Always run best-effort cross-version backup rotation on startup (even when already at
+    // current schema version or if VACUUM INTO failed) while protecting any freshly created backup.
+    try {
+      rotatePreMigrationBackups(
+        path.dirname(this.dbPath),
+        path.basename(this.dbPath),
+        2,
+        createdBackupName ? { protectNames: new Set([createdBackupName]) } : undefined,
+      );
+    } catch {
+      // Best-effort backup rotation
+    }
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS bot_threads (
         thread_id TEXT PRIMARY KEY,
@@ -1266,6 +1444,25 @@ export class BotMemoryStore {
       CREATE INDEX IF NOT EXISTS idx_bot_dispatches_running
         ON bot_dispatches(status, created_at ASC)
         WHERE status = 'running';
+
+      CREATE TABLE IF NOT EXISTS hub_sync_state (
+        stream_key TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        fingerprint TEXT,
+        source_updated_at TEXT,
+        acked_at TEXT,
+        last_attempt_at TEXT,
+        last_error_code TEXT,
+        watermark_cursor TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (stream_key, entity_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_hub_sync_state_stream_status
+        ON hub_sync_state(stream_key, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_hub_sync_state_acked
+        ON hub_sync_state(stream_key, acked_at)
+        WHERE acked_at IS NOT NULL;
 
       CREATE TABLE IF NOT EXISTS bot_tasks (
         task_id TEXT PRIMARY KEY,
@@ -5241,6 +5438,7 @@ export class BotMemoryStore {
     pendingHubReportOnly?: boolean;
     terminalOnly?: boolean;
     excludeSourceBotIds?: readonly string[];
+    excludeSyncedStreamKey?: string;
     limit?: number;
   }): BotDispatchRecord[] {
     if (this.closed) return [];
@@ -5276,6 +5474,18 @@ export class BotMemoryStore {
         args.push(...cleanExcludes);
       }
     }
+    if (options?.excludeSyncedStreamKey?.trim()) {
+      clauses.push(
+        `NOT EXISTS (
+           SELECT 1 FROM hub_sync_state hss
+           WHERE hss.stream_key = ?
+             AND hss.entity_id = bot_dispatches.dispatch_id
+             AND hss.status IN ('acked', 'conflict', 'rejected', 'invalid', 'oversized')
+             AND hss.source_updated_at = bot_dispatches.updated_at
+         )`,
+      );
+      args.push(options.excludeSyncedStreamKey.trim());
+    }
     const bounded = Number.isFinite(options?.limit)
       ? Math.max(1, Math.min(500, Math.floor(options!.limit!)))
       : 100;
@@ -5293,12 +5503,17 @@ export class BotMemoryStore {
 
   listPendingHubReportDispatches(
     limit = 100,
-    options?: { terminalOnly?: boolean; excludeSourceBotIds?: readonly string[] },
+    options?: {
+      terminalOnly?: boolean;
+      excludeSourceBotIds?: readonly string[];
+      excludeSyncedStreamKey?: string;
+    },
   ): BotDispatchRecord[] {
     return this.listDispatchesByRecipe({
       pendingHubReportOnly: true,
       terminalOnly: options?.terminalOnly,
       excludeSourceBotIds: options?.excludeSourceBotIds,
+      excludeSyncedStreamKey: options?.excludeSyncedStreamKey,
       limit,
     });
   }
@@ -5464,6 +5679,362 @@ export class BotMemoryStore {
             ? lockedStmt.run(timestamp, dispatchId, expectedUpdatedAt)
             : unlockedStmt.run(timestamp, dispatchId);
         updated += Number(res.changes ?? 0);
+      }
+      if (updated > 0) {
+        this.bumpTaskWriteGen();
+      }
+      return updated;
+    });
+  }
+
+  private mapHubSyncStateRow(row: Record<string, unknown>): HubSyncStateRecord {
+    return {
+      streamKey: String(row.stream_key ?? ""),
+      entityId: String(row.entity_id ?? ""),
+      status: normalizeHubSyncStateStatus(row.status),
+      fingerprint: typeof row.fingerprint === "string" ? row.fingerprint : null,
+      sourceUpdatedAt: typeof row.source_updated_at === "string" ? row.source_updated_at : null,
+      ackedAt: typeof row.acked_at === "string" ? row.acked_at : null,
+      lastAttemptAt: typeof row.last_attempt_at === "string" ? row.last_attempt_at : null,
+      lastErrorCode: typeof row.last_error_code === "string" ? row.last_error_code : null,
+      watermarkCursor: typeof row.watermark_cursor === "string" ? row.watermark_cursor : null,
+      updatedAt: String(row.updated_at ?? ""),
+    };
+  }
+
+  getHubSyncState(streamKey: string, entityId: string): HubSyncStateRecord | null {
+    if (this.closed) return null;
+    const cleanStream = streamKey.trim();
+    const cleanEntity = entityId.trim();
+    if (!cleanStream || !cleanEntity) return null;
+    const row = this.db
+      .prepare(
+        `SELECT stream_key, entity_id, status, fingerprint, source_updated_at,
+                acked_at, last_attempt_at, last_error_code, watermark_cursor, updated_at
+         FROM hub_sync_state
+         WHERE stream_key = ? AND entity_id = ?`,
+      )
+      .get(cleanStream, cleanEntity) as Record<string, unknown> | undefined;
+    return row ? this.mapHubSyncStateRow(row) : null;
+  }
+
+  listHubSyncStates(
+    streamKey: string,
+    options?: {
+      entityIds?: readonly string[];
+      statuses?: readonly HubSyncStateStatus[];
+      limit?: number;
+    },
+  ): HubSyncStateRecord[] {
+    if (this.closed) return [];
+    const cleanStream = streamKey.trim();
+    if (!cleanStream) return [];
+    const statuses =
+      options?.statuses !== undefined
+        ? Array.from(new Set(options.statuses.map((s) => normalizeHubSyncStateStatus(s))))
+        : undefined;
+    if (statuses !== undefined && statuses.length === 0) {
+      return [];
+    }
+    const entityIds =
+      options?.entityIds !== undefined
+        ? Array.from(new Set(options.entityIds.map((id) => id.trim()).filter(Boolean)))
+        : undefined;
+    if (entityIds !== undefined && entityIds.length === 0) {
+      return [];
+    }
+    const hasLimit = options?.limit !== undefined && Number.isFinite(options.limit);
+    const boundedLimit = hasLimit ? Math.max(1, Math.min(5000, Math.floor(options!.limit!))) : null;
+    const cols = `stream_key, entity_id, status, fingerprint, source_updated_at,
+                  acked_at, last_attempt_at, last_error_code, watermark_cursor, updated_at`;
+
+    if (entityIds === undefined) {
+      const clauses = ["stream_key = ?"];
+      const args: Array<string | number> = [cleanStream];
+      if (statuses) {
+        clauses.push(`status IN (${statuses.map(() => "?").join(", ")})`);
+        args.push(...statuses);
+      }
+      const limitSql = boundedLimit !== null ? " LIMIT ?" : "";
+      if (boundedLimit !== null) args.push(boundedLimit);
+      const rows = this.db
+        .prepare(
+          `SELECT ${cols} FROM hub_sync_state WHERE ${clauses.join(" AND ")} ORDER BY updated_at DESC${limitSql}`,
+        )
+        .all(...args) as Record<string, unknown>[];
+      return rows.map((r) => this.mapHubSyncStateRow(r));
+    }
+
+    const out: HubSyncStateRecord[] = [];
+    const chunkSize = 500;
+    for (let i = 0; i < entityIds.length; i += chunkSize) {
+      const chunk = entityIds.slice(i, i + chunkSize);
+      const clauses = ["stream_key = ?", `entity_id IN (${chunk.map(() => "?").join(", ")})`];
+      const args: Array<string | number> = [cleanStream, ...chunk];
+      if (statuses) {
+        clauses.push(`status IN (${statuses.map(() => "?").join(", ")})`);
+        args.push(...statuses);
+      }
+      const rows = this.db
+        .prepare(`SELECT ${cols} FROM hub_sync_state WHERE ${clauses.join(" AND ")}`)
+        .all(...args) as Record<string, unknown>[];
+      for (const r of rows) {
+        out.push(this.mapHubSyncStateRow(r));
+      }
+    }
+    if (boundedLimit !== null && out.length > boundedLimit) {
+      out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      return out.slice(0, boundedLimit);
+    }
+    return out;
+  }
+
+  upsertHubSyncState(input: UpsertHubSyncStateInput): void {
+    this.upsertHubSyncStates([input]);
+  }
+
+  upsertHubSyncStates(inputs: readonly UpsertHubSyncStateInput[]): number {
+    if (this.closed || inputs.length === 0) return 0;
+    const nowIso = new Date().toISOString();
+    return this.withImmediateTx(() => {
+      const stmt = this.db.prepare(
+        `INSERT INTO hub_sync_state (
+           stream_key, entity_id, status, fingerprint, source_updated_at,
+           acked_at, last_attempt_at, last_error_code, watermark_cursor, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(stream_key, entity_id) DO UPDATE SET
+           status = excluded.status,
+           fingerprint = excluded.fingerprint,
+           source_updated_at = excluded.source_updated_at,
+           acked_at = CASE WHEN excluded.status = 'acked' THEN COALESCE(excluded.acked_at, hub_sync_state.acked_at, excluded.updated_at) ELSE NULL END,
+           last_attempt_at = COALESCE(excluded.last_attempt_at, hub_sync_state.last_attempt_at),
+           last_error_code = excluded.last_error_code,
+           watermark_cursor = COALESCE(excluded.watermark_cursor, hub_sync_state.watermark_cursor),
+           updated_at = excluded.updated_at`,
+      );
+      let written = 0;
+      for (const input of inputs) {
+        const cleanStream = input.streamKey.trim();
+        const cleanEntity = input.entityId.trim();
+        if (!cleanStream || !cleanEntity) continue;
+        stmt.run(
+          cleanStream,
+          cleanEntity,
+          normalizeHubSyncStateStatus(input.status),
+          input.fingerprint ?? null,
+          input.sourceUpdatedAt ?? null,
+          input.ackedAt ?? null,
+          input.lastAttemptAt ?? null,
+          input.lastErrorCode ?? null,
+          input.watermarkCursor ?? null,
+          input.updatedAt?.trim() || nowIso,
+        );
+        written += 1;
+      }
+      return written;
+    });
+  }
+
+  deleteHubSyncState(streamKey: string, entityId: string): boolean {
+    if (this.closed) return false;
+    const cleanStream = streamKey.trim();
+    const cleanEntity = entityId.trim();
+    if (!cleanStream || !cleanEntity) return false;
+    const res = this.db
+      .prepare(`DELETE FROM hub_sync_state WHERE stream_key = ? AND entity_id = ?`)
+      .run(cleanStream, cleanEntity) as { changes?: number };
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  countHubSyncStates(
+    streamKey: string,
+    options?: { statuses?: readonly HubSyncStateStatus[] },
+  ): number {
+    if (this.closed) return 0;
+    const cleanStream = streamKey.trim();
+    if (!cleanStream) return 0;
+    const statuses =
+      options?.statuses !== undefined
+        ? Array.from(new Set(options.statuses.map((s) => normalizeHubSyncStateStatus(s))))
+        : undefined;
+    if (statuses !== undefined && statuses.length === 0) {
+      return 0;
+    }
+    const clauses = ["stream_key = ?", "entity_id != ?"];
+    const args: Array<string | number> = [cleanStream, HUB_SYNC_STREAM_WATERMARK_ENTITY_ID];
+    if (statuses) {
+      clauses.push(`status IN (${statuses.map(() => "?").join(", ")})`);
+      args.push(...statuses);
+    }
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM hub_sync_state WHERE ${clauses.join(" AND ")}`)
+      .get(...args) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  getHubSyncWatermark(streamKey: string): string | null {
+    const rec = this.getHubSyncState(streamKey, HUB_SYNC_STREAM_WATERMARK_ENTITY_ID);
+    return rec?.watermarkCursor ?? null;
+  }
+
+  private isCursorStrictlyNewer(nextCursor: string, prevCursor: string | null): boolean {
+    if (!prevCursor) return true;
+    const nextMs = Date.parse(nextCursor);
+    const prevMs = Date.parse(prevCursor);
+    if (Number.isFinite(nextMs) && Number.isFinite(prevMs)) {
+      return nextMs > prevMs;
+    }
+    return nextCursor > prevCursor;
+  }
+
+  private advanceHubSyncWatermarkInner(
+    cleanStream: string,
+    cleanCursor: string,
+    timestamp: string,
+  ): boolean {
+    const existingRow = this.db
+      .prepare(`SELECT watermark_cursor FROM hub_sync_state WHERE stream_key = ? AND entity_id = ?`)
+      .get(cleanStream, HUB_SYNC_STREAM_WATERMARK_ENTITY_ID) as
+      | { watermark_cursor?: string | null }
+      | undefined;
+    const prevCursor =
+      typeof existingRow?.watermark_cursor === "string" ? existingRow.watermark_cursor : null;
+    if (!this.isCursorStrictlyNewer(cleanCursor, prevCursor)) {
+      return false;
+    }
+    this.db
+      .prepare(
+        `INSERT INTO hub_sync_state (
+           stream_key, entity_id, status, fingerprint, source_updated_at,
+           acked_at, last_attempt_at, last_error_code, watermark_cursor, updated_at
+         ) VALUES (?, ?, 'watermark', NULL, NULL, NULL, NULL, NULL, ?, ?)
+         ON CONFLICT(stream_key, entity_id) DO UPDATE SET
+           status = 'watermark',
+           watermark_cursor = excluded.watermark_cursor,
+           updated_at = excluded.updated_at`,
+      )
+      .run(cleanStream, HUB_SYNC_STREAM_WATERMARK_ENTITY_ID, cleanCursor, timestamp);
+    return true;
+  }
+
+  /**
+   * Monotonically advances the stream watermark cursor; ignores older/equal cursors.
+   */
+  advanceHubSyncWatermark(streamKey: string, cursor: string, updatedAt?: string): boolean {
+    if (this.closed) return false;
+    const cleanStream = streamKey.trim();
+    const cleanCursor = cursor.trim();
+    if (!cleanStream || !cleanCursor) return false;
+    const timestamp = updatedAt?.trim() || new Date().toISOString();
+    return this.withImmediateTx(() =>
+      this.advanceHubSyncWatermarkInner(cleanStream, cleanCursor, timestamp),
+    );
+  }
+
+  setHubSyncWatermark(streamKey: string, cursor: string, updatedAt?: string): boolean {
+    return this.advanceHubSyncWatermark(streamKey, cursor, updatedAt);
+  }
+
+  /**
+   * Atomically marks recipe dispatches as reported in `bot_dispatches` (with optimistic `updated_at`
+   * locking), records persistent `status='acked'` rows in `hub_sync_state`, and monotonically
+   * advances the stream watermark (`max(completed_at ?? updated_at)`) within one transaction.
+   */
+  markDispatchesHubReportedWithSyncState(
+    entries: ReadonlyArray<{
+      dispatchId: string;
+      expectedUpdatedAt?: string | null;
+      fingerprint?: string | null;
+      watermarkCursor?: string | null;
+    }>,
+    reportedAt?: string,
+    streamKey = "recipe_runs",
+  ): number {
+    if (this.closed || entries.length === 0) return 0;
+    const cleanStream = streamKey.trim() || "recipe_runs";
+    const deduped = new Map<
+      string,
+      {
+        expectedUpdatedAt: string | null;
+        fingerprint: string | null;
+        watermarkCursor: string | null;
+      }
+    >();
+    for (const entry of entries) {
+      const dispatchId = entry.dispatchId.trim();
+      if (!dispatchId) continue;
+      const expectedUpdatedAt = entry.expectedUpdatedAt?.trim() || null;
+      const fingerprint = entry.fingerprint?.trim() || null;
+      const watermarkCursor = entry.watermarkCursor?.trim() || null;
+      if (!deduped.has(dispatchId) || expectedUpdatedAt !== null) {
+        deduped.set(dispatchId, { expectedUpdatedAt, fingerprint, watermarkCursor });
+      }
+    }
+    if (deduped.size === 0) return 0;
+    const timestamp = reportedAt?.trim() || new Date().toISOString();
+    return this.withImmediateTx(() => {
+      let updated = 0;
+      let maxCursor: string | null = null;
+      const lockedStmt = this.db.prepare(
+        `UPDATE bot_dispatches
+         SET hub_reported_at = ?
+         WHERE dispatch_id = ? AND updated_at = ? AND hub_reported_at IS NULL`,
+      );
+      const unlockedStmt = this.db.prepare(
+        `UPDATE bot_dispatches
+         SET hub_reported_at = ?
+         WHERE dispatch_id = ? AND hub_reported_at IS NULL`,
+      );
+      const selectCursorStmt = this.db.prepare(
+        `SELECT COALESCE(completed_at, updated_at) AS cursor_ts FROM bot_dispatches WHERE dispatch_id = ?`,
+      );
+      const upsertStateStmt = this.db.prepare(
+        `INSERT INTO hub_sync_state (
+           stream_key, entity_id, status, fingerprint, source_updated_at,
+           acked_at, last_attempt_at, last_error_code, watermark_cursor, updated_at
+         ) VALUES (?, ?, 'acked', ?, ?, ?, ?, NULL, NULL, ?)
+         ON CONFLICT(stream_key, entity_id) DO UPDATE SET
+           status = 'acked',
+           fingerprint = excluded.fingerprint,
+           source_updated_at = excluded.source_updated_at,
+           acked_at = excluded.acked_at,
+           last_attempt_at = excluded.last_attempt_at,
+           last_error_code = NULL,
+           updated_at = excluded.updated_at`,
+      );
+      for (const [dispatchId, meta] of deduped) {
+        const res =
+          meta.expectedUpdatedAt !== null
+            ? lockedStmt.run(timestamp, dispatchId, meta.expectedUpdatedAt)
+            : unlockedStmt.run(timestamp, dispatchId);
+        const changes = Number(res.changes ?? 0);
+        if (changes > 0) {
+          updated += changes;
+          upsertStateStmt.run(
+            cleanStream,
+            dispatchId,
+            meta.fingerprint,
+            meta.expectedUpdatedAt,
+            timestamp,
+            timestamp,
+            timestamp,
+          );
+          let candidateCursor = meta.watermarkCursor;
+          if (!candidateCursor) {
+            const row = selectCursorStmt.get(dispatchId) as
+              | { cursor_ts?: string | null }
+              | undefined;
+            if (typeof row?.cursor_ts === "string" && row.cursor_ts.trim()) {
+              candidateCursor = row.cursor_ts.trim();
+            }
+          }
+          if (candidateCursor && this.isCursorStrictlyNewer(candidateCursor, maxCursor)) {
+            maxCursor = candidateCursor;
+          }
+        }
+      }
+      if (maxCursor) {
+        this.advanceHubSyncWatermarkInner(cleanStream, maxCursor, timestamp);
       }
       if (updated > 0) {
         this.bumpTaskWriteGen();
