@@ -1505,7 +1505,13 @@ export function BotGraphScreen({
     }
     if (selection.kind === "bot") {
       const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
-      return fresh ? { kind: "bot", bot: fresh } : null;
+      return fresh
+        ? {
+            kind: "bot",
+            bot: fresh,
+            ...(selection.initialTab ? { initialTab: selection.initialTab } : {}),
+          }
+        : null;
     }
     if (selection.kind === "bot_schedules") {
       const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
