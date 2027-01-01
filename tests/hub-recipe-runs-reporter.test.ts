@@ -146,14 +146,18 @@ function makeSampleItem(index: number, missTags: string[] | null = null): Recipe
 }
 
 describe("hub-recipe-runs-reporter (P3-3a)", () => {
-  it("keeps SQLite schema version at v18 with no migrations", () => {
+  it("migrates bots.sqlite to v21 with hub_sync_state table", () => {
     const { memoryStore, usageLedger, botStore } = setupStores();
-    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(20);
+    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(21);
     const db = new DatabaseSync(path.join(botStore.botsRootDir, "bots.sqlite"), { readOnly: true });
     try {
       const ver = (db.prepare("PRAGMA user_version").get() as { user_version: number })
         .user_version;
-      expect(ver).toBe(20);
+      expect(ver).toBe(21);
+      const tbl = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'hub_sync_state'")
+        .get() as { name?: string } | undefined;
+      expect(tbl?.name).toBe("hub_sync_state");
     } finally {
       db.close();
     }

@@ -358,8 +358,8 @@ describe("P1b-2 PR-B: server bottom delegation live card queue, flush & dedup pe
       .user_version;
     dbBefore.close();
 
-    expect(verBefore).toBe(20);
-    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(20);
+    expect(verBefore).toBe(21);
+    expect(BOT_MEMORY_SCHEMA_VERSION).toBe(21);
     expect(colsBefore).toHaveLength(33);
 
     const harness = createFooterTestPaseo();
@@ -409,7 +409,7 @@ describe("P1b-2 PR-B: server bottom delegation live card queue, flush & dedup pe
       .user_version;
     dbAfter.close();
 
-    expect(verAfter).toBe(20);
+    expect(verAfter).toBe(21);
     expect(tablesAfter).toEqual(tablesBefore);
     expect(colsAfter).toHaveLength(33);
   });
