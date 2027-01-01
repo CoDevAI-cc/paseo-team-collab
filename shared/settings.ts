@@ -810,11 +810,37 @@ export type TeamMetadataEntry = z.infer<typeof TeamMetadataEntrySchema>;
 export const HostAdminMemberIdsSchema = z.array(TeamMemberIdSchema).max(64);
 export type HostAdminMemberIds = z.infer<typeof HostAdminMemberIdsSchema>;
 
+export const STANDALONE_RETENTION_DAYS_DEFAULT = 90 as const;
+export const HUB_BOUND_RETENTION_DAYS_DEFAULT = 30 as const;
+export const HUB_BOUND_RETENTION_DAYS_MIN = 7 as const;
+export const HUB_BOUND_RETENTION_DAYS_MAX = 3650 as const;
+
+export const HubRetentionDaysSchema = z
+  .number()
+  .int()
+  .min(HUB_BOUND_RETENTION_DAYS_MIN)
+  .max(HUB_BOUND_RETENTION_DAYS_MAX);
+
+export function validateHubRetentionDays(
+  raw: unknown,
+): { ok: true; value: number } | { ok: false; error: string } {
+  const parsed = HubRetentionDaysSchema.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: `hubRetentionDays must be an integer between ${HUB_BOUND_RETENTION_DAYS_MIN} and ${HUB_BOUND_RETENTION_DAYS_MAX}`,
+    };
+  }
+  return { ok: true, value: parsed.data };
+}
+
 export const TeamCollabPoliciesSchema = z.object({
   enforceWorktreeOnCreate: z.boolean().default(true),
   blockUnclaimedGitCommitPush: z.boolean().default(true),
   allowSharedLocalCheckoutCommit: z.boolean().default(false),
-  retentionDays: z.number().int().min(7).max(3650).default(90),
+  retentionDays: z.number().int().min(7).max(3650).default(STANDALONE_RETENTION_DAYS_DEFAULT),
+  hubRetentionDays: HubRetentionDaysSchema.optional(),
+  requireHubAckBeforePrune: z.boolean().optional(),
   auditRetentionDays: z.number().int().min(7).max(3650).optional(),
   dailyMemberBudgetUsd: z.number().min(0).max(100000).optional(),
   dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).optional(),
@@ -846,7 +872,17 @@ export const TeamCollabSettingsSchema = z.object({
   enforceWorktreeOnCreate: z.boolean().catch(true).default(true),
   blockUnclaimedGitCommitPush: z.boolean().catch(true).default(true),
   allowSharedLocalCheckoutCommit: z.boolean().catch(false).default(false),
-  retentionDays: z.number().int().min(7).max(3650).catch(90).default(90),
+  retentionDays: z
+    .number()
+    .int()
+    .min(7)
+    .max(3650)
+    .catch(STANDALONE_RETENTION_DAYS_DEFAULT)
+    .default(STANDALONE_RETENTION_DAYS_DEFAULT),
+  hubRetentionDays: HubRetentionDaysSchema.catch(HUB_BOUND_RETENTION_DAYS_DEFAULT).default(
+    HUB_BOUND_RETENTION_DAYS_DEFAULT,
+  ),
+  requireHubAckBeforePrune: z.boolean().catch(false).default(false),
   auditRetentionDays: z.number().int().min(7).max(3650).catch(180).default(180),
   dailyMemberBudgetUsd: z.number().min(0).max(100000).catch(0).default(0),
   dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).catch(0).default(0),
@@ -917,7 +953,9 @@ export const DEFAULT_TEAM_COLLAB_SETTINGS: TeamCollabSettings = {
   enforceWorktreeOnCreate: true,
   blockUnclaimedGitCommitPush: true,
   allowSharedLocalCheckoutCommit: false,
-  retentionDays: 90,
+  retentionDays: STANDALONE_RETENTION_DAYS_DEFAULT,
+  hubRetentionDays: HUB_BOUND_RETENTION_DAYS_DEFAULT,
+  requireHubAckBeforePrune: false,
   auditRetentionDays: 180,
   dailyMemberBudgetUsd: 0,
   dailyWorkspaceBudgetUsd: 0,
