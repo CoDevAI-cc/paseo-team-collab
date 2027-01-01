@@ -10678,32 +10678,83 @@ function buildShowcaseBotTopologyCommandCenterV3(
       const owner = threadOwnerPool[idx % threadOwnerPool.length]!;
       const num = idx + 6;
       const threadId = `thr-cc-gen-${String(num).padStart(2, "0")}`;
-      const isSchedule = idx % 4 === 0;
-      const isDelegation = !isSchedule && idx % 3 === 0;
+      const isOps = owner.botId === "acme-ops";
       let kind: "human" | "delegation" | "schedule" = "human";
       let triggerSource: "member" | "delegation" | "schedule" = "member";
-      if (isSchedule) {
-        kind = "schedule";
-        triggerSource = "schedule";
-      } else if (isDelegation) {
-        kind = "delegation";
-        triggerSource = "delegation";
+      let lifecycleState: "active" | "ready_to_archive" =
+        idx % 5 === 0 ? "ready_to_archive" : "active";
+      let runtimeStatus: "idle" | "running" | "delegation_waiting" | "unread" =
+        idx === 1 || idx === 2 ? "running" : "idle";
+      let title = `Follow-up thread #${num}`;
+      let ageMinutes = 100 + idx * 12;
+      let waitingSince: string | null = null;
+      let waitingDurationMs: number | null = null;
+
+      if (isOps) {
+        if (idx === 0) {
+          kind = "delegation";
+          triggerSource = "delegation";
+          lifecycleState = "active";
+          runtimeStatus = "delegation_waiting";
+          title = "Await staging secret rotation confirmation";
+          ageMinutes = 18;
+          waitingSince = pastIso(18);
+          waitingDurationMs = 18 * 60_000;
+        } else if (idx === 5 || idx === 10) {
+          kind = "delegation";
+          triggerSource = "delegation";
+          lifecycleState = "active";
+          runtimeStatus = "running";
+          title = idx === 5 ? "Verify blue-green health probe" : "Sync runner image digests";
+          ageMinutes = idx === 5 ? 12 : 24;
+        } else if (idx >= 15 && idx <= 45) {
+          kind = "delegation";
+          triggerSource = "delegation";
+          lifecycleState = "ready_to_archive";
+          runtimeStatus = "idle";
+          title = `Settled rollout check #${num}`;
+          ageMinutes = idx >= 30 ? 3120 + (idx - 30) * 180 : 180 + (idx - 15) * 20;
+        } else if (idx >= 50 && idx <= 65) {
+          kind = "human";
+          triggerSource = "member";
+          lifecycleState = "ready_to_archive";
+          runtimeStatus = "idle";
+          title = `Resolved ops handoff #${num}`;
+          ageMinutes = 3600 + (idx - 50) * 240;
+        } else {
+          kind = idx === 75 ? "schedule" : "human";
+          triggerSource = idx === 75 ? "schedule" : "member";
+          lifecycleState = "active";
+          runtimeStatus = idx === 70 ? "unread" : "idle";
+          title = idx === 70 ? "Pinned runbook review checklist" : `Ops standby thread #${num}`;
+          ageMinutes = 260 + (idx - 70) * 35;
+        }
+      } else {
+        const isSchedule = idx % 4 === 0;
+        const isDelegation = !isSchedule && idx % 3 === 0;
+        if (isSchedule) {
+          kind = "schedule";
+          triggerSource = "schedule";
+        } else if (isDelegation) {
+          kind = "delegation";
+          triggerSource = "delegation";
+        }
       }
       return {
         nodeKey: `thread:${threadId}`,
         threadId,
         botId: owner.botId,
         agentId: owner.agentId,
-        title: `Follow-up thread #${num}`,
+        title,
         kind,
         isPrimary: false,
-        lifecycleState: idx % 5 === 0 ? "ready_to_archive" : "active",
-        runtimeStatus: idx === 1 || idx === 2 ? "running" : "idle",
+        lifecycleState,
+        runtimeStatus,
         needsReply: false,
         triggerSource,
-        waitingSince: null,
-        waitingDurationMs: null,
-        lastActivityAt: pastIso(100 + idx * 12),
+        waitingSince,
+        waitingDurationMs,
+        lastActivityAt: pastIso(ageMinutes),
         taskCount: idx % 2,
         outboundCount: 0,
         foldedTaskCount: 0,
@@ -10888,7 +10939,24 @@ function buildShowcaseBotTopologyCommandCenterV3(
         dedupedTaskCount: 2,
         severity: "danger",
         rootTaskIds: ["tsk_cc_01"],
-        items: [],
+        items: [
+          {
+            kind: "delegation",
+            id: "del_cc_ops_01",
+            title: "Verify staging blueprint import permissions",
+            status: "running",
+            rootTaskId: "tsk_cc_01",
+            createdAt: pastIso(32),
+          },
+          {
+            kind: "task",
+            id: "tsk_cc_01_sub_ops",
+            title: "Staging token rotation approval",
+            status: "blocked",
+            rootTaskId: "tsk_cc_01",
+            createdAt: pastIso(48),
+          },
+        ],
       },
       ...visibleWorkspaces.map((ws) => ({
         edgeKey: `e:${ws.ownerId}->${ws.nodeKey}`,

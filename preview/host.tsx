@@ -1485,7 +1485,40 @@ export function initShowcaseHostRegistry(): void {
       },
       getBot: async (input) => {
         const found = previewBots.find((b) => b.bot.id === input.botId) ?? null;
-        return { found: Boolean(found), summary: found };
+        if (found) {
+          return { found: true, summary: found };
+        }
+        const ccState = getCcPreviewTriageState();
+        const ccTopo = buildShowcaseBotTopology(hostId, { density: "cc_v3", mode: "live" });
+        const ccBotNode = ccTopo.bots.find((b) => b.botId === input.botId);
+        if (!ccBotNode) {
+          return { found: false, summary: null };
+        }
+        const activeThreads = buildCcPreviewBotThreads(ccTopo, input.botId, ccState);
+        const baseTemplate = SHOWCASE_BOTS[0]!;
+        return {
+          found: true,
+          summary: {
+            ...baseTemplate,
+            hostId,
+            status: ccBotNode.status,
+            unreadCount: 0,
+            activeThreadCount: activeThreads.length,
+            canEdit: true,
+            threads: activeThreads,
+            bot: {
+              ...baseTemplate.bot,
+              id: ccBotNode.botId,
+              name: ccBotNode.name,
+              shortName: ccBotNode.shortName ?? undefined,
+              scope: ccBotNode.scope,
+              ownerMemberId: ccBotNode.ownerMemberId ?? "acme-owner",
+              teamSlug: ccBotNode.teamSlug ?? null,
+              avatar: ccBotNode.avatar,
+              primaryAgentId: ccBotNode.primaryAgentId,
+            },
+          },
+        };
       },
       createBot: async (input) => {
         const botId = input.id ?? `custom-bot-${Date.now()}`;
@@ -1976,6 +2009,44 @@ export function initShowcaseHostRegistry(): void {
       updateBotThread: async (input) => {
         const nowIso = new Date().toISOString();
         const liveBot = previewBots.find((b) => b.bot.id === input.botId) ?? null;
+        if (!liveBot && resolvePreviewBotGraphDensity() === "cc_v3") {
+          const ccState = getCcPreviewTriageState();
+          const ccTopo = buildShowcaseBotTopology(hostId, { density: "cc_v3", mode: "live" });
+          const current = buildCcPreviewBotThreads(ccTopo, input.botId, ccState);
+          const target = current.find((t) => t.threadId === input.threadId);
+          if (!target) {
+            throw new Error(`Thread '${input.threadId}' not found on bot '${input.botId}'`);
+          }
+          if (input.pinned === true) {
+            ccState.pinnedById.set(input.threadId, nowIso);
+          } else if (input.pinned === false) {
+            ccState.pinnedById.set(input.threadId, null);
+          }
+          if (input.archived === true) {
+            ccState.archivedIds.add(input.threadId);
+          } else if (input.archived === false) {
+            ccState.archivedIds.delete(input.threadId);
+          }
+          const nextActive = buildCcPreviewBotThreads(ccTopo, input.botId, ccState);
+          let nextPinnedAt: string | null | undefined = target.pinnedAt;
+          if (input.pinned === true) {
+            nextPinnedAt = nowIso;
+          } else if (input.pinned === false) {
+            nextPinnedAt = null;
+          }
+          const updatedThread: BotThreadSummary = {
+            ...target,
+            pinnedAt: nextPinnedAt,
+            archivedAt: input.archived === true ? nowIso : null,
+          };
+          notifyBotTasksChanged();
+          return {
+            ok: true,
+            thread: nextActive.find((t) => t.threadId === input.threadId) ?? updatedThread,
+            activeThreads: nextActive,
+            archivedThreads: input.archived === true ? [updatedThread] : [],
+          };
+        }
         const baseBrain = buildShowcaseBotBrain(input.botId);
         let activeList: BotThreadSummary[] = liveBot
           ? liveBot.threads.map((t) => ({ ...t }))
@@ -2093,6 +2164,48 @@ export function initShowcaseHostRegistry(): void {
         };
       },
       batchArchiveBotThreads: async (input) => {
+        if (
+          !previewBots.some((b) => b.bot.id === input.botId) &&
+          resolvePreviewBotGraphDensity() === "cc_v3"
+        ) {
+          const ccState = getCcPreviewTriageState();
+          const ccTopo = buildShowcaseBotTopology(hostId, { density: "cc_v3", mode: "live" });
+          const current = buildCcPreviewBotThreads(ccTopo, input.botId, ccState);
+          const targetIds =
+            input.mode.kind === "ids"
+              ? input.mode.threadIds
+              : current
+                  .filter(
+                    (t) =>
+                      !t.isPrimary && t.kind === "delegation" && Boolean(t.delegationSettledAt),
+                  )
+                  .map((t) => t.threadId);
+          const archivedThreadIds: string[] = [];
+          const failed: Array<{ threadId: string; error: string }> = [];
+          const nowIso = new Date().toISOString();
+          targetIds.forEach((id) => {
+            const thr = current.find((t) => t.threadId === id);
+            if (!thr) {
+              failed.push({ threadId: id, error: "Thread not found" });
+            } else if (thr.isPrimary) {
+              failed.push({ threadId: id, error: "Cannot batch-archive the primary thread" });
+            } else {
+              ccState.archivedIds.add(id);
+              archivedThreadIds.push(id);
+            }
+          });
+          notifyBotTasksChanged();
+          const nextActive = buildCcPreviewBotThreads(ccTopo, input.botId, ccState);
+          return {
+            ok: failed.length === 0,
+            archivedThreadIds,
+            failed,
+            activeThreads: nextActive,
+            archivedThreads: current
+              .filter((t) => archivedThreadIds.includes(t.threadId))
+              .map((t) => ({ ...t, archivedAt: nowIso, archivedReason: "user" as const })),
+          };
+        }
         const brain = buildShowcaseBotBrain(input.botId);
         const nowIso = new Date().toISOString();
         const targetIds =
@@ -2219,6 +2332,59 @@ export function initShowcaseHostRegistry(): void {
       },
       getBotTask: async (input) => {
         const found = previewTasks.find((t) => t.taskId === input.taskId) ?? null;
+        if (!found && resolvePreviewBotGraphDensity() === "cc_v3") {
+          const ccState = getCcPreviewTriageState();
+          const ccTopo = buildShowcaseBotTopology(hostId, { density: "cc_v3", mode: "live" });
+          const ccTask = (ccTopo.tasks ?? []).find((t) => t.taskId === input.taskId);
+          if (ccTask) {
+            let delId: string | null = null;
+            if (ccTask.taskId === "tsk_cc_01_sub_ops") {
+              delId = "del_cc_ops_01";
+            } else if (ccTask.taskId === "tsk_cc_09") {
+              delId = "del_cc_ops_02";
+            }
+            const activeDel =
+              delId && !ccState.canceledDelegationIds.has(delId)
+                ? [
+                    {
+                      delegationId: delId,
+                      callerAgentId: "ag-cc-coo-main",
+                      botId: ccTask.ownerBotId,
+                      botThreadId: ccTask.threadId ?? "thr-cc-ops-1",
+                      botAgentId: "ag-cc-ops-main",
+                      status: "running" as const,
+                      attemptIndex: 1,
+                      callbackDelivered: false,
+                      createdAt: ccTopo.generatedAt,
+                      updatedAt: ccTopo.generatedAt,
+                    },
+                  ]
+                : [];
+            return {
+              found: true,
+              canEdit: Boolean(input.actorMemberId),
+              detail: {
+                task: {
+                  taskId: ccTask.taskId,
+                  rootTaskId: ccTask.rootTaskId,
+                  title: ccTask.title,
+                  status: ccTask.status,
+                  ownerBotId: ccTask.ownerBotId,
+                  createdAt: ccTopo.generatedAt,
+                  updatedAt: ccTopo.generatedAt,
+                },
+                events: [],
+                links: [],
+                childTasks: [],
+                deliverables: [],
+                completedItems: [],
+                delegations: activeDel,
+                outboundDelegations: [],
+                decisions: [],
+              } as never,
+            };
+          }
+        }
         return {
           found: Boolean(found),
           detail: found
@@ -2725,11 +2891,14 @@ export function initShowcaseHostRegistry(): void {
             return tk;
           }),
         ];
-        const patchedThreads = (localized.threads ?? []).map((thr) =>
-          ccSettledThreads?.has(thr.threadId)
-            ? { ...thr, needsReply: false, runtimeStatus: "idle" as const }
-            : thr,
-        );
+        const ccState = getCcPreviewTriageState();
+        const patchedThreads = (localized.threads ?? [])
+          .filter((thr) => !ccState.archivedIds.has(thr.threadId))
+          .map((thr) =>
+            ccSettledThreads?.has(thr.threadId)
+              ? { ...thr, needsReply: false, runtimeStatus: "idle" as const }
+              : thr,
+          );
 
         // Single source of truth: recompute bot & top-level pending-reply counts strictly from `patchedThreads`
         const replyCountByBot = new Map<string, number>();
@@ -2747,8 +2916,19 @@ export function initShowcaseHostRegistry(): void {
           const nextReplyCount = replyCountByBot.get(b.botId) ?? 0;
           const nextStatus =
             b.status === "needs_input" && nextReplyCount === 0 ? ("idle" as const) : b.status;
+          const filterArchived = (arr: typeof b.threadSummaries) =>
+            arr.filter((thr) => !ccState.archivedIds.has(thr.threadId));
+          const nextSummaries = filterArchived(b.threadSummaries);
+          const nextExtras = filterArchived(b.extraThreads);
+          const totalLoadedAfter = nextSummaries.length + nextExtras.length;
           return {
             ...b,
+            threadSummaries: nextSummaries,
+            extraThreads: nextExtras,
+            activeThreadCount:
+              b.threadSummaries.length + b.extraThreads.length > 0
+                ? totalLoadedAfter
+                : b.activeThreadCount,
             needsReplyThreadCount: nextReplyCount,
             status: nextStatus,
           };
@@ -2873,6 +3053,51 @@ export function initShowcaseHostRegistry(): void {
             createdAt: now,
             updatedAt: now,
           } as never,
+        };
+      },
+      nudgeBotDelegation: async (input) => {
+        const ccState = getCcPreviewTriageState();
+        if (ccState.canceledDelegationIds.has(input.delegationId)) {
+          return {
+            ok: false,
+            found: true,
+            delegation: null,
+            action: "already_terminal" as const,
+            error: "Delegation is already terminal",
+          };
+        }
+        const now = Date.now();
+        const cooldownUntil = ccState.nudgeCooldownUntil.get(input.delegationId) ?? 0;
+        if (cooldownUntil > now) {
+          return {
+            ok: false,
+            found: true,
+            delegation: null,
+            action: "cooldown" as const,
+            retryAfterMs: cooldownUntil - now,
+          };
+        }
+        ccState.nudgeCooldownUntil.set(input.delegationId, now + 30_000);
+        return {
+          ok: true,
+          found: true,
+          delegation: null,
+          action: "nudged" as const,
+          retryAfterMs: 30_000,
+          delivered: true,
+        };
+      },
+      cancelBotDelegation: async (input) => {
+        const ccState = getCcPreviewTriageState();
+        const already = ccState.canceledDelegationIds.has(input.delegationId);
+        ccState.canceledDelegationIds.add(input.delegationId);
+        notifyBotTasksChanged();
+        return {
+          ok: true,
+          found: true,
+          delegation: null,
+          canceled: !already,
+          alreadyTerminal: already,
         };
       },
       taskAction: async (input) => {
@@ -3919,5 +4144,69 @@ export function resetPreviewHostState(): void {
   previewBotNavigationHandler = null;
   previewBotGraphNavigationHandler = null;
   rpcHandlerCache.clear();
+  const g = globalThis as {
+    __ccPreviewTriageState?: CcPreviewTriageState;
+    __ccPreviewTaskOverrides?: Map<string, unknown>;
+    __ccPreviewSettledThreads?: Set<string>;
+  };
+  delete g.__ccPreviewTriageState;
+  delete g.__ccPreviewTaskOverrides;
+  delete g.__ccPreviewSettledThreads;
   emit();
+}
+
+interface CcPreviewTriageState {
+  pinnedById: Map<string, string | null>;
+  archivedIds: Set<string>;
+  canceledDelegationIds: Set<string>;
+  nudgeCooldownUntil: Map<string, number>;
+}
+
+function getCcPreviewTriageState(): CcPreviewTriageState {
+  const g = globalThis as { __ccPreviewTriageState?: CcPreviewTriageState };
+  if (!g.__ccPreviewTriageState) {
+    g.__ccPreviewTriageState = {
+      pinnedById: new Map<string, string | null>([["thr-cc-gen-76", "2026-12-30T10:00:00.000Z"]]),
+      archivedIds: new Set<string>(),
+      canceledDelegationIds: new Set<string>(),
+      nudgeCooldownUntil: new Map<string, number>(),
+    };
+  }
+  return g.__ccPreviewTriageState;
+}
+
+function buildCcPreviewBotThreads(
+  topo: ReturnType<typeof buildShowcaseBotTopology>,
+  botId: string,
+  state: CcPreviewTriageState,
+): BotThreadSummary[] {
+  const baseMs = Date.parse(topo.generatedAt);
+  const rawThreads = (topo.threads ?? []).filter(
+    (thr) => thr.botId === botId && !state.archivedIds.has(thr.threadId),
+  );
+  return rawThreads.map((thr) => {
+    const pinnedOverride = state.pinnedById.has(thr.threadId)
+      ? (state.pinnedById.get(thr.threadId) ?? null)
+      : null;
+    const isSettledDelegation =
+      thr.kind === "delegation" && thr.lifecycleState === "ready_to_archive";
+    return {
+      threadId: thr.threadId,
+      botId: thr.botId,
+      agentId: thr.agentId,
+      title: thr.title,
+      isPrimary: thr.isPrimary,
+      createdByMemberId: "acme-owner",
+      createdAt: thr.lastActivityAt,
+      lastActivityAt: thr.lastActivityAt,
+      archivedAt: null,
+      archivedReason: null,
+      kind: thr.kind,
+      pinnedAt: pinnedOverride,
+      delegationSettledAt: isSettledDelegation
+        ? new Date(Math.min(baseMs, Date.parse(thr.lastActivityAt))).toISOString()
+        : null,
+      liveStatus: thr.runtimeStatus,
+    };
+  });
 }
