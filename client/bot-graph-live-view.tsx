@@ -67,6 +67,7 @@ import {
   type LiveGraphEdgePath,
 } from "./bot-graph-live-model.js";
 import { formatWorkspaceLabel } from "./bot-topology-view.js";
+import { getTeamCollabHostEntry } from "./host-registry.js";
 import { getAgentCancelDisabledReasonLabelKey } from "./workspace-agent-cancel-modal.js";
 import {
   translateCount,
@@ -91,6 +92,7 @@ export interface LiveFilterTag {
 
 export interface BotGraphLiveViewProps {
   topology: BotGraphTopologyPayload;
+  hostId?: string;
   historyOverlayEdges?: readonly BotGraphTopologyEdge[];
   triggerRunSummary?: BotGraphTriggerRunSummary;
   show30dOverlay: boolean;
@@ -340,6 +342,7 @@ function synthesizeEdge(
 
 export function BotGraphLiveView({
   topology,
+  hostId,
   historyOverlayEdges,
   triggerRunSummary: triggerRunSummaryProp,
   show30dOverlay,
@@ -1356,15 +1359,23 @@ export function BotGraphLiveView({
         (ag) => ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing",
       ) ??
       null;
-    const cancelDisabledReasonKey =
-      primaryRunningAgent && primaryRunningAgent.canCancel !== true
-        ? getAgentCancelDisabledReasonLabelKey(primaryRunningAgent.cancelDisabledReason)
-        : null;
+    const effectiveHostId = hostId ?? topology.hostId;
+    const hasCancelApi = Boolean(
+      effectiveHostId && getTeamCollabHostEntry(effectiveHostId)?.cancelWorkspaceAgent,
+    );
+    const disabledReason = primaryRunningAgent?.cancelDisabledReason ?? null;
+    const cancelDisabledReasonKey = primaryRunningAgent
+      ? (getAgentCancelDisabledReasonLabelKey(disabledReason) ??
+        (!primaryRunningAgent.activeTurnId ? "botGraph.wsAgentCancelDisabledMissingTurn" : null))
+      : null;
     const canTriggerCancel = Boolean(
       onRequestCancelAgent &&
+      hasCancelApi &&
       primaryRunningAgent &&
       primaryRunningAgent.canCancel === true &&
-      primaryRunningAgent.activeTurnId,
+      !disabledReason &&
+      primaryRunningAgent.activeTurnId &&
+      wg.workspaceId,
     );
     const showCardCancelAction = Boolean(onRequestCancelAgent && primaryRunningAgent);
     const cardCancelBg = blendOpaqueColor(theme.colors.surface0, theme.colors.statusWarning, 0.12);
@@ -1427,6 +1438,7 @@ export function BotGraphLiveView({
               }
               accessibilityState={{ disabled: !canTriggerCancel }}
               disabled={!canTriggerCancel}
+              hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
               ref={(node) => {
                 if (Platform.OS === "web") {
                   setWebElementTitle(
@@ -1447,6 +1459,7 @@ export function BotGraphLiveView({
                   borderRadius: 6,
                   paddingHorizontal: 8,
                   paddingVertical: 4,
+                  minHeight: 32,
                   borderColor: canTriggerCancel
                     ? withColorAlpha(theme.colors.statusWarning, 0.45)
                     : theme.colors.border,

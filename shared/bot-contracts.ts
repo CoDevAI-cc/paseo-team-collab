@@ -2305,6 +2305,7 @@ export const WorkspaceAgentCancelErrorCodeSchema = z.enum([
   "not_found",
   "not_running",
   "cancel_unsupported",
+  "cancel_failed",
 ]);
 export type WorkspaceAgentCancelErrorCode = z.infer<typeof WorkspaceAgentCancelErrorCodeSchema>;
 

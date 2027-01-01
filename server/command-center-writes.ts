@@ -178,6 +178,7 @@ export class BoundedIdempotencyCache {
     rpcName: string;
     idempotencyKey: string | undefined;
     payload: unknown;
+    shouldCache?: (result: T) => boolean;
     execute: () => Promise<T>;
   }): Promise<T> {
     const cleanKey = params.idempotencyKey?.trim();
@@ -222,18 +223,20 @@ export class BoundedIdempotencyCache {
     this.inFlight.set(cacheKey, { fingerprint, promise: workPromise });
     try {
       const result = await workPromise;
-      const doneAt = this.nowMs();
-      this.pruneExpired(doneAt);
-      while (this.entries.size >= this.maxEntries) {
-        const oldestKey = this.entries.keys().next().value;
-        if (oldestKey === undefined) break;
-        this.entries.delete(oldestKey);
+      if (!params.shouldCache || params.shouldCache(result)) {
+        const doneAt = this.nowMs();
+        this.pruneExpired(doneAt);
+        while (this.entries.size >= this.maxEntries) {
+          const oldestKey = this.entries.keys().next().value;
+          if (oldestKey === undefined) break;
+          this.entries.delete(oldestKey);
+        }
+        this.entries.set(cacheKey, {
+          fingerprint,
+          value: result,
+          expiresAtMs: doneAt + this.ttlMs,
+        });
       }
-      this.entries.set(cacheKey, {
-        fingerprint,
-        value: result,
-        expiresAtMs: doneAt + this.ttlMs,
-      });
       return result;
     } finally {
       if (this.inFlight.get(cacheKey)?.promise === workPromise) {

@@ -3709,6 +3709,7 @@ export function BotGraphScreen({
                   <View style={styles.visibleLiveViewWrap}>
                     <BotGraphLiveView
                       topology={topology}
+                      hostId={resolvedHostId}
                       historyOverlayEdges={historyOverlayEdges}
                       triggerRunSummary={
                         topology.triggerRunSummary ?? triggersTopology?.triggerRunSummary

@@ -871,6 +871,7 @@ export function BotGraphDetailDrawer({
     setRerunBusyKey(null);
     setConfirmingRerunKey(null);
     setScheduleError(null);
+    setCancelTarget(null);
     rerunIdempotencyKeyRef.current.clear();
   }, [drawerSelectionKey, hostId, actorMemberId]);
 

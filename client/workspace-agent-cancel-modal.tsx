@@ -90,6 +90,9 @@ export function WorkspaceAgentCancelModal({
   const mountedRef = useRef(true);
   const submitSeqRef = useRef(0);
   const idempotencyKeyRef = useRef<string | null>(null);
+  const wasOpenRef = useRef(false);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
 
   const openSessionKey = target
     ? `${hostId}:${target.workspace.workspaceId ?? target.workspace.nodeKey}:${target.agent.agentId}:${target.agent.activeTurnId ?? ""}`
@@ -99,17 +102,20 @@ export function WorkspaceAgentCancelModal({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        onOpenChangeRef.current?.(false);
+      }
     };
   }, []);
 
   useEffect(() => {
-    onOpenChange?.(Boolean(target));
-    return () => {
-      if (target) {
-        onOpenChange?.(false);
-      }
-    };
-  }, [onOpenChange, target]);
+    const isOpen = Boolean(target);
+    if (isOpen !== wasOpenRef.current) {
+      wasOpenRef.current = isOpen;
+      onOpenChangeRef.current?.(isOpen);
+    }
+  }, [target]);
 
   // Key form state strictly by open session identity so background snapshots never wipe drafts.
   useEffect(() => {
@@ -156,7 +162,17 @@ export function WorkspaceAgentCancelModal({
   const dangerFg = ensureContrastColor(theme.colors.statusDanger, dangerBg, 4.5);
 
   const confirmDisabled =
-    busy || !wsId || !activeTurnId || !actorMemberId || (dirtyRequired && !dirtyAck);
+    busy ||
+    needsRefresh ||
+    !wsId ||
+    !activeTurnId ||
+    !actorMemberId ||
+    (dirtyRequired && !dirtyAck);
+
+  const rotateIdempotencyKey = () => {
+    if (!wsId) return;
+    idempotencyKeyRef.current = makeWorkspaceAgentCancelIdempotencyKey(wsId, target.agent.agentId);
+  };
 
   const handleSubmit = async () => {
     if (confirmDisabled) return;
@@ -209,13 +225,12 @@ export function WorkspaceAgentCancelModal({
         setDirtyFiles(Array.isArray(res.dirtyFiles) ? res.dirtyFiles : []);
         setDirtyAck(false);
         // Mint a fresh idempotency key for the confirmed retry (payload fingerprint changes).
-        idempotencyKeyRef.current = makeWorkspaceAgentCancelIdempotencyKey(
-          wsId,
-          target.agent.agentId,
-        );
+        rotateIdempotencyKey();
         return;
       }
 
+      // Rotate idempotency key after any non-ok terminal outcome so retries never collide.
+      rotateIdempotencyKey();
       if (res.code === "host_offline") {
         setErrorMessage(t("botGraph.wsAgentCancelErrHostOffline"));
         onRefreshRequested();
@@ -227,12 +242,22 @@ export function WorkspaceAgentCancelModal({
         setErrorMessage(t("botGraph.wsAgentCancelErrTurnConflict"));
         setNeedsRefresh(true);
         onRefreshRequested();
+      } else if (res.code === "not_found") {
+        setErrorMessage(t("botGraph.wsAgentCancelErrNotFound"));
+        setNeedsRefresh(true);
+        onRefreshRequested();
       } else if (res.code === "not_running") {
         setErrorMessage(t("botGraph.wsAgentCancelErrNotRunning"));
         setNeedsRefresh(true);
         onRefreshRequested();
       } else if (res.code === "cancel_unsupported") {
         setErrorMessage(t("botGraph.wsAgentCancelErrUnsupported"));
+      } else if (res.code === "cancel_failed") {
+        setErrorMessage(
+          res.message
+            ? t("botGraph.wsAgentCancelErrGeneric", { message: res.message })
+            : t("botGraph.wsAgentCancelErrFailed"),
+        );
       } else {
         setErrorMessage(
           t("botGraph.wsAgentCancelErrGeneric", {
@@ -242,6 +267,7 @@ export function WorkspaceAgentCancelModal({
       }
     } catch (err) {
       if (!mountedRef.current || seq !== submitSeqRef.current) return;
+      rotateIdempotencyKey();
       const msg = err instanceof Error ? err.message : String(err ?? "");
       setErrorMessage(t("botGraph.wsAgentCancelErrGeneric", { message: msg }));
     } finally {
@@ -270,12 +296,15 @@ export function WorkspaceAgentCancelModal({
 
   let confirmBtnBg = theme.colors.statusDanger;
   let confirmBtnBorder = theme.colors.statusDanger;
-  if (dirtyRequired) {
-    confirmBtnBg = theme.colors.statusWarning;
-    confirmBtnBorder = theme.colors.statusWarning;
-  } else if (needsRefresh) {
+  let confirmBtnTextColor = pickReadableForeground(theme.colors.statusDanger, "#0b1220");
+  if (confirmDisabled) {
     confirmBtnBg = theme.colors.surface2;
     confirmBtnBorder = theme.colors.border;
+    confirmBtnTextColor = theme.colors.foregroundMuted;
+  } else if (dirtyRequired) {
+    confirmBtnBg = theme.colors.statusWarning;
+    confirmBtnBorder = theme.colors.statusWarning;
+    confirmBtnTextColor = pickReadableForeground(theme.colors.statusWarning, "#0b1220");
   }
 
   return (
@@ -376,13 +405,17 @@ export function WorkspaceAgentCancelModal({
                   style={[
                     styles.checkbox,
                     {
-                      borderColor: dirtyAck ? theme.colors.accent : theme.colors.border,
-                      backgroundColor: dirtyAck ? theme.colors.accent : theme.colors.surface0,
+                      borderColor: dirtyAck ? warnFg : withColorAlpha(warnFg, 0.55),
+                      backgroundColor: dirtyAck ? warnFg : theme.colors.surface0,
                     },
                   ]}
                 >
                   {dirtyAck ? (
-                    <Icon name="Check" size={10} color={theme.colors.accentForeground} />
+                    <Icon
+                      name="Check"
+                      size={10}
+                      color={pickReadableForeground(warnFg, theme.colors.surface0)}
+                    />
                   ) : null}
                 </View>
                 <Text style={[styles.ackLabel, { color: theme.colors.foreground }]}>
@@ -407,9 +440,10 @@ export function WorkspaceAgentCancelModal({
             <TextInput
               testID="ws-agent-cancel-reason-input"
               value={reason}
-              onChangeText={(next) =>
-                setReason(next.slice(0, WORKSPACE_AGENT_CANCEL_REASON_MAX_CHARS))
-              }
+              onChangeText={(next) => {
+                setReason(next.slice(0, WORKSPACE_AGENT_CANCEL_REASON_MAX_CHARS));
+                rotateIdempotencyKey();
+              }}
               maxLength={WORKSPACE_AGENT_CANCEL_REASON_MAX_CHARS}
               placeholder={t("botGraph.wsAgentCancelReasonPlaceholder")}
               placeholderTextColor={theme.colors.foregroundMuted}
@@ -468,7 +502,6 @@ export function WorkspaceAgentCancelModal({
                 {
                   backgroundColor: confirmBtnBg,
                   borderColor: confirmBtnBorder,
-                  opacity: confirmDisabled ? 0.45 : 1,
                 },
               ]}
             >
@@ -477,12 +510,7 @@ export function WorkspaceAgentCancelModal({
                   styles.actionBtnText,
                   {
                     fontWeight: "600",
-                    color: needsRefresh
-                      ? theme.colors.foreground
-                      : pickReadableForeground(
-                          dirtyRequired ? theme.colors.statusWarning : theme.colors.statusDanger,
-                          "#0b1220",
-                        ),
+                    color: confirmBtnTextColor,
                   },
                 ]}
               >

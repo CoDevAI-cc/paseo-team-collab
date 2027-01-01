@@ -13,7 +13,7 @@ The plugin SHALL expose `team_collab.workspaces.agent.cancel` with permissions `
 
 ### Requirement: Request-Scoped Fail-Closed Authorization
 
-The RPC handler MUST rely strictly on request-scoped `context.paseo` and MUST NOT fall back to background `server.paseo`. The handler MUST reject missing context, missing permissions, non-owners, unverifiable workspace ownership, and internal managed Team Bots.
+The RPC handler MUST rely strictly on request-scoped `context.paseo` and MUST NOT fall back to background `server.paseo`. The handler MUST authorize workspace ownership / `canMemberEdit` before querying the target agent (preventing enumeration oracles), require `agent.workspaceId` to be present and equal to the requested `workspaceId`, and reject missing context, missing permissions, non-owners, unverifiable workspace ownership, and internal managed Team Bots.
 
 #### Scenario: Missing request-scoped context fails closed
 
@@ -43,14 +43,14 @@ Every cancel request MUST include `expectedTurnId` and `idempotencyKey`.
 - **WHEN** `expectedTurnId` does not match the agent's live active turn ID
 - **THEN** the handler returns `{ ok: false, code: "turn_conflict", currentTurnId }` without calling `cancel()` and records a high-risk audit event.
 
-#### Scenario: Duplicate idempotencyKey replays without calling cancel twice
+#### Scenario: Duplicate idempotencyKey replays success without calling cancel twice
 
-- **WHEN** an authorized caller repeats the same `idempotencyKey` within the cache TTL
-- **THEN** the handler returns the cached result with `replayed: true` and does not invoke `cancel()` a second time.
+- **WHEN** an authorized caller repeats the same `idempotencyKey` within the cache TTL after a successful cancel (or concurrently while in flight)
+- **THEN** the handler returns the cached/in-flight result with `replayed: true` and does not invoke `cancel()` a second time. Failed responses are never cached, and payload mismatches return structured `code: "cancel_failed"` with an audit event.
 
 ### Requirement: Git Dirty and Unknown Fail-Safe Confirmation
 
-The handler SHALL inspect the workspace working tree using `inspectWorkspaceGitWorkingTree` (1500ms timeout, `GIT_TERMINAL_PROMPT: "0"`) combined with cached `gitRuntime.isDirty`.
+For local workspaces, the handler SHALL inspect the workspace working tree using `inspectWorkspaceGitWorkingTree` (1500ms timeout, `GIT_TERMINAL_PROMPT: "0"`) combined with cached `gitRuntime.isDirty`. For remote hosts, the handler MUST NOT invoke local `inspectWorkspaceGitWorkingTree` and MUST rely solely on the remote snapshot's cached `isDirty` (treating `null` as `dirtyUnknown: true, dirtyReason: "remote_probe_unavailable"`).
 
 #### Scenario: Dirty workspace blocks unconfirmed cancel
 

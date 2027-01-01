@@ -2036,16 +2036,49 @@ export function initShowcaseHostRegistry(): void {
         };
       },
       cancelWorkspaceAgent: async (input) => {
-        if (input.workspaceId === "ws-cc-06" || input.workspaceId === "ws-cc-10") {
+        if (
+          input.workspaceId === "ws-cc-06" ||
+          input.workspaceId === "ws-cc-10" ||
+          input.workspaceId === "ws-cc-08"
+        ) {
           return {
             ok: false,
             workspaceId: input.workspaceId,
             agentId: input.agentId,
-            serverId: input.serverId ?? "build-node-02",
+            serverId:
+              input.serverId ??
+              (input.workspaceId === "ws-cc-08" ? "build-node-01" : "build-node-02"),
             cancelledTurnId: "",
             replayed: false,
             code: "host_offline" as const,
-            message: "Target host is offline (offline).",
+            message:
+              input.workspaceId === "ws-cc-08"
+                ? "Target host is offline (error)."
+                : "Target host is offline (offline).",
+          };
+        }
+        if (input.workspaceId === "ws-cc-04") {
+          return {
+            ok: false,
+            workspaceId: input.workspaceId,
+            agentId: input.agentId,
+            serverId: input.serverId ?? "mac-studio-01",
+            cancelledTurnId: "",
+            replayed: false,
+            code: "internal_bot_protected" as const,
+            message: "Refused: cannot interrupt an internal managed Team Bot.",
+          };
+        }
+        if (input.workspaceId === "ws-cc-07") {
+          return {
+            ok: false,
+            workspaceId: input.workspaceId,
+            agentId: input.agentId,
+            serverId: input.serverId ?? "mac-studio-01",
+            cancelledTurnId: "",
+            replayed: false,
+            code: "permission_denied" as const,
+            message: "Member does not have edit permission for this workspace.",
           };
         }
         if (
@@ -2088,13 +2121,20 @@ export function initShowcaseHostRegistry(): void {
             currentTurnId: input.expectedTurnId,
           };
         }
+        const g = globalThis as { __ccPreviewCancelledAgents?: Set<string> };
+        if (!g.__ccPreviewCancelledAgents) {
+          g.__ccPreviewCancelledAgents = new Set<string>();
+        }
+        const cancelKey = `${input.workspaceId}\0${input.agentId}`;
+        const alreadyCancelled = g.__ccPreviewCancelledAgents.has(cancelKey);
+        g.__ccPreviewCancelledAgents.add(cancelKey);
         return {
           ok: true,
           workspaceId: input.workspaceId,
           agentId: input.agentId,
           serverId: input.serverId ?? hostId,
           cancelledTurnId: input.expectedTurnId,
-          replayed: false,
+          replayed: alreadyCancelled,
           code: "ok" as const,
           message: null,
           isDirty: input.workspaceId === "ws-cc-02" || input.workspaceId === "ws-cc-05",
@@ -3043,9 +3083,44 @@ export function initShowcaseHostRegistry(): void {
           };
         });
 
+        const ccCancelledAgents = (
+          globalThis as {
+            __ccPreviewCancelledAgents?: Set<string>;
+          }
+        ).__ccPreviewCancelledAgents;
+        const patchedWorkspaceGroups = localized.workspaceGroups.map((wg) => {
+          if (!ccCancelledAgents || ccCancelledAgents.size === 0 || !wg.workspaceId) return wg;
+          let changed = false;
+          const nextAgents = wg.activeAgents.map((ag) => {
+            if (!ccCancelledAgents.has(`${wg.workspaceId}\0${ag.agentId}`)) return ag;
+            changed = true;
+            return {
+              ...ag,
+              runtimeStatus: "idle" as const,
+              activeTurnId: undefined,
+              startedAt: undefined,
+              canCancel: false,
+              cancelDisabledReason: "not_running" as const,
+            };
+          });
+          if (!changed) return wg;
+          const runningCount = nextAgents.filter(
+            (ag) => ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing",
+          ).length;
+          return {
+            ...wg,
+            activeAgents: nextAgents,
+            ...(runningCount === 0 ? { activeTurnStartedAt: undefined } : {}),
+            ...(wg.concurrency
+              ? { concurrency: { ...wg.concurrency, running: runningCount } }
+              : {}),
+          };
+        });
+
         return {
           ...localized,
           bots: syncedBots,
+          workspaceGroups: patchedWorkspaceGroups,
           needsReplyBotCount: replyCountByBot.size,
           needsReplyThreadCount: totalReplyThreads,
           rootTaskChoices: patchedRoots,

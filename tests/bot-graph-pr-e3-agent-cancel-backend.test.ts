@@ -14,6 +14,7 @@ import { BotTaskService } from "../server/bot-task-service.js";
 import { BoundedIdempotencyCache } from "../server/command-center-writes.js";
 import { UsageLedger } from "../server/usage-ledger.js";
 import {
+  checkWorkspaceEditAuthorization,
   executeWorkspaceAgentCancel,
   type WorkspaceAgentCancelPaseoLike,
 } from "../server/workspace-agent-cancel.js";
@@ -385,6 +386,12 @@ describe("PR-E3 workspace agent cancel backend", () => {
     expect(offline.clientSpy).not.toHaveBeenCalled();
     expect(offline.cancelSpy).not.toHaveBeenCalled();
 
+    const inspectGitSpy = vi.fn(async () => ({
+      gitBranch: null,
+      isDirty: false,
+      dirtyFileCount: 0,
+      changedFiles: [],
+    }));
     const remoteInner = makePaseoStub({
       agent: {
         id: "ag-remote-1",
@@ -392,7 +399,12 @@ describe("PR-E3 workspace agent cancel backend", () => {
         status: "running",
         activeTurn: { id: "turn-r1" },
       },
-      ws: { id: "ws-remote", workspaceDirectory: repoDir, metadata: makeOwnerMeta("alice") },
+      ws: {
+        id: "ws-remote",
+        workspaceDirectory: "/remote/host/path/repo",
+        isDirty: false,
+        metadata: makeOwnerMeta("alice"),
+      },
     });
     const hostProxy = makePaseoStub({
       selfServerId: "host-local",
@@ -411,16 +423,66 @@ describe("PR-E3 workspace agent cancel backend", () => {
         confirmDirty: false,
       },
       hostProxy.api,
-      { botStore, usageLedger, getSelfHostId: () => "host-local" },
+      {
+        botStore,
+        usageLedger,
+        getSelfHostId: () => "host-local",
+        inspectGitWorkingTree: inspectGitSpy,
+      },
     );
     expect(resOnline.ok).toBe(true);
     expect(resOnline.serverId).toBe("host-remote");
+    expect(inspectGitSpy).not.toHaveBeenCalled();
     expect(hostProxy.clientSpy).toHaveBeenCalledTimes(1);
     expect(hostProxy.clientSpy).toHaveBeenCalledWith("host-remote");
     expect(remoteInner.cancelSpy).toHaveBeenCalledTimes(1);
     expect(remoteInner.stopSpy).not.toHaveBeenCalled();
     expect(remoteInner.deleteSpy).not.toHaveBeenCalled();
     expect(remoteInner.archiveSpy).not.toHaveBeenCalled();
+
+    // Remote with unknown cached isDirty requires explicit confirmation without probing local git
+    const remoteUnknownInner = makePaseoStub({
+      agent: {
+        id: "ag-remote-2",
+        workspaceId: "ws-remote-unk",
+        status: "running",
+        activeTurn: { id: "turn-r2" },
+      },
+      ws: {
+        id: "ws-remote-unk",
+        workspaceDirectory: repoDir,
+        metadata: makeOwnerMeta("alice"),
+      },
+    });
+    const hostProxyUnk = makePaseoStub({
+      selfServerId: "host-local",
+      hosts: [{ serverId: "host-remote", status: "online" }],
+      remoteClient: remoteUnknownInner.api,
+    });
+    const resRemoteUnknown = await executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-remote-unk",
+        agentId: "ag-remote-2",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-r2",
+        idempotencyKey: "k-remote-unk",
+        serverId: "host-remote",
+        confirmDirty: false,
+      },
+      hostProxyUnk.api,
+      {
+        botStore,
+        usageLedger,
+        getSelfHostId: () => "host-local",
+        inspectGitWorkingTree: inspectGitSpy,
+      },
+    );
+    expect(resRemoteUnknown.ok).toBe(false);
+    expect(resRemoteUnknown.code).toBe("dirty_confirmation_required");
+    expect(resRemoteUnknown.dirtyUnknown).toBe(true);
+    expect(resRemoteUnknown.dirtyReason).toBe("remote_probe_unavailable");
+    expect(inspectGitSpy).not.toHaveBeenCalled();
+    expect(remoteUnknownInner.cancelSpy).not.toHaveBeenCalled();
   });
 
   it("rejects stale expectedTurnId with turn_conflict", async () => {
@@ -788,5 +850,474 @@ describe("PR-E3 workspace agent cancel backend", () => {
       ?.activeAgents.find((a) => a.agentId === "ag-ws-worker");
     expect(bobAg?.canCancel).toBe(false);
     expect(bobAg?.cancelDisabledReason).toBe("permission_denied");
+  });
+
+  it("fails closed when agent.workspaceId is missing or mismatched", async () => {
+    for (const agentWs of [undefined, "ws-other"]) {
+      const stub = makePaseoStub({
+        agent: {
+          id: "ag-mismatch",
+          ...(agentWs ? { workspaceId: agentWs } : {}),
+          status: "running",
+          activeTurn: { id: "turn-1" },
+        },
+        ws: { id: "ws-1", workspaceDirectory: repoDir, metadata: makeOwnerMeta("alice") },
+      });
+      const res = await executeWorkspaceAgentCancel(
+        {
+          workspaceId: "ws-1",
+          agentId: "ag-mismatch",
+          actorMemberId: "alice",
+          expectedTurnId: "turn-1",
+          idempotencyKey: `k-mismatch-${agentWs ?? "missing"}`,
+          confirmDirty: false,
+        },
+        stub.api,
+        { botStore, usageLedger, getSelfHostId: () => "host-local" },
+      );
+      expect(res.ok).toBe(false);
+      expect(res.code).toBe("permission_denied");
+      expect(res.serverId).toBe("host-local");
+      expect(stub.cancelSpy).not.toHaveBeenCalled();
+    }
+    const audits = usageLedger.queryAuditEvents({ category: "agent", limit: 10 }).events;
+    expect(audits.filter((e) => e.summary.includes("denied_workspace_mismatch"))).toHaveLength(2);
+  });
+
+  it("authorizes workspace before looking up target agent (no enumeration oracle) and audits not_found", async () => {
+    const agentRefSpy = vi.fn(() => null);
+    const unauthorizedPaseo: WorkspaceAgentCancelPaseoLike = {
+      agents: { ref: agentRefSpy },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({
+            id: "ws-1",
+            workspaceDirectory: repoDir,
+            metadata: makeOwnerMeta("bob", "Bob"),
+          }),
+          current: () => null,
+        }),
+      },
+    };
+    const resDenied = await executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-1",
+        agentId: "ag-secret-bot",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-1",
+        idempotencyKey: "k-enum-guard",
+        confirmDirty: false,
+      },
+      unauthorizedPaseo,
+      { botStore, usageLedger, getSelfHostId: () => "host-local" },
+    );
+    expect(resDenied.ok).toBe(false);
+    expect(resDenied.code).toBe("permission_denied");
+    expect(agentRefSpy).not.toHaveBeenCalled();
+
+    const missingAgentPaseo: WorkspaceAgentCancelPaseoLike = {
+      agents: { ref: () => null },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({
+            id: "ws-1",
+            workspaceDirectory: repoDir,
+            metadata: makeOwnerMeta("alice"),
+          }),
+          current: () => null,
+        }),
+      },
+    };
+    const resNotFound = await executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-1",
+        agentId: "ag-gone",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-1",
+        idempotencyKey: "k-not-found",
+        confirmDirty: false,
+      },
+      missingAgentPaseo,
+      { botStore, usageLedger, getSelfHostId: () => "host-local" },
+    );
+    expect(resNotFound.ok).toBe(false);
+    expect(resNotFound.code).toBe("not_found");
+    expect(resNotFound.serverId).toBe("host-local");
+    expect(
+      usageLedger
+        .queryAuditEvents({ category: "agent", limit: 10 })
+        .events.some((e) => e.summary.includes("rejected_not_found")),
+    ).toBe(true);
+  });
+
+  it("handles concurrent in-flight idempotency, isolates actors, skips caching failures, and catches payload mismatch", async () => {
+    const cache = new BoundedIdempotencyCache();
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolve) => {
+      releaseCancel = resolve;
+    });
+    const stub = makePaseoStub({
+      agent: {
+        id: "ag-1",
+        workspaceId: "ws-1",
+        status: "running",
+        activeTurn: { id: "turn-1" },
+      },
+      ws: { id: "ws-1", workspaceDirectory: repoDir, metadata: makeOwnerMeta("alice") },
+      cancelFn: async () => {
+        await cancelGate;
+      },
+    });
+    const p1 = executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-1",
+        agentId: "ag-1",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-1",
+        idempotencyKey: "k-inflight",
+        confirmDirty: false,
+      },
+      stub.api,
+      { botStore, usageLedger, idempotencyCache: cache },
+    );
+    const p2 = executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-1",
+        agentId: "ag-1",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-1",
+        idempotencyKey: "k-inflight",
+        confirmDirty: false,
+      },
+      stub.api,
+      { botStore, usageLedger, idempotencyCache: cache },
+    );
+    // Let microtasks enter cancel() before releasing.
+    await Promise.resolve();
+    await Promise.resolve();
+    releaseCancel();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.ok).toBe(true);
+    expect(r1.replayed).toBe(false);
+    expect(r2.ok).toBe(true);
+    expect(r2.replayed).toBe(true);
+    expect(stub.cancelSpy).toHaveBeenCalledTimes(1);
+
+    // Payload mismatch with same key returns structured cancel_failed + audit
+    const mismatch = await executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-1",
+        agentId: "ag-1",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-different",
+        idempotencyKey: "k-inflight",
+        confirmDirty: false,
+      },
+      stub.api,
+      { botStore, usageLedger, idempotencyCache: cache },
+    );
+    expect(mismatch.ok).toBe(false);
+    expect(mismatch.code).toBe("cancel_failed");
+    expect(
+      usageLedger
+        .queryAuditEvents({ category: "agent", limit: 20 })
+        .events.some((e) => e.summary.includes("rejected_idempotency_mismatch")),
+    ).toBe(true);
+
+    // Cross-actor isolation: bob can reuse the same key for bob's workspace without collision
+    const bobStub = makePaseoStub({
+      agent: {
+        id: "ag-bob",
+        workspaceId: "ws-bob",
+        status: "running",
+        activeTurn: { id: "turn-b1" },
+      },
+      ws: { id: "ws-bob", workspaceDirectory: repoDir, metadata: makeOwnerMeta("bob", "Bob") },
+    });
+    const bobRes = await executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-bob",
+        agentId: "ag-bob",
+        actorMemberId: "bob",
+        expectedTurnId: "turn-b1",
+        idempotencyKey: "k-inflight",
+        confirmDirty: false,
+      },
+      bobStub.api,
+      { botStore, usageLedger, idempotencyCache: cache },
+    );
+    expect(bobRes.ok).toBe(true);
+    expect(bobRes.replayed).toBe(false);
+
+    // Failure result must NOT be cached
+    let shouldFail = true;
+    const flakyStub = makePaseoStub({
+      agent: {
+        id: "ag-flaky",
+        workspaceId: "ws-flaky",
+        status: "running",
+        activeTurn: { id: "turn-f1" },
+      },
+      ws: { id: "ws-flaky", workspaceDirectory: repoDir, metadata: makeOwnerMeta("alice") },
+      cancelFn: async () => {
+        if (shouldFail) {
+          shouldFail = false;
+          throw new Error("boom");
+        }
+      },
+    });
+    const failRes = await executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-flaky",
+        agentId: "ag-flaky",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-f1",
+        idempotencyKey: "k-retry-after-fail",
+        confirmDirty: false,
+      },
+      flakyStub.api,
+      { botStore, usageLedger, idempotencyCache: cache },
+    );
+    expect(failRes.ok).toBe(false);
+    expect(failRes.code).toBe("cancel_failed");
+
+    const retryRes = await executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-flaky",
+        agentId: "ag-flaky",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-f1",
+        idempotencyKey: "k-retry-after-fail",
+        confirmDirty: false,
+      },
+      flakyStub.api,
+      { botStore, usageLedger, idempotencyCache: cache },
+    );
+    expect(retryRes.ok).toBe(true);
+    expect(retryRes.replayed).toBe(false);
+    expect(flakyStub.cancelSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("handles refresh/cancel network errors, not_running, cancel_unsupported, and single-dir dirty path sanitization", async () => {
+    // cancel() network error -> host_offline
+    const netStub = makePaseoStub({
+      agent: {
+        id: "ag-net",
+        workspaceId: "ws-net",
+        status: "running",
+        activeTurn: { id: "turn-1" },
+      },
+      ws: { id: "ws-net", workspaceDirectory: repoDir, metadata: makeOwnerMeta("alice") },
+      cancelFn: async () => {
+        throw new Error("connect ECONNRESET");
+      },
+    });
+    const netRes = await executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-net",
+        agentId: "ag-net",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-1",
+        idempotencyKey: "k-net",
+        confirmDirty: false,
+      },
+      netStub.api,
+      { botStore, usageLedger, getSelfHostId: () => "host-local" },
+    );
+    expect(netRes.ok).toBe(false);
+    expect(netRes.code).toBe("host_offline");
+
+    // ws refresh timeout -> host_offline (never falls back to stale current)
+    const wsTimeoutPaseo: WorkspaceAgentCancelPaseoLike = {
+      agents: { ref: () => null },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => {
+            throw new Error("timeout");
+          },
+          current: () => ({ id: "ws-net", metadata: makeOwnerMeta("alice") }),
+        }),
+      },
+    };
+    const wsTimeoutRes = await executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-net",
+        agentId: "ag-net",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-1",
+        idempotencyKey: "k-ws-timeout",
+        confirmDirty: false,
+      },
+      wsTimeoutPaseo,
+      { botStore, usageLedger, getSelfHostId: () => "host-local" },
+    );
+    expect(wsTimeoutRes.ok).toBe(false);
+    expect(wsTimeoutRes.code).toBe("host_offline");
+
+    // not_running
+    const idleStub = makePaseoStub({
+      agent: { id: "ag-idle", workspaceId: "ws-idle", status: "idle" },
+      ws: { id: "ws-idle", workspaceDirectory: repoDir, metadata: makeOwnerMeta("alice") },
+    });
+    const idleRes = await executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-idle",
+        agentId: "ag-idle",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-1",
+        idempotencyKey: "k-idle",
+        confirmDirty: false,
+      },
+      idleStub.api,
+      { botStore, usageLedger },
+    );
+    expect(idleRes.ok).toBe(false);
+    expect(idleRes.code).toBe("not_running");
+
+    // cancel_unsupported
+    const noCancelPaseo: WorkspaceAgentCancelPaseoLike = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({
+            agent: {
+              id: "ag-no-cancel",
+              workspaceId: "ws-nc",
+              status: "running",
+              activeTurn: { id: "turn-1" },
+            },
+          }),
+          current: () => null,
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          refresh: async () => ({
+            id: "ws-nc",
+            workspaceDirectory: repoDir,
+            metadata: makeOwnerMeta("alice"),
+          }),
+          current: () => null,
+        }),
+      },
+    };
+    const noCancelRes = await executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-nc",
+        agentId: "ag-no-cancel",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-1",
+        idempotencyKey: "k-no-cancel",
+        confirmDirty: false,
+      },
+      noCancelPaseo,
+      { botStore, usageLedger },
+    );
+    expect(noCancelRes.ok).toBe(false);
+    expect(noCancelRes.code).toBe("cancel_unsupported");
+
+    // sanitizeDirtyFileEntry strips 1+ leading dir and Windows drive prefix
+    const dirtyPathsStub = makePaseoStub({
+      agent: {
+        id: "ag-dp",
+        workspaceId: "ws-dp",
+        status: "running",
+        activeTurn: { id: "turn-1" },
+      },
+      ws: { id: "ws-dp", workspaceDirectory: repoDir, metadata: makeOwnerMeta("alice") },
+    });
+    const dirtyPathsRes = await executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-dp",
+        agentId: "ag-dp",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-1",
+        idempotencyKey: "k-dirty-paths",
+        confirmDirty: false,
+      },
+      dirtyPathsStub.api,
+      {
+        botStore,
+        usageLedger,
+        inspectGitWorkingTree: async () => ({
+          gitBranch: "main",
+          isDirty: true,
+          dirtyFileCount: 2,
+          changedFiles: ["/etc/passwd", "C:\\foo.txt"],
+        }),
+      },
+    );
+    expect(dirtyPathsRes.code).toBe("dirty_confirmation_required");
+    expect(dirtyPathsRes.dirtyFiles).toEqual([".../etc/passwd", "foo.txt"]);
+  });
+
+  it("shares checkWorkspaceEditAuthorization and rejects SYSTEM_BOT_MEMBER_ID without TEAM_COLLAB_BOT_ID_META_KEY", async () => {
+    const bot = makeBotDefinition({
+      id: "ops-bot",
+      scope: "team",
+      ownerMemberId: "alice",
+      teamSlug: "platform",
+      primaryAgentId: "ag-ops-primary",
+    });
+    botStore.upsertBot(bot);
+
+    const sysOwnerMeta = {
+      [TEAM_COLLAB_OWNER_META_KEY]: {
+        id: SYSTEM_BOT_MEMBER_ID,
+        name: "System Bot",
+        email: "bot@example.com",
+        kind: "bot" as const,
+        assignedAt: "2027-01-01T00:00:00.000Z",
+      },
+    };
+    expect(
+      checkWorkspaceEditAuthorization({
+        wsSnap: { metadata: sysOwnerMeta },
+        actorMemberId: "alice",
+        botStore,
+      }).allowed,
+    ).toBe(false);
+
+    expect(
+      checkWorkspaceEditAuthorization({
+        wsSnap: { metadata: { ...sysOwnerMeta, [TEAM_COLLAB_BOT_ID_META_KEY]: "ops-bot" } },
+        actorMemberId: "alice",
+        botStore,
+      }).allowed,
+    ).toBe(true);
+
+    expect(
+      checkWorkspaceEditAuthorization({
+        wsSnap: { metadata: { ...sysOwnerMeta, [TEAM_COLLAB_BOT_ID_META_KEY]: "ops-bot" } },
+        actorMemberId: "bob",
+        botStore,
+      }).allowed,
+    ).toBe(false);
+
+    // Ensure BotGraphService projection also denies SYSTEM_BOT_MEMBER_ID without bot-id meta
+    // (does not fall back to active agent's ownerBotId).
+    const stub = makePaseoStub({
+      agent: {
+        id: "ag-sys-worker-2",
+        workspaceId: "ws-sys-bot",
+        status: "running",
+        activeTurn: { id: "turn-sys-2" },
+      },
+      ws: { id: "ws-sys-bot", workspaceDirectory: repoDir, metadata: sysOwnerMeta },
+    });
+    const res = await executeWorkspaceAgentCancel(
+      {
+        workspaceId: "ws-sys-bot",
+        agentId: "ag-sys-worker-2",
+        actorMemberId: "alice",
+        expectedTurnId: "turn-sys-2",
+        idempotencyKey: "k-sys-no-bot-id",
+        confirmDirty: false,
+      },
+      stub.api,
+      { botStore, usageLedger, getSelfHostId: () => "host-local" },
+    );
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe("permission_denied");
+    expect(stub.cancelSpy).not.toHaveBeenCalled();
   });
 });

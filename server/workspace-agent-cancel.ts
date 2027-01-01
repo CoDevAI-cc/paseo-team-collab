@@ -12,7 +12,7 @@ import {
 } from "../shared/contracts.js";
 import { redactSecrets, sanitizeTextPreview } from "../shared/turn-classifier.js";
 import type { BotStore } from "./bot-store.js";
-import { BoundedIdempotencyCache } from "./command-center-writes.js";
+import { BoundedIdempotencyCache, CommandCenterError } from "./command-center-writes.js";
 import {
   inspectWorkspaceGitWorkingTree,
   type HandoffGitWorkingTreeState,
@@ -21,6 +21,8 @@ import type { UsageLedger } from "./usage-ledger.js";
 
 const CANCEL_RPC_NAME = "team_collab.workspaces.agent.cancel";
 const REMOTE_CLIENT_TIMEOUT_MS = 5_000;
+const REFRESH_OP_TIMEOUT_MS = 5_000;
+const CANCEL_OP_TIMEOUT_MS = 10_000;
 const DIRTY_FILE_PATH_MAX_CHARS = 120;
 const AUDIT_DETAIL_MAX_CHARS = 1_500;
 
@@ -72,11 +74,17 @@ function sanitizeOptionalReason(raw: string | undefined): string | null {
 function sanitizeDirtyFileEntry(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  // Strip any leading absolute prefix to keep audit and UI payloads relative-only.
-  const withoutAbsPrefix = trimmed.replace(/^(?:[A-Za-z]:)?(?:[\\/][^\\/]+){2,}[\\/]/, (match) => {
-    const parts = match.split(/[\\/]/).filter(Boolean);
-    return parts.length > 0 ? `.../${parts[parts.length - 1]}/` : "";
-  });
+  // Strip any leading absolute prefix (1+ dirs or drive/root slash) to keep audit and UI payloads relative-only.
+  const withoutAbsPrefix = trimmed
+    .replace(/^(?:[A-Za-z]:)?(?:[\\/][^\\/]+)+[\\/]/, (match) => {
+      const parts = match
+        .split(/[\\/]/)
+        .filter(Boolean)
+        .filter((part) => !/^[A-Za-z]:$/.test(part));
+      return parts.length > 0 ? `.../${parts[parts.length - 1]}/` : "";
+    })
+    .replace(/^[A-Za-z]:[\\/]/, "")
+    .replace(/^[\\/]+/, "");
   // eslint-disable-next-line no-control-regex
   const redacted = redactSecrets(withoutAbsPrefix).replace(/[\u0000-\u001f\u007f]/g, " ");
   if (redacted.length <= DIRTY_FILE_PATH_MAX_CHARS) {
@@ -176,6 +184,22 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
   }
 }
 
+function isNetworkOrTimeoutError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err ?? "")).toLowerCase();
+  return (
+    msg.includes("timeout") ||
+    msg.includes("econnrefused") ||
+    msg.includes("econnreset") ||
+    msg.includes("ehostunreach") ||
+    msg.includes("enetunreach") ||
+    msg.includes("socket hang up") ||
+    msg.includes("offline") ||
+    msg.includes("disconnected") ||
+    msg.includes("unreachable") ||
+    msg.includes("abort")
+  );
+}
+
 function buildAuditDetail(payload: Record<string, unknown>): string {
   const raw = JSON.stringify(payload);
   return redactSecrets(raw).slice(0, AUDIT_DETAIL_MAX_CHARS);
@@ -234,13 +258,14 @@ function makeFailure(
   input: TeamCollabWorkspacesAgentCancelInput,
   code: Exclude<TeamCollabWorkspacesAgentCancelOutput["code"], "ok">,
   message: string,
+  resolvedServerId?: string | null,
   extra?: Partial<TeamCollabWorkspacesAgentCancelOutput>,
 ): TeamCollabWorkspacesAgentCancelOutput {
   return {
     ok: false,
     workspaceId: input.workspaceId,
     agentId: input.agentId,
-    serverId: input.serverId?.trim() || null,
+    serverId: resolvedServerId !== undefined ? resolvedServerId : input.serverId?.trim() || null,
     cancelledTurnId: "",
     replayed: false,
     code,
@@ -249,7 +274,7 @@ function makeFailure(
   };
 }
 
-function checkWorkspaceEditAuthorization(params: {
+export function checkWorkspaceEditAuthorization(params: {
   wsSnap: Record<string, unknown> | null;
   actorMemberId: string;
   botStore: Pick<BotStore, "getBot">;
@@ -374,12 +399,14 @@ export async function executeWorkspaceAgentCancel(
       input,
       "permission_denied",
       "Request-scoped host context is unavailable (fail-closed).",
+      requestedServerId,
     );
   }
 
   // 2. Single-hop cross-host resolution & offline rejection.
   let targetPaseo: WorkspaceAgentCancelPaseoLike = requestPaseo;
   let resolvedServerId: string | null = requestedServerId;
+  let isRemote = false;
   let selfHostId = deps.getSelfHostId?.()?.trim() || null;
   if (requestedServerId) {
     let remoteStatus: "online" | "offline" | "error" | "connecting" | "unknown" | null = null;
@@ -398,7 +425,7 @@ export async function executeWorkspaceAgentCancel(
         remoteStatus = "unknown";
       }
     }
-    const isRemote = !selfHostId || requestedServerId !== selfHostId;
+    isRemote = !selfHostId || requestedServerId !== selfHostId;
     if (isRemote) {
       if (remoteStatus && remoteStatus !== "online") {
         recordCancelAudit(deps, {
@@ -416,6 +443,7 @@ export async function executeWorkspaceAgentCancel(
           input,
           "host_offline",
           `Target host '${requestedServerId}' is offline (${remoteStatus}).`,
+          requestedServerId,
         );
       }
       if (typeof requestPaseo.hosts?.client !== "function") {
@@ -434,6 +462,7 @@ export async function executeWorkspaceAgentCancel(
           input,
           "host_offline",
           `Remote host client is unavailable for '${requestedServerId}'.`,
+          requestedServerId,
         );
       }
       try {
@@ -457,6 +486,7 @@ export async function executeWorkspaceAgentCancel(
             input,
             "host_offline",
             `Remote host '${requestedServerId}' returned no client handle.`,
+            requestedServerId,
           );
         }
         targetPaseo = client;
@@ -476,6 +506,7 @@ export async function executeWorkspaceAgentCancel(
           input,
           "host_offline",
           `Remote host '${requestedServerId}' is unreachable.`,
+          requestedServerId,
         );
       }
     }
@@ -499,71 +530,64 @@ export async function executeWorkspaceAgentCancel(
       input,
       "permission_denied",
       "Request-scoped agents API is unavailable (fail-closed).",
+      resolvedServerId,
     );
   }
 
-  // 3. Load agent & workspace snapshots before mutation (fail-closed).
-  const agentRef = targetPaseo.agents.ref(input.agentId);
-  if (!agentRef) {
-    return makeFailure(input, "not_found", "Target agent handle not found.");
-  }
-  const refreshedAgentRaw = await agentRef.refresh?.().catch(() => null);
-  const currentAgentRaw = agentRef.current?.() ?? null;
-  const agent = extractAgentRecord(refreshedAgentRaw ?? null, currentAgentRaw);
-  if (!agent) {
-    return makeFailure(input, "not_found", "Target agent not found.");
-  }
-
-  const agentWorkspaceId =
-    typeof agent.workspaceId === "string" && agent.workspaceId.trim()
-      ? agent.workspaceId.trim()
-      : null;
-  if (agentWorkspaceId && agentWorkspaceId !== input.workspaceId) {
-    recordCancelAudit(deps, {
-      actorMemberId: input.actorMemberId,
-      workspaceId: input.workspaceId,
-      agentId: input.agentId,
-      serverId: resolvedServerId,
-      outcome: "denied_workspace_mismatch",
-      code: "permission_denied",
-      expectedTurnId: input.expectedTurnId,
-      confirmDirty,
-      reason: sanitizedReason,
-    });
-    return makeFailure(
-      input,
-      "permission_denied",
-      "Target agent does not belong to the specified workspace.",
-    );
-  }
-
-  // 4. Protect internal managed Team Bots (same guard as server/bot-tools.ts).
-  if (isInternalBotAgentRecord(agent as Parameters<typeof isInternalBotAgentRecord>[0])) {
-    recordCancelAudit(deps, {
-      actorMemberId: input.actorMemberId,
-      workspaceId: input.workspaceId,
-      agentId: input.agentId,
-      serverId: resolvedServerId,
-      outcome: "denied_internal_bot",
-      code: "internal_bot_protected",
-      expectedTurnId: input.expectedTurnId,
-      confirmDirty,
-      reason: sanitizedReason,
-    });
-    return makeFailure(
-      input,
-      "internal_bot_protected",
-      "Refused: cannot interrupt an internal managed Team Bot.",
-    );
-  }
-
-  // 5. Fail-closed workspace ownership / canMemberEdit check.
+  // 3. Fail-closed workspace ownership / canMemberEdit check BEFORE querying target agentId
+  //    so unauthorized callers cannot enumerate agents or internal Team Bots.
   let wsSnap: Record<string, unknown> | null = null;
   if (typeof targetPaseo.workspaces?.ref === "function") {
     const wsRef = targetPaseo.workspaces.ref(input.workspaceId);
     if (wsRef) {
-      const refreshedWs = await wsRef.refresh?.().catch(() => null);
-      wsSnap = refreshedWs ?? wsRef.current?.() ?? null;
+      if (typeof wsRef.refresh === "function") {
+        try {
+          const refreshedWs = await withTimeout(
+            Promise.resolve().then(() => wsRef.refresh!()),
+            REFRESH_OP_TIMEOUT_MS,
+          );
+          wsSnap = refreshedWs ?? wsRef.current?.() ?? null;
+        } catch (err) {
+          if (isNetworkOrTimeoutError(err)) {
+            recordCancelAudit(deps, {
+              actorMemberId: input.actorMemberId,
+              workspaceId: input.workspaceId,
+              agentId: input.agentId,
+              serverId: resolvedServerId,
+              outcome: "failed_workspace_refresh_offline",
+              code: "host_offline",
+              expectedTurnId: input.expectedTurnId,
+              confirmDirty,
+              reason: sanitizedReason,
+            });
+            return makeFailure(
+              input,
+              "host_offline",
+              "Failed to reach host while verifying workspace ownership.",
+              resolvedServerId,
+            );
+          }
+          recordCancelAudit(deps, {
+            actorMemberId: input.actorMemberId,
+            workspaceId: input.workspaceId,
+            agentId: input.agentId,
+            serverId: resolvedServerId,
+            outcome: "failed_workspace_refresh",
+            code: "cancel_failed",
+            expectedTurnId: input.expectedTurnId,
+            confirmDirty,
+            reason: sanitizedReason,
+          });
+          return makeFailure(
+            input,
+            "cancel_failed",
+            err instanceof Error ? err.message : "Failed to refresh workspace snapshot.",
+            resolvedServerId,
+          );
+        }
+      } else {
+        wsSnap = wsRef.current?.() ?? null;
+      }
     }
   }
   const auth = checkWorkspaceEditAuthorization({
@@ -585,7 +609,151 @@ export async function executeWorkspaceAgentCancel(
       ownerId: auth.ownerId,
       ownerName: auth.ownerName,
     });
-    return makeFailure(input, "permission_denied", auth.denyMessage ?? "Permission denied.");
+    return makeFailure(
+      input,
+      "permission_denied",
+      auth.denyMessage ?? "Permission denied.",
+      resolvedServerId,
+    );
+  }
+
+  // 4. Load target agent snapshot after workspace authorization (fail-closed).
+  const agentRef = targetPaseo.agents.ref(input.agentId);
+  if (!agentRef) {
+    recordCancelAudit(deps, {
+      actorMemberId: input.actorMemberId,
+      workspaceId: input.workspaceId,
+      agentId: input.agentId,
+      serverId: resolvedServerId,
+      outcome: "rejected_not_found",
+      code: "not_found",
+      expectedTurnId: input.expectedTurnId,
+      confirmDirty,
+      reason: sanitizedReason,
+      ownerId: auth.ownerId,
+      ownerName: auth.ownerName,
+    });
+    return makeFailure(input, "not_found", "Target agent handle not found.", resolvedServerId);
+  }
+  let refreshedAgentRaw:
+    | { agent?: Record<string, unknown> | null }
+    | Record<string, unknown>
+    | null = null;
+  if (typeof agentRef.refresh === "function") {
+    try {
+      refreshedAgentRaw = await withTimeout(
+        Promise.resolve().then(() => agentRef.refresh!()),
+        REFRESH_OP_TIMEOUT_MS,
+      );
+    } catch (err) {
+      if (isNetworkOrTimeoutError(err)) {
+        recordCancelAudit(deps, {
+          actorMemberId: input.actorMemberId,
+          workspaceId: input.workspaceId,
+          agentId: input.agentId,
+          serverId: resolvedServerId,
+          outcome: "failed_agent_refresh_offline",
+          code: "host_offline",
+          expectedTurnId: input.expectedTurnId,
+          confirmDirty,
+          reason: sanitizedReason,
+          ownerId: auth.ownerId,
+          ownerName: auth.ownerName,
+        });
+        return makeFailure(
+          input,
+          "host_offline",
+          "Failed to reach host while loading target agent state.",
+          resolvedServerId,
+        );
+      }
+      recordCancelAudit(deps, {
+        actorMemberId: input.actorMemberId,
+        workspaceId: input.workspaceId,
+        agentId: input.agentId,
+        serverId: resolvedServerId,
+        outcome: "failed_agent_refresh",
+        code: "cancel_failed",
+        expectedTurnId: input.expectedTurnId,
+        confirmDirty,
+        reason: sanitizedReason,
+        ownerId: auth.ownerId,
+        ownerName: auth.ownerName,
+      });
+      return makeFailure(
+        input,
+        "cancel_failed",
+        err instanceof Error ? err.message : "Failed to refresh target agent state.",
+        resolvedServerId,
+      );
+    }
+  }
+  const currentAgentRaw = agentRef.current?.() ?? null;
+  const agent = extractAgentRecord(refreshedAgentRaw ?? null, currentAgentRaw);
+  if (!agent) {
+    recordCancelAudit(deps, {
+      actorMemberId: input.actorMemberId,
+      workspaceId: input.workspaceId,
+      agentId: input.agentId,
+      serverId: resolvedServerId,
+      outcome: "rejected_not_found",
+      code: "not_found",
+      expectedTurnId: input.expectedTurnId,
+      confirmDirty,
+      reason: sanitizedReason,
+      ownerId: auth.ownerId,
+      ownerName: auth.ownerName,
+    });
+    return makeFailure(input, "not_found", "Target agent not found.", resolvedServerId);
+  }
+
+  const agentWorkspaceId =
+    typeof agent.workspaceId === "string" && agent.workspaceId.trim()
+      ? agent.workspaceId.trim()
+      : null;
+  if (!agentWorkspaceId || agentWorkspaceId !== input.workspaceId) {
+    recordCancelAudit(deps, {
+      actorMemberId: input.actorMemberId,
+      workspaceId: input.workspaceId,
+      agentId: input.agentId,
+      serverId: resolvedServerId,
+      outcome: "denied_workspace_mismatch",
+      code: "permission_denied",
+      expectedTurnId: input.expectedTurnId,
+      confirmDirty,
+      reason: sanitizedReason,
+      ownerId: auth.ownerId,
+      ownerName: auth.ownerName,
+    });
+    return makeFailure(
+      input,
+      "permission_denied",
+      "Target agent does not belong to the specified workspace.",
+      resolvedServerId,
+    );
+  }
+
+  // 5. Protect internal managed Team Bots (same guard as server/bot-tools.ts).
+  if (isInternalBotAgentRecord(agent as Parameters<typeof isInternalBotAgentRecord>[0])) {
+    recordCancelAudit(deps, {
+      actorMemberId: input.actorMemberId,
+      workspaceId: input.workspaceId,
+      agentId: input.agentId,
+      serverId: resolvedServerId,
+      outcome: "denied_internal_bot",
+      code: "internal_bot_protected",
+      expectedTurnId: input.expectedTurnId,
+      confirmDirty,
+      reason: sanitizedReason,
+      ownerId: auth.ownerId,
+      ownerName: auth.ownerName,
+    });
+    return makeFailure(
+      input,
+      "internal_bot_protected",
+      "Refused: cannot interrupt an internal managed Team Bot.",
+      resolvedServerId,
+    );
   }
 
   // 6. Post-auth idempotency lookup/dedup (unauthorized callers cannot probe cached results).
@@ -605,7 +773,12 @@ export async function executeWorkspaceAgentCancel(
         ownerId: auth.ownerId,
         ownerName: auth.ownerName,
       });
-      return makeFailure(input, "not_running", "Target agent is not currently running.");
+      return makeFailure(
+        input,
+        "not_running",
+        "Target agent is not currently running.",
+        resolvedServerId,
+      );
     }
     const currentTurnId = extractActiveTurnId(agent);
     if (!currentTurnId || currentTurnId !== input.expectedTurnId) {
@@ -627,11 +800,13 @@ export async function executeWorkspaceAgentCancel(
         input,
         "turn_conflict",
         "Active turn changed before cancel could run. Refresh and retry.",
+        resolvedServerId,
         { currentTurnId },
       );
     }
 
     // 8. Git working-tree dirty & unknown fail-safe check.
+    // Never probe local filesystem git when targeting a remote host.
     const workspaceDir = extractWorkspaceDir(wsSnap);
     const cachedIsDirty = extractCachedIsDirty(wsSnap);
     let dirtyState: {
@@ -641,7 +816,33 @@ export async function executeWorkspaceAgentCancel(
       dirtyFiles: string[];
       dirtyReason: string | null;
     };
-    if (!workspaceDir) {
+    if (isRemote) {
+      if (cachedIsDirty === true) {
+        dirtyState = {
+          isDirty: true,
+          dirtyUnknown: false,
+          dirtyFileCount: null,
+          dirtyFiles: [],
+          dirtyReason: "cached_dirty",
+        };
+      } else if (cachedIsDirty === false) {
+        dirtyState = {
+          isDirty: false,
+          dirtyUnknown: false,
+          dirtyFileCount: 0,
+          dirtyFiles: [],
+          dirtyReason: null,
+        };
+      } else {
+        dirtyState = {
+          isDirty: null,
+          dirtyUnknown: true,
+          dirtyFileCount: null,
+          dirtyFiles: [],
+          dirtyReason: "remote_probe_unavailable",
+        };
+      }
+    } else if (!workspaceDir) {
       if (cachedIsDirty === true) {
         dirtyState = {
           isDirty: true,
@@ -738,6 +939,7 @@ export async function executeWorkspaceAgentCancel(
         dirtyState.dirtyUnknown
           ? "Unable to verify whether the working tree is clean. Explicit confirmation is required."
           : "Workspace has uncommitted changes. Explicit confirmation is required.",
+        resolvedServerId,
         {
           isDirty: dirtyState.isDirty,
           dirtyUnknown: dirtyState.dirtyUnknown,
@@ -772,11 +974,44 @@ export async function executeWorkspaceAgentCancel(
         input,
         "cancel_unsupported",
         "Host agents API does not support cancel for this agent.",
+        resolvedServerId,
         { currentTurnId },
       );
     }
 
-    await agentRef.cancel();
+    try {
+      await withTimeout(
+        Promise.resolve().then(() => agentRef.cancel!()),
+        CANCEL_OP_TIMEOUT_MS,
+      );
+    } catch (err) {
+      const offline = isNetworkOrTimeoutError(err);
+      const errCode = offline ? "host_offline" : "cancel_failed";
+      let errMessage = "Failed to cancel active turn.";
+      if (offline) {
+        errMessage = "Target host timed out or disconnected while cancelling turn.";
+      } else if (err instanceof Error) {
+        errMessage = err.message;
+      }
+      recordCancelAudit(deps, {
+        actorMemberId: input.actorMemberId,
+        workspaceId: input.workspaceId,
+        agentId: input.agentId,
+        serverId: resolvedServerId,
+        outcome: offline ? "failed_cancel_offline" : "failed_cancel",
+        code: errCode,
+        expectedTurnId: input.expectedTurnId,
+        currentTurnId,
+        confirmDirty,
+        isDirty: dirtyState.isDirty,
+        dirtyUnknown: dirtyState.dirtyUnknown,
+        dirtyFileCount: dirtyState.dirtyFileCount,
+        reason: sanitizedReason,
+        ownerId: auth.ownerId,
+        ownerName: auth.ownerName,
+      });
+      return makeFailure(input, errCode, errMessage, resolvedServerId, { currentTurnId });
+    }
     deps.onCancelSuccess?.();
 
     recordCancelAudit(deps, {
@@ -819,19 +1054,45 @@ export async function executeWorkspaceAgentCancel(
     return runBody();
   }
 
-  const execution = await cache.run({
-    actorMemberId: input.actorMemberId,
-    rpcName: CANCEL_RPC_NAME,
-    idempotencyKey: input.idempotencyKey,
-    payload: {
-      workspaceId: input.workspaceId,
-      agentId: input.agentId,
-      expectedTurnId: input.expectedTurnId,
-      serverId: resolvedServerId,
-      confirmDirty,
-      reason: sanitizedReason,
-    },
-    execute: runBody,
-  });
-  return execution;
+  try {
+    const execution = await cache.run({
+      actorMemberId: input.actorMemberId,
+      rpcName: CANCEL_RPC_NAME,
+      idempotencyKey: input.idempotencyKey,
+      payload: {
+        workspaceId: input.workspaceId,
+        agentId: input.agentId,
+        expectedTurnId: input.expectedTurnId,
+        serverId: resolvedServerId,
+        confirmDirty,
+        reason: sanitizedReason,
+      },
+      shouldCache: (result) => result.ok === true,
+      execute: runBody,
+    });
+    return execution;
+  } catch (err) {
+    if (err instanceof CommandCenterError && err.code === "CONFLICT_IDEMPOTENCY_MISMATCH") {
+      recordCancelAudit(deps, {
+        actorMemberId: input.actorMemberId,
+        workspaceId: input.workspaceId,
+        agentId: input.agentId,
+        serverId: resolvedServerId,
+        outcome: "rejected_idempotency_mismatch",
+        code: "cancel_failed",
+        expectedTurnId: input.expectedTurnId,
+        confirmDirty,
+        reason: sanitizedReason,
+        ownerId: auth.ownerId,
+        ownerName: auth.ownerName,
+      });
+      return makeFailure(
+        input,
+        "cancel_failed",
+        "Idempotency key was already used with a different request payload.",
+        resolvedServerId,
+      );
+    }
+    throw err;
+  }
 }

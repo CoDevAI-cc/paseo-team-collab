@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { HostSnapshotService, toLiveAgentMeta } from "./host-snapshot-service.js";
+import { checkWorkspaceEditAuthorization } from "./workspace-agent-cancel.js";
 import {
   BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT,
   BOT_GRAPH_HISTORY_WINDOW_DAYS,
@@ -139,6 +140,7 @@ export interface GraphWorkspaceSnapshot {
   metadata?: unknown;
   hostId?: string | null;
   serverId?: string | null;
+  canMemberEdit?: boolean | null;
   isDirty?: boolean | null;
   prState?: string | null;
   prUrl?: string | null;
@@ -150,6 +152,8 @@ export interface GraphWorkspaceSnapshot {
 }
 
 interface ResolvedWorkspaceInfo extends WorkspaceMetadataLike {
+  metadata?: unknown;
+  canMemberEdit?: boolean | null;
   ownerKind: WorkspaceOwnerKind | null;
   hostId: string | null;
   isDirty: boolean | null;
@@ -636,6 +640,10 @@ export class BotGraphService {
             projectRootPath: typeof rec.projectRootPath === "string" ? rec.projectRootPath : null,
             branch: typeof rec.branch === "string" ? rec.branch : null,
             metadata: rec.metadata,
+            canMemberEdit:
+              typeof (rec as { canMemberEdit?: unknown }).canMemberEdit === "boolean"
+                ? (rec as { canMemberEdit?: boolean }).canMemberEdit!
+                : null,
             hostId: typeof rec.hostId === "string" ? rec.hostId : null,
             serverId: typeof rec.serverId === "string" ? rec.serverId : null,
             isDirty: typeof rec.isDirty === "boolean" ? rec.isDirty : null,
@@ -667,6 +675,8 @@ export class BotGraphService {
         name: pickWorkspaceDisplayName(ws),
         projectName: pickWorkspaceProjectName(ws),
         branch: typeof ws.branch === "string" && ws.branch.trim() ? ws.branch.trim() : null,
+        metadata: ws.metadata,
+        canMemberEdit: typeof ws.canMemberEdit === "boolean" ? ws.canMemberEdit : null,
         ownerId: owner?.id ?? null,
         ownerName: owner?.name ?? null,
         ownerKind: owner?.kind ?? null,
@@ -3861,33 +3871,20 @@ export class BotGraphService {
               }
             : null;
 
-        const canMemberEditWs = (() => {
-          const actor = params.actorMemberId?.trim() || "";
-          if (!actor || !wsInfo?.ownerId) return false;
-          if (wsInfo.ownerKind === "bot") {
-            const ownerBotId = wsInfo.ownerId.startsWith("bot:")
-              ? wsInfo.ownerId.slice(4)
-              : wsInfo.ownerId;
-            const ownerBot = allBotMap.get(ownerBotId) ?? this.botStore.getBot(ownerBotId);
-            if (ownerBot) {
-              return canMemberEditBot(ownerBot, actor);
-            }
-            // Fallback when owner.id is "system-bot": allow only if all active agents' owning bot is editable by actor.
-            const wsBotIds = Array.from(
-              new Set(
-                wsGroup.activeAgents
-                  .map((a) => a.ownerBotId)
-                  .filter((id): id is string => Boolean(id)),
-              ),
-            );
-            if (wsBotIds.length === 0) return false;
-            return wsBotIds.every((id) => {
-              const b = allBotMap.get(id) ?? this.botStore.getBot(id);
-              return Boolean(b && canMemberEditBot(b, actor));
-            });
-          }
-          return wsInfo.ownerId.trim().toLowerCase() === actor.toLowerCase();
-        })();
+        const canMemberEditWs = checkWorkspaceEditAuthorization({
+          wsSnap: wsInfo
+            ? {
+                metadata: wsInfo.metadata,
+                ...(typeof wsInfo.canMemberEdit === "boolean"
+                  ? { canMemberEdit: wsInfo.canMemberEdit }
+                  : {}),
+              }
+            : null,
+          actorMemberId: params.actorMemberId ?? "",
+          botStore: {
+            getBot: (botId) => allBotMap.get(botId) ?? this.botStore.getBot(botId) ?? null,
+          },
+        }).allowed;
         const projectedActiveAgents = wsGroup.activeAgents.map((ag) => {
           const isRunning = ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing";
           let cancelDisabledReason:
