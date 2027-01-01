@@ -189,6 +189,10 @@ function cloneRoutingSettings(src: HostModelRoutingSettings): HostModelRoutingSe
     allowHeterogeneousDegradation: src.allowHeterogeneousDegradation !== false,
     autoRolloverPrimaryThreads: src.autoRolloverPrimaryThreads !== false,
     providerConcurrencyLimits: { ...src.providerConcurrencyLimits },
+    ...(src.providerReadonlySupport !== undefined
+      ? { providerReadonlySupport: { ...src.providerReadonlySupport } }
+      : {}),
+    readonlyGuardMode: src.readonlyGuardMode ?? "strict",
   };
 }
 
@@ -1096,6 +1100,10 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
       allowHeterogeneousDegradation: draft.allowHeterogeneousDegradation,
       autoRolloverPrimaryThreads: draft.autoRolloverPrimaryThreads,
       providerConcurrencyLimits: normalizedProviderLimits,
+      ...(draft.providerReadonlySupport !== undefined
+        ? { providerReadonlySupport: { ...draft.providerReadonlySupport } }
+        : {}),
+      readonlyGuardMode: draft.readonlyGuardMode ?? "strict",
     };
 
     const parsed = HostModelRoutingSettingsSchema.safeParse(candidate);

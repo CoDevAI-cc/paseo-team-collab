@@ -4681,6 +4681,52 @@ export function getBotModePermissivenessRank(modeId?: string | null): number | n
   return null;
 }
 
+export function isReadonlyModeId(modeId: string): boolean {
+  const norm = modeId.trim().toLowerCase();
+  return norm === "plan" || norm === "read-only" || norm === "readonly" || norm === "read_only";
+}
+
+export function isReadonlyModeCapability(mode: {
+  readonly id: string;
+  readonly isReadonly?: boolean;
+}): boolean {
+  if (typeof mode.isReadonly === "boolean") {
+    return mode.isReadonly;
+  }
+  return isReadonlyModeId(mode.id);
+}
+
+/**
+ * Returns native read-only modes exposed by a provider, prioritizing unattended read-only
+ * sandbox modes before interactive read-only / plan modes.
+ */
+export function resolveReadonlyModeCandidates(
+  capabilities?: ProviderModeCapabilities | null,
+): readonly string[] {
+  const modes = capabilities?.modes;
+  if (!modes || modes.length === 0) {
+    return [];
+  }
+  const scored: Array<{ id: string; score: number; index: number }> = [];
+  for (let i = 0; i < modes.length; i += 1) {
+    const mode = modes[i]!;
+    if (!isReadonlyModeCapability(mode)) continue;
+    const norm = mode.id.trim().toLowerCase();
+    const isPlan = norm === "plan";
+    let score = 1;
+    if (mode.isReadonly === true && mode.isUnattended === true) {
+      score = 4;
+    } else if (mode.isReadonly === true) {
+      score = 3;
+    } else if (!isPlan) {
+      score = 2;
+    }
+    scored.push({ id: mode.id, score, index: i });
+  }
+  scored.sort((a, b) => b.score - a.score || a.index - b.index);
+  return scored.map((item) => item.id);
+}
+
 function isModeInteractive(
   modeId: string,
   capabilities?: ProviderModeCapabilities | null,
@@ -4757,8 +4803,25 @@ export function evaluateUnattendedChildModeGuard(params: {
   requestedModeId?: string | null;
   capabilities?: ProviderModeCapabilities | null;
   allowInteractiveOverride?: boolean;
+  readonly?: boolean;
 }): UnattendedChildModeGuardResult {
   const requestedModeId = params.requestedModeId?.trim() || null;
+  if (params.readonly) {
+    const modes = params.capabilities?.modes;
+    const defaultModeId = params.capabilities?.defaultModeId?.trim() || null;
+    const checkId = requestedModeId ?? defaultModeId;
+    if (checkId) {
+      const capEntry = modes?.find((m) => m.id === checkId);
+      if (isReadonlyModeCapability(capEntry ?? { id: checkId })) {
+        return {
+          outcome: "pass",
+          reason: "readonly_mode_preserved",
+          requestedModeId,
+          candidates: [],
+        };
+      }
+    }
+  }
   if (params.allowInteractiveOverride) {
     return {
       outcome: "pass",

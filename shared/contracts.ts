@@ -3384,6 +3384,7 @@ export const teamCollabModelRoutingPreviewRpc = definePermittedRpc({
         "heterogeneous_unavailable",
         "invalid_lazy_tool_config",
         "capability_unavailable",
+        "readonly_unsupported",
         "circuit_open",
         "mode_blocked",
       ])

@@ -15,11 +15,14 @@ import {
   cloneDefaultHostModelRoutingSettings,
   evaluateUnattendedChildModeGuard,
   formatRoutingDecisionSummary,
+  getBotModePermissivenessRank,
   inferProviderFamily,
+  isReadonlyModeCapability,
   NOOP_BUDGET_ROUTING_ADVISOR,
   RepoTeamCollabConfigSchema,
   resolveDefaultFirstByteTimeoutSec,
   resolveOrderedTierModels,
+  resolveReadonlyModeCandidates,
   ROUTING_TIERS,
   splitBotProviderSpec,
   TEAM_COLLAB_ROUTING_META_KEY,
@@ -40,6 +43,7 @@ import {
   type RoutingFallbackCandidate,
   type RoutingLoadBalanceMode,
   type RoutingPreset,
+  type RoutingReadonlyCapabilityLevel,
   type RoutingRiskLevel,
   type RoutingTier,
   type RoutingTierModels,
@@ -405,6 +409,7 @@ export interface ProviderParamAdaptInput {
   readonly writePolicy: BotWritePolicy;
   readonly unattendedGuardAction: BotUnattendedModeGuard;
   readonly allowInteractiveOverride?: boolean;
+  readonly readonly?: boolean;
   readonly catalog: readonly BotProviderCatalogEntry[];
   readonly modeCapabilities: ProviderModeCapabilities | null;
 }
@@ -422,13 +427,71 @@ export interface ProviderParamAdaptResult {
   readonly thinkingMappedFrom?: string;
 }
 
-/** Normalizes provider/model, strips unsupported `modeId` (e.g. `pi`), adapts `thinkingOptionId`, and enforces unattended mode guards. */
+/**
+ * Resolves a provider's read-only enforcement level from explicit `providerReadonlySupport`
+ * overrides first, then from host-reported snapshot modes. Returns `null` when modes are
+ * unknown/empty or include interactive approval modes (e.g., `default`/`ask`).
+ */
+export function resolveProviderReadonlyCapability(
+  providerSpec: string,
+  providerReadonlySupport: Readonly<Record<string, RoutingReadonlyCapabilityLevel>> | undefined,
+  modeCapabilities: ProviderModeCapabilities | null | undefined,
+): RoutingReadonlyCapabilityLevel | null {
+  const cleanSpec = providerSpec.trim();
+  const providerId = splitBotProviderSpec(cleanSpec).provider ?? cleanSpec;
+  if (providerReadonlySupport) {
+    if (Object.prototype.hasOwnProperty.call(providerReadonlySupport, cleanSpec)) {
+      return providerReadonlySupport[cleanSpec]!;
+    }
+    const specKey = normalizeModelSpecKey(cleanSpec);
+    if (specKey) {
+      for (const [rawKey, level] of Object.entries(providerReadonlySupport)) {
+        if (normalizeModelSpecKey(rawKey) === specKey) {
+          return level;
+        }
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(providerReadonlySupport, providerId)) {
+      return providerReadonlySupport[providerId]!;
+    }
+    const provKey = normalizeCircuitProviderKey(providerId);
+    if (provKey) {
+      for (const [rawKey, level] of Object.entries(providerReadonlySupport)) {
+        if (!rawKey.includes("/") && normalizeCircuitProviderKey(rawKey) === provKey) {
+          return level;
+        }
+      }
+    }
+  }
+
+  const modes = modeCapabilities?.modes;
+  if (!Array.isArray(modes) || modes.length === 0) {
+    return null;
+  }
+  if (modes.some((m) => isReadonlyModeCapability(m))) {
+    return "native_readonly_mode";
+  }
+  const allUnattendedOrAuto = modes.every((m) => {
+    if (m.isUnattended === true) {
+      return true;
+    }
+    const rank = getBotModePermissivenessRank(m.id);
+    return rank !== null && rank >= 3;
+  });
+  if (allUnattendedOrAuto) {
+    return "prompt_only";
+  }
+  return null;
+}
+
+/** Normalizes provider/model, strips unsupported `modeId` (e.g. `pi`), adapts `thinkingOptionId`, and enforces unattended/read-only mode guards. */
 export function adaptProviderParams(input: ProviderParamAdaptInput): ProviderParamAdaptResult {
   const split = splitBotProviderSpec(input.providerSpec);
   const providerId = split.provider ?? input.providerSpec.trim();
   const modelId = split.model;
   const requestedModeId = input.requestedModeId?.trim() || null;
   const requestedThinking = input.requestedThinkingOptionId?.trim() || null;
+  const isReadonly = input.readonly === true;
 
   const hasEmptyModes =
     Array.isArray(input.modeCapabilities?.modes) && input.modeCapabilities.modes.length === 0;
@@ -445,24 +508,47 @@ export function adaptProviderParams(input: ProviderParamAdaptInput): ProviderPar
       requestedModeId: null,
       capabilities: input.modeCapabilities,
       allowInteractiveOverride: input.allowInteractiveOverride,
+      readonly: isReadonly,
     });
     modeCandidates = [undefined];
   } else {
+    const readonlyCandidates = isReadonly
+      ? resolveReadonlyModeCandidates(input.modeCapabilities)
+      : [];
+    const requestedCap = requestedModeId
+      ? input.modeCapabilities?.modes?.find((m) => m.id === requestedModeId)
+      : undefined;
+    const requestedIsReadonly = Boolean(
+      requestedModeId && isReadonlyModeCapability(requestedCap ?? { id: requestedModeId }),
+    );
+    const effectiveRequestedMode =
+      isReadonly && !requestedIsReadonly && readonlyCandidates.length > 0
+        ? readonlyCandidates[0]!
+        : requestedModeId;
+
     modeGuard = evaluateUnattendedChildModeGuard({
       writePolicy: input.writePolicy,
       guardAction: input.unattendedGuardAction,
-      requestedModeId,
+      requestedModeId: effectiveRequestedMode,
       capabilities: input.modeCapabilities,
       allowInteractiveOverride: input.allowInteractiveOverride,
+      readonly: isReadonly,
     });
-    if (modeGuard.outcome === "coerce" && modeGuard.effectiveModeId) {
+    if (isReadonly && (requestedIsReadonly || readonlyCandidates.length > 0)) {
+      const preferredReadonly = effectiveRequestedMode ?? readonlyCandidates[0];
+      modeCandidates = [
+        ...(preferredReadonly ? [preferredReadonly] : []),
+        ...readonlyCandidates.filter((id) => id !== preferredReadonly),
+        undefined,
+      ];
+    } else if (modeGuard.outcome === "coerce" && modeGuard.effectiveModeId) {
       modeCandidates = [
         modeGuard.effectiveModeId,
         ...modeGuard.candidates.filter((id) => id !== modeGuard.effectiveModeId),
         undefined,
       ];
     } else {
-      modeCandidates = [requestedModeId ?? undefined];
+      modeCandidates = [effectiveRequestedMode ?? undefined];
     }
   }
 
@@ -619,6 +705,7 @@ export type ModelRouteFailureReason =
   | "heterogeneous_unavailable"
   | "invalid_lazy_tool_config"
   | "capability_unavailable"
+  | "readonly_unsupported"
   | "circuit_open"
   | "mode_blocked";
 
@@ -1618,7 +1705,8 @@ export class ModelRouter {
         source: "preset_primary",
         sameTier: true,
       });
-    } else if (effectiveTier === mergedPreset.tier && !explicitProvider) {
+    }
+    if (effectiveTier === mergedPreset.tier && !explicitProvider) {
       const presetPreferredPatterns = mergedPreset.preferredModels ?? [];
       const catalogExplicitlyOverridesPreset =
         !effectivePool.usingRecommendedPool &&
@@ -1722,10 +1810,14 @@ export class ModelRouter {
         .map((cand) => traceBySpec.get(cand.provider))
         .filter((entry): entry is CandidateTraceEntry => Boolean(entry));
 
-    // Stage 1: disabled / excludePresets / disallowedFallbacks / requiredCaps
+    // Stage 1: disabled / excludePresets / disallowedFallbacks / readonlySupport / requiredCaps
     const disallowedPatterns = mergedPreset.disallowedFallbacks ?? [];
+    const readonlyGuardMode = hostSettings.readonlyGuardMode ?? "strict";
     const stage1Survivors: CandidateSpec[] = [];
     let firstAllowedProvider: string | undefined;
+    let eliminatedForReadonlyUnsupported = 0;
+    let eliminatedForMissingCaps = 0;
+    const warnedReadonlyProviders = new Set<string>();
     for (const cand of candidates) {
       const family = familyBySpec.get(cand.provider) ?? "unknown";
       const catalogEntry = lookupCatalogEntry(cand.provider, effectiveCatalog);
@@ -1771,10 +1863,38 @@ export class ModelRouter {
         });
         continue;
       }
+      if (readonlyFlag) {
+        const candProviderId = splitBotProviderSpec(cand.provider).provider ?? cand.provider;
+        const readonlyLevel = resolveProviderReadonlyCapability(
+          cand.provider,
+          hostSettings.providerReadonlySupport,
+          snapshotState.modesByProvider.get(candProviderId) ?? null,
+        );
+        if (readonlyLevel === "prompt_only") {
+          if (readonlyGuardMode !== "warn") {
+            eliminatedForReadonlyUnsupported += 1;
+            traceBySpec.set(cand.provider, {
+              spec: cand.provider,
+              source: cand.source,
+              sameTier: cand.sameTier,
+              family,
+              status: "eliminated",
+              stage: 1,
+              reason: "readonly_unsupported",
+            });
+            continue;
+          }
+          if (!warnedReadonlyProviders.has(cand.provider)) {
+            warnedReadonlyProviders.add(cand.provider);
+            reasonParts.push(`readonly_warn:${cand.provider}`);
+          }
+        }
+      }
       if (!firstAllowedProvider) {
         firstAllowedProvider = cand.provider;
       }
       if (!matchesRequiredCaps(cand.provider, requiredCaps, effectiveCatalog)) {
+        eliminatedForMissingCaps += 1;
         traceBySpec.set(cand.provider, {
           spec: cand.provider,
           source: cand.source,
@@ -1790,6 +1910,17 @@ export class ModelRouter {
     }
 
     if (stage1Survivors.length === 0) {
+      if (readonlyFlag && eliminatedForReadonlyUnsupported > 0 && eliminatedForMissingCaps === 0) {
+        return {
+          result: {
+            ok: false,
+            reason: "readonly_unsupported",
+            message: `No candidate supports read-only enforcement for '${presetId}' under readonlyGuardMode='${readonlyGuardMode}'. Configure a provider with native read-only mode or explicitly set providerReadonlySupport.`,
+          },
+          loadBalanceMode,
+          trace: buildOrderedTrace(),
+        };
+      }
       return {
         result: {
           ok: false,
@@ -2246,18 +2377,21 @@ export class ModelRouter {
       selectedModelOption?.defaultThinkingOptionId?.trim() ||
       selectedModelOption?.thinkingOptions?.find((opt) => opt.isDefault)?.id?.trim() ||
       undefined;
-    // Thinking priority (design.md §5.3):
+    // Thinking priority (Decision 2B):
     // 1. explicitThinkingOptionId -> 2. fallbackChain item thinkingOptionId ->
-    // 3. mergedPreset.thinkingOptionId -> 4. catalog[selected].thinkingOptionId ->
+    // 3. catalog[selected].thinkingOptionId -> 4. mergedPreset.thinkingOptionId ->
     // 5. snapshot defaultThinkingOptionId (with non-fallback candidate thinking fallback)
     const fallbackThinking = selected.source === "fallback" ? selected.thinkingOptionId : undefined;
     const candidateThinking =
       selected.source !== "fallback" ? selected.thinkingOptionId : undefined;
+    const catalogThinking =
+      lookupCatalogEntry(selected.provider, effectiveCatalog)?.thinkingOptionId?.trim() ||
+      undefined;
     const requestedThinking =
       input.explicitThinkingOptionId?.trim() ||
       fallbackThinking ||
+      catalogThinking ||
       mergedPreset.thinkingOptionId ||
-      lookupCatalogEntry(selected.provider, effectiveCatalog)?.thinkingOptionId ||
       snapshotDefaultThinking ||
       candidateThinking;
 
@@ -2268,6 +2402,7 @@ export class ModelRouter {
       writePolicy: input.bot.guardrails.writePolicy,
       unattendedGuardAction: input.bot.guardrails.unattendedChildModeGuard ?? "coerce",
       allowInteractiveOverride: input.allowInteractiveOverride === true,
+      readonly: readonlyFlag,
       catalog: snapshotState.catalog,
       modeCapabilities: selectedModeCaps,
     });

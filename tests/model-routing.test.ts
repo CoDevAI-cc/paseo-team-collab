@@ -580,21 +580,30 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
             provider: "claude",
             enabled: true,
             status: "ready",
-            modes: [{ id: "auto", isUnattended: true }],
+            modes: [
+              { id: "plan", isUnattended: false },
+              { id: "auto", isUnattended: true },
+            ],
             models: [{ id: "opus", thinkingSet: 0 }, { id: "sonnet" }],
           },
           {
             provider: "codex",
             enabled: true,
             status: "ready",
-            modes: [{ id: "full-access", isUnattended: true }],
+            modes: [
+              { id: "read-only", isReadonly: true },
+              { id: "full-access", isUnattended: true },
+            ],
             models: [{ id: "gpt-5", thinkingSet: 0 }],
           },
           {
             provider: "gemini",
             enabled: true,
             status: "ready",
-            modes: [{ id: "auto", isUnattended: true }],
+            modes: [
+              { id: "plan", isUnattended: false },
+              { id: "auto", isUnattended: true },
+            ],
             models: [{ id: "flash" }],
           },
         ],
@@ -652,7 +661,10 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
             provider: "claude",
             enabled: true,
             status: "ready",
-            modes: [{ id: "auto", isUnattended: true }],
+            modes: [
+              { id: "plan", isUnattended: false },
+              { id: "auto", isUnattended: true },
+            ],
             models: [{ id: "opus" }],
           },
           {
@@ -900,6 +912,30 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
     expect(openResult?.env?.LAZY_TOOL_CONFIG).toBe("profiles/review.yaml");
     expect(openResult?.tools?.map((t) => t.name)).toEqual(["read_file"]);
     const appendedPrompt = openResult?.appendSystemPrompt?.join("\n") ?? "";
+
+    // Readonly guard strips write tools even when leaf is false
+    const readonlyOnlyResult = applyDispatchOpenBeforeGuard({
+      request: {
+        agentId: "ag_ro_strip_1",
+        cwd: repoRoot,
+        workspaceId: "ws_1",
+        purpose: "interactive",
+        metadata: {
+          [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(
+            makeRoutingMetadata({ leaf: false, readonly: true }),
+          ),
+        },
+        env: {} as Record<string, string>,
+        tools: [{ name: "read_file" }, { name: "write_file" }, { name: "edit_file" }],
+        appendSystemPrompt: [],
+      },
+      modelRouter: router,
+      usageLedger,
+    });
+    expect(readonlyOnlyResult?.tools?.map((t) => t.name)).toEqual(["read_file"]);
+    expect(readonlyOnlyResult?.appendSystemPrompt?.join("\n") ?? "").toContain(
+      "[Read-Only Dispatch Guard]",
+    );
     expect(appendedPrompt).toContain("[Repo Team Collab Guidance]");
     expect(appendedPrompt).toContain("[Leaf Dispatch Guard]");
     for (const forbiddenTool of [
@@ -1387,14 +1423,20 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
               provider: "claude",
               enabled: true,
               status: "ready",
-              modes: [{ id: "auto", isUnattended: true }],
+              modes: [
+                { id: "plan", isUnattended: false },
+                { id: "auto", isUnattended: true },
+              ],
               models: [{ id: "sonnet" }],
             },
             {
               provider: "codex",
               enabled: true,
               status: "ready",
-              modes: [{ id: "full-access", isUnattended: true }],
+              modes: [
+                { id: "read-only", isReadonly: true },
+                { id: "full-access", isUnattended: true },
+              ],
               models: [{ id: "gpt-5" }],
             },
             {
@@ -1816,7 +1858,10 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
           provider: "alpha",
           enabled: true,
           status: "ready",
-          modes: [{ id: "auto", isUnattended: true }],
+          modes: [
+            { id: "plan", isUnattended: false },
+            { id: "auto", isUnattended: true },
+          ],
           models: [
             {
               id: "alpha-mini",
@@ -1838,7 +1883,10 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
           provider: "beta",
           enabled: true,
           status: "ready",
-          modes: [{ id: "auto", isUnattended: true }],
+          modes: [
+            { id: "plan", isUnattended: false },
+            { id: "auto", isUnattended: true },
+          ],
           models: [
             {
               id: "beta-reason",
@@ -2219,14 +2267,20 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
                 provider: "antigravity",
                 enabled: true,
                 status: "ready",
-                modes: [{ id: "full-access", isUnattended: true }],
+                modes: [
+                  { id: "plan", isUnattended: false },
+                  { id: "full-access", isUnattended: true },
+                ],
                 models: [{ id: "gemini-helium" }], // claude-opus-5-5 NOT available on this host
               },
               {
                 provider: "glm-acp-agent",
                 enabled: true,
                 status: "ready",
-                modes: [{ id: "bypass_permissions", isUnattended: true }],
+                modes: [
+                  { id: "default", isUnattended: false },
+                  { id: "bypass_permissions", isUnattended: true },
+                ],
                 models: [{ id: "glm-5.4" }],
               },
             ],
@@ -2292,14 +2346,20 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
                 provider: "antigravity",
                 enabled: false,
                 status: "unavailable",
-                modes: [{ id: "full-access", isUnattended: true }],
+                modes: [
+                  { id: "plan", isUnattended: false },
+                  { id: "full-access", isUnattended: true },
+                ],
                 models: [{ id: "claude-opus-5-5" }], // explicit provider unavailable
               },
               {
                 provider: "glm-acp-agent",
                 enabled: true,
                 status: "ready",
-                modes: [{ id: "bypass_permissions", isUnattended: true }],
+                modes: [
+                  { id: "default", isUnattended: false },
+                  { id: "bypass_permissions", isUnattended: true },
+                ],
                 models: [{ id: "glm-5.4" }],
               },
             ],

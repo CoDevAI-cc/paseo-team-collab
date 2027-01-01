@@ -49,6 +49,18 @@ export const ROUTING_CATALOG_SOURCES = ["auto", "manual"] as const;
 export const RoutingCatalogSourceSchema = z.enum(ROUTING_CATALOG_SOURCES);
 export type RoutingCatalogSource = z.infer<typeof RoutingCatalogSourceSchema>;
 
+export const ROUTING_READONLY_CAPABILITY_LEVELS = [
+  "native_readonly_mode",
+  "tool_strip_enforced",
+  "prompt_only",
+] as const;
+export const RoutingReadonlyCapabilityLevelSchema = z.enum(ROUTING_READONLY_CAPABILITY_LEVELS);
+export type RoutingReadonlyCapabilityLevel = z.infer<typeof RoutingReadonlyCapabilityLevelSchema>;
+
+export const ROUTING_READONLY_GUARD_MODES = ["strict", "warn"] as const;
+export const RoutingReadonlyGuardModeSchema = z.enum(ROUTING_READONLY_GUARD_MODES);
+export type RoutingReadonlyGuardMode = z.infer<typeof RoutingReadonlyGuardModeSchema>;
+
 export const REVIEW_MODES = ["full", "incremental"] as const;
 export const ReviewModeSchema = z.enum(REVIEW_MODES);
 export type ReviewMode = z.infer<typeof ReviewModeSchema>;
@@ -480,6 +492,11 @@ export const HostModelRoutingSettingsSchema = z.object({
     .record(z.string().trim().min(1).max(64), z.number().int().min(1).max(100).catch(2))
     .catch(() => ({ ...DEFAULT_PROVIDER_CONCURRENCY_LIMITS }))
     .default(() => ({ ...DEFAULT_PROVIDER_CONCURRENCY_LIMITS })),
+  providerReadonlySupport: z
+    .record(z.string().trim().min(1).max(160), RoutingReadonlyCapabilityLevelSchema)
+    .optional()
+    .catch(undefined),
+  readonlyGuardMode: RoutingReadonlyGuardModeSchema.catch("strict").default("strict"),
 });
 export type HostModelRoutingSettings = z.infer<typeof HostModelRoutingSettingsSchema>;
 
@@ -495,6 +512,7 @@ export function cloneDefaultHostModelRoutingSettings(): HostModelRoutingSettings
     allowHeterogeneousDegradation: true,
     autoRolloverPrimaryThreads: true,
     providerConcurrencyLimits: { ...DEFAULT_PROVIDER_CONCURRENCY_LIMITS },
+    readonlyGuardMode: "strict",
   };
 }
 

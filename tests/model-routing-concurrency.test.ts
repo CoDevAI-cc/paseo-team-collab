@@ -50,7 +50,10 @@ function makeSnapshotPaseo(
               ? { defaultThinkingOptionId: m.defaultThinkingOptionId }
               : {}),
           })),
-          modes: [{ id: "auto", label: "Auto" }],
+          modes: [
+            { id: "plan", isUnattended: false },
+            { id: "auto", label: "Auto" },
+          ],
         })),
       }),
     },
@@ -483,7 +486,7 @@ describe("PR-3: dual-layer concurrency accounting, 4-stage routing pipeline, and
     });
     expect(r4.ok && r4.decision.thinkingOptionId).toBe("low");
 
-    // Case 3: preset thinkingOptionId ("high") overrides catalog ("low")
+    // Case 3 (Decision 2B): catalog thinkingOptionId ("low") overrides preset ("high")
     const s3 = cloneDefaultHostModelRoutingSettings();
     s3.catalog = {
       "prov-a/m1": makeCatalogEntry({ tiers: ["standard"], thinkingOptionId: "low" }),
@@ -499,7 +502,7 @@ describe("PR-3: dual-layer concurrency accounting, 4-stage routing pipeline, and
       paseo,
       profile: "impl",
     });
-    expect(r3.ok && r3.decision.thinkingOptionId).toBe("high");
+    expect(r3.ok && r3.decision.thinkingOptionId).toBe("low");
 
     // Case 2: fallbackChain item thinkingOptionId ("xhigh") overrides preset ("high")
     const s2 = cloneDefaultHostModelRoutingSettings();
@@ -783,5 +786,180 @@ describe("PR-3: dual-layer concurrency accounting, 4-stage routing pipeline, and
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("does not skip L2 tierModels fallback when preset.primary is set and unavailable or hard-limited", async () => {
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.catalog = {
+      "prov-a/m1": makeCatalogEntry({ family: "alpha", tiers: ["standard"] }),
+      "prov-b/m2": makeCatalogEntry({ family: "beta", tiers: ["standard"] }),
+    };
+    settings.tierModels.standard = ["prov-a/m1", "prov-b/m2"];
+    settings.presets.impl = {
+      ...settings.presets.impl!,
+      primary: "prov-a/m1",
+      loadBalanceMode: "priority",
+      fallbackChain: [{ provider: "prov-c/tier-down", strategy: "tier_down" }],
+    };
+    const failover = new RoutingFailoverManager({ getCatalog: () => settings.catalog });
+    failover.getCircuitBreaker().recordFailure("prov-a/m1", { kind: "timeout" });
+    failover.getCircuitBreaker().recordFailure("prov-a/m1", { kind: "timeout" });
+
+    const router = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+      routingFailover: failover,
+    });
+    const res = await router.resolvePreview({
+      bot: makeBotDefinition({ id: "b-primary", ownerMemberId: "alex" }),
+      paseo: makeSnapshotPaseo([
+        { provider: "prov-a", models: [{ id: "m1" }] },
+        { provider: "prov-b", models: [{ id: "m2" }] },
+        { provider: "prov-c", models: [{ id: "tier-down" }] },
+      ]),
+      profile: "impl",
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.decision?.actualProvider).toBe("prov-b/m2");
+    expect(res.trace.find((t) => t.spec === "prov-a/m1")).toMatchObject({
+      status: "eliminated",
+      stage: 2,
+      reason: "circuit_open",
+    });
+    failover.dispose();
+  });
+
+  it("enforces strict readonly capability guard against prompt_only providers and preserves native read-only modes", async () => {
+    const bot = makeBotDefinition({
+      id: "ro-guard-bot",
+      ownerMemberId: "alex",
+      provider: "prov-auto",
+      model: "m1",
+    });
+    const makeModesPaseo = (
+      list: Array<{
+        provider: string;
+        models: Array<{ id: string }>;
+        modes: Array<{ id: string; isUnattended?: boolean; isReadonly?: boolean }>;
+      }>,
+    ) => ({
+      providers: {
+        snapshot: async () => ({
+          entries: list.map((p) => ({
+            provider: p.provider,
+            enabled: true,
+            status: "ready",
+            models: p.models,
+            modes: p.modes,
+          })),
+        }),
+      },
+    });
+
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.catalog = {
+      "prov-auto/m1": makeCatalogEntry({ family: "fam-a", tiers: ["review"] }),
+      "prov-ro/m2": makeCatalogEntry({ family: "fam-b", tiers: ["review"] }),
+    };
+    settings.tierModels.review = ["prov-auto/m1", "prov-ro/m2"];
+    settings.readonlyGuardMode = "strict";
+
+    const router = new ModelRouter({ getHostModelRoutingSettings: () => settings });
+    const mixedPaseo = makeModesPaseo([
+      {
+        provider: "prov-auto",
+        models: [{ id: "m1" }],
+        modes: [{ id: "auto" }, { id: "auto-review" }, { id: "full-access" }],
+      },
+      {
+        provider: "prov-ro",
+        models: [{ id: "m2" }],
+        modes: [
+          { id: "read-only", isUnattended: true, isReadonly: true },
+          { id: "full-access", isUnattended: true },
+        ],
+      },
+    ]);
+
+    // Strict mode eliminates prompt_only prov-auto/m1 and locks native read-only mode on prov-ro/m2
+    const mixedRes = await router.resolvePreview({
+      bot,
+      paseo: mixedPaseo,
+      profile: "review",
+      readonly: true,
+    });
+    expect(mixedRes.ok).toBe(true);
+    expect(mixedRes.decision?.actualProvider).toBe("prov-ro/m2");
+    expect(mixedRes.decision?.modeId).toBe("read-only");
+    expect(mixedRes.trace.find((t) => t.spec === "prov-auto/m1")).toMatchObject({
+      status: "eliminated",
+      stage: 1,
+      reason: "readonly_unsupported",
+    });
+
+    // When only prompt_only candidates exist, strict mode returns readonly_unsupported
+    const onlyAutoSettings = cloneDefaultHostModelRoutingSettings();
+    onlyAutoSettings.catalog = {
+      "prov-auto/m1": makeCatalogEntry({ family: "fam-a", tiers: ["review"] }),
+    };
+    onlyAutoSettings.tierModels.review = ["prov-auto/m1"];
+    onlyAutoSettings.readonlyGuardMode = "strict";
+    const blockedRes = await new ModelRouter({
+      getHostModelRoutingSettings: () => onlyAutoSettings,
+    }).resolvePreview({
+      bot,
+      paseo: makeModesPaseo([
+        {
+          provider: "prov-auto",
+          models: [{ id: "m1" }],
+          modes: [{ id: "auto" }, { id: "auto-review" }, { id: "full-access" }],
+        },
+      ]),
+      profile: "review",
+      readonly: true,
+    });
+    expect(blockedRes.ok).toBe(false);
+    expect(blockedRes.failureReason).toBe("readonly_unsupported");
+
+    // Explicit warn mode allows fallback with audit tag
+    const warnSettings = { ...onlyAutoSettings, readonlyGuardMode: "warn" as const };
+    const warnRes = await new ModelRouter({
+      getHostModelRoutingSettings: () => warnSettings,
+    }).resolvePreview({
+      bot,
+      paseo: makeModesPaseo([
+        {
+          provider: "prov-auto",
+          models: [{ id: "m1" }],
+          modes: [{ id: "auto" }, { id: "auto-review" }, { id: "full-access" }],
+        },
+      ]),
+      profile: "review",
+      readonly: true,
+    });
+    expect(warnRes.ok).toBe(true);
+    expect(warnRes.decision?.reason).toContain("readonly_warn:prov-auto/m1");
+
+    // Explicit providerReadonlySupport override wins over snapshot modes
+    const overrideSettings = {
+      ...onlyAutoSettings,
+      providerReadonlySupport: { "prov-auto": "tool_strip_enforced" as const },
+    };
+    const overrideRes = await new ModelRouter({
+      getHostModelRoutingSettings: () => overrideSettings,
+    }).resolvePreview({
+      bot,
+      paseo: makeModesPaseo([
+        {
+          provider: "prov-auto",
+          models: [{ id: "m1" }],
+          modes: [{ id: "auto" }, { id: "auto-review" }, { id: "full-access" }],
+        },
+      ]),
+      profile: "review",
+      readonly: true,
+    });
+    expect(overrideRes.ok).toBe(true);
+    expect(overrideRes.decision?.actualProvider).toBe("prov-auto/m1");
   });
 });

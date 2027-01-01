@@ -5,6 +5,7 @@ import {
   formatRoutingEscalationHeadline,
   isBotTaskTerminalStatus,
   parseAgentRoutingMetadata,
+  resolveCatalogEntryTiers,
   splitBotProviderSpec,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY,
@@ -263,7 +264,9 @@ function lookupCatalogTier(
   const clean = providerSpec.trim();
   if (!clean) return null;
   const provId = splitBotProviderSpec(clean).provider ?? clean;
-  return catalog[clean]?.tier ?? catalog[provId]?.tier ?? null;
+  const entry = catalog[clean] ?? catalog[provId];
+  if (!entry) return null;
+  return resolveCatalogEntryTiers(entry)[0] ?? null;
 }
 
 /** Coordinates bounded automatic and explicit task escalation (`advisor` and `takeover`). */
@@ -833,21 +836,30 @@ export class RoutingEscalationService {
         };
       }
 
-      // Target selection
+      // Target selection: support both preset ID targets (e.g. "peak") and explicit "provider/model" specs.
       const effectivePreset = existingRouting?.presetId
         ? this.modelRouter.resolveEffectivePreset(bot, existingRouting.presetId)
         : null;
-      const explicitTarget =
+      const rawTarget =
         input.explicitTargetProvider?.trim() || effectivePreset?.escalationTarget?.trim() || null;
-      const targetTier: RoutingTier = explicitTarget
-        ? (lookupCatalogTier(explicitTarget, hostSettings.catalog) ?? nextTier)
-        : nextTier;
+      const isPresetTarget =
+        Boolean(rawTarget) &&
+        !rawTarget!.includes("/") &&
+        Object.prototype.hasOwnProperty.call(hostSettings.presets, rawTarget!);
+      const targetPresetId = isPresetTarget ? rawTarget! : (existingRouting?.presetId ?? null);
+      const targetPreset = isPresetTarget ? hostSettings.presets[rawTarget!] : null;
+      const explicitTarget = isPresetTarget ? null : rawTarget;
+      const targetTier: RoutingTier = isPresetTarget
+        ? (targetPreset?.tier ?? nextTier)
+        : explicitTarget
+          ? (lookupCatalogTier(explicitTarget, hostSettings.catalog) ?? nextTier)
+          : nextTier;
 
       const routeRes = await this.modelRouter.resolve({
         bot,
         paseo: input.paseo as never,
         cwd: input.cwd ?? null,
-        profile: existingRouting?.presetId ?? null,
+        profile: targetPresetId,
         explicitProvider: explicitTarget,
         tierOverride: targetTier,
         triggerSource: "escalation",
