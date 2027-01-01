@@ -12,6 +12,7 @@ import {
   BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_TASKS,
   BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_THREADS,
   buildSplitTopologyEdges,
+  canMemberEditBot,
   computeScheduleNextRunAt,
   computeTaskFlowDagLayers,
   deriveBotRoomKey,
@@ -31,6 +32,7 @@ import {
   resolveBotThreadKind,
   sanitizeRelatedPrUrl,
   sanitizeThreadReplySnippet,
+  SCHEDULE_RERUN_COOLDOWN_MS,
   sortBotGraphThreadSummaries,
   sortBotGraphTopologyThreads,
   summarizeMemberBotLifecycle,
@@ -2277,6 +2279,8 @@ export class BotGraphService {
         ...(bot.officeRoom ? { officeRoom: bot.officeRoom } : {}),
         ...(bot.roleLabel ? { roleLabel: bot.roleLabel } : {}),
         upcomingSchedules: buildBotUpcomingSchedules(bot, this.memoryStore, nowMs),
+        canEdit: canMemberEditBot(bot, params.actorMemberId),
+        updatedAt: bot.updatedAt,
       });
     }
 
@@ -2413,9 +2417,29 @@ export class BotGraphService {
         recentRunCount: number;
         lastRunAt: string | null;
         lastRunStatus: string | null;
+        lastRunId: string | null;
+        lastRunSource: string | null;
+        isSchedule: boolean;
+        cooldownUntil: string | null;
         severity: BotGraphSeverity;
       }
     >();
+    const latestRerunByBotAndSchedule =
+      mode === "live" ||
+      typeof this.memoryStore.listLatestScheduleRerunTimestampsForBots !== "function"
+        ? new Map<string, string>()
+        : this.memoryStore.listLatestScheduleRerunTimestampsForBots(
+            visibleBotIds,
+            new Date(nowMs - SCHEDULE_RERUN_COOLDOWN_MS).toISOString(),
+          );
+    const resolveScheduleCooldownUntil = (botId: string, scheduleId: string): string | null => {
+      const latestIso = latestRerunByBotAndSchedule.get(`${botId}\0${scheduleId}`);
+      if (!latestIso) return null;
+      const latestMs = Date.parse(latestIso);
+      if (!Number.isFinite(latestMs)) return null;
+      const untilMs = latestMs + SCHEDULE_RERUN_COOLDOWN_MS;
+      return untilMs > nowMs ? new Date(untilMs).toISOString() : null;
+    };
     const scheduleMetaByBotAndId = new Map<
       string,
       { name: string; schedule: string | null; enabled: boolean }
@@ -2429,10 +2453,10 @@ export class BotGraphService {
       // count distinct viewer-visible omitted triggers without scanning 30d run details.
       const omittedTriggerKeys = new Set<string>();
       for (const bot of visibleBots) {
+        // Include paused schedules in live omitted count so pausing the last schedule
+        // still backfills mode="triggers" and keeps the re-enable control visible in the drawer.
         for (const sch of bot.schedules) {
-          if (sch.enabled) {
-            omittedTriggerKeys.add(`trig:schedule:${bot.id}:${sch.id}`);
-          }
+          omittedTriggerKeys.add(`trig:schedule:${bot.id}:${sch.id}`);
         }
         for (const sub of bot.eventSubscriptions) {
           if (sub.enabled) {
@@ -2484,6 +2508,10 @@ export class BotGraphService {
               recentRunCount: 0,
               lastRunAt: null,
               lastRunStatus: null,
+              lastRunId: null,
+              lastRunSource: null,
+              isSchedule: true,
+              cooldownUntil: resolveScheduleCooldownUntil(bot.id, sch.id),
               severity: "normal",
             });
           }
@@ -2511,6 +2539,10 @@ export class BotGraphService {
               recentRunCount: 0,
               lastRunAt: null,
               lastRunStatus: null,
+              lastRunId: null,
+              lastRunSource: null,
+              isSchedule: false,
+              cooldownUntil: null,
               severity: "normal",
             });
           }
@@ -2562,6 +2594,13 @@ export class BotGraphService {
             recentRunCount: 0,
             lastRunAt: null,
             lastRunStatus: null,
+            lastRunId: null,
+            lastRunSource: null,
+            isSchedule: trigKind === "schedule" && Boolean(schMeta),
+            cooldownUntil:
+              trigKind === "schedule" && schMeta
+                ? resolveScheduleCooldownUntil(run.botId, trigId)
+                : null,
             severity: "normal",
           };
           triggerAccum.set(nodeKey, acc);
@@ -2570,6 +2609,8 @@ export class BotGraphService {
         if (!acc.lastRunAt || run.createdAt > acc.lastRunAt) {
           acc.lastRunAt = run.createdAt;
           acc.lastRunStatus = run.status;
+          acc.lastRunId = run.runId;
+          acc.lastRunSource = run.source;
         }
         if (
           run.status === "blocked_budget" ||
@@ -2626,6 +2667,12 @@ export class BotGraphService {
             recentRunCount: 0,
             lastRunAt: null,
             lastRunStatus: null,
+            lastRunId: null,
+            lastRunSource: null,
+            isSchedule: Boolean(schMeta),
+            cooldownUntil: schMeta
+              ? resolveScheduleCooldownUntil(task.ownerBotId, task.sourceScheduleId)
+              : null,
             severity: "normal",
           };
           triggerAccum.set(nodeKey, acc);
@@ -2699,6 +2746,10 @@ export class BotGraphService {
           status,
           lastRunAt: tr.lastRunAt,
           lastRunStatus: tr.lastRunStatus,
+          lastRunId: tr.lastRunId,
+          lastRunSource: tr.lastRunSource,
+          isSchedule: tr.isSchedule,
+          cooldownUntil: tr.cooldownUntil,
           runs: tr.recentRunCount,
         };
       })

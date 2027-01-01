@@ -9693,6 +9693,8 @@ function buildShowcaseBotTopologyProdDensity(
  * - 16 root tasks + subtasks with persisted `iconKey` values (all 10 icon keys represented)
  * - High-density truncation metadata (`droppedCounts`, `droppedActiveCount: 0`, `triggerRunSummary`, `commandCenterSummary`)
  */
+const CC_V3_INITIAL_COOLDOWN_UNTIL_ISO = new Date(Date.now() + 28_000).toISOString();
+
 function buildShowcaseBotTopologyCommandCenterV3(
   hostId: string,
   options: {
@@ -9749,6 +9751,8 @@ function buildShowcaseBotTopologyCommandCenterV3(
         },
       ],
       outgoingSummary: { label: "2 delegated", workspaceCount: 2, agentCount: 6, blockedCount: 0 },
+      canEdit: true,
+      updatedAt: pastIso(18),
     },
     {
       nodeKey: "bot:acme-cto",
@@ -9793,6 +9797,8 @@ function buildShowcaseBotTopologyCommandCenterV3(
         agentCount: 12,
         blockedCount: 0,
       },
+      canEdit: true,
+      updatedAt: pastIso(9),
     },
     {
       nodeKey: "bot:acme-ops",
@@ -9832,6 +9838,8 @@ function buildShowcaseBotTopologyCommandCenterV3(
         },
       ],
       outgoingSummary: { label: "1 blocked", workspaceCount: 2, agentCount: 6, blockedCount: 1 },
+      canEdit: true,
+      updatedAt: pastIso(12),
     },
     {
       nodeKey: "bot:acme-cmo",
@@ -9864,6 +9872,8 @@ function buildShowcaseBotTopologyCommandCenterV3(
       roomKey: "team:acme-growth",
       upcomingSchedules: [],
       outgoingSummary: { label: "1 workspace", workspaceCount: 1, agentCount: 3, blockedCount: 0 },
+      canEdit: true,
+      updatedAt: pastIso(32),
     },
     {
       nodeKey: "bot:acme-curator",
@@ -9902,6 +9912,8 @@ function buildShowcaseBotTopologyCommandCenterV3(
         blockedCount: 0,
         activeTaskCount: 4,
       },
+      canEdit: false,
+      updatedAt: pastIso(60),
     },
     {
       nodeKey: "bot:acme-legacy-watch",
@@ -10944,38 +10956,74 @@ function buildShowcaseBotTopologyCommandCenterV3(
   // 29 total triggers (preserves PR-A scale invariant), with exactly 8 owned by acme-ops including 2 failed/anomaly entries.
   const opsTriggerIndices = new Set([0, 5, 10, 15, 20, 24, 25, 28]);
   const allTriggers: BotGraphTopologyPayload["triggers"] = Array.from({ length: 29 }, (_, idx) => {
-    const owner = opsTriggerIndices.has(idx)
-      ? threadOwnerPool[0]!
-      : threadOwnerPool[((idx % (threadOwnerPool.length - 1)) + 1) % threadOwnerPool.length]!;
+    let owner: (typeof threadOwnerPool)[number];
+    if (idx === 1) {
+      owner = threadOwnerPool[1]!;
+    } else if (opsTriggerIndices.has(idx)) {
+      owner = threadOwnerPool[0]!;
+    } else {
+      owner = threadOwnerPool[((idx % (threadOwnerPool.length - 1)) + 1) % threadOwnerPool.length]!;
+    }
     const num = idx + 1;
     const isEvent = idx % 6 === 5;
-    const isAnomaly = idx === 5 || idx === 20 || idx === 8 || idx === 14;
+    const isAnomaly = idx === 5 || idx === 15 || idx === 20 || idx === 8 || idx === 14;
+    const isPaused = idx === 1;
+    const isCooldown = idx === 20;
     const botShort = owner.botId.replace("acme-", "").toUpperCase();
+    let triggerId = `trig_${String(num).padStart(2, "0")}`;
     let triggerName = isEvent ? `Event hook #${num}` : `Scheduled check #${num}`;
     let triggerLabel = isEvent
       ? `Event hook #${num} (${botShort})`
       : `Scheduled check #${num} (${botShort})`;
     if (idx === 0) {
+      triggerId = "sch_cc_ops_guard";
       triggerName = "Staging health probe";
       triggerLabel = `Staging health probe (${botShort})`;
+    } else if (idx === 1) {
+      triggerId = "sch_cc_cto_nightly_smoke";
+      triggerName = "Nightly checkout regression sweep";
+      triggerLabel = `Nightly checkout regression sweep (${botShort})`;
+    } else if (idx === 5) {
+      triggerId = "evt_cc_ops_deploy_failed";
+      triggerName = "Webhook deploy-failed alert";
+      triggerLabel = `Webhook deploy-failed alert (${botShort})`;
+    } else if (idx === 15) {
+      triggerId = "sch_cc_ops_canary_alert";
+      triggerName = "Production canary error-budget check";
+      triggerLabel = `Production canary error-budget check (${botShort})`;
+    } else if (idx === 20) {
+      triggerId = "sch_cc_ops_release_freeze";
+      triggerName = "Release freeze drift reconciliation";
+      triggerLabel = `Release freeze drift reconciliation (${botShort})`;
+    } else if (idx === 24) {
+      triggerId = "sch_cc_ops_cert_failover";
+      triggerName = "Multi-region payment gateway certificate expiration & failover verification";
+      triggerLabel = `Multi-region payment gateway certificate expiration & failover verification (${botShort})`;
     }
+    let status: BotGraphTopologyPayload["triggers"][number]["status"] = "active";
+    if (isPaused) status = "paused";
+    else if (isAnomaly) status = "warning";
     return {
       nodeKey: `trig:${isEvent ? "event" : "schedule"}:${owner.botId}:sch_${String(num).padStart(2, "0")}`,
       kind: isEvent ? "event" : "schedule",
       sourceKind: isEvent ? "event" : "schedule",
-      triggerId: idx === 0 ? "sch_cc_ops_guard" : `trig_${String(num).padStart(2, "0")}`,
+      triggerId,
       name: triggerName,
       label: triggerLabel,
       botId: owner.botId,
       botName: botShort,
       schedule: isEvent ? null : `*/${((idx % 4) + 1) * 15} * * * *`,
-      enabled: true,
-      status: isAnomaly ? "warning" : "active",
+      enabled: !isPaused,
+      status,
       activeTaskCount: isAnomaly ? 1 : 0,
       recentRunCount: 8 + (idx % 10),
       runs: 8 + (idx % 10),
       lastRunAt: pastIso(5 + idx * 9),
       lastRunStatus: isAnomaly ? "failed" : "completed",
+      lastRunId: `run_cc_${isEvent ? "evt" : "sch"}_${String(num).padStart(2, "0")}`,
+      lastRunSource: isEvent ? "event" : "schedule",
+      isSchedule: !isEvent,
+      cooldownUntil: isCooldown ? CC_V3_INITIAL_COOLDOWN_UNTIL_ISO : null,
     };
   });
 

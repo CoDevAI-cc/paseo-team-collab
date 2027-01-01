@@ -7118,6 +7118,62 @@ export class BotMemoryStore {
     return typeof row?.created_at === "string" ? row.created_at : null;
   }
 
+  /**
+   * Latest `created_at` for an explicit `(botId, triggerId, cooldownKey)` regardless of status,
+   * so failed/blocked rerun attempts also enforce the 30s cooldown via `idx_bot_trigger_runs_cooldown`.
+   */
+  getLatestTriggerRunCreatedAtForCooldown(
+    botId: string,
+    triggerId: string,
+    cooldownKey: string,
+  ): string | null {
+    if (this.closed) return null;
+    const normalizedKey = cooldownKey.trim();
+    if (!normalizedKey) return null;
+    const row = this.db
+      .prepare(
+        `SELECT created_at
+         FROM bot_trigger_runs
+         WHERE bot_id = ? AND trigger_id = ? AND cooldown_key = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(botId, triggerId, normalizedKey) as { created_at?: string | null } | undefined;
+    return typeof row?.created_at === "string" ? row.created_at : null;
+  }
+
+  listLatestScheduleRerunTimestampsForBots(
+    botIds: readonly string[],
+    sinceIso: string,
+  ): Map<string, string> {
+    const out = new Map<string, string>();
+    if (this.closed || botIds.length === 0) return out;
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const placeholders = unique.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT bot_id, trigger_id, MAX(created_at) AS latest_at
+         FROM bot_trigger_runs
+         WHERE bot_id IN (${placeholders})
+           AND trigger_id IS NOT NULL
+           AND cooldown_key = 'schedule_rerun:' || trigger_id
+           AND created_at >= ?
+         GROUP BY bot_id, trigger_id`,
+      )
+      .all(...unique, sinceIso) as Array<{
+      bot_id?: string | null;
+      trigger_id?: string | null;
+      latest_at?: string | null;
+    }>;
+    for (const row of rows) {
+      if (row.bot_id && row.trigger_id && typeof row.latest_at === "string") {
+        out.set(`${row.bot_id}\0${row.trigger_id}`, row.latest_at);
+      }
+    }
+    return out;
+  }
+
   pruneExpiredEmittedPrEvents(cutoffIso: string): number {
     if (this.closed) return 0;
     const cutoffMs = Date.parse(cutoffIso);

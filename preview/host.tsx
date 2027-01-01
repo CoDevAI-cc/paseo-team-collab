@@ -1997,6 +1997,44 @@ export function initShowcaseHostRegistry(): void {
           createdAt: new Date().toISOString(),
         },
       }),
+      toggleBotSchedule: async (input) => ({
+        ok: true,
+        botId: input.botId,
+        scheduleId: input.scheduleId,
+        enabled: input.enabled,
+        updatedAt: new Date().toISOString(),
+        note: "in_flight_not_interrupted" as const,
+      }),
+      rerunBotSchedule: async (input) => {
+        const now = Date.now();
+        const ccTopo = buildShowcaseBotTopology(hostId, {
+          density: "cc_v3",
+          mode: "triggers",
+        });
+        const matchedTrigger = ccTopo.triggers.find(
+          (tr) => tr.botId === input.botId && tr.lastRunId === input.triggerRunId,
+        );
+        const derivedScheduleId =
+          matchedTrigger?.triggerId ??
+          `sch_preview_${input.triggerRunId.replace(/[^a-z0-9._-]/gi, "_").slice(0, 32)}`;
+        return {
+          ok: true,
+          botId: input.botId,
+          scheduleId: derivedScheduleId,
+          sourceTriggerRunId: input.triggerRunId,
+          run: {
+            runId: `run_preview_rerun_${now.toString(36)}`,
+            botId: input.botId,
+            source: "schedule",
+            triggerId: derivedScheduleId,
+            status: "queued",
+            summary: "Preview schedule rerun queued",
+            createdAt: new Date(now).toISOString(),
+          },
+          cooldownUntil: new Date(now + 30_000).toISOString(),
+          replayed: false,
+        };
+      },
       resetBotGuardrail: async (input) => {
         const brain = buildShowcaseBotBrain(input.botId);
         return {

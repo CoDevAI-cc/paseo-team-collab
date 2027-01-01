@@ -402,7 +402,9 @@ describe("BotGraph PR-A live redlines and badge metadata", () => {
       paseo: fakePaseo,
       nowMs,
     });
-    expect(fullTopo.triggers.length).toBe(parsed.hiddenSummary?.omittedTriggers);
+    expect(fullTopo.triggers.length).toBeLessThanOrEqual(
+      parsed.hiddenSummary?.omittedTriggers ?? 0,
+    );
     expect(fullTopo.hiddenSummary).toEqual({
       omittedTriggers: 0,
       omittedEmptyWorkspaces: 0,
@@ -414,7 +416,7 @@ describe("BotGraph PR-A live redlines and badge metadata", () => {
       paseo: fakePaseo,
       nowMs,
     });
-    expect(trigTopo.triggers.length).toBeGreaterThan(0);
+    expect(trigTopo.triggers.length).toBe(parsed.hiddenSummary?.omittedTriggers);
     expect(trigTopo.hiddenSummary?.omittedTriggers).toBe(0);
   });
 

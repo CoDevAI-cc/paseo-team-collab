@@ -156,6 +156,7 @@ export interface BotGraphDetailDrawerProps {
   viewportWidth?: number;
   edgeFilter?: BotGraphEdgeFilterState | null;
   fallbackTriggerRunSummary?: BotGraphTriggerRunSummary | null;
+  fallbackTriggers?: readonly BotGraphTopologyTriggerNode[] | null;
   theme: PluginHostProps["theme"];
   layout: PluginHostProps["layout"];
   navigation?: PluginScreenProps["navigation"];
@@ -305,6 +306,59 @@ function getDrawerSelectionKey(selection: BotGraphSelection | null): string | nu
   return selection.agent.nodeKey;
 }
 
+function extractScheduleActionErrorCode(err: unknown): string | null {
+  if (err && typeof err === "object") {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string" && code.trim()) {
+      return code.trim();
+    }
+    const cause = (err as { cause?: unknown }).cause;
+    if (cause && typeof cause === "object") {
+      const causeCode = (cause as { code?: unknown }).code;
+      if (typeof causeCode === "string" && causeCode.trim()) {
+        return causeCode.trim();
+      }
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  for (const candidate of [
+    "CONFLICT_STALE_VERSION",
+    "PERMISSION_DENIED",
+    "SCHEDULE_RERUN_COOLDOWN",
+    "NON_SCHEDULE_TRIGGER",
+    "TRIGGER_NOT_FAILED",
+  ]) {
+    if (msg.includes(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function extractCooldownUntilIso(err: unknown): string | null {
+  if (err && typeof err === "object") {
+    const raw = (err as { cooldownUntil?: unknown }).cooldownUntil;
+    if (typeof raw === "string" && Number.isFinite(Date.parse(raw))) {
+      return raw;
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const match = msg.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/);
+  if (match && Number.isFinite(Date.parse(match[0]))) {
+    return match[0];
+  }
+  return null;
+}
+
+let scheduleRerunIdempotencySeq = 0;
+function makeScheduleRerunIdempotencyKey(triggerRunId: string): string {
+  scheduleRerunIdempotencySeq += 1;
+  return `sch_rerun_${triggerRunId}_${Date.now().toString(36)}_${scheduleRerunIdempotencySeq}`.slice(
+    0,
+    128,
+  );
+}
+
 export function BotGraphDetailDrawer({
   selection,
   hostId,
@@ -315,6 +369,7 @@ export function BotGraphDetailDrawer({
   viewportWidth,
   edgeFilter,
   fallbackTriggerRunSummary,
+  fallbackTriggers,
   theme,
   layout,
   navigation,
@@ -366,6 +421,26 @@ export function BotGraphDetailDrawer({
   const [localDispatchedThreads, setLocalDispatchedThreads] = useState<
     Record<string, DispatchedBlockedThreadEntry>
   >({});
+  const [toggleBusyBotKey, setToggleBusyBotKey] = useState<string | null>(null);
+  const [toggleBusyScheduleKey, setToggleBusyScheduleKey] = useState<string | null>(null);
+  const [rerunBusyKey, setRerunBusyKey] = useState<string | null>(null);
+  const [scheduleError, setScheduleError] = useState<{
+    botKey: string;
+    message: string;
+    isConflict: boolean;
+  } | null>(null);
+  const [confirmingRerunKey, setConfirmingRerunKey] = useState<string | null>(null);
+  const [scheduleCooldowns, setScheduleCooldowns] = useState<Record<string, string>>({});
+  const [scheduleUpdatedAtByBot, setScheduleUpdatedAtByBot] = useState<
+    Record<string, { serverVersion: string; localVersion: string }>
+  >({});
+  const [scheduleEnabledOverride, setScheduleEnabledOverride] = useState<
+    Record<string, { serverVersion: string | null; enabled: boolean }>
+  >({});
+  const [scheduleNowMs, setScheduleNowMs] = useState(() => Date.now());
+  const toggleActionSeqRef = useRef(0);
+  const rerunActionSeqRef = useRef(0);
+  const rerunIdempotencyKeyRef = useRef<Map<string, string>>(new Map());
   const pendingBlockedRetries = controlledPendingRetries ?? localPendingRetries;
   const setPendingBlockedRetries = controlledSetPendingRetries ?? setLocalPendingRetries;
   const dispatchedBlockedThreads = controlledDispatchedThreads ?? localDispatchedThreads;
@@ -772,6 +847,85 @@ export function BotGraphDetailDrawer({
       reconcileDispatchedBlockedThreads(prev, { hostId, actorMemberId, topology }),
     );
   }, [controlledDispatchedThreads, hostId, actorMemberId, topology]);
+
+  useEffect(() => {
+    toggleActionSeqRef.current += 1;
+    rerunActionSeqRef.current += 1;
+    setToggleBusyBotKey(null);
+    setToggleBusyScheduleKey(null);
+    setRerunBusyKey(null);
+    setConfirmingRerunKey(null);
+    setScheduleError(null);
+    rerunIdempotencyKeyRef.current.clear();
+  }, [drawerSelectionKey, hostId, actorMemberId]);
+
+  useEffect(() => {
+    setConfirmingRerunKey(null);
+    rerunIdempotencyKeyRef.current.clear();
+  }, [activeBotTab, topology?.generatedAt]);
+
+  const effectiveTriggerPool =
+    topology?.triggers && topology.triggers.length > 0
+      ? topology.triggers
+      : (fallbackTriggers ?? []);
+
+  const activeScheduleBotId =
+    selection?.kind === "bot" || selection?.kind === "bot_schedules" ? selection.bot.botId : null;
+
+  const activeCooldownMaxMs = (() => {
+    if (!activeScheduleBotId) return 0;
+    let maxMs = 0;
+    const now = Date.now();
+    effectiveTriggerPool.forEach((tr) => {
+      if (tr.botId !== activeScheduleBotId) return;
+      const localIso = scheduleCooldowns[`${hostId}:${tr.botId ?? ""}:${tr.triggerId ?? ""}`];
+      const localMs = localIso ? Date.parse(localIso) : Number.NaN;
+      const serverMs = tr.cooldownUntil ? Date.parse(tr.cooldownUntil) : Number.NaN;
+      let candidateMs = Number.NaN;
+      if (Number.isFinite(localMs) && Number.isFinite(serverMs)) {
+        candidateMs = Math.max(localMs, serverMs);
+      } else if (Number.isFinite(localMs)) {
+        candidateMs = localMs;
+      } else if (Number.isFinite(serverMs)) {
+        candidateMs = serverMs;
+      }
+      if (Number.isFinite(candidateMs) && candidateMs > now && candidateMs > maxMs) {
+        maxMs = candidateMs;
+      }
+    });
+    return maxMs;
+  })();
+
+  useEffect(() => {
+    if (!activeScheduleBotId || activeCooldownMaxMs <= 0) return;
+    const pruneExpiredCooldowns = (now: number) => {
+      setScheduleCooldowns((prev) => {
+        let changed = false;
+        const next: Record<string, string> = {};
+        Object.entries(prev).forEach(([k, iso]) => {
+          const ms = Date.parse(iso);
+          if (Number.isFinite(ms) && ms > now) {
+            next[k] = iso;
+          } else {
+            changed = true;
+          }
+        });
+        return changed ? next : prev;
+      });
+    };
+    const initialNow = Date.now();
+    setScheduleNowMs(initialNow);
+    pruneExpiredCooldowns(initialNow);
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setScheduleNowMs(now);
+      pruneExpiredCooldowns(now);
+      if (now >= activeCooldownMaxMs) {
+        clearInterval(timer);
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [activeScheduleBotId, activeCooldownMaxMs]);
 
   if (!selection) {
     return null;
@@ -1489,23 +1643,356 @@ export function BotGraphDetailDrawer({
     );
   };
 
+  const notifyScheduleFeedback = (tone: "ok" | "warn" | "bad", message: string) => {
+    if (onToast) {
+      onToast({ tone, message });
+      return;
+    }
+    toast.show?.(message);
+  };
+
   const renderBotSchedulesContent = (b: BotGraphTopologyBotNode) => {
     const cronLocale: "zh" | "en" = locale.toLowerCase().startsWith("zh") ? "zh" : "en";
-    const botTriggers = (topology?.triggers ?? []).filter((tr) => tr.botId === b.botId);
+    const botKey = `${hostId}:${b.botId}`;
+    const botTriggers = effectiveTriggerPool.filter((tr) => tr.botId === b.botId);
     const seenIds = new Set(botTriggers.map((tr) => tr.triggerId || tr.nodeKey));
     const schedules = filterCleanUpcomingSchedules(b.upcomingSchedules).filter(
       (sch) => !seenIds.has(sch.id),
     );
+    const hasAnyItem = botTriggers.length > 0 || schedules.length > 0;
+    const canEditBot = b.canEdit === true;
+    const versionEntry = scheduleUpdatedAtByBot[botKey];
+    const effectiveBotUpdatedAt =
+      b.updatedAt && versionEntry && versionEntry.serverVersion === b.updatedAt
+        ? versionEntry.localVersion
+        : (b.updatedAt ?? null);
+    const hasToggleApi = Boolean(activeHostEntry?.toggleBotSchedule);
+    const hasRerunApi = Boolean(activeHostEntry?.rerunBotSchedule);
+    const activeError = scheduleError && scheduleError.botKey === botKey ? scheduleError : null;
+
+    const resolveEffectiveEnabled = (scheduleId: string, serverEnabled: boolean): boolean => {
+      const override = scheduleEnabledOverride[`${botKey}:${scheduleId}`];
+      if (override && override.serverVersion === (b.updatedAt ?? null)) {
+        return override.enabled;
+      }
+      return serverEnabled;
+    };
+
+    const resolveCooldownRemainingSec = (
+      scheduleId: string,
+      serverCooldownUntil: string | null | undefined,
+    ): number => {
+      const localIso = scheduleCooldowns[`${botKey}:${scheduleId}`];
+      const serverMs = serverCooldownUntil ? Date.parse(serverCooldownUntil) : Number.NaN;
+      const localMs = localIso ? Date.parse(localIso) : Number.NaN;
+      let targetMs = Number.NaN;
+      if (Number.isFinite(serverMs) && Number.isFinite(localMs)) {
+        targetMs = Math.max(serverMs, localMs);
+      } else if (Number.isFinite(localMs)) {
+        targetMs = localMs;
+      } else if (Number.isFinite(serverMs)) {
+        targetMs = serverMs;
+      }
+      if (!Number.isFinite(targetMs) || targetMs <= scheduleNowMs) {
+        return 0;
+      }
+      return Math.max(1, Math.ceil((targetMs - scheduleNowMs) / 1000));
+    };
+
+    const handleToggleSchedule = async (params: {
+      scheduleId: string;
+      displayName: string;
+      nextEnabled: boolean;
+    }) => {
+      if (
+        !canEditBot ||
+        !actorMemberId ||
+        !effectiveBotUpdatedAt ||
+        !activeHostEntry?.toggleBotSchedule
+      ) {
+        return;
+      }
+      const busyKey = `toggle:${botKey}:${params.scheduleId}`;
+      const seq = ++toggleActionSeqRef.current;
+      setToggleBusyBotKey(botKey);
+      setToggleBusyScheduleKey(busyKey);
+      setScheduleError(null);
+      try {
+        const res = await activeHostEntry.toggleBotSchedule({
+          botId: b.botId,
+          actorMemberId,
+          scheduleId: params.scheduleId,
+          enabled: params.nextEnabled,
+          expectedUpdatedAt: effectiveBotUpdatedAt,
+        });
+        if (!mountedRef.current || seq !== toggleActionSeqRef.current) return;
+        setScheduleUpdatedAtByBot((prev) => ({
+          ...prev,
+          [botKey]: {
+            serverVersion: b.updatedAt ?? res.updatedAt,
+            localVersion: res.updatedAt,
+          },
+        }));
+        setScheduleEnabledOverride((prev) => ({
+          ...prev,
+          [`${botKey}:${params.scheduleId}`]: {
+            serverVersion: b.updatedAt ?? null,
+            enabled: res.enabled,
+          },
+        }));
+        notifyScheduleFeedback(
+          "ok",
+          t(
+            res.enabled
+              ? "botGraph.drawerSchedulesToggleEnabledToast"
+              : "botGraph.drawerSchedulesTogglePausedToast",
+            { name: params.displayName },
+          ),
+        );
+        onPermissionCompleted();
+      } catch (err) {
+        if (!mountedRef.current || seq !== toggleActionSeqRef.current) return;
+        const code = extractScheduleActionErrorCode(err);
+        if (code === "CONFLICT_STALE_VERSION") {
+          setScheduleUpdatedAtByBot((prev) => {
+            const next = { ...prev };
+            delete next[botKey];
+            return next;
+          });
+          setScheduleError({
+            botKey,
+            message: t("botGraph.drawerSchedulesConflictError"),
+            isConflict: true,
+          });
+        } else if (code === "PERMISSION_DENIED") {
+          setScheduleError({
+            botKey,
+            message: t("botGraph.drawerSchedulesPermissionError"),
+            isConflict: false,
+          });
+        } else {
+          const msg = err instanceof Error ? err.message : String(err ?? "");
+          setScheduleError({
+            botKey,
+            message: t("botGraph.drawerSchedulesActionFailed", { message: msg }),
+            isConflict: false,
+          });
+        }
+      } finally {
+        if (mountedRef.current && seq === toggleActionSeqRef.current) {
+          setToggleBusyBotKey(null);
+          setToggleBusyScheduleKey(null);
+        }
+      }
+    };
+
+    const handleConfirmRerun = async (params: {
+      scheduleId: string;
+      triggerRunId: string;
+      displayName: string;
+      itemKey: string;
+    }) => {
+      if (!canEditBot || !actorMemberId || !activeHostEntry?.rerunBotSchedule) {
+        return;
+      }
+      const busyKey = `rerun:${botKey}:${params.scheduleId}`;
+      const idempCacheKey = `${botKey}:${params.triggerRunId}`;
+      let idempotencyKey = rerunIdempotencyKeyRef.current.get(idempCacheKey);
+      if (!idempotencyKey) {
+        idempotencyKey = makeScheduleRerunIdempotencyKey(params.triggerRunId);
+        rerunIdempotencyKeyRef.current.set(idempCacheKey, idempotencyKey);
+      }
+      const seq = ++rerunActionSeqRef.current;
+      setRerunBusyKey(busyKey);
+      setScheduleError(null);
+      try {
+        const res = await activeHostEntry.rerunBotSchedule({
+          botId: b.botId,
+          actorMemberId,
+          triggerRunId: params.triggerRunId,
+          idempotencyKey,
+        });
+        rerunIdempotencyKeyRef.current.delete(idempCacheKey);
+        if (!mountedRef.current || seq !== rerunActionSeqRef.current) return;
+        setConfirmingRerunKey(null);
+        setScheduleCooldowns((prev) => ({
+          ...prev,
+          [`${botKey}:${params.scheduleId}`]: res.cooldownUntil,
+        }));
+        setScheduleNowMs(Date.now());
+        if (!res.ok) {
+          const blockedReason = res.run.summary?.trim() || res.run.status;
+          const blockedMsg = t("botGraph.drawerSchedulesRerunBlockedError", {
+            name: params.displayName,
+            reason: blockedReason,
+          });
+          setScheduleError({
+            botKey,
+            message: blockedMsg,
+            isConflict: false,
+          });
+          notifyScheduleFeedback("warn", blockedMsg);
+          onPermissionCompleted();
+          return;
+        }
+        notifyScheduleFeedback(
+          "ok",
+          t("botGraph.drawerSchedulesRerunOkToast", { name: params.displayName }),
+        );
+        onPermissionCompleted();
+      } catch (err) {
+        if (!mountedRef.current || seq !== rerunActionSeqRef.current) return;
+        const code = extractScheduleActionErrorCode(err);
+        if (code === "SCHEDULE_RERUN_COOLDOWN") {
+          const untilIso = extractCooldownUntilIso(err);
+          if (untilIso) {
+            setScheduleCooldowns((prev) => ({
+              ...prev,
+              [`${botKey}:${params.scheduleId}`]: untilIso,
+            }));
+            setScheduleNowMs(Date.now());
+            const remSec = Math.max(1, Math.ceil((Date.parse(untilIso) - Date.now()) / 1000));
+            setScheduleError({
+              botKey,
+              message: t("botGraph.drawerSchedulesCooldownError", { seconds: remSec }),
+              isConflict: false,
+            });
+          } else {
+            setScheduleError({
+              botKey,
+              message: t("botGraph.drawerSchedulesCooldownError", { seconds: 30 }),
+              isConflict: false,
+            });
+          }
+          setConfirmingRerunKey(null);
+          rerunIdempotencyKeyRef.current.delete(idempCacheKey);
+        } else if (code === "NON_SCHEDULE_TRIGGER") {
+          setScheduleError({
+            botKey,
+            message: t("botGraph.drawerSchedulesNonScheduleError"),
+            isConflict: false,
+          });
+          setConfirmingRerunKey(null);
+          rerunIdempotencyKeyRef.current.delete(idempCacheKey);
+        } else if (code === "PERMISSION_DENIED") {
+          setScheduleError({
+            botKey,
+            message: t("botGraph.drawerSchedulesPermissionError"),
+            isConflict: false,
+          });
+          setConfirmingRerunKey(null);
+          rerunIdempotencyKeyRef.current.delete(idempCacheKey);
+        } else {
+          const msg = err instanceof Error ? err.message : String(err ?? "");
+          setScheduleError({
+            botKey,
+            message: t("botGraph.drawerSchedulesActionFailed", { message: msg }),
+            isConflict: false,
+          });
+          rerunIdempotencyKeyRef.current.delete(idempCacheKey);
+        }
+      } finally {
+        if (mountedRef.current && seq === rerunActionSeqRef.current) {
+          setRerunBusyKey(null);
+        }
+      }
+    };
+
     return (
       <View testID={`bot-graph-schedules-drawer-${b.botId}`} style={styles.bodyStack}>
-        {botTriggers.length === 0 && schedules.length === 0 ? (
+        {hasAnyItem ? (
+          <View
+            testID={`bot-graph-schedules-pause-notice-${b.botId}`}
+            style={[
+              styles.alertBox,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            <Icon name="Info" size={12} color={theme.colors.foregroundMuted} />
+            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted, flex: 1 }}>
+              {t("botGraph.drawerSchedulesPauseNotice")}
+            </Text>
+          </View>
+        ) : null}
+
+        {hasAnyItem && !canEditBot ? (
+          <View
+            testID={`bot-graph-schedules-readonly-hint-${b.botId}`}
+            style={[
+              styles.alertBox,
+              {
+                backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.08),
+                borderColor: withColorAlpha(theme.colors.statusWarning, 0.35),
+              },
+            ]}
+          >
+            <Icon name="Lock" size={12} color={theme.colors.statusWarning} />
+            <Text style={{ fontSize: 11, color: theme.colors.statusWarning, flex: 1 }}>
+              {t("botGraph.drawerSchedulesReadOnlyHint")}
+            </Text>
+          </View>
+        ) : null}
+
+        {activeError ? (
+          <View
+            testID={`bot-graph-schedules-error-${b.botId}`}
+            style={[
+              styles.alertBox,
+              {
+                backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08),
+                borderColor: withColorAlpha(theme.colors.statusDanger, 0.45),
+              },
+            ]}
+          >
+            <Icon name="AlertTriangle" size={12} color={theme.colors.statusDanger} />
+            <Text style={{ fontSize: 11, color: theme.colors.statusDanger, flex: 1 }}>
+              {activeError.message}
+            </Text>
+            {activeError.isConflict ? (
+              <Pressable
+                testID={`bot-graph-schedules-refresh-btn-${b.botId}`}
+                accessibilityRole="button"
+                onPress={() => {
+                  setScheduleError(null);
+                  onPermissionCompleted();
+                }}
+                style={[
+                  styles.smallBtn,
+                  !wideDesktop && styles.compactTouchBtn,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                <Icon name="RefreshCw" size={10} color={theme.colors.foreground} />
+                <Text style={{ fontSize: 10, color: theme.colors.foreground }}>
+                  {t("botGraph.drawerSchedulesRefreshAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
+        {!hasAnyItem ? (
           <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
             {t("botGraph.drawerSchedulesEmpty")}
           </Text>
         ) : (
           <View style={styles.sectionBlock}>
             {botTriggers.map((tr) => {
-              const isEnabled = tr.enabled !== false && tr.status !== "paused";
+              const scheduleId = tr.triggerId?.trim() || "";
+              const isScheduleTrigger =
+                tr.isSchedule === true ||
+                (tr.isSchedule === undefined && (tr.sourceKind ?? tr.kind) === "schedule");
+              const serverEnabled = tr.enabled !== false && tr.status !== "paused";
+              const isEnabled =
+                isScheduleTrigger && scheduleId
+                  ? resolveEffectiveEnabled(scheduleId, serverEnabled)
+                  : serverEnabled;
               const isFailed = tr.status === "warning" || isTriggerFailureStatus(tr.lastRunStatus);
               let dotColor = theme.colors.foregroundMuted;
               if (isFailed) dotColor = theme.colors.statusDanger;
@@ -1513,10 +2000,35 @@ export function BotGraphDetailDrawer({
               const rawSched = tr.schedule?.trim() || "";
               const humanSched = rawSched ? formatCronHumanReadable(rawSched, cronLocale) : null;
               const runs = tr.runs ?? tr.recentRunCount;
+              const displayName = formatTriggerDisplayTitle(tr, t);
+              const anyToggleBusyForBot = toggleBusyBotKey === botKey;
+              const toggleBusy = toggleBusyScheduleKey === `toggle:${botKey}:${scheduleId}`;
+              const rerunBusy = rerunBusyKey === `rerun:${botKey}:${scheduleId}`;
+              const canToggleThis =
+                isScheduleTrigger &&
+                Boolean(scheduleId) &&
+                canEditBot &&
+                Boolean(effectiveBotUpdatedAt) &&
+                hasToggleApi &&
+                !anyToggleBusyForBot;
+              const canRerunThis =
+                isScheduleTrigger &&
+                Boolean(scheduleId) &&
+                isFailed &&
+                Boolean(tr.lastRunId) &&
+                tr.lastRunSource === "schedule";
+              const cooldownSec = canRerunThis
+                ? resolveCooldownRemainingSec(scheduleId, tr.cooldownUntil)
+                : 0;
+              const rerunDisabled = !canEditBot || !hasRerunApi || cooldownSec > 0 || rerunBusy;
+              const itemKey = tr.triggerId ?? tr.nodeKey;
+              const confirmKey = tr.lastRunId ? `${itemKey}:${tr.lastRunId}` : null;
+              const isConfirming = Boolean(confirmKey && confirmingRerunKey === confirmKey);
+
               return (
                 <View
                   key={tr.nodeKey}
-                  testID={`bot-graph-drawer-trigger-item-${tr.triggerId ?? tr.nodeKey}`}
+                  testID={`bot-graph-drawer-trigger-item-${itemKey}`}
                   style={[
                     styles.itemCard,
                     {
@@ -1539,7 +2051,7 @@ export function BotGraphDetailDrawer({
                           flex: 1,
                         }}
                       >
-                        {formatTriggerDisplayTitle(tr, t)}
+                        {displayName}
                       </Text>
                     </View>
                     {isFailed ? (
@@ -1552,7 +2064,22 @@ export function BotGraphDetailDrawer({
                       >
                         {t("botGraph.drawerSchedulesFailedHint")}
                       </Text>
-                    ) : null}
+                    ) : (
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          color: isEnabled
+                            ? theme.colors.statusSuccess
+                            : theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {t(
+                          isEnabled
+                            ? "botGraph.drawerSchedulesEnabledBadge"
+                            : "botGraph.drawerSchedulesPausedBadge",
+                        )}
+                      </Text>
+                    )}
                   </View>
                   <Text
                     style={{
@@ -1589,6 +2116,154 @@ export function BotGraphDetailDrawer({
                       })}
                     </Text>
                   ) : null}
+
+                  {isScheduleTrigger && scheduleId ? (
+                    <View style={styles.actionRow}>
+                      <Pressable
+                        testID={`bot-graph-schedule-toggle-${scheduleId}`}
+                        accessibilityRole="button"
+                        accessibilityState={{ disabled: !canToggleThis, busy: toggleBusy }}
+                        disabled={!canToggleThis}
+                        onPress={() => {
+                          void handleToggleSchedule({
+                            scheduleId,
+                            displayName,
+                            nextEnabled: !isEnabled,
+                          });
+                        }}
+                        style={[
+                          styles.smallBtn,
+                          styles.scheduleActionBtn,
+                          !wideDesktop && styles.compactTouchBtn,
+                          {
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface1,
+                            opacity: canToggleThis ? 1 : 0.48,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            fontWeight: "500",
+                            color: theme.colors.foreground,
+                          }}
+                        >
+                          {toggleBusy
+                            ? t("botGraph.drawerSchedulesToggling")
+                            : t(
+                                isEnabled
+                                  ? "botGraph.drawerSchedulesPauseAction"
+                                  : "botGraph.drawerSchedulesEnableAction",
+                              )}
+                        </Text>
+                      </Pressable>
+
+                      {canRerunThis && tr.lastRunId && isConfirming ? (
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          <Pressable
+                            testID={`bot-graph-schedule-rerun-confirm-${scheduleId}`}
+                            accessibilityRole="button"
+                            accessibilityState={{ disabled: rerunDisabled, busy: rerunBusy }}
+                            disabled={rerunDisabled}
+                            onPress={() => {
+                              void handleConfirmRerun({
+                                scheduleId,
+                                triggerRunId: tr.lastRunId!,
+                                displayName,
+                                itemKey,
+                              });
+                            }}
+                            style={[
+                              styles.smallBtn,
+                              styles.scheduleActionBtn,
+                              !wideDesktop && styles.compactTouchBtn,
+                              {
+                                borderColor: accentBtnBg,
+                                backgroundColor: accentBtnBg,
+                                opacity: rerunDisabled ? 0.5 : 1,
+                              },
+                            ]}
+                          >
+                            <Text style={{ fontSize: 11, fontWeight: "600", color: accentFg }}>
+                              {rerunBusy
+                                ? t("botGraph.drawerSchedulesRerunning")
+                                : t("botGraph.drawerSchedulesRerunConfirm")}
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            testID={`bot-graph-schedule-rerun-cancel-${scheduleId}`}
+                            accessibilityRole="button"
+                            disabled={rerunBusy}
+                            onPress={() => {
+                              setConfirmingRerunKey(null);
+                              rerunIdempotencyKeyRef.current.delete(`${botKey}:${tr.lastRunId}`);
+                            }}
+                            style={[
+                              styles.smallBtn,
+                              styles.scheduleActionBtn,
+                              !wideDesktop && styles.compactTouchBtn,
+                              {
+                                borderColor: theme.colors.border,
+                                backgroundColor: theme.colors.surface0,
+                              },
+                            ]}
+                          >
+                            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                              {t("botGraph.drawerSchedulesRerunCancel")}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      ) : null}
+
+                      {canRerunThis && tr.lastRunId && !isConfirming ? (
+                        <Pressable
+                          testID={`bot-graph-schedule-rerun-${scheduleId}`}
+                          accessibilityRole="button"
+                          accessibilityState={{ disabled: rerunDisabled }}
+                          disabled={rerunDisabled}
+                          onPress={() => setConfirmingRerunKey(confirmKey)}
+                          style={[
+                            styles.smallBtn,
+                            styles.scheduleActionBtn,
+                            !wideDesktop && styles.compactTouchBtn,
+                            {
+                              borderColor: withColorAlpha(theme.colors.statusDanger, 0.5),
+                              backgroundColor: theme.colors.surface1,
+                              opacity: rerunDisabled ? 0.48 : 1,
+                            },
+                          ]}
+                        >
+                          <Icon
+                            name="RefreshCw"
+                            size={11}
+                            color={
+                              cooldownSec > 0
+                                ? theme.colors.foregroundMuted
+                                : theme.colors.statusDanger
+                            }
+                          />
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              fontWeight: "500",
+                              color:
+                                cooldownSec > 0
+                                  ? theme.colors.foregroundMuted
+                                  : theme.colors.statusDanger,
+                              fontVariant: ["tabular-nums"],
+                            }}
+                          >
+                            {cooldownSec > 0
+                              ? t("botGraph.drawerSchedulesRerunCooldown", {
+                                  seconds: cooldownSec,
+                                })
+                              : t("botGraph.drawerSchedulesRerunAction")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  ) : null}
                 </View>
               );
             })}
@@ -1603,8 +2278,17 @@ export function BotGraphDetailDrawer({
               } else if (dayOffset > 1) {
                 whenText = t("botGraph.liveScheduleInDays", { days: dayOffset, time: hhmm });
               }
-              const cleanScheduleLabel = sanitizeLiveText(sch.label);
+              const cleanScheduleLabel =
+                sanitizeLiveText(sch.label) || t("botGraph.triggerScheduleKind");
               const cleanScheduleSummary = sanitizeLiveText(sch.scheduleSummary);
+              const isEnabled = resolveEffectiveEnabled(sch.id, true);
+              const anyToggleBusyForBot = toggleBusyBotKey === botKey;
+              const toggleBusy = toggleBusyScheduleKey === `toggle:${botKey}:${sch.id}`;
+              const canToggleThis =
+                canEditBot &&
+                Boolean(effectiveBotUpdatedAt) &&
+                hasToggleApi &&
+                !anyToggleBusyForBot;
               return (
                 <View
                   key={sch.id}
@@ -1624,17 +2308,17 @@ export function BotGraphDetailDrawer({
                         flex: 1,
                       }}
                     >
-                      {cleanScheduleLabel || t("botGraph.triggerScheduleKind")}
+                      {cleanScheduleLabel}
                     </Text>
                     <Text
                       style={{
                         fontSize: 11,
                         fontWeight: "600",
-                        color: theme.colors.accent,
+                        color: isEnabled ? theme.colors.accent : theme.colors.foregroundMuted,
                         fontVariant: ["tabular-nums"],
                       }}
                     >
-                      {whenText}
+                      {isEnabled ? whenText : t("botGraph.drawerSchedulesPausedBadge")}
                     </Text>
                   </View>
                   {cleanScheduleSummary ? (
@@ -1642,6 +2326,47 @@ export function BotGraphDetailDrawer({
                       {cleanScheduleSummary}
                     </Text>
                   ) : null}
+                  <View style={styles.actionRow}>
+                    <Pressable
+                      testID={`bot-graph-schedule-toggle-${sch.id}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ disabled: !canToggleThis, busy: toggleBusy }}
+                      disabled={!canToggleThis}
+                      onPress={() => {
+                        void handleToggleSchedule({
+                          scheduleId: sch.id,
+                          displayName: cleanScheduleLabel,
+                          nextEnabled: !isEnabled,
+                        });
+                      }}
+                      style={[
+                        styles.smallBtn,
+                        styles.scheduleActionBtn,
+                        !wideDesktop && styles.compactTouchBtn,
+                        {
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                          opacity: canToggleThis ? 1 : 0.48,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: "500",
+                          color: theme.colors.foreground,
+                        }}
+                      >
+                        {toggleBusy
+                          ? t("botGraph.drawerSchedulesToggling")
+                          : t(
+                              isEnabled
+                                ? "botGraph.drawerSchedulesPauseAction"
+                                : "botGraph.drawerSchedulesEnableAction",
+                            )}
+                      </Text>
+                    </Pressable>
+                  </View>
                 </View>
               );
             })}
@@ -1964,7 +2689,7 @@ export function BotGraphDetailDrawer({
       b.status === "error" ||
       b.driftAlertTaskCount > 0;
 
-    const botTriggers = (topology?.triggers ?? []).filter((tr) => tr.botId === b.botId);
+    const botTriggers = effectiveTriggerPool.filter((tr) => tr.botId === b.botId);
     const seenTriggerIds = new Set(botTriggers.map((tr) => tr.triggerId || tr.nodeKey));
     const extraUpcoming = filterCleanUpcomingSchedules(b.upcomingSchedules).filter(
       (sch) => !seenTriggerIds.has(sch.id),
@@ -4665,6 +5390,11 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 6,
     paddingHorizontal: 7,
+    paddingVertical: 4,
+  },
+  scheduleActionBtn: {
+    minHeight: 28,
+    paddingHorizontal: 9,
     paddingVertical: 4,
   },
   sectionBlock: {
