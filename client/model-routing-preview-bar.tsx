@@ -29,6 +29,7 @@ export interface ModelRoutingPreviewBarProps {
   ): Promise<TeamCollabModelRoutingPreviewOutput>;
   hostId?: string;
   active: boolean;
+  draftValidationError?: string | null;
 }
 
 const PREVIEW_DEBOUNCE_MS = 250;
@@ -54,10 +55,20 @@ function splitReasonTags(reason: string | undefined): string[] {
 }
 
 function getReasonTagTone(tag: string): "warning" | "accent" | "neutral" {
-  if (tag.includes("degraded") || tag.includes("overflow")) {
+  if (
+    tag.includes("degraded") ||
+    tag.includes("overflow") ||
+    tag.includes("readonly_unsupported") ||
+    tag.includes("readonly_warn") ||
+    tag.includes("scenario_unknown")
+  ) {
     return "warning";
   }
-  if (tag.includes("heterogeneous") || tag.includes("least_loaded")) {
+  if (
+    tag.includes("heterogeneous") ||
+    tag.includes("least_loaded") ||
+    tag.startsWith("scenario:")
+  ) {
     return "accent";
   }
   return "neutral";
@@ -89,6 +100,7 @@ export const ModelRoutingPreviewBar = memo(function ModelRoutingPreviewBar({
   previewRpc,
   hostId,
   active,
+  draftValidationError,
 }: ModelRoutingPreviewBarProps) {
   const { t } = useTeamCollabTranslation();
   const mono = monoFontFamily(layout.platform);
@@ -134,13 +146,35 @@ export const ModelRoutingPreviewBar = memo(function ModelRoutingPreviewBar({
       setLoading(true);
       setErrorMsg(null);
 
+      if (draftValidationError) {
+        setResult(null);
+        setErrorMsg(draftValidationError);
+        setLoading(false);
+        return;
+      }
+
       const safeDraftResult = HostModelRoutingSettingsSchema.safeParse(draft);
-      const draftSettings = safeDraftResult.success ? safeDraftResult.data : undefined;
+      if (!safeDraftResult.success) {
+        const firstIssue = safeDraftResult.error.issues[0];
+        const issuePath = firstIssue?.path?.length ? firstIssue.path.join(".") : "modelRouting";
+        const issueMessage = firstIssue?.message ?? t("modelRouting.validationSchemaFailed");
+        setResult(null);
+        setErrorMsg(
+          t("modelRouting.previewDraftInvalid", {
+            path: issuePath,
+            message: issueMessage,
+          }),
+        );
+        setLoading(false);
+        return;
+      }
+
+      const draftSettings = safeDraftResult.data;
       const trimmedProducer = producerProvider.trim();
 
       void previewRpcRef
         .current({
-          ...(draftSettings ? { draftSettings } : {}),
+          draftSettings,
           presetId: effectivePresetId,
           risk,
           triggerSource,
@@ -170,10 +204,12 @@ export const ModelRoutingPreviewBar = memo(function ModelRoutingPreviewBar({
     active,
     draft,
     draftSignature,
+    draftValidationError,
     effectivePresetId,
     hostId,
     producerProvider,
     risk,
+    t,
     triggerSource,
   ]);
 
@@ -443,7 +479,10 @@ export const ModelRoutingPreviewBar = memo(function ModelRoutingPreviewBar({
           resultBody = (
             <View style={styles.inlineRow}>
               <Icon name="AlertCircle" size={14} color={theme.colors.statusDanger} />
-              <Text style={[styles.resultErrorText, { color: theme.colors.statusDanger }]}>
+              <Text
+                testID="model-routing-preview-error-text"
+                style={[styles.resultErrorText, { color: theme.colors.statusDanger }]}
+              >
                 {t("modelRouting.previewErrorPrefix", { error: errorMsg })}
               </Text>
             </View>

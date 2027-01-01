@@ -412,7 +412,6 @@ export function recommendModelPool(input: RecommendModelPoolInput): RecommendMod
     catalog[cand.spec] = {
       enabled: !cand.legacy,
       family: cand.family,
-      ...(tiers.length > 0 ? { tier: tiers[0] } : {}),
       tiers: [...tiers],
       caps: { ...cand.caps },
       excludePresets: [],

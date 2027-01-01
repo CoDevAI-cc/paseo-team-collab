@@ -7,7 +7,7 @@ import { z } from "zod";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotStore } from "../server/bot-store.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
-import { ModelRouter } from "../server/model-router.js";
+import { adaptProviderParams, ModelRouter } from "../server/model-router.js";
 import {
   normalizeModelSpecKey,
   ProviderCircuitBreaker,
@@ -17,6 +17,7 @@ import {
 import { UsageLedger } from "../server/usage-ledger.js";
 import {
   cloneDefaultHostModelRoutingSettings,
+  evaluateUnattendedChildModeGuard,
   teamCollabModelRoutingPoolInspectRpc,
   teamCollabModelRoutingPreviewRpc,
   type HostModelRoutingSettings,
@@ -50,7 +51,10 @@ function makeSnapshotPaseo(
               ? { defaultThinkingOptionId: m.defaultThinkingOptionId }
               : {}),
           })),
-          modes: [{ id: "auto", label: "Auto" }],
+          modes: [
+            { id: "plan", isUnattended: false },
+            { id: "auto", label: "Auto" },
+          ],
         })),
       }),
     },
@@ -483,7 +487,7 @@ describe("PR-3: dual-layer concurrency accounting, 4-stage routing pipeline, and
     });
     expect(r4.ok && r4.decision.thinkingOptionId).toBe("low");
 
-    // Case 3: preset thinkingOptionId ("high") overrides catalog ("low")
+    // Case 3 (Decision 2B): catalog thinkingOptionId ("low") overrides preset ("high")
     const s3 = cloneDefaultHostModelRoutingSettings();
     s3.catalog = {
       "prov-a/m1": makeCatalogEntry({ tiers: ["standard"], thinkingOptionId: "low" }),
@@ -499,7 +503,7 @@ describe("PR-3: dual-layer concurrency accounting, 4-stage routing pipeline, and
       paseo,
       profile: "impl",
     });
-    expect(r3.ok && r3.decision.thinkingOptionId).toBe("high");
+    expect(r3.ok && r3.decision.thinkingOptionId).toBe("low");
 
     // Case 2: fallbackChain item thinkingOptionId ("xhigh") overrides preset ("high")
     const s2 = cloneDefaultHostModelRoutingSettings();
@@ -783,5 +787,515 @@ describe("PR-3: dual-layer concurrency accounting, 4-stage routing pipeline, and
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("does not skip L2 tierModels fallback when preset.primary is set and unavailable or hard-limited", async () => {
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.catalog = {
+      "prov-a/m1": makeCatalogEntry({ family: "alpha", tiers: ["standard"] }),
+      "prov-b/m2": makeCatalogEntry({ family: "beta", tiers: ["standard"] }),
+    };
+    settings.tierModels.standard = ["prov-a/m1", "prov-b/m2"];
+    settings.presets.impl = {
+      ...settings.presets.impl!,
+      primary: "prov-a/m1",
+      loadBalanceMode: "priority",
+      fallbackChain: [{ provider: "prov-c/tier-down", strategy: "tier_down" }],
+    };
+    const failover = new RoutingFailoverManager({ getCatalog: () => settings.catalog });
+    failover.getCircuitBreaker().recordFailure("prov-a/m1", { kind: "timeout" });
+    failover.getCircuitBreaker().recordFailure("prov-a/m1", { kind: "timeout" });
+
+    const router = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+      routingFailover: failover,
+    });
+    const res = await router.resolvePreview({
+      bot: makeBotDefinition({ id: "b-primary", ownerMemberId: "alex" }),
+      paseo: makeSnapshotPaseo([
+        { provider: "prov-a", models: [{ id: "m1" }] },
+        { provider: "prov-b", models: [{ id: "m2" }] },
+        { provider: "prov-c", models: [{ id: "tier-down" }] },
+      ]),
+      profile: "impl",
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.decision?.actualProvider).toBe("prov-b/m2");
+    expect(res.trace.find((t) => t.spec === "prov-a/m1")).toMatchObject({
+      status: "eliminated",
+      stage: 2,
+      reason: "circuit_open",
+    });
+    failover.dispose();
+  });
+
+  it("enforces strict readonly capability guard against prompt_only providers and preserves native read-only modes", async () => {
+    const bot = makeBotDefinition({
+      id: "ro-guard-bot",
+      ownerMemberId: "alex",
+      provider: "prov-auto",
+      model: "m1",
+    });
+    const makeModesPaseo = (
+      list: Array<{
+        provider: string;
+        models: Array<{ id: string }>;
+        modes: Array<{ id: string; isUnattended?: boolean; isReadonly?: boolean }>;
+      }>,
+    ) => ({
+      providers: {
+        snapshot: async () => ({
+          entries: list.map((p) => ({
+            provider: p.provider,
+            enabled: true,
+            status: "ready",
+            models: p.models,
+            modes: p.modes,
+          })),
+        }),
+      },
+    });
+
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.catalog = {
+      "prov-auto/m1": makeCatalogEntry({ family: "fam-a", tiers: ["review"] }),
+      "prov-ro/m2": makeCatalogEntry({ family: "fam-b", tiers: ["review"] }),
+    };
+    settings.tierModels.review = ["prov-auto/m1", "prov-ro/m2"];
+    settings.readonlyGuardMode = "strict";
+
+    const router = new ModelRouter({ getHostModelRoutingSettings: () => settings });
+    const mixedPaseo = makeModesPaseo([
+      {
+        provider: "prov-auto",
+        models: [{ id: "m1" }],
+        modes: [{ id: "auto" }, { id: "auto-review" }, { id: "full-access" }],
+      },
+      {
+        provider: "prov-ro",
+        models: [{ id: "m2" }],
+        modes: [
+          { id: "read-only", isUnattended: true, isReadonly: true },
+          { id: "full-access", isUnattended: true },
+        ],
+      },
+    ]);
+
+    // Strict mode eliminates prompt_only prov-auto/m1 and locks native read-only mode on prov-ro/m2
+    const mixedRes = await router.resolvePreview({
+      bot,
+      paseo: mixedPaseo,
+      profile: "review",
+      readonly: true,
+    });
+    expect(mixedRes.ok).toBe(true);
+    expect(mixedRes.decision?.actualProvider).toBe("prov-ro/m2");
+    expect(mixedRes.decision?.modeId).toBe("read-only");
+    expect(mixedRes.trace.find((t) => t.spec === "prov-auto/m1")).toMatchObject({
+      status: "eliminated",
+      stage: 1,
+      reason: "readonly_unsupported",
+    });
+
+    // When only prompt_only candidates exist, strict mode returns readonly_unsupported
+    const onlyAutoSettings = cloneDefaultHostModelRoutingSettings();
+    onlyAutoSettings.catalog = {
+      "prov-auto/m1": makeCatalogEntry({ family: "fam-a", tiers: ["review"] }),
+    };
+    onlyAutoSettings.tierModels.review = ["prov-auto/m1"];
+    onlyAutoSettings.readonlyGuardMode = "strict";
+    const blockedRes = await new ModelRouter({
+      getHostModelRoutingSettings: () => onlyAutoSettings,
+    }).resolvePreview({
+      bot,
+      paseo: makeModesPaseo([
+        {
+          provider: "prov-auto",
+          models: [{ id: "m1" }],
+          modes: [{ id: "auto" }, { id: "auto-review" }, { id: "full-access" }],
+        },
+      ]),
+      profile: "review",
+      readonly: true,
+    });
+    expect(blockedRes.ok).toBe(false);
+    expect(blockedRes.failureReason).toBe("readonly_unsupported");
+
+    // Explicit warn mode allows fallback with audit tag
+    const warnSettings = { ...onlyAutoSettings, readonlyGuardMode: "warn" as const };
+    const warnRes = await new ModelRouter({
+      getHostModelRoutingSettings: () => warnSettings,
+    }).resolvePreview({
+      bot,
+      paseo: makeModesPaseo([
+        {
+          provider: "prov-auto",
+          models: [{ id: "m1" }],
+          modes: [{ id: "auto" }, { id: "auto-review" }, { id: "full-access" }],
+        },
+      ]),
+      profile: "review",
+      readonly: true,
+    });
+    expect(warnRes.ok).toBe(true);
+    expect(warnRes.decision?.reason).toContain("readonly_warn:prov-auto/m1");
+
+    // Explicit providerReadonlySupport override wins over snapshot modes
+    const overrideSettings = {
+      ...onlyAutoSettings,
+      providerReadonlySupport: { "prov-auto": "tool_strip_enforced" as const },
+    };
+    const overrideRes = await new ModelRouter({
+      getHostModelRoutingSettings: () => overrideSettings,
+    }).resolvePreview({
+      bot,
+      paseo: makeModesPaseo([
+        {
+          provider: "prov-auto",
+          models: [{ id: "m1" }],
+          modes: [{ id: "auto" }, { id: "auto-review" }, { id: "full-access" }],
+        },
+      ]),
+      profile: "review",
+      readonly: true,
+    });
+    expect(overrideRes.ok).toBe(true);
+    expect(overrideRes.decision?.actualProvider).toBe("prov-auto/m1");
+  });
+
+  it("matches L3 scenarios deterministically (explicit > recipe@vN > tag), merges caps/readonly/heterogeneous, and orders thinkingOptionId per Decision 2B", async () => {
+    const bot = makeBotDefinition({ id: "scenario-bot", ownerMemberId: "alex" });
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.catalog = {
+      "prov-a/general": makeCatalogEntry({
+        family: "fam-a",
+        tiers: ["standard"],
+        caps: { tools: true, coding: true },
+        thinkingOptionId: "low",
+      }),
+      "prov-b/vision-fast": makeCatalogEntry({
+        family: "fam-b",
+        tiers: ["standard"],
+        caps: { tools: true, vision: true, computerUse: true },
+        thinkingOptionId: "low",
+      }),
+      "prov-c/copywriter": makeCatalogEntry({
+        family: "fam-c",
+        tiers: ["standard"],
+        caps: { tools: true, chineseCopy: true },
+        thinkingOptionId: "low",
+      }),
+    };
+    settings.tierModels.standard = ["prov-a/general", "prov-b/vision-fast", "prov-c/copywriter"];
+    settings.presets.impl = {
+      ...settings.presets.impl!,
+      thinkingOptionId: "high",
+      readonly: false,
+    };
+    settings.scenarios = {
+      "ui-visual-qa": {
+        id: "ui-visual-qa",
+        enabled: true,
+        matchRecipes: ["cto-ui-visual-qa"],
+        matchTags: ["visual"],
+        preferredModels: ["prov-b/vision-fast"],
+        requiredCaps: ["vision", "computerUse"],
+        readonly: true,
+        thinkingOptionId: "medium",
+      },
+      "b2b-content-ops": {
+        id: "b2b-content-ops",
+        enabled: true,
+        matchRecipes: ["cmo-b2b-copy"],
+        matchTags: ["copy"],
+        preferredModels: ["prov-c/copywriter"],
+        requiredCaps: ["chineseCopy"],
+      },
+    };
+
+    const router = new ModelRouter({ getHostModelRoutingSettings: () => settings });
+    const paseo = makeSnapshotPaseo([
+      {
+        provider: "prov-a",
+        models: [
+          {
+            id: "general",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+          },
+        ],
+      },
+      {
+        provider: "prov-b",
+        models: [
+          {
+            id: "vision-fast",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "XHigh" },
+            ],
+          },
+        ],
+      },
+      { provider: "prov-c", models: [{ id: "copywriter" }] },
+    ]);
+
+    // 1. Recipe match strips @vN suffix, prepends preferredModels with source="scenario", merges caps & readonly, and scenario thinking beats catalog/preset
+    const recipeRes = await router.resolvePreview({
+      bot,
+      paseo,
+      profile: "impl",
+      recipeId: "cto-ui-visual-qa@v2",
+    });
+    expect(recipeRes.ok).toBe(true);
+    expect(recipeRes.decision?.actualProvider).toBe("prov-b/vision-fast");
+    expect(recipeRes.decision?.readonly).toBe(true);
+    expect(recipeRes.decision?.thinkingOptionId).toBe("medium");
+    expect(recipeRes.decision?.reason).toContain("scenario:ui-visual-qa");
+    expect(recipeRes.trace.find((t) => t.spec === "prov-b/vision-fast")?.source).toBe("scenario");
+    expect(recipeRes.trace.find((t) => t.spec === "prov-a/general")).toMatchObject({
+      status: "eliminated",
+      stage: 1,
+      reason: "missing_caps",
+    });
+
+    // 2. Explicit thinkingOptionId overrides scenario thinkingOptionId
+    const explicitThinkRes = await router.resolvePreview({
+      bot,
+      paseo,
+      profile: "impl",
+      recipeId: "cto-ui-visual-qa@v2",
+      explicitThinkingOptionId: "xhigh",
+    });
+    expect(explicitThinkRes.ok).toBe(true);
+    expect(explicitThinkRes.decision?.thinkingOptionId).toBe("xhigh");
+
+    // 3. Explicit scenario overrides recipe match
+    const explicitScenarioRes = await router.resolvePreview({
+      bot,
+      paseo,
+      profile: "impl",
+      scenario: "b2b-content-ops",
+      recipeId: "cto-ui-visual-qa@v2",
+    });
+    expect(explicitScenarioRes.ok).toBe(true);
+    expect(explicitScenarioRes.decision?.actualProvider).toBe("prov-c/copywriter");
+    expect(explicitScenarioRes.decision?.reason).toContain("scenario:b2b-content-ops");
+
+    // 4. Tag match when no explicit scenario or matching recipe
+    const tagRes = await router.resolvePreview({
+      bot,
+      paseo,
+      profile: "impl",
+      labels: { tags: "frontend, copy" },
+    });
+    expect(tagRes.ok).toBe(true);
+    expect(tagRes.decision?.actualProvider).toBe("prov-c/copywriter");
+    expect(tagRes.decision?.reason).toContain("scenario:b2b-content-ops");
+
+    // 5. Unknown explicit scenario falls back cleanly to L2 tierModels without throwing
+    const unknownRes = await router.resolvePreview({
+      bot,
+      paseo,
+      profile: "impl",
+      scenario: "does-not-exist",
+    });
+    expect(unknownRes.ok).toBe(true);
+    expect(unknownRes.decision?.actualProvider).toBe("prov-a/general");
+    expect(unknownRes.decision?.reason).toContain("scenario_unknown:does-not-exist");
+  });
+
+  it("blocks mixed-mode readonly coercion (bypass A), omits undefined mode fallback on readonly (bypass B), and marks out-of-tier preset.primary as sameTier=false", async () => {
+    const bot = makeBotDefinition({ id: "round2-bot", ownerMemberId: "alex" });
+
+    // Bypass A (unit): evaluateUnattendedChildModeGuard never coerces readonly dispatch to writable unattended mode
+    const guardRes = evaluateUnattendedChildModeGuard({
+      writePolicy: "safe-auto",
+      guardAction: "coerce",
+      requestedModeId: "default",
+      readonly: true,
+      capabilities: {
+        defaultModeId: "default",
+        modes: [
+          { id: "default", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+      },
+    });
+    expect(guardRes.outcome).toBe("block");
+    expect(guardRes.reason).toBe("readonly_requires_readonly_mode");
+
+    // allowInteractiveOverride / guardAction="off" / writePolicy="confirm" are NOT falsely blocked
+    const overrideAllowRes = evaluateUnattendedChildModeGuard({
+      writePolicy: "safe-auto",
+      guardAction: "coerce",
+      requestedModeId: "default",
+      allowInteractiveOverride: true,
+      readonly: true,
+      capabilities: {
+        defaultModeId: "default",
+        modes: [
+          { id: "default", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+      },
+    });
+    expect(overrideAllowRes).toMatchObject({
+      outcome: "pass",
+      reason: "allow_interactive_override",
+    });
+
+    const offGuardRes = evaluateUnattendedChildModeGuard({
+      writePolicy: "safe-auto",
+      guardAction: "off",
+      requestedModeId: "default",
+      readonly: true,
+      capabilities: {
+        defaultModeId: "default",
+        modes: [
+          { id: "default", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+      },
+    });
+    expect(offGuardRes).toMatchObject({ outcome: "pass", reason: "guard_off" });
+
+    const confirmRes = evaluateUnattendedChildModeGuard({
+      writePolicy: "confirm",
+      guardAction: "coerce",
+      requestedModeId: "default",
+      readonly: true,
+      capabilities: {
+        defaultModeId: "default",
+        modes: [
+          { id: "default", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+      },
+    });
+    expect(confirmRes.outcome).toBe("warn");
+
+    // Bypass A (Stage 1): mixed-mode provider without native readonly mode is rejected as readonly_unsupported
+    const mixedSettings = cloneDefaultHostModelRoutingSettings();
+    mixedSettings.catalog = {
+      "prov-mixed/m1": makeCatalogEntry({ family: "fam-m", tiers: ["review"] }),
+      "prov-ro/m2": makeCatalogEntry({ family: "fam-r", tiers: ["review"] }),
+    };
+    mixedSettings.tierModels.review = ["prov-mixed/m1", "prov-ro/m2"];
+    const mixedPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "prov-mixed",
+              enabled: true,
+              status: "ready",
+              defaultModeId: "default",
+              models: [{ id: "m1" }],
+              modes: [
+                { id: "default", isUnattended: false },
+                { id: "full-access", isUnattended: true },
+              ],
+            },
+            {
+              provider: "prov-ro",
+              enabled: true,
+              status: "ready",
+              models: [{ id: "m2" }],
+              modes: [
+                { id: "read-only", isUnattended: true, isReadonly: true },
+                { id: "full-access", isUnattended: true },
+              ],
+            },
+          ],
+        }),
+      },
+    };
+    const mixedRoute = await new ModelRouter({
+      getHostModelRoutingSettings: () => mixedSettings,
+    }).resolvePreview({
+      bot,
+      paseo: mixedPaseo,
+      profile: "review",
+      readonly: true,
+    });
+    expect(mixedRoute.ok).toBe(true);
+    expect(mixedRoute.decision?.actualProvider).toBe("prov-ro/m2");
+    expect(mixedRoute.trace.find((t) => t.spec === "prov-mixed/m1")).toMatchObject({
+      status: "eliminated",
+      stage: 1,
+      reason: "readonly_unsupported",
+    });
+
+    // Bypass B: adaptProviderParams omits undefined fallback from modeCandidates when enforcing readonly mode
+    const adapted = adaptProviderParams({
+      providerSpec: "prov-ro/m2",
+      requestedModeId: null,
+      writePolicy: "safe-auto",
+      unattendedGuardAction: "coerce",
+      readonly: true,
+      catalog: [],
+      modeCapabilities: {
+        defaultModeId: "full-access",
+        modes: [
+          { id: "read-only", isUnattended: true, isReadonly: true },
+          { id: "plan", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+      },
+    });
+    expect(adapted.modeCandidates).toEqual(["read-only", "plan"]);
+    expect(adapted.modeCandidates).not.toContain(undefined);
+
+    // MEDIUM-1: cross-tier L3 scenario override marks old lower-tier preset.primary as sameTier=false
+    const crossTierSettings = cloneDefaultHostModelRoutingSettings();
+    crossTierSettings.catalog = {
+      "prov-std/primary": makeCatalogEntry({ family: "alpha", tiers: ["standard"] }),
+      "prov-rev/native": makeCatalogEntry({ family: "beta", tiers: ["review"] }),
+    };
+    crossTierSettings.tierModels = {
+      fast: [],
+      standard: ["prov-std/primary"],
+      plan: [],
+      review: ["prov-rev/native"],
+      max: [],
+    };
+    crossTierSettings.presets.impl = {
+      ...crossTierSettings.presets.impl!,
+      primary: "prov-std/primary",
+      tier: "standard",
+    };
+    crossTierSettings.scenarios = {
+      "cross-review": {
+        id: "cross-review",
+        enabled: true,
+        matchRecipes: [],
+        matchTags: [],
+        tier: "review",
+        preferredModels: [],
+        requiredCaps: [],
+      },
+    };
+    const crossTierRes = await new ModelRouter({
+      getHostModelRoutingSettings: () => crossTierSettings,
+    }).resolvePreview({
+      bot,
+      paseo: makeSnapshotPaseo([
+        { provider: "prov-std", models: [{ id: "primary" }] },
+        { provider: "prov-rev", models: [{ id: "native" }] },
+      ]),
+      profile: "impl",
+      scenario: "cross-review",
+    });
+    expect(crossTierRes.ok).toBe(true);
+    expect(crossTierRes.decision?.actualProvider).toBe("prov-rev/native");
+    const oldPrimaryTrace = crossTierRes.trace.find((t) => t.spec === "prov-std/primary");
+    expect(oldPrimaryTrace?.sameTier).toBe(false);
   });
 });

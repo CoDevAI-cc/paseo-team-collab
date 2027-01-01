@@ -396,7 +396,20 @@ describe("ModelRoutingSettingsSection", () => {
     expect(onSave).toHaveBeenCalledTimes(1);
     const saved = onSave.mock.calls[0]![0];
     expect(saved.allowHeterogeneousDegradation).toBe(false);
-    expect(saved.catalog).toEqual(initial.catalog);
+    const expectedCatalog = Object.fromEntries(
+      Object.entries(initial.catalog).map(([spec, entry]) => {
+        const clean: Record<string, unknown> = {
+          ...entry,
+          tiers: entry.tiers ?? (entry.tier ? [entry.tier] : ["standard"]),
+        };
+        delete clean.tier;
+        if (Array.isArray(entry.excludePresets) && entry.excludePresets.length === 0) {
+          delete clean.excludePresets;
+        }
+        return [spec, clean];
+      }),
+    );
+    expect(saved.catalog).toEqual(expectedCatalog);
     expect(saved.triggerRules.scheduledTier).toBe("standard");
     expect(saved.circuitBreaker).toEqual({
       failureThreshold: 3,

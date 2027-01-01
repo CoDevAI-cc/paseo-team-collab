@@ -56,7 +56,10 @@ function makeMultiProviderSnapshot(
           provider: e.provider,
           enabled: e.enabled ?? true,
           status: e.status ?? "ready",
-          modes: e.modes ?? [{ id: "auto", isUnattended: true }],
+          modes: e.modes ?? [
+            { id: "plan", isUnattended: false },
+            { id: "auto", isUnattended: true },
+          ],
           models: e.models ?? [{ id: "default" }],
         })),
       }),

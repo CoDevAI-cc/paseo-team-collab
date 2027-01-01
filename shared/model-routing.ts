@@ -29,7 +29,14 @@ export const ROUTING_RISK_LEVELS = ["low", "normal", "high"] as const;
 export const RoutingRiskLevelSchema = z.enum(ROUTING_RISK_LEVELS);
 export type RoutingRiskLevel = z.infer<typeof RoutingRiskLevelSchema>;
 
-export const ROUTING_CAPABILITY_REQUIREMENTS = ["vision", "tools", "longContext"] as const;
+export const ROUTING_CAPABILITY_REQUIREMENTS = [
+  "vision",
+  "tools",
+  "longContext",
+  "coding",
+  "computerUse",
+  "chineseCopy",
+] as const;
 export const RoutingCapabilityRequirementSchema = z.enum(ROUTING_CAPABILITY_REQUIREMENTS);
 export type RoutingCapabilityRequirement = z.infer<typeof RoutingCapabilityRequirementSchema>;
 
@@ -49,12 +56,25 @@ export const ROUTING_CATALOG_SOURCES = ["auto", "manual"] as const;
 export const RoutingCatalogSourceSchema = z.enum(ROUTING_CATALOG_SOURCES);
 export type RoutingCatalogSource = z.infer<typeof RoutingCatalogSourceSchema>;
 
+export const ROUTING_READONLY_CAPABILITY_LEVELS = [
+  "native_readonly_mode",
+  "tool_strip_enforced",
+  "prompt_only",
+] as const;
+export const RoutingReadonlyCapabilityLevelSchema = z.enum(ROUTING_READONLY_CAPABILITY_LEVELS);
+export type RoutingReadonlyCapabilityLevel = z.infer<typeof RoutingReadonlyCapabilityLevelSchema>;
+
+export const ROUTING_READONLY_GUARD_MODES = ["strict", "warn"] as const;
+export const RoutingReadonlyGuardModeSchema = z.enum(ROUTING_READONLY_GUARD_MODES);
+export type RoutingReadonlyGuardMode = z.infer<typeof RoutingReadonlyGuardModeSchema>;
+
 export const REVIEW_MODES = ["full", "incremental"] as const;
 export const ReviewModeSchema = z.enum(REVIEW_MODES);
 export type ReviewMode = z.infer<typeof ReviewModeSchema>;
 
 export const ROUTING_CANDIDATE_SOURCES = [
   "explicit",
+  "scenario",
   "tier_match",
   "preset_primary",
   "fallback",
@@ -94,8 +114,142 @@ export const RoutingModelCapabilitiesSchema = z.object({
   vision: z.boolean().optional().catch(undefined),
   tools: z.boolean().optional().catch(undefined),
   longContext: z.boolean().optional().catch(undefined),
+  coding: z.boolean().optional().catch(undefined),
+  computerUse: z.boolean().optional().catch(undefined),
+  chineseCopy: z.boolean().optional().catch(undefined),
 });
 export type RoutingModelCapabilities = z.infer<typeof RoutingModelCapabilitiesSchema>;
+
+export const RoutingScenarioRuleSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  enabled: z.boolean().catch(true).default(true),
+  matchRecipes: z
+    .array(z.string().trim().min(1).max(128))
+    .max(32)
+    .catch(() => [])
+    .default(() => []),
+  matchTags: z
+    .array(z.string().trim().min(1).max(64))
+    .max(16)
+    .catch(() => [])
+    .default(() => []),
+  presetId: z.string().trim().min(1).max(64).optional().catch(undefined),
+  tier: RoutingTierSchema.optional().catch(undefined),
+  preferredModels: z
+    .array(z.string().trim().min(1).max(160))
+    .max(16)
+    .catch(() => [])
+    .default(() => []),
+  requiredCaps: z
+    .array(RoutingCapabilityRequirementSchema)
+    .max(8)
+    .catch(() => [])
+    .default(() => []),
+  readonly: z.boolean().optional().catch(undefined),
+  heterogeneous: z.boolean().optional().catch(undefined),
+  thinkingOptionId: z.string().trim().min(1).max(64).optional().catch(undefined),
+});
+export type RoutingScenarioRule = z.infer<typeof RoutingScenarioRuleSchema>;
+
+/** Strips a trailing `@v<N>` version suffix from a recipe identifier. */
+export function stripRecipeVersionSuffix(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/@v\d+$/i, "").trim();
+}
+
+export interface RoutingScenarioMatchInput {
+  readonly scenarios?: Readonly<Record<string, RoutingScenarioRule>>;
+  readonly scenario?: string | null;
+  readonly recipeId?: string | null;
+  readonly labels?: Readonly<Record<string, string | undefined>> | null;
+  readonly tags?: readonly string[] | null;
+}
+
+export interface RoutingScenarioMatchResult {
+  readonly rule: RoutingScenarioRule | null;
+  readonly matchKind: "explicit" | "recipe" | "tag" | "none";
+  readonly unknownExplicitScenario: string | null;
+}
+
+function collectScenarioLookupTags(
+  labels?: Readonly<Record<string, string | undefined>> | null,
+  tags?: readonly string[] | null,
+): Set<string> {
+  const out = new Set<string>();
+  const addTokens = (raw: string | undefined | null) => {
+    if (!raw) return;
+    for (const part of raw.split(/[,\s]+/)) {
+      const clean = part.trim().toLowerCase();
+      if (clean) out.add(clean);
+    }
+  };
+  if (tags) {
+    for (const tag of tags) {
+      addTokens(tag);
+    }
+  }
+  if (labels) {
+    addTokens(labels.tag);
+    addTokens(labels.tags);
+    addTokens(labels.scenario);
+    addTokens(labels["team-collab.tag"]);
+    addTokens(labels["team-collab.tags"]);
+  }
+  return out;
+}
+
+/** Deterministic L3 scenario matcher: explicit scenario > recipeId (strips @vN) > labels/tags. */
+export function matchRoutingScenario(input: RoutingScenarioMatchInput): RoutingScenarioMatchResult {
+  const scenarios = input.scenarios;
+  if (!scenarios || Object.keys(scenarios).length === 0) {
+    const explicit = input.scenario?.trim() || null;
+    return { rule: null, matchKind: "none", unknownExplicitScenario: explicit };
+  }
+
+  const explicitScenario = input.scenario?.trim() || "";
+  if (explicitScenario) {
+    const direct = Object.prototype.hasOwnProperty.call(scenarios, explicitScenario)
+      ? scenarios[explicitScenario]
+      : undefined;
+    if (direct && direct.enabled !== false) {
+      return { rule: direct, matchKind: "explicit", unknownExplicitScenario: null };
+    }
+    for (const rule of Object.values(scenarios)) {
+      if (rule && rule.enabled !== false && rule.id.trim() === explicitScenario) {
+        return { rule, matchKind: "explicit", unknownExplicitScenario: null };
+      }
+    }
+    return { rule: null, matchKind: "none", unknownExplicitScenario: explicitScenario };
+  }
+
+  const recipeRaw = input.recipeId?.trim() || input.labels?.recipe?.trim() || "";
+  const normalizedRecipe = stripRecipeVersionSuffix(recipeRaw).toLowerCase();
+  if (normalizedRecipe) {
+    for (const rule of Object.values(scenarios)) {
+      if (!rule || rule.enabled === false || !rule.matchRecipes?.length) continue;
+      if (
+        rule.matchRecipes.some(
+          (entry) => stripRecipeVersionSuffix(entry).toLowerCase() === normalizedRecipe,
+        )
+      ) {
+        return { rule, matchKind: "recipe", unknownExplicitScenario: null };
+      }
+    }
+  }
+
+  const tagSet = collectScenarioLookupTags(input.labels, input.tags);
+  if (tagSet.size > 0) {
+    for (const rule of Object.values(scenarios)) {
+      if (!rule || rule.enabled === false || !rule.matchTags?.length) continue;
+      if (rule.matchTags.some((entry) => tagSet.has(entry.trim().toLowerCase()))) {
+        return { rule, matchKind: "tag", unknownExplicitScenario: null };
+      }
+    }
+  }
+
+  return { rule: null, matchKind: "none", unknownExplicitScenario: null };
+}
 
 export const RoutingCatalogEntrySchema = z.object({
   enabled: z.boolean().catch(true).default(true),
@@ -461,6 +615,10 @@ export const HostModelRoutingSettingsSchema = z.object({
   tierModels: RoutingTierModelsSchema.catch(() => cloneEmptyTierModels()).default(() =>
     cloneEmptyTierModels(),
   ),
+  scenarios: z
+    .record(z.string().trim().min(1).max(64), RoutingScenarioRuleSchema)
+    .catch(() => ({}))
+    .default(() => ({})),
   presets: z
     .record(z.string(), RoutingPresetSchema)
     .catch(() => cloneDefaultRoutingPresets())
@@ -480,6 +638,11 @@ export const HostModelRoutingSettingsSchema = z.object({
     .record(z.string().trim().min(1).max(64), z.number().int().min(1).max(100).catch(2))
     .catch(() => ({ ...DEFAULT_PROVIDER_CONCURRENCY_LIMITS }))
     .default(() => ({ ...DEFAULT_PROVIDER_CONCURRENCY_LIMITS })),
+  providerReadonlySupport: z
+    .record(z.string().trim().min(1).max(160), RoutingReadonlyCapabilityLevelSchema)
+    .optional()
+    .catch(undefined),
+  readonlyGuardMode: RoutingReadonlyGuardModeSchema.catch("strict").default("strict"),
 });
 export type HostModelRoutingSettings = z.infer<typeof HostModelRoutingSettingsSchema>;
 
@@ -488,6 +651,7 @@ export function cloneDefaultHostModelRoutingSettings(): HostModelRoutingSettings
     enabled: true,
     catalog: {},
     tierModels: cloneEmptyTierModels(),
+    scenarios: {},
     presets: cloneDefaultRoutingPresets(),
     triggerRules: { ...DEFAULT_TRIGGER_RULES },
     circuitBreaker: { ...DEFAULT_CIRCUIT_BREAKER_SETTINGS },
@@ -495,6 +659,7 @@ export function cloneDefaultHostModelRoutingSettings(): HostModelRoutingSettings
     allowHeterogeneousDegradation: true,
     autoRolloverPrimaryThreads: true,
     providerConcurrencyLimits: { ...DEFAULT_PROVIDER_CONCURRENCY_LIMITS },
+    readonlyGuardMode: "strict",
   };
 }
 

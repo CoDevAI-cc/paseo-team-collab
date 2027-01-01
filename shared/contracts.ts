@@ -3367,6 +3367,9 @@ export const teamCollabModelRoutingPreviewRpc = definePermittedRpc({
   input: z.object({
     draftSettings: HostModelRoutingSettingsSchema.optional(),
     presetId: z.string().trim().min(1).max(64),
+    scenario: z.string().trim().min(1).max(64).optional(),
+    recipeId: z.string().trim().min(1).max(160).optional(),
+    tags: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
     risk: RoutingRiskLevelSchema.optional(),
     triggerSource: RoutingTriggerSourceSchema.optional(),
     producerProvider: z.string().trim().min(1).max(160).optional(),
@@ -3384,6 +3387,7 @@ export const teamCollabModelRoutingPreviewRpc = definePermittedRpc({
         "heterogeneous_unavailable",
         "invalid_lazy_tool_config",
         "capability_unavailable",
+        "readonly_unsupported",
         "circuit_open",
         "mode_blocked",
       ])

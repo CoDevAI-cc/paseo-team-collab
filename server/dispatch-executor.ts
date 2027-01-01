@@ -148,6 +148,7 @@ export interface DispatchSessionRoutingOptions {
   readonly thinkingOptionId?: string;
   readonly allowInteractiveMode: boolean;
   readonly profile?: string;
+  readonly scenario?: string;
   readonly risk?: RoutingRiskLevel;
   readonly targetPaths?: readonly string[];
   readonly producerProvider?: string;
@@ -215,6 +216,7 @@ export interface ExecuteDispatchCreateInput {
   readonly labels?: Readonly<Record<string, string>>;
   readonly allowInteractiveMode?: boolean;
   readonly profile?: string;
+  readonly scenario?: string;
   readonly risk?: RoutingRiskLevel;
   readonly targetPaths?: readonly string[];
   readonly producerProvider?: string;
@@ -442,9 +444,17 @@ function resolveFallbackBotProvider(bot: BotDefinition): string | undefined {
     : trimmedBotProvider;
 }
 
-function hasExplicitDispatchRoutingParams(input: ExecuteDispatchCreateInput): boolean {
+function hasExplicitDispatchRoutingParams(
+  input: ExecuteDispatchCreateInput,
+  hostSettings?: HostModelRoutingSettings,
+): boolean {
+  const hasScenarios = Boolean(
+    hostSettings?.scenarios && Object.keys(hostSettings.scenarios).length > 0,
+  );
   return Boolean(
     input.profile ||
+    input.scenario ||
+    (input.recipeId && hasScenarios) ||
     input.risk ||
     (input.targetPaths && input.targetPaths.length > 0) ||
     input.producerProvider ||
@@ -617,6 +627,8 @@ export class DispatchExecutor {
     paseo: PaseoApi;
     cwd: string | null;
     routing: DispatchSessionRoutingOptions;
+    recipeId?: string | null;
+    labels?: Readonly<Record<string, string>>;
     hop: number;
     triedProviders: readonly string[];
     plannedProvider: string | null;
@@ -628,6 +640,8 @@ export class DispatchExecutor {
       paseo,
       cwd,
       routing,
+      recipeId,
+      labels,
       hop,
       triedProviders,
       plannedProvider,
@@ -643,6 +657,9 @@ export class DispatchExecutor {
       explicitThinkingOptionId: routing.thinkingOptionId ?? null,
       allowInteractiveOverride: routing.allowInteractiveMode,
       profile: routing.profile ?? null,
+      scenario: routing.scenario ?? null,
+      recipeId: recipeId ?? null,
+      labels: labels ?? null,
       triggerSource,
       risk: routing.risk,
       targetPaths: routing.targetPaths,
@@ -939,7 +956,9 @@ export class DispatchExecutor {
 
     const activeModelRouter =
       modelRouter ??
-      (hasExplicitDispatchRoutingParams(input) ? this.getOrCreateFallbackModelRouter() : undefined);
+      (hasExplicitDispatchRoutingParams(input, getHostModelRoutingSettings?.())
+        ? this.getOrCreateFallbackModelRouter()
+        : undefined);
     const cwdPath = getWorkspaceDirPath(resolvedWs.wsLike);
     const fallbackBotProvider = resolveFallbackBotProvider(liveBot);
     const sourceThreadId = input.sourceThreadId ?? null;
@@ -976,6 +995,7 @@ export class DispatchExecutor {
         thinkingOptionId: input.thinkingOptionId,
         allowInteractiveMode: input.allowInteractiveMode === true,
         profile: input.profile,
+        scenario: input.scenario,
         risk: input.risk,
         targetPaths: input.targetPaths,
         producerProvider: input.producerProvider,
@@ -1014,6 +1034,8 @@ export class DispatchExecutor {
             paseo: input.paseo,
             cwd: session.cwd,
             routing: session.routing,
+            recipeId: session.recipeId,
+            labels: session.labels,
             hop,
             triedProviders: nextTried,
             plannedProvider,
@@ -1418,6 +1440,8 @@ export class DispatchExecutor {
                 paseo,
                 cwd: session.cwd,
                 routing: session.routing,
+                recipeId: session.recipeId,
+                labels: session.labels,
                 hop,
                 triedProviders,
                 plannedProvider,

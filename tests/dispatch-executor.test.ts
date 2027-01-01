@@ -1096,4 +1096,242 @@ describe("DispatchExecutor (C6)", () => {
       failover.dispose();
     }
   });
+
+  it("preserves Prompt Cache session stickiness on executeSend without invoking ModelRouter even if L3 scenario or saturation changes", async () => {
+    const bot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot_sticky_send",
+        ownerMemberId: "alex",
+      }),
+    );
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.scenarios = {
+      "impl-fullstack": {
+        id: "impl-fullstack",
+        enabled: true,
+        matchRecipes: [],
+        matchTags: ["coding"],
+        preferredModels: ["prov-b/new-preferred"],
+        requiredCaps: ["coding"],
+      },
+    };
+    const router = new ModelRouter({ getHostModelRoutingSettings: () => settings });
+    const resolveSpy = vi.spyOn(router, "resolve");
+    const sendSpy = vi.fn(async () => ({}));
+    const setModelSpy = vi.fn(async () => ({}));
+    const paseo = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              workspaceId: "ws_sticky",
+              cwd: "/tmp/sticky",
+              provider: "prov-a/original",
+              status: "idle",
+            },
+          }),
+          current: () => ({
+            id,
+            workspaceId: "ws_sticky",
+            cwd: "/tmp/sticky",
+            provider: "prov-a/original",
+            status: "idle",
+          }),
+          send: sendSpy,
+          setModel: setModelSpy,
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const executor = new DispatchExecutor({
+      hostId: "host-1",
+      botStore,
+      memoryStore,
+      usageLedger,
+      modelRouter: router,
+      getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+      getHostModelRoutingSettings: () => settings,
+    });
+
+    const outcome = await executor.executeSend({
+      agentId: "ag_sticky_1",
+      prompt: "Follow-up task keeping KV cache warm",
+      notifyOnComplete: true,
+      paseo,
+    });
+
+    expect(outcome.isError).toBeUndefined();
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(resolveSpy).not.toHaveBeenCalled();
+    expect(setModelSpy).not.toHaveBeenCalled();
+  });
+
+  it("preserves recipeId and labels during first-byte timeout relay so L3 scenario and readonly remain enforced", async () => {
+    vi.useFakeTimers();
+    const bot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot_relay_l3",
+        ownerMemberId: "alex",
+      }),
+    );
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.catalog = {
+      "prov-a/m1": {
+        enabled: true,
+        family: "alpha",
+        tiers: ["standard"],
+        caps: { tools: true, vision: true },
+        excludePresets: [],
+      },
+      "prov-b/m2": {
+        enabled: true,
+        family: "beta",
+        tiers: ["standard"],
+        caps: { tools: true, vision: true },
+        excludePresets: [],
+      },
+      "prov-auto/m3": {
+        enabled: true,
+        family: "gamma",
+        tiers: ["standard"],
+        caps: { tools: true, vision: true },
+        excludePresets: [],
+      },
+    };
+    settings.tierModels.standard = ["prov-a/m1", "prov-auto/m3", "prov-b/m2"];
+    settings.presets.impl = {
+      ...settings.presets.impl!,
+      firstByteTimeoutSec: 5,
+      readonly: false,
+    };
+    settings.scenarios = {
+      "ui-visual-qa": {
+        id: "ui-visual-qa",
+        enabled: true,
+        matchRecipes: ["cto-ui-visual-qa"],
+        matchTags: ["visual"],
+        preferredModels: ["prov-a/m1", "prov-auto/m3", "prov-b/m2"],
+        requiredCaps: ["vision"],
+        readonly: true,
+      },
+    };
+
+    const failover = new RoutingFailoverManager({ getCatalog: () => settings.catalog });
+    const created: Array<{
+      provider: string;
+      labels?: Record<string, string>;
+      readonly?: boolean;
+    }> = [];
+    let seq = 0;
+    const paseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              id: "prov-a",
+              provider: "prov-a",
+              enabled: true,
+              status: "ready",
+              models: [{ id: "m1" }],
+              modes: [
+                { id: "read-only", isReadonly: true, isUnattended: true },
+                { id: "full-access", isUnattended: true },
+              ],
+            },
+            {
+              id: "prov-auto",
+              provider: "prov-auto",
+              enabled: true,
+              status: "ready",
+              models: [{ id: "m3" }],
+              modes: [{ id: "auto" }, { id: "full-access" }],
+            },
+            {
+              id: "prov-b",
+              provider: "prov-b",
+              enabled: true,
+              status: "ready",
+              models: [{ id: "m2" }],
+              modes: [
+                { id: "read-only", isReadonly: true, isUnattended: true },
+                { id: "full-access", isUnattended: true },
+              ],
+            },
+          ],
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          id: "ws_relay_l3",
+          refresh: async () => ({
+            id: "ws_relay_l3",
+            projectDisplayName: "Proj",
+            workspaceDirectory: "/tmp/relay-l3",
+          }),
+          agents: {
+            create: async (req: {
+              config: { provider: string };
+              labels?: Record<string, string>;
+              metadata?: Record<string, string>;
+            }) => {
+              seq += 1;
+              const rawMeta = req.metadata?.[TEAM_COLLAB_ROUTING_META_KEY];
+              const parsedMeta = rawMeta ? (JSON.parse(rawMeta) as { readonly?: boolean }) : {};
+              created.push({
+                provider: req.config.provider,
+                labels: req.labels,
+                readonly: parsedMeta.readonly,
+              });
+              return { id: `ag_relay_l3_${seq}`, turnId: `turn_${seq}` };
+            },
+          },
+        }),
+      },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { id, status: "running" } }),
+          current: () => ({ id, status: "running" }),
+          timeline: { refetch: async () => ({ entries: [] }) },
+          archive: async () => ({}),
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    try {
+      const executor = new DispatchExecutor({
+        hostId: "host-1",
+        botStore,
+        memoryStore,
+        usageLedger,
+        routingFailover: failover,
+        getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+        getHostModelRoutingSettings: () => settings,
+      });
+
+      await executor.executeCreate({
+        workspaceId: "ws_relay_l3",
+        prompt: "Visual QA via recipe only",
+        recipeId: "cto-ui-visual-qa@v2",
+        labels: { tags: "visual" },
+        notifyOnComplete: true,
+        paseo,
+      });
+
+      expect(created[0]?.provider).toBe("prov-a/m1");
+      expect(created[0]?.readonly).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(5_500);
+      await vi.waitFor(() => {
+        expect(created).toHaveLength(2);
+      });
+
+      // Relay hop MUST preserve recipe/labels -> L3 scenario -> readonly=true, skipping prompt_only prov-auto/m3
+      expect(created[1]?.provider).toBe("prov-b/m2");
+      expect(created[1]?.readonly).toBe(true);
+      expect(created[1]?.labels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]).toBe("true");
+    } finally {
+      failover.dispose();
+    }
+  });
 });

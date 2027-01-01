@@ -59,7 +59,10 @@ function makeSnapshot(
           provider: e.provider,
           enabled: true,
           status: "ready",
-          modes: e.modes ?? [{ id: "auto", isUnattended: true }],
+          modes: e.modes ?? [
+            { id: "plan", isUnattended: false },
+            { id: "auto", isUnattended: true },
+          ],
           models: e.models ?? [{ id: "default" }],
         })),
       }),
@@ -2930,5 +2933,157 @@ describe("model routing switching, plan step-down, and auto-escalation (PR-3)", 
     } finally {
       restarted.dispose();
     }
+  });
+
+  it("resolves multi-tier catalog entries without legacy tier and supports preset ID escalationTarget", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "team-collab-esc-target-"));
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.catalog = {
+      "prov-a/base": {
+        enabled: true,
+        family: "alpha",
+        tiers: ["standard"],
+        caps: { tools: true },
+        excludePresets: [],
+      },
+      "prov-a/heavy": {
+        enabled: true,
+        family: "alpha",
+        tiers: ["max", "plan"],
+        caps: { tools: true },
+        excludePresets: [],
+      },
+      "prov-b/peak-model": {
+        enabled: true,
+        family: "beta",
+        tiers: ["max"],
+        caps: { tools: true },
+        excludePresets: [],
+      },
+    };
+    settings.tierModels = {
+      fast: [],
+      standard: ["prov-a/base"],
+      plan: ["prov-a/heavy"],
+      review: [],
+      max: ["prov-b/peak-model", "prov-a/heavy"],
+    };
+    settings.presets.impl = {
+      ...settings.presets.impl!,
+      escalationTarget: "peak",
+    };
+
+    const h = createHarness(dir, { hostSettings: settings });
+    openCleanups.push(() => {
+      h.routingEscalation.dispose();
+      h.routingFailover.dispose();
+      h.memoryStore.close();
+      h.usageLedger.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    const createdProviders: string[] = [];
+    const mockPaseo = {
+      ...makeSnapshot([
+        { provider: "prov-a", models: [{ id: "base" }, { id: "heavy" }] },
+        { provider: "prov-b", models: [{ id: "peak-model" }] },
+      ]),
+      workspaces: {
+        ref: () => ({
+          agents: {
+            create: async (req: { config: { provider: string } }) => {
+              createdProviders.push(req.config.provider);
+              return { id: `ag_esc_${createdProviders.length}` };
+            },
+          },
+        }),
+      },
+    };
+
+    // 1. Preset ID escalationTarget="peak" resolves via hostSettings.presets.peak (tier="max")
+    h.modelRouter.registerActiveRouting(
+      "ag_base_1",
+      makeRoutingMeta({ presetId: "impl", tier: "standard", actualProvider: "prov-a/base" }),
+    );
+    const t1 = h.memoryStore.createTask({
+      title: "Escalate via preset target",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_base_1", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    const resPreset = await h.routingEscalation.escalateTask({
+      taskId: t1.taskId,
+      mode: "advisor",
+      trigger: "manual_tool",
+      sourceAgentId: "ag_base_1",
+      sourceProvider: "prov-a/base",
+      workspaceId: "ws_1",
+      currentBlocker: "needs peak advisor",
+      paseo: mockPaseo as never,
+    });
+    expect(resPreset.escalated).toBe(true);
+    expect(createdProviders[0]).toBe("prov-b/peak-model");
+
+    // 2. Explicit provider/model target resolves tier via tiers[] without legacy catalog.tier
+    const t2 = h.memoryStore.createTask({
+      title: "Escalate via multi-tier catalog spec",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_base_2", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    const resSpec = await h.routingEscalation.escalateTask({
+      taskId: t2.taskId,
+      mode: "advisor",
+      trigger: "manual_tool",
+      sourceAgentId: "ag_base_2",
+      sourceProvider: "prov-a/base",
+      explicitTargetProvider: "prov-a/heavy",
+      workspaceId: "ws_1",
+      currentBlocker: "needs heavy spec",
+      paseo: mockPaseo as never,
+    });
+    expect(resSpec.escalated).toBe(true);
+    expect(createdProviders[1]).toBe("prov-a/heavy");
+
+    // 3. Preset ID escalationTarget respects bot.routingPolicy.presetOverrides[presetId].tier
+    h.botStore.upsertBot({
+      ...h.bot,
+      routingPolicy: {
+        ...h.bot.routingPolicy,
+        presetOverrides: {
+          peak: {
+            tier: "plan",
+          },
+        },
+      },
+    });
+    h.modelRouter.registerActiveRouting(
+      "ag_base_3",
+      makeRoutingMeta({ presetId: "impl", tier: "standard", actualProvider: "prov-a/base" }),
+    );
+    const t3 = h.memoryStore.createTask({
+      title: "Escalate respecting bot preset override",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_base_3", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    const resBotOverride = await h.routingEscalation.escalateTask({
+      taskId: t3.taskId,
+      mode: "advisor",
+      trigger: "manual_tool",
+      sourceAgentId: "ag_base_3",
+      sourceProvider: "prov-a/base",
+      workspaceId: "ws_1",
+      currentBlocker: "needs overridden peak tier (plan)",
+      paseo: mockPaseo as never,
+    });
+    expect(resBotOverride.escalated).toBe(true);
+    expect(createdProviders[2]).toBe("prov-a/heavy");
   });
 });

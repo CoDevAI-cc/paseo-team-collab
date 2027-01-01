@@ -647,26 +647,43 @@ export function applyDispatchOpenBeforeGuard<T extends DispatchOpenBeforeRequest
   }
 
   let nextTools = request.tools;
-  if (isLeaf && Array.isArray(request.tools)) {
-    const strippedNames: string[] = [];
+  if (Array.isArray(request.tools) && (isLeaf || isReadonly)) {
+    const strippedLeafNames: string[] = [];
+    const strippedWriteNames: string[] = [];
     const filtered = request.tools.filter((tool) => {
-      if (DISPATCH_LEAF_STRIPPED_TOOLS.has(tool.name)) {
-        strippedNames.push(tool.name);
+      if (isLeaf && DISPATCH_LEAF_STRIPPED_TOOLS.has(tool.name)) {
+        strippedLeafNames.push(tool.name);
+        return false;
+      }
+      if (isReadonly && isWriteToolName(tool.name)) {
+        strippedWriteNames.push(tool.name);
         return false;
       }
       return true;
     });
-    if (strippedNames.length > 0) {
+    if (strippedLeafNames.length > 0 || strippedWriteNames.length > 0) {
       nextTools = filtered;
       changed = true;
-      recordGuardAudit(usageLedger, {
-        action: "bot.dispatch.leaf_blocked",
-        riskLevel: "medium",
-        agentId,
-        workspaceId: request.workspaceId ?? null,
-        summary: `Stripped nested dispatch tools on leaf child '${agentId ?? "unknown"}': ${strippedNames.join(", ")}`,
-        detail: JSON.stringify({ strippedTools: strippedNames }),
-      });
+      if (strippedLeafNames.length > 0) {
+        recordGuardAudit(usageLedger, {
+          action: "bot.dispatch.leaf_blocked",
+          riskLevel: "medium",
+          agentId,
+          workspaceId: request.workspaceId ?? null,
+          summary: `Stripped nested dispatch tools on leaf child '${agentId ?? "unknown"}': ${strippedLeafNames.join(", ")}`,
+          detail: JSON.stringify({ strippedTools: strippedLeafNames }),
+        });
+      }
+      if (strippedWriteNames.length > 0) {
+        recordGuardAudit(usageLedger, {
+          action: "bot.dispatch.readonly_blocked",
+          riskLevel: "high",
+          agentId,
+          workspaceId: request.workspaceId ?? null,
+          summary: `Stripped write tools on read-only child '${agentId ?? "unknown"}': ${strippedWriteNames.join(", ")}`,
+          detail: JSON.stringify({ strippedTools: strippedWriteNames }),
+        });
+      }
     }
   }
 

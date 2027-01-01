@@ -66,11 +66,11 @@ function buildFallbackCatalogEntry(
   recommended?: RoutingCatalogEntry,
 ): RoutingCatalogEntry {
   if (recommended) {
+    const resolvedTiers = resolveCatalogEntryTiers(recommended);
     return {
       enabled: recommended.enabled !== false,
       family: recommended.family,
-      ...(recommended.tier !== undefined ? { tier: recommended.tier } : {}),
-      ...(recommended.tiers !== undefined ? { tiers: [...recommended.tiers] } : {}),
+      tiers: resolvedTiers,
       caps: { ...recommended.caps },
       ...(recommended.softConcurrencyLimit !== undefined
         ? { softConcurrencyLimit: recommended.softConcurrencyLimit }
@@ -91,7 +91,6 @@ function buildFallbackCatalogEntry(
   return {
     enabled: discovered ? !discovered.legacy : true,
     family: discovered?.family || inferProviderFamily(spec),
-    tier: tiers[0],
     tiers,
     caps: discovered?.caps ? { ...discovered.caps } : {},
     excludePresets: [],
@@ -102,7 +101,7 @@ function buildFallbackCatalogEntry(
   };
 }
 
-/** Toggles tier membership for a pool model, syncing `tiers`, `tier`, and `tierModels[tier]`. */
+/** Toggles tier membership for a pool model, syncing `tiers` and `tierModels[tier]` without writing legacy `tier`. */
 export function toggleCatalogEntryTier(
   prev: HostModelRoutingSettings,
   spec: string,
@@ -129,11 +128,7 @@ export function toggleCatalogEntryTier(
     tiers: nextTiers,
     source: "manual",
   };
-  if (nextTiers.length > 0) {
-    nextEntry.tier = nextTiers[0];
-  } else {
-    delete nextEntry.tier;
-  }
+  delete nextEntry.tier;
 
   const prevTierQueue = [...(prev.tierModels?.[tier] ?? [])];
   let nextTierQueue: string[];

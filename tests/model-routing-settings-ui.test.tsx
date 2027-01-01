@@ -13,8 +13,12 @@ import {
   buildShowcaseModelRoutingPreview,
   SHOWCASE_HOST_MODEL_ROUTING_SETTINGS,
 } from "../preview/showcase.js";
+import { ModelRoutingPreviewBar } from "../client/model-routing-preview-bar.js";
+import { toggleCatalogEntryTier } from "../client/model-routing-pool-editor.js";
+import { recommendModelPool } from "../server/model-pool-recommender.js";
 import {
   cloneDefaultHostModelRoutingSettings,
+  HostModelRoutingSettingsSchema,
   type HostModelRoutingSettings,
   type TeamCollabModelRoutingPoolInspectInput,
   type TeamCollabModelRoutingPoolInspectOutput,
@@ -394,7 +398,7 @@ describe("ModelRoutingSettingsSection (3-block productized UI)", () => {
     expect(onSave).toHaveBeenCalledTimes(1);
     const saved = onSave.mock.calls[0]![0];
     expect(saved.catalog["acme-cloud/nova-pro"]?.tiers).toEqual(["plan", "review"]);
-    expect(saved.catalog["acme-cloud/nova-pro"]?.tier).toBe("plan");
+    expect("tier" in (saved.catalog["acme-cloud/nova-pro"] ?? {})).toBe(false);
     expect(saved.catalog["acme-cloud/nova-pro"]?.source).toBe("manual");
     expect(saved.tierModels.standard).not.toContain("acme-cloud/nova-pro");
     expect(saved.tierModels.plan).toContain("acme-cloud/nova-pro");
@@ -455,16 +459,16 @@ describe("ModelRoutingSettingsSection (3-block productized UI)", () => {
     // Auto models populated
     expect(savedKeepManual.catalog["acme-cloud/nova-max"]?.source).toBe("auto");
     expect(savedKeepManual.catalog["acme-cloud/nova-pro"]?.source).toBe("auto");
-    // Manual entry preserved verbatim
+    // Manual entry preserved without regenerating deprecated single-value tier
     expect(savedKeepManual.catalog["acme-code/atlas-review"]).toMatchObject({
       family: "custom-atlas",
-      tier: "max",
       tiers: ["max"],
       softConcurrencyLimit: 1,
       hardConcurrencyLimit: 2,
       excludePresets: ["scout", "impl"],
       source: "manual",
     });
+    expect("tier" in (savedKeepManual.catalog["acme-code/atlas-review"] ?? {})).toBe(false);
     expect(savedKeepManual.tierModels.max).toContain("acme-code/atlas-review");
 
     // Explicit rebuild overwrites manual entry when confirmed
@@ -632,5 +636,169 @@ describe("ModelRoutingSettingsSection (3-block productized UI)", () => {
     });
     expect(collectNativeViolations(tree.root)).toEqual([]);
     await act(async () => tree.unmount());
+  });
+
+  it("blocks preview RPC and displays explicit Zod error when draft fails schema validation", async () => {
+    vi.useFakeTimers();
+    try {
+      const previewRpc = vi.fn(async (input: TeamCollabModelRoutingPreviewInput) =>
+        buildShowcaseModelRoutingPreview(input),
+      );
+      const parseSpy = vi.spyOn(HostModelRoutingSettingsSchema, "safeParse").mockReturnValueOnce({
+        success: false,
+        error: {
+          issues: [
+            { code: "custom", path: ["presets", "review", "tier"], message: "Invalid tier" },
+          ],
+        },
+      } as unknown as ReturnType<typeof HostModelRoutingSettingsSchema.safeParse>);
+
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <ModelRoutingPreviewBar
+            theme={TEST_BOT_THEME}
+            layout={DESKTOP_LAYOUT}
+            draft={cloneDefaultHostModelRoutingSettings()}
+            presetIds={["review", "impl"]}
+            poolSpecs={[]}
+            poolInspect={null}
+            previewRpc={previewRpc}
+            active
+          />,
+        );
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+      expect(previewRpc).not.toHaveBeenCalled();
+      const errNode = findByTestIdUnique(tree.root, "model-routing-preview-error-text");
+      expect(getAllText(errNode)).toContain("presets.review.tier");
+      expect(getAllText(errNode)).toContain("Invalid tier");
+      parseSpy.mockRestore();
+      await act(async () => tree.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("omits empty fallbackChain/excludePresets on save and never regenerates legacy catalog.tier", async () => {
+    // 1. recommendModelPool emits tiers[] without single-value tier
+    const recommended = recommendModelPool({
+      snapshotCatalog: [
+        {
+          provider: "acme-cloud",
+          available: true,
+          models: ["nova-pro"],
+        },
+      ],
+    });
+    expect(recommended.catalog["acme-cloud/nova-pro"]?.tiers?.length).toBeGreaterThan(0);
+    expect("tier" in (recommended.catalog["acme-cloud/nova-pro"] ?? {})).toBe(false);
+
+    // 2. toggleCatalogEntryTier emits tiers[] without single-value tier
+    const base = cloneDefaultHostModelRoutingSettings();
+    const toggled = toggleCatalogEntryTier(base, "acme-cloud/nova-pro", "fast", {
+      recommended: {
+        ...recommended.catalog["acme-cloud/nova-pro"]!,
+        tier: "standard",
+      },
+    });
+    expect(toggled.catalog["acme-cloud/nova-pro"]?.tiers).toContain("fast");
+    expect("tier" in (toggled.catalog["acme-cloud/nova-pro"] ?? {})).toBe(false);
+
+    // 3. UI save omits empty fallbackChain and empty excludePresets, and strips legacy tier
+    const initial = cloneDefaultHostModelRoutingSettings();
+    initial.catalog = {
+      "acme-cloud/nova-pro": {
+        enabled: true,
+        family: "acme",
+        tier: "standard",
+        tiers: ["standard"],
+        caps: { tools: true },
+        excludePresets: [],
+      },
+    };
+    initial.tierModels.standard = ["acme-cloud/nova-pro"];
+    const onSave = vi.fn(async (_next: HostModelRoutingSettings) => true);
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <ModelRoutingSettingsSection
+          theme={TEST_BOT_THEME}
+          layout={DESKTOP_LAYOUT}
+          hostModelRoutingSettings={initial}
+          hostEditable
+          hostSaving={false}
+          defaultExpanded
+          onSaveHostModelRoutingSettings={onSave}
+          inspectPoolOverride={async () => buildShowcaseModelRoutingPoolInspect()}
+          previewRoutingOverride={async (input) => buildShowcaseModelRoutingPreview(input)}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      findByTestIdUnique(tree.root, "model-routing-save-btn").props.onPress();
+      await Promise.resolve();
+    });
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    const saved = onSave.mock.calls[0]![0] as unknown as {
+      catalog: Record<string, Record<string, unknown>>;
+      presets: Record<string, Record<string, unknown>>;
+    };
+    expect("tier" in saved.catalog["acme-cloud/nova-pro"]!).toBe(false);
+    expect("excludePresets" in saved.catalog["acme-cloud/nova-pro"]!).toBe(false);
+    expect(saved.catalog["acme-cloud/nova-pro"]!.tiers).toEqual(["standard"]);
+    expect("fallbackChain" in saved.presets.impl!).toBe(false);
+    await act(async () => tree.unmount());
+  });
+
+  it("blocks preview RPC immediately when firstByteTimeoutSec text is out of range (e.g. '1')", async () => {
+    vi.useFakeTimers();
+    try {
+      const previewRpc = vi.fn(async (input: TeamCollabModelRoutingPreviewInput) =>
+        buildShowcaseModelRoutingPreview(input),
+      );
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <ModelRoutingSettingsSection
+            theme={TEST_BOT_THEME}
+            layout={DESKTOP_LAYOUT}
+            hostModelRoutingSettings={cloneDefaultHostModelRoutingSettings()}
+            hostEditable
+            hostSaving={false}
+            defaultExpanded
+            onSaveHostModelRoutingSettings={async () => true}
+            inspectPoolOverride={async () => buildShowcaseModelRoutingPoolInspect()}
+            previewRoutingOverride={previewRpc}
+          />,
+        );
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      previewRpc.mockClear();
+
+      await act(async () => {
+        findByTestIdUnique(tree.root, "model-routing-preset-timeout-input").props.onChangeText("1");
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+
+      expect(previewRpc).not.toHaveBeenCalled();
+      const errNode = findByTestIdUnique(tree.root, "model-routing-preview-error-text");
+      expect(getAllText(errNode)).toContain("5");
+      await act(async () => tree.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

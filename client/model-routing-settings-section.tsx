@@ -1,5 +1,5 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
   Icon,
@@ -140,8 +140,7 @@ function cloneRoutingSettings(src: HostModelRoutingSettings): HostModelRoutingSe
       catalog[key] = {
         enabled: entry.enabled !== false,
         family: entry.family,
-        ...(entry.tier !== undefined ? { tier: entry.tier } : {}),
-        ...(entry.tiers !== undefined ? { tiers: [...entry.tiers] } : {}),
+        tiers: resolveCatalogEntryTiers(entry),
         caps: { ...entry.caps },
         ...(entry.softConcurrencyLimit !== undefined
           ? { softConcurrencyLimit: entry.softConcurrencyLimit }
@@ -169,6 +168,7 @@ function cloneRoutingSettings(src: HostModelRoutingSettings): HostModelRoutingSe
     enabled: Boolean(src.enabled),
     catalog,
     tierModels,
+    scenarios: cloneRoutingScenarios(src.scenarios),
     presets,
     triggerRules: {
       scheduledTier: src.triggerRules?.scheduledTier ?? "fast",
@@ -189,7 +189,34 @@ function cloneRoutingSettings(src: HostModelRoutingSettings): HostModelRoutingSe
     allowHeterogeneousDegradation: src.allowHeterogeneousDegradation !== false,
     autoRolloverPrimaryThreads: src.autoRolloverPrimaryThreads !== false,
     providerConcurrencyLimits: { ...src.providerConcurrencyLimits },
+    ...(src.providerReadonlySupport !== undefined
+      ? { providerReadonlySupport: { ...src.providerReadonlySupport } }
+      : {}),
+    readonlyGuardMode: src.readonlyGuardMode ?? "strict",
   };
+}
+
+function cloneRoutingScenarios(
+  scenarios?: HostModelRoutingSettings["scenarios"],
+): HostModelRoutingSettings["scenarios"] {
+  const out: HostModelRoutingSettings["scenarios"] = {};
+  Object.entries(scenarios ?? {}).forEach(([key, rule]) => {
+    if (!rule) return;
+    out[key] = {
+      id: rule.id,
+      enabled: rule.enabled !== false,
+      matchRecipes: [...(rule.matchRecipes ?? [])],
+      matchTags: [...(rule.matchTags ?? [])],
+      ...(rule.presetId !== undefined ? { presetId: rule.presetId } : {}),
+      ...(rule.tier !== undefined ? { tier: rule.tier } : {}),
+      preferredModels: [...(rule.preferredModels ?? [])],
+      requiredCaps: [...(rule.requiredCaps ?? [])],
+      ...(rule.readonly !== undefined ? { readonly: rule.readonly } : {}),
+      ...(rule.heterogeneous !== undefined ? { heterogeneous: rule.heterogeneous } : {}),
+      ...(rule.thinkingOptionId !== undefined ? { thinkingOptionId: rule.thinkingOptionId } : {}),
+    };
+  });
+  return out;
 }
 
 function orderPresetIds(presets: Readonly<Record<string, RoutingPreset>>): string[] {
@@ -283,6 +310,9 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
   previewRoutingOverride,
 }: ModelRoutingSettingsSectionProps) {
   const { t } = useTeamCollabTranslation();
+  const windowDims = useWindowDimensions();
+  const isCompact = layout.compact || (windowDims.width > 0 && windowDims.width < 640);
+  const fieldColStyle = isCompact ? styles.fieldGroupStack : styles.fieldGroupCol;
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const mono = monoFontFamily(layout.platform);
   const controlsDisabled = !hostEditable || hostSaving;
@@ -691,11 +721,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
             tiers: nextTiers,
             source: "manual",
           };
-          if (nextTiers.length > 0) {
-            nextEntry.tier = nextTiers[0];
-          } else {
-            delete nextEntry.tier;
-          }
+          delete nextEntry.tier;
           nextCatalog[spec] = nextEntry;
         }
         return {
@@ -932,15 +958,15 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
 
       const family = entry.family.trim() || "unknown";
       const thinkingOptionId = normalizeOptionalString(entry.thinkingOptionId);
+      const excludePresets = [...(entry.excludePresets ?? [])];
       normalizedCatalog[spec] = {
         enabled: entry.enabled !== false,
         family,
-        ...(entry.tier !== undefined ? { tier: entry.tier } : {}),
-        ...(entry.tiers !== undefined ? { tiers: [...entry.tiers] } : {}),
+        tiers: resolveCatalogEntryTiers(entry),
         caps: { ...entry.caps },
         ...(softLimit !== undefined ? { softConcurrencyLimit: softLimit } : {}),
         ...(hardLimit !== undefined ? { hardConcurrencyLimit: hardLimit } : {}),
-        excludePresets: [...(entry.excludePresets ?? [])],
+        excludePresets,
         ...(thinkingOptionId ? { thinkingOptionId } : {}),
         ...(entry.source !== undefined ? { source: entry.source } : {}),
       };
@@ -1080,6 +1106,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
       enabled: draft.enabled,
       catalog: normalizedCatalog,
       tierModels: draft.tierModels ?? cloneEmptyTierModels(),
+      scenarios: cloneRoutingScenarios(draft.scenarios),
       presets: normalizedPresets,
       triggerRules: draft.triggerRules,
       circuitBreaker: {
@@ -1096,6 +1123,10 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
       allowHeterogeneousDegradation: draft.allowHeterogeneousDegradation,
       autoRolloverPrimaryThreads: draft.autoRolloverPrimaryThreads,
       providerConcurrencyLimits: normalizedProviderLimits,
+      ...(draft.providerReadonlySupport !== undefined
+        ? { providerReadonlySupport: { ...draft.providerReadonlySupport } }
+        : {}),
+      readonlyGuardMode: draft.readonlyGuardMode ?? "strict",
     };
 
     const parsed = HostModelRoutingSettingsSchema.safeParse(candidate);
@@ -1104,11 +1135,39 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
       return;
     }
 
-    const ok = await onSaveHostModelRoutingSettings(parsed.data);
+    const serializedCatalog: Record<string, RoutingCatalogEntry> = {};
+    Object.entries(parsed.data.catalog).forEach(([spec, entry]) => {
+      const cleanEntry: Record<string, unknown> = {
+        ...entry,
+        tiers: resolveCatalogEntryTiers(entry),
+      };
+      delete cleanEntry.tier;
+      if (Array.isArray(entry.excludePresets) && entry.excludePresets.length === 0) {
+        delete cleanEntry.excludePresets;
+      }
+      serializedCatalog[spec] = cleanEntry as RoutingCatalogEntry;
+    });
+    const serializedPresets: Record<string, RoutingPreset> = {};
+    Object.entries(parsed.data.presets).forEach(([id, preset]) => {
+      const cleanPreset: Record<string, unknown> = { ...preset };
+      if (Array.isArray(preset.fallbackChain) && preset.fallbackChain.length === 0) {
+        delete cleanPreset.fallbackChain;
+      }
+      serializedPresets[id] = cleanPreset as RoutingPreset;
+    });
+    const savePayload: HostModelRoutingSettings = {
+      ...parsed.data,
+      catalog: serializedCatalog,
+      presets: serializedPresets,
+    };
+
+    const ok = await onSaveHostModelRoutingSettings(savePayload);
     if (ok) {
-      prevRemoteObjRef.current = parsed.data;
-      prevRemoteJsonRef.current = JSON.stringify(parsed.data);
-      applyRemoteToState(parsed.data);
+      // Compare against canonical cloned shape (matching remote load normalization) so omitting empty arrays does not trigger spurious re-sync.
+      const canonicalSaved = cloneRoutingSettings(savePayload);
+      prevRemoteObjRef.current = canonicalSaved;
+      prevRemoteJsonRef.current = JSON.stringify(canonicalSaved);
+      applyRemoteToState(canonicalSaved);
       isDirtyRef.current = false;
       setIsDirty(false);
     }
@@ -1167,6 +1226,13 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
   const activeTimeoutText =
     timeoutTextByPreset[activePresetId] ??
     String(activePreset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(activePresetId));
+  const previewDraftValidationError = useMemo(() => {
+    const invalidId = presetIds.find((id) => {
+      const raw = timeoutTextByPreset[id];
+      return raw !== undefined && parseBoundedInt(raw, 5, 600) === null;
+    });
+    return invalidId ? t("modelRouting.validationTimeout", { preset: invalidId }) : null;
+  }, [presetIds, t, timeoutTextByPreset]);
   const activeMaxToolCallsText =
     maxToolCallsTextByPreset[activePresetId] ??
     (activePreset.maxToolCalls !== undefined ? String(activePreset.maxToolCalls) : "");
@@ -1281,6 +1347,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
               previewRpc={previewRoutingFn}
               hostId={hostId}
               active={expanded}
+              draftValidationError={previewDraftValidationError}
             />
 
             {/* Block ①: Dynamic Host Model Pool Management */}
@@ -1688,8 +1755,12 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                       </View>
                     </View>
 
-                    <View style={layout.compact ? styles.stackedFields : styles.gridTwoCols}>
-                      <View style={styles.fieldGroupCol}>
+                    <View
+                      style={
+                        layout.compact || isCompact ? styles.stackedFields : styles.gridTwoCols
+                      }
+                    >
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldTier")}
                         </Text>
@@ -1699,7 +1770,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                           options={tierOptions}
                           value={activePreset.tier}
                           disabled={controlsDisabled}
-                          compactLayout={layout.compact}
+                          compactLayout={isCompact}
                           theme={theme}
                           onChange={(nextTier) =>
                             updateActivePreset((prev) => ({ ...prev, tier: nextTier }))
@@ -1707,7 +1778,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                         />
                       </View>
 
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.loadBalanceLabel")}
                         </Text>
@@ -1717,7 +1788,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                           options={loadBalanceOptions}
                           value={activePreset.loadBalanceMode ?? "priority"}
                           disabled={controlsDisabled}
-                          compactLayout={layout.compact}
+                          compactLayout={isCompact}
                           theme={theme}
                           onChange={(nextMode) =>
                             updateActivePreset((prev) => ({ ...prev, loadBalanceMode: nextMode }))
@@ -1726,8 +1797,12 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                       </View>
                     </View>
 
-                    <View style={layout.compact ? styles.stackedFields : styles.gridTwoCols}>
-                      <View style={styles.fieldGroupCol}>
+                    <View
+                      style={
+                        layout.compact || isCompact ? styles.stackedFields : styles.gridTwoCols
+                      }
+                    >
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldPrimary")}
                         </Text>
@@ -1800,7 +1875,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                         ) : null}
                       </View>
 
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldThinking")}
                         </Text>
@@ -2023,8 +2098,12 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                       ) : null}
                     </View>
 
-                    <View style={layout.compact ? styles.stackedFields : styles.gridTwoCols}>
-                      <View style={styles.fieldGroupCol}>
+                    <View
+                      style={
+                        layout.compact || isCompact ? styles.stackedFields : styles.gridTwoCols
+                      }
+                    >
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldEscalationTarget")}
                         </Text>
@@ -2032,7 +2111,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                           testID="model-routing-preset-escalation-input"
                           editable={!controlsDisabled}
                           value={activePreset.escalationTarget ?? ""}
-                          placeholder="peak"
+                          placeholder="peak | provider/model"
                           placeholderTextColor={theme.colors.foregroundMuted}
                           onChangeText={(text) =>
                             updateActivePreset((prev) => ({ ...prev, escalationTarget: text }))
@@ -2047,8 +2126,11 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                             },
                           ]}
                         />
+                        <Text style={[styles.hintText, { color: theme.colors.foregroundMuted }]}>
+                          {t("modelRouting.fieldEscalationTargetHint")}
+                        </Text>
                       </View>
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldStepDown")}
                         </Text>
@@ -2074,11 +2156,18 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                             },
                           ]}
                         />
+                        <Text style={[styles.hintText, { color: theme.colors.foregroundMuted }]}>
+                          {t("modelRouting.fieldStepDownHint")}
+                        </Text>
                       </View>
                     </View>
 
-                    <View style={layout.compact ? styles.stackedFields : styles.gridThreeCols}>
-                      <View style={styles.fieldGroupCol}>
+                    <View
+                      style={
+                        layout.compact || isCompact ? styles.stackedFields : styles.gridThreeCols
+                      }
+                    >
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldLazyToolConfig")}
                         </Text>
@@ -2102,7 +2191,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                           ]}
                         />
                       </View>
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldFirstByteTimeout")}
                         </Text>
@@ -2132,7 +2221,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                           ]}
                         />
                       </View>
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldMaxToolCalls")}
                         </Text>
@@ -2732,8 +2821,10 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                 {t("modelRouting.groupBreakerEscalation")}
               </Text>
 
-              <View style={layout.compact ? styles.stackedFields : styles.gridThreeCols}>
-                <View style={styles.fieldGroupCol}>
+              <View
+                style={layout.compact || isCompact ? styles.stackedFields : styles.gridThreeCols}
+              >
+                <View style={fieldColStyle}>
                   <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                     {t("modelRouting.cbFailureThresholdLabel")}
                   </Text>
@@ -2759,7 +2850,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                     ]}
                   />
                 </View>
-                <View style={styles.fieldGroupCol}>
+                <View style={fieldColStyle}>
                   <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                     {t("modelRouting.cbCooldownSecLabel")}
                   </Text>
@@ -2785,7 +2876,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                     ]}
                   />
                 </View>
-                <View style={styles.fieldGroupCol}>
+                <View style={fieldColStyle}>
                   <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                     {t("modelRouting.cbQuotaMaxCooldownSecLabel")}
                   </Text>
@@ -2813,8 +2904,8 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                 </View>
               </View>
 
-              <View style={layout.compact ? styles.stackedFields : styles.gridTwoCols}>
-                <View style={styles.fieldGroupCol}>
+              <View style={layout.compact || isCompact ? styles.stackedFields : styles.gridTwoCols}>
+                <View style={fieldColStyle}>
                   <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                     {t("modelRouting.escMaxAutoStepsLabel")}
                   </Text>
@@ -2840,7 +2931,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                     ]}
                   />
                 </View>
-                <View style={styles.fieldGroupCol}>
+                <View style={fieldColStyle}>
                   <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                     {t("modelRouting.escFailureStreakLabel")}
                   </Text>
@@ -3094,6 +3185,12 @@ const styles = StyleSheet.create({
   fieldGroupCol: {
     flex: 1,
     minWidth: 0,
+    gap: 4,
+  },
+  fieldGroupStack: {
+    width: "100%",
+    minWidth: 0,
+    flexShrink: 0,
     gap: 4,
   },
   fieldLabel: {

@@ -459,11 +459,13 @@ export interface RawHostProviderMode {
   readonly id?: string | null;
   readonly label?: string | null;
   readonly isUnattended?: boolean | null;
+  readonly isReadonly?: boolean | null;
 }
 
 export interface ProviderModeCapability {
   readonly id: string;
   readonly isUnattended?: boolean;
+  readonly isReadonly?: boolean;
 }
 
 export interface ProviderModeCapabilities {
@@ -525,9 +527,11 @@ export function extractProviderModeCapabilities(
       const id = typeof rec.id === "string" ? rec.id.trim() : "";
       if (!id || seen.has(id)) continue;
       seen.add(id);
-      modes.push(
-        typeof rec.isUnattended === "boolean" ? { id, isUnattended: rec.isUnattended } : { id },
-      );
+      modes.push({
+        id,
+        ...(typeof rec.isUnattended === "boolean" ? { isUnattended: rec.isUnattended } : {}),
+        ...(typeof rec.isReadonly === "boolean" ? { isReadonly: rec.isReadonly } : {}),
+      });
     }
   }
   return { modes, defaultModeId: rawDefault };
