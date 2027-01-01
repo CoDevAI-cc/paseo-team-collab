@@ -373,6 +373,10 @@ export interface LiveAgentMeta {
   backgroundWorkCount?: number;
   parentAgentId: string | null;
   metadataTaskId: string | null;
+  provider?: string | null;
+  model?: string | null;
+  thinkingOptionId?: string | null;
+  activeTurnStartedAt?: string | null;
 }
 
 export interface IdleReconcileTaskItem {

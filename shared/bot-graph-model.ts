@@ -293,6 +293,25 @@ export const BotGraphTopologyTriggerNodeSchema = z.object({
 });
 export type BotGraphTopologyTriggerNode = z.infer<typeof BotGraphTopologyTriggerNodeSchema>;
 
+export const BotGraphHostStatusSchema = z.enum([
+  "online",
+  "offline",
+  "error",
+  "connecting",
+  "unknown",
+]);
+export type BotGraphHostStatus = z.infer<typeof BotGraphHostStatusSchema>;
+
+export const BotGraphWorkspacePrStateSchema = z.enum(["open", "draft", "merged", "closed"]);
+export type BotGraphWorkspacePrState = z.infer<typeof BotGraphWorkspacePrStateSchema>;
+
+export const BotGraphWorkspaceConcurrencySchema = z.object({
+  running: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative(),
+  globalRunning: z.number().int().nonnegative().optional(),
+});
+export type BotGraphWorkspaceConcurrency = z.infer<typeof BotGraphWorkspaceConcurrencySchema>;
+
 export const BotGraphTopologyAgentSummarySchema = z.object({
   nodeKey: z.string().min(1),
   agentId: z.string().min(1),
@@ -304,6 +323,15 @@ export const BotGraphTopologyAgentSummarySchema = z.object({
   pendingPermissions: z.array(TriagePermissionSummarySchema).default([]),
   relatedTaskIds: z.array(z.string()).default([]),
   lastActivityAt: z.string().nullable().default(null),
+  provider: z.string().nullable().optional(),
+  model: z.string().nullable().optional(),
+  thinkingOptionId: z.string().nullable().optional(),
+  startedAt: z.string().nullable().optional(),
+  callerBotId: z.string().nullable().optional(),
+  requester: z.string().nullable().optional(),
+  sourceThreadId: z.string().nullable().optional(),
+  originServerId: z.string().nullable().optional(),
+  taskTitle: z.string().nullable().optional(),
 });
 export type BotGraphTopologyAgentSummary = z.infer<typeof BotGraphTopologyAgentSummarySchema>;
 
@@ -578,6 +606,21 @@ export const BotGraphTopologyWorkspaceGroupSchema = z.object({
   archivedAgents: z.array(BotGraphTopologyAgentSummarySchema).default([]),
   archivedCount: z.number().int().nonnegative().default(0),
   outgoingSummary: BotGraphOutgoingSummarySchema.optional(),
+  hostId: z.string().nullable().optional(),
+  hostStatus: BotGraphHostStatusSchema.nullable().optional(),
+  callerBotId: z.string().nullable().optional(),
+  requester: z.string().nullable().optional(),
+  sourceThreadId: z.string().nullable().optional(),
+  originServerId: z.string().nullable().optional(),
+  activeTaskTitle: z.string().nullable().optional(),
+  activeTurnStartedAt: z.string().nullable().optional(),
+  provider: z.string().nullable().optional(),
+  model: z.string().nullable().optional(),
+  thinkingOptionId: z.string().nullable().optional(),
+  concurrency: BotGraphWorkspaceConcurrencySchema.nullable().optional(),
+  relatedPrUrl: z.string().nullable().optional(),
+  prState: BotGraphWorkspacePrStateSchema.nullable().optional(),
+  isDirty: z.boolean().nullable().optional(),
 });
 export type BotGraphTopologyWorkspaceGroup = z.infer<typeof BotGraphTopologyWorkspaceGroupSchema>;
 

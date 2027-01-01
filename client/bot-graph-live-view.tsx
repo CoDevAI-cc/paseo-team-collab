@@ -3,6 +3,7 @@ import { Platform, type LayoutChangeEvent, Pressable, StyleSheet, Text, View } f
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import {
+  sanitizeRelatedPrUrl,
   type BotGraphOrgArchetype,
   type BotGraphRootTaskChoice,
   type BotGraphTopologyBotNode,
@@ -15,6 +16,7 @@ import {
 import {
   blendOpaqueColor,
   ensureContrastColor,
+  isLightSurface,
   pickReadableForeground,
   withColorAlpha,
 } from "./appearance.js";
@@ -30,22 +32,30 @@ import {
   LIVE_NODE_PORT_BADGE_INSET_X,
   LIVE_NODE_PORT_BADGE_OVERHANG_Y,
   buildEdgePreviewDetail,
-  clampCanvasZoom,
+  clampCanvasPan,
+  computeCanvasSpacerSize,
+  computeEdgePreviewPosition,
   computeHistoryCountsByBot,
   computeLiveAnomalyFocus,
   computeLiveBotCornerBadges,
   computeLiveBottomPortBadgeMaxWidths,
   computeLiveChainHighlight,
   computeLiveGraphLayout,
+  computeLiveGraphMinWidth,
   computeLivePortBadgeMaxWidth,
   computeLiveRunningAgentCount,
   computeLiveWorkspaceStatus,
   computeP1ScrollHintInfo,
+  computeZoomAroundPoint,
   filterLiveWorkspaces,
   formatClockHms,
+  formatCompactModelLabel,
+  formatLiveElapsedDuration,
   formatOutgoingSummaryLabel,
   formatTriggerFallbackReasonLabel,
   getBotDisplayShortLabel,
+  getWorkspaceHostStatusLabelKey,
+  getWorkspacePrStateLabelKey,
   isSilentIdleBot,
   resolveOutgoingSummaryKind,
   sanitizeLiveText,
@@ -401,10 +411,28 @@ export function BotGraphLiveView({
     }
   }, [onToggleAnomaliesOnly]);
   const [canvasZoom, setCanvasZoom] = useState(1);
+  const canvasZoomRef = useRef(1);
+  canvasZoomRef.current = canvasZoom;
   const [canvasPan, setCanvasPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const canvasPanRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   canvasPanRef.current = canvasPan;
+  const [scrollOffset, setScrollOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const scrollOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  scrollOffsetRef.current = scrollOffset;
+  const canvasMetricsRef = useRef<{
+    layoutWidth: number;
+    layoutHeight: number;
+    viewportWidth: number;
+    viewportHeight: number;
+  }>({ layoutWidth: 872, layoutHeight: 420, viewportWidth: 0, viewportHeight: 0 });
   const stageViewportRef = useRef<View | null>(null);
+  const scrollHRef = useRef<{
+    scrollTo?: (opts: { x?: number; animated?: boolean }) => void;
+  } | null>(null);
+  const scrollVRef = useRef<{
+    scrollTo?: (opts: { y?: number; animated?: boolean }) => void;
+  } | null>(null);
+  const stageOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const canvasStageRef = useRef<View | null>(null);
   const autoRefreshBtnRef = useRef<View | null>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
@@ -419,16 +447,77 @@ export function BotGraphLiveView({
     originY: number;
     moved: boolean;
   } | null>(null);
+  const applyZoomAnchored = useCallback(
+    (nextZoomRaw: number, anchorX?: number, anchorY?: number) => {
+      const metrics = canvasMetricsRef.current;
+      const prevZoom = canvasZoomRef.current;
+      const prevPan = canvasPanRef.current;
+      const scroll = scrollOffsetRef.current;
+      const defaultAnchorX =
+        (metrics.viewportWidth > 0 ? metrics.viewportWidth : metrics.layoutWidth) / 2 + scroll.x;
+      const defaultAnchorY =
+        (metrics.viewportHeight > 0 ? metrics.viewportHeight : metrics.layoutHeight) / 2 + scroll.y;
+      const res = computeZoomAroundPoint({
+        prevZoom,
+        nextZoom: nextZoomRaw,
+        prevPan,
+        anchorX: anchorX ?? defaultAnchorX,
+        anchorY: anchorY ?? defaultAnchorY,
+        scrollLeft: scroll.x,
+        scrollTop: scroll.y,
+        layoutWidth: metrics.layoutWidth,
+        layoutHeight: metrics.layoutHeight,
+        viewportWidth: metrics.viewportWidth,
+        viewportHeight: metrics.viewportHeight,
+      });
+      canvasZoomRef.current = res.zoom;
+      canvasPanRef.current = res.pan;
+      setCanvasZoom(res.zoom);
+      setCanvasPan(res.pan);
+      if (scrollHRef.current?.scrollTo) {
+        scrollHRef.current.scrollTo({ x: res.scroll.x, animated: false });
+      }
+      if (scrollVRef.current?.scrollTo) {
+        scrollVRef.current.scrollTo({ y: res.scroll.y, animated: false });
+      }
+      scrollOffsetRef.current = res.scroll;
+      setScrollOffset(res.scroll);
+    },
+    [],
+  );
   const handleZoomIn = useCallback(() => {
-    setCanvasZoom((prev) => clampCanvasZoom(prev + LIVE_CANVAS_ZOOM_STEP));
-  }, []);
+    applyZoomAnchored(canvasZoomRef.current + LIVE_CANVAS_ZOOM_STEP);
+  }, [applyZoomAnchored]);
   const handleZoomOut = useCallback(() => {
-    setCanvasZoom((prev) => clampCanvasZoom(prev - LIVE_CANVAS_ZOOM_STEP));
-  }, []);
+    applyZoomAnchored(canvasZoomRef.current - LIVE_CANVAS_ZOOM_STEP);
+  }, [applyZoomAnchored]);
   const handleZoomReset = useCallback(() => {
+    canvasZoomRef.current = 1;
+    canvasPanRef.current = { x: 0, y: 0 };
     setCanvasZoom(1);
     setCanvasPan({ x: 0, y: 0 });
   }, []);
+  const hasRunningWorkspaceTimer = useMemo(
+    () =>
+      topology.workspaceGroups.some(
+        (wg) =>
+          typeof wg.activeTurnStartedAt === "string" &&
+          wg.activeTurnStartedAt.trim().length > 0 &&
+          wg.activeAgents.some(
+            (ag) => ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing",
+          ),
+      ),
+    [topology.workspaceGroups],
+  );
+  const [elapsedNowMs, setElapsedNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isActive || !hasRunningWorkspaceTimer) return;
+    setElapsedNowMs(Date.now());
+    const timer = setInterval(() => {
+      setElapsedNowMs(Date.now());
+    }, 30_000);
+    return () => clearInterval(timer);
+  }, [isActive, hasRunningWorkspaceTimer]);
   const [internalMobilePane, setInternalMobilePane] = useState<MobileLivePane>("tasks");
   const [mobileTaskFilter, setMobileTaskFilter] = useState<
     "all" | "blocked" | "pending_confirm" | "in_progress"
@@ -514,13 +603,28 @@ export function BotGraphLiveView({
         ctrlKey?: boolean;
         metaKey?: boolean;
         deltaY?: number;
+        clientX?: number;
+        clientY?: number;
         preventDefault?: () => void;
       };
       // Only hijack Ctrl/Meta + wheel so ordinary page vertical scroll passes through untouched.
       if (!ev.ctrlKey && !ev.metaKey) return;
       ev.preventDefault?.();
       const delta = (ev.deltaY ?? 0) < 0 ? LIVE_CANVAS_ZOOM_STEP : -LIVE_CANVAS_ZOOM_STEP;
-      setCanvasZoom((prev) => clampCanvasZoom(prev + delta));
+      const getRect = (node as { getBoundingClientRect?: () => { left: number; top: number } })
+        .getBoundingClientRect;
+      let anchorX: number | undefined;
+      let anchorY: number | undefined;
+      if (
+        typeof getRect === "function" &&
+        typeof ev.clientX === "number" &&
+        typeof ev.clientY === "number"
+      ) {
+        const rect = getRect.call(node);
+        anchorX = ev.clientX - rect.left - stageOffsetRef.current.x + scrollOffsetRef.current.x;
+        anchorY = ev.clientY - rect.top - stageOffsetRef.current.y + scrollOffsetRef.current.y;
+      }
+      applyZoomAnchored(canvasZoomRef.current + delta, anchorX, anchorY);
     };
 
     const onPointerDown = (rawEv: unknown) => {
@@ -556,7 +660,18 @@ export function BotGraphLiveView({
         node.style.cursor = "grabbing";
         node.style.userSelect = "none";
       }
-      setCanvasPan({ x: Math.round(drag.originX + dx), y: Math.round(drag.originY + dy) });
+      const metrics = canvasMetricsRef.current;
+      const nextPan = clampCanvasPan({
+        x: Math.round(drag.originX + dx),
+        y: Math.round(drag.originY + dy),
+        layoutWidth: metrics.layoutWidth,
+        layoutHeight: metrics.layoutHeight,
+        zoom: canvasZoomRef.current,
+        viewportWidth: metrics.viewportWidth,
+        viewportHeight: metrics.viewportHeight,
+      });
+      canvasPanRef.current = nextPan;
+      setCanvasPan(nextPan);
     };
 
     const endDrag = () => {
@@ -599,7 +714,7 @@ export function BotGraphLiveView({
         node.style.userSelect = "";
       }
     };
-  }, [mobileCompact]);
+  }, [mobileCompact, applyZoomAnchored]);
 
   const isWideSplit = containerWidth >= 1020 && !hideRightRail;
   const isCompactHeader = containerWidth < 760;
@@ -748,9 +863,11 @@ export function BotGraphLiveView({
     });
   }, [sortedRootTasks, p1ViewportHeight, p1ContentHeight, p1NoteHeight, p1CardHeights]);
 
+  const min3ColWidth = computeLiveGraphMinWidth(3);
+  const roughMinWidth = visibleBots.length > 2 ? 760 : min3ColWidth;
   const graphLayoutWidth = isWideSplit
-    ? Math.max(760, graphPanelWidth - 2)
-    : Math.max(760, containerWidth - 2);
+    ? Math.max(roughMinWidth, graphPanelWidth - 2)
+    : Math.max(roughMinWidth, containerWidth - 2);
   const canvasLayout = useMemo(
     () =>
       computeLiveGraphLayout({
@@ -770,6 +887,34 @@ export function BotGraphLiveView({
       graphLayoutWidth,
     ],
   );
+  canvasMetricsRef.current = {
+    layoutWidth: canvasLayout.width,
+    layoutHeight: canvasLayout.height,
+    viewportWidth: viewportSize.width,
+    viewportHeight: viewportSize.height,
+  };
+  const canvasSpacerSize = computeCanvasSpacerSize({
+    layoutWidth: canvasLayout.width,
+    layoutHeight: canvasLayout.height,
+    zoom: canvasZoom,
+    pan: canvasPan,
+  });
+  const isViewportAtRest = canvasZoom === 1 && canvasPan.x === 0 && canvasPan.y === 0;
+  const stageFitsHorizontally =
+    viewportSize.width > 0 ? canvasSpacerSize.width <= viewportSize.width : true;
+  const stageFitsVertically =
+    viewportSize.height > 0 ? canvasSpacerSize.height <= viewportSize.height : true;
+  const isCanvasCenteredH = isViewportAtRest && stageFitsHorizontally;
+  const isCanvasCenteredV = isViewportAtRest && stageFitsVertically;
+  const stageOffsetX =
+    isCanvasCenteredH && viewportSize.width > 0
+      ? Math.max(0, Math.round((viewportSize.width - canvasSpacerSize.width) / 2))
+      : 0;
+  const stageOffsetY =
+    isCanvasCenteredV && viewportSize.height > 0
+      ? Math.max(0, Math.round((viewportSize.height - canvasSpacerSize.height) / 2))
+      : 0;
+  stageOffsetRef.current = { x: stageOffsetX, y: stageOffsetY };
 
   const memberByKey = useMemo(
     () => new Map<string, BotGraphTopologyMemberNode>(topology.members.map((m) => [m.nodeKey, m])),
@@ -822,13 +967,16 @@ export function BotGraphLiveView({
       }),
     [canvasLayout, hoveredNodeKey, activePreviewEdgeKey, selectedNodeKey, selectedEdgeKey],
   );
+  const isLightTheme = isLightSurface(theme.colors.surface0);
   const isAnomalyFilterDimming = anomaliesOnly && anomalyFocus.hasVisibleCanvasAnomaly;
   const nodeOpacity = (nodeKey: string): number => {
     if (chainHighlight.active) {
-      return chainHighlight.highlightedNodeKeys.has(nodeKey) ? 1 : 0.36;
+      if (chainHighlight.highlightedNodeKeys.has(nodeKey)) return 1;
+      return isLightTheme ? 0.56 : 0.36;
     }
     if (isAnomalyFilterDimming) {
-      return anomalyFocus.anomalyNodeKeys.has(nodeKey) ? 1 : 0.24;
+      if (anomalyFocus.anomalyNodeKeys.has(nodeKey)) return 1;
+      return isLightTheme ? 0.44 : 0.24;
     }
     return 1;
   };
@@ -1799,20 +1947,46 @@ export function BotGraphLiveView({
         style={styles.stageScrollWrap}
       >
         <ScrollView
+          ref={scrollHRef as React.Ref<never>}
           horizontal
           showsHorizontalScrollIndicator
+          scrollEventThrottle={16}
+          onScroll={(ev) => {
+            const nextX = Math.max(0, Math.round(ev.nativeEvent.contentOffset.x));
+            if (Math.abs(nextX - scrollOffsetRef.current.x) >= 1) {
+              const next = { x: nextX, y: scrollOffsetRef.current.y };
+              scrollOffsetRef.current = next;
+              setScrollOffset(next);
+            }
+          }}
           style={[styles.stageScrollH, { backgroundColor: theme.colors.surface0 }]}
-          contentContainerStyle={styles.stageScrollHContent}
+          contentContainerStyle={[
+            styles.stageScrollHContent,
+            { justifyContent: isCanvasCenteredH ? "center" : "flex-start" },
+          ]}
         >
           <ScrollView
+            ref={scrollVRef as React.Ref<never>}
+            scrollEventThrottle={16}
+            onScroll={(ev) => {
+              const nextY = Math.max(0, Math.round(ev.nativeEvent.contentOffset.y));
+              if (Math.abs(nextY - scrollOffsetRef.current.y) >= 1) {
+                const next = { x: scrollOffsetRef.current.x, y: nextY };
+                scrollOffsetRef.current = next;
+                setScrollOffset(next);
+              }
+            }}
             style={[styles.stageScrollV, { backgroundColor: theme.colors.surface0 }]}
-            contentContainerStyle={styles.stageScrollVContent}
+            contentContainerStyle={[
+              styles.stageScrollVContent,
+              { justifyContent: isCanvasCenteredV ? "center" : "flex-start" },
+            ]}
           >
             <View
               testID="bot-live-canvas-spacer"
               style={{
-                width: Math.round(canvasLayout.width * canvasZoom),
-                height: Math.round(canvasLayout.height * canvasZoom),
+                width: canvasSpacerSize.width,
+                height: canvasSpacerSize.height,
                 position: "relative",
               }}
             >
@@ -1831,6 +2005,9 @@ export function BotGraphLiveView({
                       { scale: canvasZoom },
                     ],
                   },
+                  Platform.OS === "web"
+                    ? ({ transformOrigin: "0 0" } as Record<string, string>)
+                    : null,
                 ]}
               >
                 {/* Hybrid Archetype Group Bands (quiet hairlines, no heavy nested cards) */}
@@ -1892,7 +2069,7 @@ export function BotGraphLiveView({
                   <View
                     key={`col:${col.col}`}
                     testID={`bot-live-col-header-${col.col}`}
-                    style={[styles.colHeader, { left: col.x, width: col.width }]}
+                    style={[styles.colHeader, { left: col.x, top: col.y, width: col.width }]}
                   >
                     <Text
                       numberOfLines={1}
@@ -2366,9 +2543,51 @@ export function BotGraphLiveView({
                     wsStatusText = t("botGraph.liveStatusRunning");
                   }
                   const statusColors = resolveBotStatusBadgeColors(statusKind, theme);
-                  const wsSubtitle = ownerName
-                    ? t("botGraph.liveWsOwnerPrefix", { owner: ownerName })
-                    : null;
+                  const wsSubtitleParts: string[] = [];
+                  if (ownerName) {
+                    wsSubtitleParts.push(t("botGraph.liveWsOwnerPrefix", { owner: ownerName }));
+                  }
+                  const callerLabel = sanitizeLiveText(wg.requester ?? wg.callerBotId);
+                  if (callerLabel && callerLabel !== ownerName) {
+                    wsSubtitleParts.push(
+                      t("botGraph.liveWsDispatcherPrefix", { caller: callerLabel }),
+                    );
+                  }
+                  const wsSubtitle =
+                    wsSubtitleParts.length > 0 ? wsSubtitleParts.join(" · ") : null;
+                  const wsTaskTitle = sanitizeLiveText(wg.activeTaskTitle);
+                  const wsElapsed =
+                    wsStatus.state === "running"
+                      ? formatLiveElapsedDuration(wg.activeTurnStartedAt, elapsedNowMs)
+                      : null;
+                  const wsModelLabel = formatCompactModelLabel(
+                    wg.provider,
+                    wg.model,
+                    wg.thinkingOptionId,
+                  );
+                  const wsHostStatusKey =
+                    wg.hostStatus === "offline" || wg.hostStatus === "error"
+                      ? getWorkspaceHostStatusLabelKey(wg.hostStatus)
+                      : null;
+                  const wsPrStateKey = getWorkspacePrStateLabelKey(wg.prState);
+                  const wsSafePrUrl = sanitizeRelatedPrUrl(wg.relatedPrUrl);
+                  const wsModelParts: string[] = [];
+                  if (wsElapsed) {
+                    wsModelParts.push(wsElapsed);
+                  }
+                  if (wsModelLabel) {
+                    wsModelParts.push(wsModelLabel);
+                  }
+                  const wsModelLine = wsModelParts.length > 0 ? wsModelParts.join(" · ") : null;
+                  const wsPrBadgeLabel = (() => {
+                    if (!wsSafePrUrl && !wsPrStateKey) return null;
+                    return wsPrStateKey
+                      ? `${t("botGraph.liveWsPrLink")} ${t(wsPrStateKey)}`
+                      : t("botGraph.liveWsPrLink");
+                  })();
+                  const wsHasStatusRow = Boolean(
+                    wsHostStatusKey || wg.isDirty === true || wsPrBadgeLabel,
+                  );
                   const wsBlockedCount = wg.outgoingSummary?.blockedCount ?? 0;
                   const wsInChain = isNodeInChain(wg.nodeKey);
                   const wsAnomalyLit = isNodeAnomalyHighlighted(wg.nodeKey);
@@ -2439,6 +2658,104 @@ export function BotGraphLiveView({
                           >
                             {wsSubtitle}
                           </Text>
+                        ) : null}
+                        {wsTaskTitle ? (
+                          <Text
+                            testID={`ws-task-title-${wg.workspaceId ?? wg.nodeKey}`}
+                            numberOfLines={1}
+                            style={[styles.wsMetaText, { color: theme.colors.foreground }]}
+                          >
+                            {wsTaskTitle}
+                          </Text>
+                        ) : null}
+                        {wsModelLine ? (
+                          <Text
+                            testID={`ws-meta-line-${wg.workspaceId ?? wg.nodeKey}`}
+                            numberOfLines={1}
+                            style={[
+                              styles.wsMetaText,
+                              styles.tabular,
+                              { color: theme.colors.foregroundMuted },
+                            ]}
+                          >
+                            {wsModelLine}
+                          </Text>
+                        ) : null}
+                        {wsHasStatusRow ? (
+                          <View
+                            testID={`ws-status-row-${wg.workspaceId ?? wg.nodeKey}`}
+                            style={styles.wsStatusBadgeRow}
+                          >
+                            {wsHostStatusKey ? (
+                              <View style={styles.wsStatusInline}>
+                                <View
+                                  testID={`ws-host-status-${wg.workspaceId ?? wg.nodeKey}`}
+                                  style={[
+                                    styles.wsHostDot,
+                                    {
+                                      backgroundColor:
+                                        wg.hostStatus === "error"
+                                          ? theme.colors.statusDanger
+                                          : theme.colors.foregroundMuted,
+                                    },
+                                  ]}
+                                />
+                                <Text
+                                  numberOfLines={1}
+                                  style={[
+                                    styles.wsMetaText,
+                                    {
+                                      color:
+                                        wg.hostStatus === "error"
+                                          ? ensureContrastColor(
+                                              theme.colors.statusDanger,
+                                              theme.colors.surface1,
+                                              4.5,
+                                            )
+                                          : theme.colors.foregroundMuted,
+                                    },
+                                  ]}
+                                >
+                                  {t(wsHostStatusKey)}
+                                </Text>
+                              </View>
+                            ) : null}
+                            {wg.isDirty === true ? (
+                              <Text
+                                style={[
+                                  styles.wsMetaText,
+                                  {
+                                    color: ensureContrastColor(
+                                      theme.colors.statusWarning,
+                                      theme.colors.surface1,
+                                      4.5,
+                                    ),
+                                    fontWeight: "600",
+                                  },
+                                ]}
+                              >
+                                {t("botGraph.liveWsDirtyBadge")}
+                              </Text>
+                            ) : null}
+                            {wsPrBadgeLabel ? (
+                              <Text
+                                testID={`ws-pr-badge-${wg.workspaceId ?? wg.nodeKey}`}
+                                numberOfLines={1}
+                                style={[
+                                  styles.wsMetaText,
+                                  {
+                                    color:
+                                      wg.prState === "merged"
+                                        ? theme.colors.foregroundMuted
+                                        : readableAccentOnSurface1,
+                                    fontWeight: "500",
+                                  },
+                                ]}
+                              >
+                                {wsPrBadgeLabel}
+                              </Text>
+                            ) : null}
+                          </View>
                         ) : null}
                       </Pressable>
 
@@ -2588,23 +2905,29 @@ export function BotGraphLiveView({
         {activeEdgePreview && graphPanelWidth >= 560
           ? (() => {
               const { edgePath, detail } = activeEdgePreview;
-              const previewWidth = 244;
               const previewEstHeight = detail.topItems.length === 0 ? 64 : 132;
               const vpW = viewportSize.width > 0 ? viewportSize.width : graphPanelWidth;
               const vpH =
                 viewportSize.height > 0 ? viewportSize.height : Math.max(360, canvasLayout.height);
-              const anchorX = edgePath.midX * canvasZoom + canvasPan.x;
-              const anchorY = edgePath.midY * canvasZoom + canvasPan.y;
-              const placeLeft = anchorX + previewWidth / 2 + 12 > vpW;
-              const rawLeft = placeLeft
-                ? Math.round(anchorX - previewWidth - 14)
-                : Math.round(anchorX - previewWidth / 2);
-              const left = Math.max(8, Math.min(Math.max(8, vpW - previewWidth - 8), rawLeft));
-              const placeAbove = anchorY + previewEstHeight + 24 > vpH;
-              const rawTop = placeAbove
-                ? Math.round(anchorY - previewEstHeight - 12)
-                : Math.round(anchorY + 18);
-              const top = Math.max(8, Math.min(Math.max(8, vpH - previewEstHeight - 8), rawTop));
+              const placement = computeEdgePreviewPosition({
+                edgeMidX: edgePath.midX,
+                edgeMidY: edgePath.midY,
+                viewportWidth: vpW,
+                viewportHeight: vpH,
+                scrollLeft: scrollOffset.x,
+                scrollTop: scrollOffset.y,
+                stageOffsetX,
+                stageOffsetY,
+                canvasZoom,
+                canvasPan,
+                previewHeight: previewEstHeight,
+                nodeRects: [
+                  ...canvasLayout.ownerRects,
+                  ...canvasLayout.botRects,
+                  ...canvasLayout.workspaceRects,
+                ],
+              });
+              const { left, top, width: previewWidth } = placement;
               const previewEdgeStyle = resolveLiveEdgeStyle(
                 edgePath.isHistory,
                 edgePath.semantic,
@@ -3992,6 +4315,36 @@ const styles = StyleSheet.create({
   wsBranchText: {
     fontSize: 11,
     fontWeight: "600",
+  },
+  wsMetaRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    minWidth: 0,
+  },
+  wsStatusBadgeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+    minWidth: 0,
+  },
+  wsStatusInline: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    flexShrink: 0,
+  },
+  wsMetaText: {
+    fontSize: 10,
+    minWidth: 0,
+    flexShrink: 0,
+  },
+  wsHostDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    flexShrink: 0,
   },
   portBadge: {
     position: "absolute",

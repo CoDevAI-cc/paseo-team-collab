@@ -2395,7 +2395,7 @@ export function BotGraphScreen({
       );
     }
 
-    const isNarrowDesktopP0 = containerWidth < 1200;
+    const isNarrowDesktopP0 = containerWidth <= 1360;
     return (
       <View
         testID="bot-graph-p0-strip"

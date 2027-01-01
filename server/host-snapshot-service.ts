@@ -513,6 +513,33 @@ export interface LiveAgentMetaProjection {
   backgroundWorkCount?: number;
   parentAgentId: string | null;
   metadataTaskId: string | null;
+  provider?: string | null;
+  model?: string | null;
+  thinkingOptionId?: string | null;
+  activeTurnStartedAt?: string | null;
+}
+
+const MAX_VALID_EPOCH_MS = 8_640_000_000_000_000;
+
+export function normalizeActiveTurnStartedAt(raw: unknown): string | null {
+  let ms = Number.NaN;
+  if (typeof raw === "number") {
+    ms = raw;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    ms = Date.parse(trimmed);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_VALID_EPOCH_MS) {
+    return null;
+  }
+  const date = new Date(ms);
+  if (!Number.isFinite(date.getTime())) {
+    return null;
+  }
+  return date.toISOString();
 }
 
 export function toLiveAgentMeta(agent: NormalizedHostAgent): LiveAgentMetaProjection {
@@ -536,6 +563,10 @@ export function toLiveAgentMeta(agent: NormalizedHostAgent): LiveAgentMetaProjec
     backgroundWorkCount: agent.backgroundWorkCount,
     parentAgentId: agent.parentAgentId,
     metadataTaskId: agent.metadataTaskId,
+    provider: agent.provider,
+    model: agent.model,
+    thinkingOptionId: agent.thinkingOptionId,
+    activeTurnStartedAt: normalizeActiveTurnStartedAt(agent.activeTurn?.startedAt),
   };
 }
 

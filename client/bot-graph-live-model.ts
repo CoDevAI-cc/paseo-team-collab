@@ -1,5 +1,6 @@
 import {
   formatLiveTopologyEdgeKey,
+  formatTaskDurationCompact,
   inferOrgArchetype,
   isBareTopologyId,
   isBareWorkspaceId,
@@ -8,6 +9,7 @@ import {
   traceConnectedChain,
   type BotGraphArchetypeInferenceResult,
   type BotGraphChainTraceResult,
+  type BotGraphHostStatus,
   type BotGraphOrgArchetype,
   type BotGraphRootTaskChoice,
   type BotGraphTopologyBotNode,
@@ -15,6 +17,7 @@ import {
   type BotGraphTopologyPayload,
   type BotGraphTopologyWorkspaceGroup,
   type BotGraphUpcomingSchedule,
+  type BotGraphWorkspacePrState,
 } from "../shared/contracts.js";
 
 export type LiveEdgeSemantic = "delegate" | "handoff" | "subagent" | "blocked";
@@ -29,7 +32,349 @@ export const LIVE_EDGE_CAP_MIN_GAP_Y = 8;
 export const LIVE_CANVAS_ZOOM_MIN = 0.5;
 export const LIVE_CANVAS_ZOOM_MAX = 2.0;
 export const LIVE_CANVAS_ZOOM_STEP = 0.15;
+export const LIVE_GRAPH_COL_HEADER_TOP = 12;
+export const LIVE_GRAPH_PAD_X = 14;
+export const LIVE_GRAPH_OWNER_MIN_W = 96;
+export const LIVE_GRAPH_BOT_MIN_W = 196;
+export const LIVE_GRAPH_WS_MIN_W = 182;
+export const LIVE_GRAPH_COL_MIN_GAP = 58;
+export const LIVE_GRAPH_MIN_WIDTH_3COL =
+  LIVE_GRAPH_PAD_X * 2 +
+  LIVE_GRAPH_OWNER_MIN_W +
+  LIVE_GRAPH_BOT_MIN_W +
+  LIVE_GRAPH_WS_MIN_W +
+  LIVE_GRAPH_COL_MIN_GAP * 2;
+export const LIVE_GRAPH_MIN_WIDTH_4COL =
+  LIVE_GRAPH_PAD_X * 2 +
+  LIVE_GRAPH_OWNER_MIN_W +
+  LIVE_GRAPH_BOT_MIN_W * 2 +
+  LIVE_GRAPH_WS_MIN_W +
+  LIVE_GRAPH_COL_MIN_GAP * 3;
 export const LIVE_ANOMALY_WAITING_THRESHOLD_MS = 48 * 60 * 60 * 1000;
+
+export function computeLiveGraphMinWidth(columnCount: 3 | 4): number {
+  return columnCount === 4 ? LIVE_GRAPH_MIN_WIDTH_4COL : LIVE_GRAPH_MIN_WIDTH_3COL;
+}
+
+export function formatLiveElapsedDuration(
+  startedAt: string | number | null | undefined,
+  nowMs: number = Date.now(),
+): string | null {
+  if (startedAt === null || startedAt === undefined) return null;
+  const startMs = typeof startedAt === "number" ? startedAt : Date.parse(startedAt);
+  if (!Number.isFinite(startMs) || !Number.isFinite(nowMs) || startMs <= 0) return null;
+  const elapsedMs = Math.max(0, nowMs - startMs);
+  return formatTaskDurationCompact(elapsedMs);
+}
+
+export function formatCompactModelLabel(
+  provider?: string | null,
+  model?: string | null,
+  thinkingOptionId?: string | null,
+): string | null {
+  const cleanModel = model?.trim() || "";
+  const cleanProvider = provider?.trim() || "";
+  const cleanThinking = thinkingOptionId?.trim() || "";
+  const base = cleanModel || cleanProvider;
+  if (!base) return null;
+  const shortModel = cleanModel.includes("/")
+    ? cleanModel.slice(cleanModel.lastIndexOf("/") + 1)
+    : cleanModel;
+  const label = cleanModel ? shortModel || cleanModel : cleanProvider;
+  return cleanThinking ? `${label} · ${cleanThinking}` : label;
+}
+
+export function getWorkspaceHostStatusLabelKey(
+  status: BotGraphHostStatus | null | undefined,
+):
+  | "botGraph.liveWsHostOnline"
+  | "botGraph.liveWsHostOffline"
+  | "botGraph.liveWsHostError"
+  | "botGraph.liveWsHostConnecting"
+  | "botGraph.liveWsHostUnknown"
+  | null {
+  if (!status) return null;
+  if (status === "online") return "botGraph.liveWsHostOnline";
+  if (status === "offline") return "botGraph.liveWsHostOffline";
+  if (status === "error") return "botGraph.liveWsHostError";
+  if (status === "connecting") return "botGraph.liveWsHostConnecting";
+  return "botGraph.liveWsHostUnknown";
+}
+
+export function getWorkspacePrStateLabelKey(
+  state: BotGraphWorkspacePrState | null | undefined,
+):
+  | "botGraph.liveWsPrOpen"
+  | "botGraph.liveWsPrDraft"
+  | "botGraph.liveWsPrMerged"
+  | "botGraph.liveWsPrClosed"
+  | null {
+  if (!state) return null;
+  if (state === "open") return "botGraph.liveWsPrOpen";
+  if (state === "draft") return "botGraph.liveWsPrDraft";
+  if (state === "merged") return "botGraph.liveWsPrMerged";
+  return "botGraph.liveWsPrClosed";
+}
+
+function toFiniteNumber(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+export function clampCanvasPan(params: {
+  x: number;
+  y: number;
+  layoutWidth: number;
+  layoutHeight: number;
+  zoom: number;
+  viewportWidth: number;
+  viewportHeight: number;
+}): { x: number; y: number } {
+  const safeZoom = clampCanvasZoom(params.zoom);
+  const safeLayoutW = Math.max(0, toFiniteNumber(params.layoutWidth, 0));
+  const safeLayoutH = Math.max(0, toFiniteNumber(params.layoutHeight, 0));
+  const scaledW = Math.max(0, safeLayoutW * safeZoom);
+  const scaledH = Math.max(0, safeLayoutH * safeZoom);
+  const rawVpW = toFiniteNumber(params.viewportWidth, 0);
+  const rawVpH = toFiniteNumber(params.viewportHeight, 0);
+  const vpW = rawVpW > 0 ? rawVpW : scaledW;
+  const vpH = rawVpH > 0 ? rawVpH : scaledH;
+  // Lower bound stays >= 0 so zooming/panning never pushes column headers or left nodes
+  // past the scrollable top/left origin where the user cannot scroll back.
+  const minX = 0;
+  const maxX = Math.round(Math.max(120, vpW * 0.6));
+  const minY = 0;
+  const maxY = Math.round(Math.max(120, vpH * 0.6));
+  const safeX = toFiniteNumber(params.x, 0);
+  const safeY = toFiniteNumber(params.y, 0);
+  return {
+    x: Math.round(Math.min(maxX, Math.max(minX, safeX))),
+    y: Math.round(Math.min(maxY, Math.max(minY, safeY))),
+  };
+}
+
+export function computeCanvasSpacerSize(params: {
+  layoutWidth: number;
+  layoutHeight: number;
+  zoom: number;
+  pan: { x: number; y: number };
+}): { width: number; height: number } {
+  const safeZoom = clampCanvasZoom(params.zoom);
+  const safeLayoutW = Math.max(0, toFiniteNumber(params.layoutWidth, 0));
+  const safeLayoutH = Math.max(0, toFiniteNumber(params.layoutHeight, 0));
+  const baseW = Math.max(0, Math.round(safeLayoutW * safeZoom));
+  const baseH = Math.max(0, Math.round(safeLayoutH * safeZoom));
+  const extraX = Math.max(0, Math.round(toFiniteNumber(params.pan?.x, 0)));
+  const extraY = Math.max(0, Math.round(toFiniteNumber(params.pan?.y, 0)));
+  return {
+    width: baseW + extraX,
+    height: baseH + extraY,
+  };
+}
+
+export function computeZoomAroundPoint(params: {
+  prevZoom: number;
+  nextZoom: number;
+  prevPan: { x: number; y: number };
+  anchorX: number;
+  anchorY: number;
+  scrollLeft?: number;
+  scrollTop?: number;
+  layoutWidth: number;
+  layoutHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+}): { zoom: number; pan: { x: number; y: number }; scroll: { x: number; y: number } } {
+  const prevZoom = clampCanvasZoom(params.prevZoom);
+  const nextZoom = clampCanvasZoom(params.nextZoom);
+  const curScrollX = Math.max(0, toFiniteNumber(params.scrollLeft, 0));
+  const curScrollY = Math.max(0, toFiniteNumber(params.scrollTop, 0));
+  const safePrevPanX = Math.max(0, toFiniteNumber(params.prevPan?.x, 0));
+  const safePrevPanY = Math.max(0, toFiniteNumber(params.prevPan?.y, 0));
+  const safeAnchorX = toFiniteNumber(params.anchorX, curScrollX);
+  const safeAnchorY = toFiniteNumber(params.anchorY, curScrollY);
+  if (Math.abs(nextZoom - prevZoom) < 0.0001) {
+    return {
+      zoom: prevZoom,
+      pan: clampCanvasPan({
+        x: safePrevPanX,
+        y: safePrevPanY,
+        layoutWidth: params.layoutWidth,
+        layoutHeight: params.layoutHeight,
+        zoom: prevZoom,
+        viewportWidth: params.viewportWidth,
+        viewportHeight: params.viewportHeight,
+      }),
+      scroll: { x: Math.round(curScrollX), y: Math.round(curScrollY) },
+    };
+  }
+  const vpAnchorX = safeAnchorX - curScrollX;
+  const vpAnchorY = safeAnchorY - curScrollY;
+  const worldX = (safeAnchorX - safePrevPanX) / prevZoom;
+  const worldY = (safeAnchorY - safePrevPanY) / prevZoom;
+  const desiredContentX = worldX * nextZoom - vpAnchorX;
+  const desiredContentY = worldY * nextZoom - vpAnchorY;
+
+  let nextScrollX = 0;
+  let nextPanX = 0;
+  if (desiredContentX >= 0) {
+    nextScrollX = Math.round(desiredContentX);
+    nextPanX = 0;
+  } else {
+    nextScrollX = 0;
+    nextPanX = Math.round(-desiredContentX);
+  }
+  let nextScrollY = 0;
+  let nextPanY = 0;
+  if (desiredContentY >= 0) {
+    nextScrollY = Math.round(desiredContentY);
+    nextPanY = 0;
+  } else {
+    nextScrollY = 0;
+    nextPanY = Math.round(-desiredContentY);
+  }
+
+  return {
+    zoom: nextZoom,
+    pan: clampCanvasPan({
+      x: nextPanX,
+      y: nextPanY,
+      layoutWidth: params.layoutWidth,
+      layoutHeight: params.layoutHeight,
+      zoom: nextZoom,
+      viewportWidth: params.viewportWidth,
+      viewportHeight: params.viewportHeight,
+    }),
+    scroll: { x: Math.max(0, nextScrollX), y: Math.max(0, nextScrollY) },
+  };
+}
+
+export interface EdgePreviewPlacement {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+}
+
+export function computeEdgePreviewPosition(params: {
+  edgeMidX: number;
+  edgeMidY: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  scrollLeft: number;
+  scrollTop: number;
+  stageOffsetX?: number;
+  stageOffsetY?: number;
+  canvasZoom: number;
+  canvasPan: { x: number; y: number };
+  previewHeight: number;
+  nodeRects: readonly LiveGraphNodeRect[];
+  margin?: number;
+}): EdgePreviewPlacement {
+  const margin = Math.max(0, toFiniteNumber(params.margin, 8));
+  const vpW = Math.max(240, toFiniteNumber(params.viewportWidth, 240));
+  const vpH = Math.max(180, toFiniteNumber(params.viewportHeight, 180));
+  const safeZoom = clampCanvasZoom(params.canvasZoom);
+  const safePanX = toFiniteNumber(params.canvasPan?.x, 0);
+  const safePanY = toFiniteNumber(params.canvasPan?.y, 0);
+  const safeScrollX = Math.max(0, toFiniteNumber(params.scrollLeft, 0));
+  const safeScrollY = Math.max(0, toFiniteNumber(params.scrollTop, 0));
+  const safeOffsetX = toFiniteNumber(params.stageOffsetX, 0);
+  const safeOffsetY = toFiniteNumber(params.stageOffsetY, 0);
+  const safeMidX = toFiniteNumber(params.edgeMidX, 0);
+  const safeMidY = toFiniteNumber(params.edgeMidY, 0);
+  const previewWidth = vpW < 1060 ? Math.min(220, vpW - margin * 2) : 244;
+  const previewHeight = Math.max(48, toFiniteNumber(params.previewHeight, 64));
+  const anchorX = safeMidX * safeZoom + safePanX + safeOffsetX - safeScrollX;
+  const anchorY = safeMidY * safeZoom + safePanY + safeOffsetY - safeScrollY;
+
+  const badgePadY = LIVE_NODE_PORT_BADGE_OVERHANG_Y + 4;
+  const vpNodes = params.nodeRects.map((r) => ({
+    left: toFiniteNumber(r.x, 0) * safeZoom + safePanX + safeOffsetX - safeScrollX - 4,
+    right:
+      (toFiniteNumber(r.x, 0) + Math.max(0, toFiniteNumber(r.width, 0))) * safeZoom +
+      safePanX +
+      safeOffsetX -
+      safeScrollX +
+      4,
+    top: toFiniteNumber(r.y, 0) * safeZoom + safePanY + safeOffsetY - safeScrollY - badgePadY,
+    bottom:
+      (toFiniteNumber(r.y, 0) + Math.max(0, toFiniteNumber(r.height, 0))) * safeZoom +
+      safePanY +
+      safeOffsetY -
+      safeScrollY +
+      badgePadY,
+  }));
+
+  const clampX = (raw: number) =>
+    Math.max(margin, Math.min(Math.max(margin, vpW - previewWidth - margin), Math.round(raw)));
+  const clampY = (raw: number) =>
+    Math.max(margin, Math.min(Math.max(margin, vpH - previewHeight - margin), Math.round(raw)));
+
+  const gapY = 14;
+  const gapX = 14;
+  const candidates: Array<{ left: number; top: number; pref: number }> = [
+    { left: clampX(anchorX - previewWidth / 2), top: clampY(anchorY + gapY), pref: 0 },
+    {
+      left: clampX(anchorX - previewWidth / 2),
+      top: clampY(anchorY - previewHeight - gapY),
+      pref: 1,
+    },
+    { left: clampX(anchorX + gapX), top: clampY(anchorY - previewHeight / 2), pref: 2 },
+    {
+      left: clampX(anchorX - previewWidth - gapX),
+      top: clampY(anchorY - previewHeight / 2),
+      pref: 3,
+    },
+    { left: clampX(anchorX + gapX), top: clampY(anchorY + gapY), pref: 4 },
+    { left: clampX(anchorX - previewWidth - gapX), top: clampY(anchorY + gapY), pref: 5 },
+    { left: clampX(anchorX + gapX), top: clampY(anchorY - previewHeight - gapY), pref: 6 },
+    {
+      left: clampX(anchorX - previewWidth - gapX),
+      top: clampY(anchorY - previewHeight - gapY),
+      pref: 7,
+    },
+  ];
+
+  const overlapArea = (c: { left: number; top: number }): number => {
+    const right = c.left + previewWidth;
+    const bottom = c.top + previewHeight;
+    let total = 0;
+    for (let i = 0; i < vpNodes.length; i += 1) {
+      const n = vpNodes[i]!;
+      const ox = Math.min(right, n.right) - Math.max(c.left, n.left);
+      const oy = Math.min(bottom, n.bottom) - Math.max(c.top, n.top);
+      if (ox > 0 && oy > 0) {
+        total += ox * oy;
+      }
+    }
+    return total;
+  };
+
+  let best = candidates[0]!;
+  let bestOverlap = overlapArea(best);
+  let bestDist = Math.hypot(
+    best.left + previewWidth / 2 - anchorX,
+    best.top + previewHeight / 2 - anchorY,
+  );
+  for (let i = 1; i < candidates.length; i += 1) {
+    const cand = candidates[i]!;
+    const ov = overlapArea(cand);
+    const dist = Math.hypot(
+      cand.left + previewWidth / 2 - anchorX,
+      cand.top + previewHeight / 2 - anchorY,
+    );
+    if (
+      ov < bestOverlap - 1 ||
+      (Math.abs(ov - bestOverlap) <= 1 && dist < bestDist - 8) ||
+      (Math.abs(ov - bestOverlap) <= 1 && Math.abs(dist - bestDist) <= 8 && cand.pref < best.pref)
+    ) {
+      best = cand;
+      bestOverlap = ov;
+      bestDist = dist;
+    }
+  }
+
+  return { left: best.left, top: best.top, width: previewWidth };
+}
 
 export type LiveAnomalyReason =
   | "blocked"
@@ -537,6 +882,7 @@ export interface LiveGraphColumnHeader {
   readonly col: 0 | 1 | 2 | 3;
   readonly role: "owner" | "coord" | "exec" | "ws";
   readonly x: number;
+  readonly y: number;
   readonly width: number;
   readonly labelVariant?: "subagents" | "parallel_exec";
 }
@@ -563,6 +909,7 @@ export interface LiveChainHighlightResult {
 export interface LiveGraphLayout {
   readonly width: number;
   readonly height: number;
+  readonly topShift: number;
   readonly columnCount: 3 | 4;
   readonly archetype: BotGraphOrgArchetype;
   readonly archetypeInfo: BotGraphArchetypeInferenceResult;
@@ -1414,13 +1761,19 @@ export function computeLiveGraphLayout(params: {
   const hasCoordinator = coordBots.length > 0 && archetype !== "single" && archetype !== "flat";
   const columnCount: 3 | 4 = hasCoordinator ? 4 : 3;
 
-  const padX = 14;
+  const isCompactWidth = columnCount === 4 && totalWidth < LIVE_GRAPH_MIN_WIDTH_4COL;
+  const padX = isCompactWidth ? 12 : LIVE_GRAPH_PAD_X;
   const topY = archetype === "hybrid" ? 56 : 44;
   const bottomPad = archetype === "hybrid" ? 40 : 32;
 
-  const ownerW = Math.min(114, Math.max(96, Math.round(totalWidth * 0.115)));
-  const wsW = Math.min(210, Math.max(182, Math.round(totalWidth * 0.2)));
-  const botW = Math.min(218, Math.max(196, Math.round(totalWidth * 0.216)));
+  let ownerW = Math.min(114, Math.max(LIVE_GRAPH_OWNER_MIN_W, Math.round(totalWidth * 0.115)));
+  let wsW = Math.min(210, Math.max(LIVE_GRAPH_WS_MIN_W, Math.round(totalWidth * 0.2)));
+  let botW = Math.min(218, Math.max(LIVE_GRAPH_BOT_MIN_W, Math.round(totalWidth * 0.216)));
+  if (isCompactWidth) {
+    ownerW = Math.min(96, Math.max(84, Math.round(totalWidth * 0.11)));
+    wsW = Math.min(182, Math.max(162, Math.round(totalWidth * 0.212)));
+    botW = Math.min(196, Math.max(168, Math.round(totalWidth * 0.222)));
+  }
 
   const columns: LiveGraphColumnHeader[] = [];
   let ownerX = padX;
@@ -1429,30 +1782,32 @@ export function computeLiveGraphLayout(params: {
   let wsX = 0;
 
   if (columnCount === 4) {
-    const remaining = Math.max(84, totalWidth - padX * 2 - ownerW - botW * 2 - wsW);
-    const gap = Math.max(58, Math.floor(remaining / 3));
+    const minGap = isCompactWidth ? 40 : LIVE_GRAPH_COL_MIN_GAP;
+    const remaining = Math.max(minGap * 3, totalWidth - padX * 2 - ownerW - botW * 2 - wsW);
+    const gap = Math.max(minGap, Math.floor(remaining / 3));
     ownerX = padX;
     coordX = ownerX + ownerW + gap;
     execX = coordX + botW + gap;
     wsX = execX + botW + gap;
     columns.push(
-      { col: 0, role: "owner", x: ownerX, width: ownerW },
-      { col: 1, role: "coord", x: coordX, width: botW },
-      { col: 2, role: "exec", x: execX, width: botW },
-      { col: 3, role: "ws", x: wsX, width: wsW },
+      { col: 0, role: "owner", x: ownerX, y: LIVE_GRAPH_COL_HEADER_TOP, width: ownerW },
+      { col: 1, role: "coord", x: coordX, y: LIVE_GRAPH_COL_HEADER_TOP, width: botW },
+      { col: 2, role: "exec", x: execX, y: LIVE_GRAPH_COL_HEADER_TOP, width: botW },
+      { col: 3, role: "ws", x: wsX, y: LIVE_GRAPH_COL_HEADER_TOP, width: wsW },
     );
   } else {
     const remaining = Math.max(84, totalWidth - padX * 2 - ownerW - botW - wsW);
-    const gap = Math.max(58, Math.floor(remaining / 2));
+    const gap = Math.max(LIVE_GRAPH_COL_MIN_GAP, Math.floor(remaining / 2));
     ownerX = padX;
     execX = ownerX + ownerW + gap;
     wsX = execX + botW + gap;
     columns.push(
-      { col: 0, role: "owner", x: ownerX, width: ownerW },
+      { col: 0, role: "owner", x: ownerX, y: LIVE_GRAPH_COL_HEADER_TOP, width: ownerW },
       {
         col: 1,
         role: "exec",
         x: execX,
+        y: LIVE_GRAPH_COL_HEADER_TOP,
         width: botW,
         ...(archetype === "flat" ? { labelVariant: "parallel_exec" as const } : {}),
       },
@@ -1460,6 +1815,7 @@ export function computeLiveGraphLayout(params: {
         col: 2,
         role: "ws",
         x: wsX,
+        y: LIVE_GRAPH_COL_HEADER_TOP,
         width: wsW,
         ...(archetype === "single" ? { labelVariant: "subagents" as const } : {}),
       },
@@ -1468,7 +1824,7 @@ export function computeLiveGraphLayout(params: {
 
   const ownerH = 68;
   const botH = 84;
-  const wsH = 88;
+  const wsH = 116;
   const gapY = archetype === "hybrid" ? 44 : 36;
   const hybridGroupGap = 40;
   // Reserve headroom inside each hybrid band: 6px pad + 18px label + 20px gap + 12px top port badge overhang = 56px.
@@ -2161,10 +2517,11 @@ export function computeLiveGraphLayout(params: {
   return {
     width: Math.max(totalWidth, Math.round(maxRightX)),
     height: Math.max(stageHeight, Math.ceil(maxBottomY)) + maxTopShift,
+    topShift: maxTopShift,
     columnCount,
     archetype,
     archetypeInfo,
-    columns,
+    columns: columns.map((col) => (maxTopShift > 0 ? { ...col, y: col.y + maxTopShift } : col)),
     groupBoxes: groupBoxes.map((gb) => (maxTopShift > 0 ? { ...gb, y: gb.y + maxTopShift } : gb)),
     ownerRects: ownerRects.map(shiftRect),
     botRects: botRects.map(shiftRect),

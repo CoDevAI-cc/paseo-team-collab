@@ -11,6 +11,7 @@ import {
   formatTaskDurationCompact,
   normalizeAcceptanceCriteria,
   resolveThreadWaitingDurationMs,
+  sanitizeRelatedPrUrl,
   SYSTEM_BOT_DEFAULT_EMAIL,
   type BotGraphPendingPermissionEntry,
   type BotGraphTaskFlowNode,
@@ -52,9 +53,13 @@ import {
 } from "./bot-graph-drawer-threads-section.js";
 import { readLocalStorageItem, writeLocalStorageItem } from "./web.js";
 import {
-  formatScheduleClockBadge,
   filterCleanUpcomingSchedules,
+  formatCompactModelLabel,
+  formatLiveElapsedDuration,
+  formatScheduleClockBadge,
   formatTriggerFallbackReasonLabel,
+  getWorkspaceHostStatusLabelKey,
+  getWorkspacePrStateLabelKey,
   sanitizeLiveText,
 } from "./bot-graph-live-model.js";
 import {
@@ -506,6 +511,201 @@ export function BotGraphDetailDrawer({
     selectedTaskId = selection.task.taskId;
   }
   const activeTaskKey = selectedTaskId ? `${hostId}:${selectedTaskId}` : null;
+
+  const hasDrawerRunningWorkspaceTimer = Boolean(
+    (selection?.kind === "workspace" &&
+      selection.workspace.activeTurnStartedAt &&
+      selection.workspace.activeAgents.some(
+        (ag) => ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing",
+      )) ||
+    (selection?.kind === "bot" &&
+      (topology?.workspaceGroups ?? []).some(
+        (wg) =>
+          (wg.ownerId === `bot:${selection.bot.botId}` ||
+            wg.activeAgents.some((ag) => ag.ownerBotId === selection.bot.botId)) &&
+          Boolean(wg.activeTurnStartedAt) &&
+          wg.activeAgents.some(
+            (ag) => ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing",
+          ),
+      )),
+  );
+  const [drawerNowMs, setDrawerNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!hasDrawerRunningWorkspaceTimer) return;
+    setDrawerNowMs(Date.now());
+    const timer = setInterval(() => {
+      setDrawerNowMs(Date.now());
+    }, 30_000);
+    return () => clearInterval(timer);
+  }, [hasDrawerRunningWorkspaceTimer]);
+
+  const renderWorkspaceMetaSummary = (wg: BotGraphTopologyWorkspaceGroup) => {
+    const hostStatusKey = getWorkspaceHostStatusLabelKey(wg.hostStatus);
+    const prStateKey = getWorkspacePrStateLabelKey(wg.prState);
+    const safePrUrl = sanitizeRelatedPrUrl(wg.relatedPrUrl);
+    const dispatcherLabel = sanitizeLiveText(wg.requester ?? wg.callerBotId);
+    const taskTitle = sanitizeLiveText(wg.activeTaskTitle);
+    const isWsRunning = wg.activeAgents.some(
+      (ag) => ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing",
+    );
+    const elapsed = isWsRunning
+      ? formatLiveElapsedDuration(wg.activeTurnStartedAt, drawerNowMs)
+      : null;
+    const modelLabel = formatCompactModelLabel(wg.provider, wg.model, wg.thinkingOptionId);
+    let concurrencyLabel: string | null = null;
+    if (wg.concurrency && wg.concurrency.total > 0) {
+      if (typeof wg.concurrency.globalRunning === "number") {
+        concurrencyLabel = t("botGraph.liveWsConcurrencyGlobal", {
+          running: wg.concurrency.running,
+          total: wg.concurrency.total,
+          global: wg.concurrency.globalRunning,
+        });
+      } else {
+        concurrencyLabel = t("botGraph.liveWsConcurrency", {
+          running: wg.concurrency.running,
+          total: wg.concurrency.total,
+        });
+      }
+    }
+
+    const hasAnyMeta = Boolean(
+      hostStatusKey ||
+      dispatcherLabel ||
+      wg.sourceThreadId ||
+      wg.originServerId ||
+      taskTitle ||
+      elapsed ||
+      modelLabel ||
+      concurrencyLabel ||
+      typeof wg.isDirty === "boolean" ||
+      safePrUrl ||
+      prStateKey,
+    );
+    if (!hasAnyMeta) return null;
+
+    let hostColor = theme.colors.foregroundMuted;
+    if (wg.hostStatus === "online") hostColor = theme.colors.statusSuccess;
+    else if (wg.hostStatus === "error") hostColor = theme.colors.statusDanger;
+    else if (wg.hostStatus === "connecting") hostColor = theme.colors.statusWarning;
+
+    const normalizedHostId = wg.hostId?.trim().toLowerCase() || "";
+    const normalizedOriginId = wg.originServerId?.trim().toLowerCase() || "";
+    const originParts: string[] = [];
+    if (dispatcherLabel) {
+      originParts.push(t("botGraph.liveWsDispatcherPrefix", { caller: dispatcherLabel }));
+    }
+    if (wg.sourceThreadId) {
+      originParts.push(t("botGraph.liveWsSourceThreadPrefix", { id: wg.sourceThreadId }));
+    }
+    if (wg.originServerId && normalizedOriginId !== normalizedHostId) {
+      originParts.push(t("botGraph.liveWsOriginHostPrefix", { host: wg.originServerId }));
+    }
+
+    return (
+      <View
+        testID={`bot-graph-ws-meta-${wg.workspaceId ?? wg.nodeKey}`}
+        style={{ gap: 4, paddingTop: 2 }}
+      >
+        {taskTitle ? (
+          <Text
+            numberOfLines={2}
+            style={{ fontSize: 11, fontWeight: "500", color: theme.colors.foreground }}
+          >
+            {`${t("botGraph.liveWsTaskLabel")}: ${taskTitle}`}
+          </Text>
+        ) : null}
+        {originParts.length > 0 ? (
+          <Text numberOfLines={2} style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+            {originParts.join(" · ")}
+          </Text>
+        ) : null}
+        <View style={styles.metaChips}>
+          {hostStatusKey ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <View style={[styles.statusDot, { backgroundColor: hostColor }]} />
+              <Text style={{ fontSize: 10, color: hostColor }}>
+                {wg.hostId ? `${wg.hostId} · ${t(hostStatusKey)}` : t(hostStatusKey)}
+              </Text>
+            </View>
+          ) : null}
+          {elapsed ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+              <Icon name="Clock" size={10} color={theme.colors.foregroundMuted} />
+              <Text
+                style={{
+                  fontSize: 10,
+                  color: theme.colors.foregroundMuted,
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {t("botGraph.liveWsElapsedLabel", { duration: elapsed })}
+              </Text>
+            </View>
+          ) : null}
+          {modelLabel ? (
+            <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>{modelLabel}</Text>
+          ) : null}
+          {concurrencyLabel ? (
+            <Text
+              style={{
+                fontSize: 10,
+                color: theme.colors.foregroundMuted,
+                fontVariant: ["tabular-nums"],
+              }}
+            >
+              {concurrencyLabel}
+            </Text>
+          ) : null}
+          {typeof wg.isDirty === "boolean" ? (
+            <Text
+              style={{
+                fontSize: 10,
+                fontWeight: wg.isDirty ? "600" : "400",
+                color: wg.isDirty ? theme.colors.statusWarning : theme.colors.foregroundMuted,
+              }}
+            >
+              {t(wg.isDirty ? "botGraph.liveWsDirtyBadge" : "botGraph.liveWsCleanBadge")}
+            </Text>
+          ) : null}
+          {(() => {
+            if (safePrUrl) {
+              return (
+                <Pressable
+                  testID={`bot-graph-ws-pr-link-${wg.workspaceId ?? wg.nodeKey}`}
+                  accessibilityRole="link"
+                  accessibilityLabel={t("botGraph.liveWsOpenPrA11y")}
+                  hitSlop={4}
+                  onPress={() => {
+                    void openExternalUrl(safePrUrl).catch(() => {});
+                  }}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 3 }}
+                >
+                  <Icon
+                    name={wg.prState === "merged" ? "GitMerge" : "GitPullRequest"}
+                    size={10}
+                    color={theme.colors.accent}
+                  />
+                  <Text style={{ fontSize: 10, fontWeight: "500", color: theme.colors.accent }}>
+                    {prStateKey
+                      ? `${t("botGraph.liveWsPrLink")} · ${t(prStateKey)}`
+                      : t("botGraph.liveWsPrLink")}
+                  </Text>
+                </Pressable>
+              );
+            }
+            if (prStateKey) {
+              return (
+                <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
+                  {`${t("botGraph.liveWsPrLink")} · ${t(prStateKey)}`}
+                </Text>
+              );
+            }
+            return null;
+          })()}
+        </View>
+      </View>
+    );
+  };
 
   useEffect(() => {
     const seq = ++taskDetailSeqRef.current;
@@ -1524,6 +1724,7 @@ export function BotGraphDetailDrawer({
                     </Text>
                   ) : null}
                 </View>
+                {renderWorkspaceMetaSummary(wg)}
                 {botAgents.map((ag) => {
                   const isRunning =
                     ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing";
@@ -1775,7 +1976,11 @@ export function BotGraphDetailDrawer({
       (tr) => tr.status === "warning" || isTriggerFailureStatus(tr.lastRunStatus),
     );
 
-    const runningAgentCount = (topology?.workspaceGroups ?? []).reduce((sum, wg) => {
+    const relatedWorkspacesForTab = (topology?.workspaceGroups ?? []).filter(
+      (wg) =>
+        wg.ownerId === `bot:${b.botId}` || wg.activeAgents.some((ag) => ag.ownerBotId === b.botId),
+    );
+    const runningAgentCount = relatedWorkspacesForTab.reduce((sum, wg) => {
       const count = wg.activeAgents.filter(
         (ag) =>
           (ag.ownerBotId === b.botId || wg.ownerId === `bot:${b.botId}`) &&
@@ -1815,8 +2020,8 @@ export function BotGraphDetailDrawer({
       {
         key: "workspaces",
         label: t("botGraph.drawerTabWorkspaces"),
-        badge: runningAgentCount,
-        dotColor: null,
+        badge: relatedWorkspacesForTab.length,
+        dotColor: runningAgentCount > 0 ? theme.colors.statusSuccess : null,
       },
       {
         key: "stats",
@@ -2576,6 +2781,7 @@ export function BotGraphDetailDrawer({
           {wg.branch && !wg.displayLabel?.includes(wg.branch) ? (
             <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>{wg.branch}</Text>
           ) : null}
+          {renderWorkspaceMetaSummary(wg)}
           {wg.workspaceId && navigation?.openWorkspace ? (
             <View style={styles.actionRow}>
               <Pressable

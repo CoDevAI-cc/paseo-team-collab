@@ -470,6 +470,19 @@ export interface WorkspaceBotTaskLinkActivityRow {
   taskUpdatedAt: string;
 }
 
+export interface WorkspaceTaskSummaryRow {
+  workspaceId: string;
+  taskId: string;
+  title: string;
+  status: BotTaskStatus;
+  ownerBotId: string;
+  requesterKind: BotTaskRequesterKind;
+  requesterId: string | null;
+  sourceThreadId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface WorkspaceBotDispatchActivityRow {
   dispatchId: string;
   sourceBotId: string;
@@ -11301,6 +11314,146 @@ export class BotMemoryStore {
       });
     }
     return map;
+  }
+
+  /**
+   * Batch-reads linked task summaries for a set of workspaces via `idx_bot_task_links_workspace`.
+   * Pure read-only query; avoids per-workspace N+1 queries.
+   */
+  listTaskSummariesByWorkspaceIds(
+    workspaceIds: readonly string[],
+    options?: { perWorkspaceLimit?: number },
+  ): Map<string, WorkspaceTaskSummaryRow[]> {
+    const out = new Map<string, WorkspaceTaskSummaryRow[]>();
+    if (this.closed || workspaceIds.length === 0) return out;
+    const unique = Array.from(new Set(workspaceIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const rawLimit = options?.perWorkspaceLimit ?? 5;
+    const perWorkspaceLimit = Math.max(1, Math.min(20, Math.floor(rawLimit)));
+    const BATCH_SIZE = 400;
+    const seenByWs = new Map<string, Set<string>>();
+
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT
+             l.workspace_id AS workspace_id,
+             t.task_id AS task_id,
+             t.title AS title,
+             t.status AS status,
+             t.owner_bot_id AS owner_bot_id,
+             t.requester_kind AS requester_kind,
+             t.requester_id AS requester_id,
+             t.source_thread_id AS source_thread_id,
+             t.created_at AS created_at,
+             t.updated_at AS updated_at
+           FROM bot_task_links l
+           INNER JOIN bot_tasks t ON t.task_id = l.task_id
+           WHERE l.workspace_id IN (${placeholders})
+             AND l.workspace_id IS NOT NULL
+           ORDER BY
+             CASE t.status
+               WHEN 'in_progress' THEN 0
+               WHEN 'waiting' THEN 1
+               WHEN 'blocked' THEN 2
+               WHEN 'pending' THEN 3
+               ELSE 4
+             END ASC,
+             t.updated_at DESC,
+             t.created_at DESC,
+             t.task_id ASC`,
+        )
+        .all(...chunk) as Record<string, unknown>[];
+
+      for (const row of rows) {
+        const wsId = typeof row.workspace_id === "string" ? row.workspace_id.trim() : "";
+        const taskId = typeof row.task_id === "string" ? row.task_id.trim() : "";
+        if (!wsId || !taskId) continue;
+        let seen = seenByWs.get(wsId);
+        if (!seen) {
+          seen = new Set<string>();
+          seenByWs.set(wsId, seen);
+        }
+        if (seen.has(taskId)) continue;
+        let bucket = out.get(wsId);
+        if (!bucket) {
+          bucket = [];
+          out.set(wsId, bucket);
+        }
+        if (bucket.length >= perWorkspaceLimit) continue;
+        seen.add(taskId);
+        const reqKindRaw = String(row.requester_kind ?? "member");
+        const requesterKind: BotTaskRequesterKind =
+          reqKindRaw === "bot" ||
+          reqKindRaw === "schedule" ||
+          reqKindRaw === "event" ||
+          reqKindRaw === "system"
+            ? reqKindRaw
+            : "member";
+        const statusRaw = String(row.status ?? "pending");
+        const status: BotTaskStatus =
+          statusRaw === "in_progress" ||
+          statusRaw === "waiting" ||
+          statusRaw === "blocked" ||
+          statusRaw === "done" ||
+          statusRaw === "cancelled"
+            ? statusRaw
+            : "pending";
+        bucket.push({
+          workspaceId: wsId,
+          taskId,
+          title: typeof row.title === "string" ? row.title : "",
+          status,
+          ownerBotId: typeof row.owner_bot_id === "string" ? row.owner_bot_id : "",
+          requesterKind,
+          requesterId: typeof row.requester_id === "string" ? row.requester_id : null,
+          sourceThreadId:
+            typeof row.source_thread_id === "string" && row.source_thread_id.trim()
+              ? row.source_thread_id.trim()
+              : null,
+          createdAt: typeof row.created_at === "string" ? row.created_at : "",
+          updatedAt: typeof row.updated_at === "string" ? row.updated_at : "",
+        });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Batch-reads the latest (preferring running) dispatch per workspace via `idx_bot_dispatches_workspace`.
+   */
+  listLatestDispatchesByWorkspaceIds(
+    workspaceIds: readonly string[],
+  ): Map<string, BotDispatchRecord> {
+    const out = new Map<string, BotDispatchRecord>();
+    if (this.closed || workspaceIds.length === 0) return out;
+    const unique = Array.from(new Set(workspaceIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const BATCH_SIZE = 400;
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM bot_dispatches
+           WHERE workspace_id IN (${placeholders})
+             AND workspace_id IS NOT NULL
+           ORDER BY
+             CASE WHEN status = 'running' THEN 0 ELSE 1 END ASC,
+             updated_at DESC,
+             created_at DESC,
+             rowid DESC`,
+        )
+        .all(...chunk) as Record<string, unknown>[];
+      for (const row of rows) {
+        const wsId = typeof row.workspace_id === "string" ? row.workspace_id.trim() : "";
+        if (!wsId || out.has(wsId)) continue;
+        out.set(wsId, this.mapBotDispatchRow(row));
+      }
+    }
+    return out;
   }
 
   queryWorkspaceBotActivity(params?: { workspaceIds?: readonly string[] }): {
