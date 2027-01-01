@@ -33,6 +33,9 @@ export interface DrawerThreadMetadata {
   readonly archivedAt: string | null;
   readonly isPrimary: boolean;
   readonly kind: BotGraphBotThreadSummary["kind"];
+  readonly liveStatus?: BotGraphBotThreadSummary["runtimeStatus"] | null;
+  readonly lastTurnAsksUser?: boolean;
+  readonly lastTurnStopKind?: string | null;
 }
 
 export interface DrawerLinkedDelegation {
@@ -49,17 +52,26 @@ export interface DrawerThreadCounts {
   readonly over48h: number;
   readonly other: number;
   readonly settledBatchCount: number;
+  readonly settledOutsideListCount: number;
   readonly humanReadyCount: number;
 }
 
-const ACTIVE_DELEGATION_STATUSES = new Set([
+// Mirrors BotDelegation.isActiveDelegationStatus (server/bot-delegation.ts:2959)
+// plus active edge/task display states emitted in topology snapshots.
+export const ACTIVE_DELEGATION_STATUSES = new Set([
+  "running",
+  "waiting_permission",
+  "needs_input",
   "pending",
   "queued",
-  "running",
   "waiting",
   "in_progress",
   "active",
 ]);
+
+export function isDrawerActiveDelegationStatus(status: string): boolean {
+  return ACTIVE_DELEGATION_STATUSES.has(status);
+}
 
 const KNOWN_ERROR_CODE_KEYS: Readonly<
   Record<
@@ -101,20 +113,46 @@ function extractCommandCenterErrorCode(err: unknown): CommandCenterErrorCode | n
   return codes.find((code) => message.includes(code)) ?? null;
 }
 
+function isUnsafeRuntimeStatusForBatchArchive(
+  status: BotGraphBotThreadSummary["runtimeStatus"] | null | undefined,
+): boolean {
+  return (
+    status === "running" ||
+    status === "waiting_permission" ||
+    status === "delegation_waiting" ||
+    status === "needs_input" ||
+    status === "error"
+  );
+}
+
+/**
+ * Mirrors server `listSettledDelegationThreadsForBot` + `isThreadSafeToAutoArchive`
+ * (server/bot-runtime.ts:5950-6030).
+ */
 export function isThreadSettledDelegationCandidate(
-  thr: BotGraphBotThreadSummary,
+  thr: BotGraphBotThreadSummary | undefined,
   meta: DrawerThreadMetadata | undefined,
+  hasActiveDelegation = false,
 ): boolean {
   if (!meta) return false;
-  if (meta.archivedAt || meta.isPrimary || thr.isPrimary) return false;
+  if (meta.archivedAt || meta.isPrimary || thr?.isPrimary) return false;
   if (meta.kind !== "delegation") return false;
   if (!meta.delegationSettledAt) return false;
-  return thr.runtimeStatus !== "running" && thr.runtimeStatus !== "waiting_permission";
+  if (hasActiveDelegation) return false;
+  if (thr?.needsReply || meta.lastTurnAsksUser || meta.lastTurnStopKind === "asks_user") {
+    return false;
+  }
+  const effectiveStatus = thr?.runtimeStatus ?? meta.liveStatus ?? null;
+  if (isUnsafeRuntimeStatusForBatchArchive(effectiveStatus)) {
+    return false;
+  }
+  return true;
 }
 
 export function classifyDrawerThreadGroup(
   thr: BotGraphBotThreadSummary,
   meta?: DrawerThreadMetadata,
+  hasActiveDelegation = false,
 ): ThreadTriageGroup {
   if (
     thr.runtimeStatus === "waiting_permission" ||
@@ -127,7 +165,10 @@ export function classifyDrawerThreadGroup(
   if (thr.runtimeStatus === "running" || thr.runtimeStatus === "delegation_waiting") {
     return "running";
   }
-  if (thr.lifecycleState === "ready_to_archive" || isThreadSettledDelegationCandidate(thr, meta)) {
+  if (
+    thr.lifecycleState === "ready_to_archive" ||
+    isThreadSettledDelegationCandidate(thr, meta, hasActiveDelegation)
+  ) {
     return "archivable";
   }
   return "other";
@@ -160,17 +201,22 @@ export function computeDrawerThreadCounts(
   threads: readonly BotGraphBotThreadSummary[],
   metaById: Readonly<Record<string, DrawerThreadMetadata>>,
   referenceMs: number,
+  activeDelegationThreadIds?: Readonly<Record<string, boolean>>,
 ): DrawerThreadCounts {
   let actionNeeded = 0;
   let running = 0;
   let archivable = 0;
   let over48h = 0;
   let other = 0;
-  let settledBatchCount = 0;
+  let settledInListCount = 0;
+  let settledOutsideListCount = 0;
+  const visibleThreadById = new Map<string, BotGraphBotThreadSummary>();
 
   threads.forEach((thr) => {
+    visibleThreadById.set(thr.threadId, thr);
     const meta = metaById[thr.threadId];
-    const group = classifyDrawerThreadGroup(thr, meta);
+    const hasActiveDel = Boolean(activeDelegationThreadIds?.[thr.threadId]);
+    const group = classifyDrawerThreadGroup(thr, meta, hasActiveDel);
     if (group === "action_needed") {
       actionNeeded += 1;
     } else if (group === "running") {
@@ -183,8 +229,18 @@ export function computeDrawerThreadCounts(
     if (isDrawerThreadOver48h(thr, referenceMs, meta)) {
       over48h += 1;
     }
-    if (isThreadSettledDelegationCandidate(thr, meta)) {
-      settledBatchCount += 1;
+    if (isThreadSettledDelegationCandidate(thr, meta, hasActiveDel)) {
+      settledInListCount += 1;
+    }
+  });
+
+  // Count full-bot settled delegation threads returned by getBot beyond the capped drawer slice.
+  Object.entries(metaById).forEach(([threadId, meta]) => {
+    if (visibleThreadById.has(threadId)) return;
+    if (meta.archivedAt) return;
+    const hasActiveDel = Boolean(activeDelegationThreadIds?.[threadId]);
+    if (isThreadSettledDelegationCandidate(undefined, meta, hasActiveDel)) {
+      settledOutsideListCount += 1;
     }
   });
 
@@ -195,8 +251,9 @@ export function computeDrawerThreadCounts(
     archivable,
     over48h,
     other,
-    settledBatchCount,
-    humanReadyCount: Math.max(0, archivable - settledBatchCount),
+    settledBatchCount: settledInListCount + settledOutsideListCount,
+    settledOutsideListCount,
+    humanReadyCount: Math.max(0, archivable - settledInListCount),
   };
 }
 
@@ -277,6 +334,9 @@ function mapThreadSummaryToMeta(thr: BotThreadSummary): DrawerThreadMetadata {
     archivedAt: thr.archivedAt ?? null,
     isPrimary: Boolean(thr.isPrimary),
     kind: thr.kind ?? "human",
+    liveStatus: thr.liveStatus ?? null,
+    lastTurnAsksUser: Boolean(thr.lastTurnAsksUser),
+    lastTurnStopKind: thr.lastTurnStopKind ?? null,
   };
 }
 
@@ -292,8 +352,18 @@ function buildMetaMapFromList(
 
 type ConfirmDialogState =
   | { kind: "archive_thread"; thread: BotGraphBotThreadSummary }
-  | { kind: "batch_archive_settled"; count: number; extraNonDelegationCount: number }
-  | { kind: "close_task"; task: BotGraphTopologyTaskNode }
+  | {
+      kind: "batch_archive_settled";
+      count: number;
+      extraNonDelegationCount: number;
+      outsideListCount: number;
+    }
+  | {
+      kind: "close_task";
+      task: BotGraphTopologyTaskNode;
+      expectedUpdatedAt?: string;
+      loadingVersion?: boolean;
+    }
   | { kind: "cancel_delegation"; delegation: DrawerLinkedDelegation; threadTitle: string };
 
 export interface BotGraphDrawerThreadsSectionProps {
@@ -360,11 +430,14 @@ export function BotGraphDrawerThreadsSection({
 
   const [metaById, setMetaById] = useState<Record<string, DrawerThreadMetadata>>({});
   const [metaLoaded, setMetaLoaded] = useState(false);
+  const [botCanEdit, setBotCanEdit] = useState<boolean | null>(null);
   const [metaRefreshTick, setMetaRefreshTick] = useState(0);
   const [locallyArchivedIds, setLocallyArchivedIds] = useState<Record<string, boolean>>({});
   const [taskDelegationsByThreadId, setTaskDelegationsByThreadId] = useState<
     Record<string, DrawerLinkedDelegation>
   >({});
+  const [taskUpdatedAtById, setTaskUpdatedAtById] = useState<Record<string, string>>({});
+  const [taskCanEditById, setTaskCanEditById] = useState<Record<string, boolean>>({});
   const [terminalDelegationIds, setTerminalDelegationIds] = useState<Record<string, boolean>>({});
   const [closedTaskIds, setClosedTaskIds] = useState<Record<string, boolean>>({});
 
@@ -383,7 +456,15 @@ export function BotGraphDrawerThreadsSection({
   const submittingRef = useRef(false);
   const metaSeqRef = useRef(0);
   const delLookupSeqRef = useRef(0);
+  const contextEpochRef = useRef(0);
+  const pinTokenRef = useRef(0);
+  const nudgeTokenRef = useRef(0);
+  const confirmTokenRef = useRef(0);
+  const hydratedTaskKeysRef = useRef<Set<string>>(new Set());
+  const hydratedTaskTickRef = useRef(metaRefreshTick);
   const contextKey = `${hostId}\0${actorMemberId ?? ""}\0${bot.botId}`;
+  const contextKeyRef = useRef(contextKey);
+  contextKeyRef.current = contextKey;
   const prevContextKeyRef = useRef(contextKey);
 
   useEffect(() => {
@@ -407,14 +488,22 @@ export function BotGraphDrawerThreadsSection({
   useEffect(() => {
     if (prevContextKeyRef.current === contextKey) return;
     prevContextKeyRef.current = contextKey;
+    contextEpochRef.current += 1;
+    pinTokenRef.current += 1;
+    nudgeTokenRef.current += 1;
+    confirmTokenRef.current += 1;
+    hydratedTaskKeysRef.current.clear();
     setQuery("");
     setFilter("all");
     setSort("waiting_longest");
     setCollapsedByGroup(DEFAULT_COLLAPSED);
     setMetaById({});
     setMetaLoaded(false);
+    setBotCanEdit(null);
     setLocallyArchivedIds({});
     setTaskDelegationsByThreadId({});
+    setTaskUpdatedAtById({});
+    setTaskCanEditById({});
     setTerminalDelegationIds({});
     setClosedTaskIds({});
     setBusyPinThreadId(null);
@@ -456,29 +545,78 @@ export function BotGraphDrawerThreadsSection({
     [t],
   );
 
-  // Clean deduped raw threads for this bot (respecting local archive concealment until next snapshot).
-  const allBotThreads = useMemo(() => {
+  // Raw unique thread IDs from the current snapshot (before local archive concealment).
+  const rawCombinedThreads = useMemo(() => {
     const seen = new Set<string>();
     const out: BotGraphBotThreadSummary[] = [];
     const combined = [...(bot.threadSummaries ?? []), ...(bot.extraThreads ?? [])];
     combined.forEach((thr) => {
       if (seen.has(thr.threadId)) return;
       seen.add(thr.threadId);
-      if (locallyArchivedIds[thr.threadId] || metaById[thr.threadId]?.archivedAt) {
-        return;
-      }
       out.push(thr);
     });
     return out;
-  }, [bot.threadSummaries, bot.extraThreads, locallyArchivedIds, metaById]);
+  }, [bot.threadSummaries, bot.extraThreads]);
+
+  // Prune stale optimistic conceals whenever a fresh topology snapshot arrives.
+  useEffect(() => {
+    const rawIdSet = new Set(rawCombinedThreads.map((thr) => thr.threadId));
+    setLocallyArchivedIds((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      keys.forEach((id) => {
+        if (rawIdSet.has(id)) {
+          next[id] = prev[id]!;
+        } else {
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+
+    const activeTaskIdSet = new Set<string>();
+    (topology?.tasks ?? []).forEach((tk) => {
+      if (!isBotTaskTerminalStatus(tk.status)) {
+        activeTaskIdSet.add(tk.taskId);
+      }
+    });
+    setClosedTaskIds((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      keys.forEach((id) => {
+        if (activeTaskIdSet.has(id)) {
+          next[id] = prev[id]!;
+        } else {
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [topology?.generatedAt, rawCombinedThreads, topology?.tasks]);
+
+  // Clean deduped raw threads for this bot (respecting local archive concealment until next snapshot).
+  const allBotThreads = useMemo(
+    () =>
+      rawCombinedThreads.filter(
+        (thr) => !locallyArchivedIds[thr.threadId] && !metaById[thr.threadId]?.archivedAt,
+      ),
+    [rawCombinedThreads, locallyArchivedIds, metaById],
+  );
 
   const hostEntry = hostId ? getTeamCollabHostEntry(hostId) : null;
 
-  // Fetch ground-truth thread metadata (pinnedAt, delegationSettledAt, kind, isPrimary) from getBot.
+  // Fetch ground-truth thread metadata (pinnedAt, delegationSettledAt, kind, isPrimary, canEdit) from getBot.
   useEffect(() => {
     const seq = ++metaSeqRef.current;
+    const epoch = contextEpochRef.current;
+    const capturedKey = contextKey;
     if (!hostEntry?.getBot || !bot.botId) {
       setMetaLoaded(false);
+      setBotCanEdit(null);
       return;
     }
     void hostEntry
@@ -487,17 +625,32 @@ export function BotGraphDrawerThreadsSection({
         actorMemberId: actorMemberId ?? undefined,
       })
       .then((res) => {
-        if (!mountedRef.current || seq !== metaSeqRef.current) return;
+        if (
+          !mountedRef.current ||
+          seq !== metaSeqRef.current ||
+          contextEpochRef.current !== epoch ||
+          contextKeyRef.current !== capturedKey
+        ) {
+          return;
+        }
         if (res.found && res.summary) {
           setMetaById(buildMetaMapFromList(res.summary.threads));
+          setBotCanEdit(typeof res.summary.canEdit === "boolean" ? res.summary.canEdit : null);
           setMetaLoaded(true);
         }
       })
       .catch(() => {
-        if (!mountedRef.current || seq !== metaSeqRef.current) return;
+        if (
+          !mountedRef.current ||
+          seq !== metaSeqRef.current ||
+          contextEpochRef.current !== epoch ||
+          contextKeyRef.current !== capturedKey
+        ) {
+          return;
+        }
         setMetaLoaded(false);
       });
-  }, [hostEntry, bot.botId, actorMemberId, topology?.generatedAt, metaRefreshTick]);
+  }, [hostEntry, bot.botId, actorMemberId, contextKey, topology?.generatedAt, metaRefreshTick]);
 
   // Active linked task by threadId from topology.tasks.
   const linkedTaskByThreadId = useMemo(() => {
@@ -512,57 +665,122 @@ export function BotGraphDrawerThreadsSection({
     return out;
   }, [topology?.tasks, closedTaskIds]);
 
-  // Hydrate active delegationIds for threads that have linked active tasks via getBotTask.
-  const activeTaskThreadPairs = useMemo(
-    () =>
-      Object.entries(linkedTaskByThreadId)
-        .slice(0, 12)
-        .map(([threadId, task]) => ({ threadId, taskId: task.taskId })),
-    [linkedTaskByThreadId],
-  );
-  const activeTaskThreadPairsKey = activeTaskThreadPairs
+  const hasActiveFilter = query.trim().length > 0 || filter !== "all";
+
+  // Hydrate active delegationIds, updatedAt, and canEdit for ALL active task threads in bounded waves
+  // (prioritizing currently visible/expanded threads instead of hard-capping at 12).
+  const prioritizedTaskThreadPairs = useMemo(() => {
+    const pairs = Object.entries(linkedTaskByThreadId).map(([threadId, task]) => ({
+      threadId,
+      taskId: task.taskId,
+    }));
+    const threadById = new Map(allBotThreads.map((thr) => [thr.threadId, thr]));
+    const isExpanded = (threadId: string) => {
+      if (hasActiveFilter) return true;
+      const thr = threadById.get(threadId);
+      if (!thr) return false;
+      const group = classifyDrawerThreadGroup(thr, metaById[threadId]);
+      return !collapsedByGroup[group];
+    };
+    pairs.sort((a, b) => Number(isExpanded(b.threadId)) - Number(isExpanded(a.threadId)));
+    return pairs;
+  }, [linkedTaskByThreadId, allBotThreads, hasActiveFilter, metaById, collapsedByGroup]);
+  const prioritizedTaskThreadPairsKey = prioritizedTaskThreadPairs
     .map((p) => `${p.threadId}:${p.taskId}`)
     .join("|");
 
   useEffect(() => {
+    if (hydratedTaskTickRef.current !== metaRefreshTick) {
+      hydratedTaskTickRef.current = metaRefreshTick;
+      hydratedTaskKeysRef.current.clear();
+    }
     const seq = ++delLookupSeqRef.current;
-    if (!hostEntry?.getBotTask || !actorMemberId || activeTaskThreadPairs.length === 0) {
-      setTaskDelegationsByThreadId({});
+    const epoch = contextEpochRef.current;
+    const capturedKey = contextKey;
+    if (!hostEntry?.getBotTask || !actorMemberId || prioritizedTaskThreadPairs.length === 0) {
+      if (prioritizedTaskThreadPairs.length === 0) {
+        setTaskDelegationsByThreadId({});
+      }
       return;
     }
-    void Promise.allSettled(
-      activeTaskThreadPairs.map((pair) =>
-        hostEntry.getBotTask!({ actorMemberId, taskId: pair.taskId }).then((res) => ({
-          pair,
-          res,
-        })),
-      ),
-    ).then((results) => {
-      if (!mountedRef.current || seq !== delLookupSeqRef.current) return;
-      const next: Record<string, DrawerLinkedDelegation> = {};
+
+    const pendingPairs = prioritizedTaskThreadPairs.filter(
+      (pair) => !hydratedTaskKeysRef.current.has(`${pair.threadId}:${pair.taskId}`),
+    );
+    if (pendingPairs.length === 0) return;
+
+    const WAVE_SIZE = 8;
+    const runNextWave = async (offset: number): Promise<void> => {
+      if (
+        offset >= pendingPairs.length ||
+        !mountedRef.current ||
+        seq !== delLookupSeqRef.current ||
+        contextEpochRef.current !== epoch ||
+        contextKeyRef.current !== capturedKey
+      ) {
+        return;
+      }
+      const wave = pendingPairs.slice(offset, offset + WAVE_SIZE);
+      wave.forEach((pair) => {
+        hydratedTaskKeysRef.current.add(`${pair.threadId}:${pair.taskId}`);
+      });
+      const results = await Promise.allSettled(
+        wave.map((pair) =>
+          hostEntry.getBotTask!({ actorMemberId, taskId: pair.taskId }).then((res) => ({
+            pair,
+            res,
+          })),
+        ),
+      );
+      if (
+        !mountedRef.current ||
+        seq !== delLookupSeqRef.current ||
+        contextEpochRef.current !== epoch ||
+        contextKeyRef.current !== capturedKey
+      ) {
+        return;
+      }
+      const nextDels: Record<string, DrawerLinkedDelegation> = {};
+      const nextUpdatedAt: Record<string, string> = {};
+      const nextCanEdit: Record<string, boolean> = {};
       results.forEach((entry) => {
         if (entry.status !== "fulfilled" || !entry.value.res.found || !entry.value.res.detail) {
           return;
         }
-        const detail = entry.value.res.detail;
+        const { pair, res } = entry.value;
+        const detail = res.detail!;
+        nextUpdatedAt[pair.taskId] = detail.task.updatedAt;
+        if (typeof res.canEdit === "boolean") {
+          nextCanEdit[pair.taskId] = res.canEdit;
+        }
         const inboundMatch = (detail.delegations ?? []).find((d) =>
-          ACTIVE_DELEGATION_STATUSES.has(d.status),
+          isDrawerActiveDelegationStatus(d.status),
         );
         const outboundMatch = (detail.outboundDelegations ?? []).find((d) =>
-          ACTIVE_DELEGATION_STATUSES.has(d.status),
+          isDrawerActiveDelegationStatus(d.status),
         );
         const picked = inboundMatch ?? outboundMatch;
         if (picked) {
-          next[entry.value.pair.threadId] = {
+          nextDels[pair.threadId] = {
             delegationId: picked.delegationId,
             title: detail.task.title,
             status: picked.status,
           };
         }
       });
-      setTaskDelegationsByThreadId(next);
-    });
-  }, [hostEntry, actorMemberId, activeTaskThreadPairsKey, metaRefreshTick]);
+      if (Object.keys(nextDels).length > 0) {
+        setTaskDelegationsByThreadId((prev) => ({ ...prev, ...nextDels }));
+      }
+      if (Object.keys(nextUpdatedAt).length > 0) {
+        setTaskUpdatedAtById((prev) => ({ ...prev, ...nextUpdatedAt }));
+      }
+      if (Object.keys(nextCanEdit).length > 0) {
+        setTaskCanEditById((prev) => ({ ...prev, ...nextCanEdit }));
+      }
+      await runNextWave(offset + WAVE_SIZE);
+    };
+    void runNextWave(0);
+  }, [hostEntry, actorMemberId, contextKey, prioritizedTaskThreadPairsKey, metaRefreshTick]);
 
   // Combine edge-derived delegations and task-detail delegations (zero backend schema changes).
   const linkedDelegationByThreadId = useMemo(() => {
@@ -570,7 +788,7 @@ export function BotGraphDrawerThreadsSection({
     (topology?.edges ?? []).forEach((edge) => {
       edge.items.forEach((item) => {
         if (item.kind !== "delegation") return;
-        if (!ACTIVE_DELEGATION_STATUSES.has(item.status)) return;
+        if (!isDrawerActiveDelegationStatus(item.status)) return;
         if (terminalDelegationIds[item.id]) return;
         if (edge.toNodeKey.startsWith("thread:")) {
           const thrId = edge.toNodeKey.slice("thread:".length);
@@ -594,6 +812,14 @@ export function BotGraphDrawerThreadsSection({
     });
     return out;
   }, [topology?.edges, taskDelegationsByThreadId, terminalDelegationIds]);
+
+  const activeDelegationThreadIds = useMemo(() => {
+    const out: Record<string, boolean> = {};
+    Object.keys(linkedDelegationByThreadId).forEach((thrId) => {
+      out[thrId] = true;
+    });
+    return out;
+  }, [linkedDelegationByThreadId]);
 
   // Drive live 1-second cooldown countdown only while at least one delegation is cooling down.
   const hasActiveCooldown = useMemo(
@@ -620,8 +846,9 @@ export function BotGraphDrawerThreadsSection({
   const referenceIso = Number.isFinite(referenceMs) ? new Date(referenceMs).toISOString() : null;
 
   const counts = useMemo(
-    () => computeDrawerThreadCounts(allBotThreads, metaById, referenceMs),
-    [allBotThreads, metaById, referenceMs],
+    () =>
+      computeDrawerThreadCounts(allBotThreads, metaById, referenceMs, activeDelegationThreadIds),
+    [allBotThreads, metaById, referenceMs, activeDelegationThreadIds],
   );
 
   const visibleThreads = useMemo(
@@ -644,23 +871,32 @@ export function BotGraphDrawerThreadsSection({
       other: [],
     };
     visibleThreads.forEach((thr) => {
-      const group = classifyDrawerThreadGroup(thr, metaById[thr.threadId]);
+      const group = classifyDrawerThreadGroup(
+        thr,
+        metaById[thr.threadId],
+        Boolean(activeDelegationThreadIds[thr.threadId]),
+      );
       buckets[group].push(thr);
     });
     return buckets;
-  }, [visibleThreads, metaById]);
+  }, [visibleThreads, metaById, activeDelegationThreadIds]);
 
   const hasLoadedThreads = allBotThreads.length > 0;
+  // Only subtract locally archived IDs that are still present in the raw snapshot to prevent double deduction.
+  const stillInSnapshotArchivedCount = rawCombinedThreads.filter(
+    (thr) => locallyArchivedIds[thr.threadId],
+  ).length;
   const threadSectionCount = hasLoadedThreads
-    ? Math.max(bot.activeThreadCount - Object.keys(locallyArchivedIds).length, allBotThreads.length)
+    ? Math.max(bot.activeThreadCount - stillInSnapshotArchivedCount, allBotThreads.length)
     : 0;
   const pendingHeaderCount = counts.actionNeeded;
   const archivableHeaderCount = counts.archivable;
   const truncatedCount = hasLoadedThreads
     ? Math.max(0, threadSectionCount - allBotThreads.length)
     : 0;
-  const hasActiveFilter = query.trim().length > 0 || filter !== "all";
+  const canEditBot = botCanEdit !== false;
   const canBatchArchive =
+    canEditBot &&
     metaLoaded &&
     counts.settledBatchCount > 0 &&
     Boolean(hostEntry?.batchArchiveBotThreads) &&
@@ -671,6 +907,67 @@ export function BotGraphDrawerThreadsSection({
     onMutated();
   }, [onMutated]);
 
+  const isCurrentContext = (epoch: number, key: string): boolean =>
+    mountedRef.current && contextEpochRef.current === epoch && contextKeyRef.current === key;
+
+  const handleOpenCloseTaskConfirm = (task: BotGraphTopologyTaskNode) => {
+    setConfirmError(null);
+    const cachedUpdatedAt = taskUpdatedAtById[task.taskId];
+    const token = ++confirmTokenRef.current;
+    const epoch = contextEpochRef.current;
+    const capturedKey = contextKey;
+    if (cachedUpdatedAt || !hostEntry?.getBotTask || !actorMemberId) {
+      setConfirmState({
+        kind: "close_task",
+        task,
+        ...(cachedUpdatedAt ? { expectedUpdatedAt: cachedUpdatedAt } : {}),
+      });
+      return;
+    }
+    setConfirmState({
+      kind: "close_task",
+      task,
+      loadingVersion: true,
+    });
+    void hostEntry
+      .getBotTask({ actorMemberId, taskId: task.taskId })
+      .then((fresh) => {
+        if (!isCurrentContext(epoch, capturedKey) || confirmTokenRef.current !== token) {
+          return;
+        }
+        if (fresh.found && fresh.detail) {
+          const freshUpdatedAt = fresh.detail.task.updatedAt;
+          setTaskUpdatedAtById((prev) => ({ ...prev, [task.taskId]: freshUpdatedAt }));
+          if (typeof fresh.canEdit === "boolean") {
+            setTaskCanEditById((prev) => ({ ...prev, [task.taskId]: fresh.canEdit }));
+          }
+          if (isBotTaskTerminalStatus(fresh.detail.task.status)) {
+            setClosedTaskIds((prev) => ({ ...prev, [task.taskId]: true }));
+            const settledMsg = t("botGraph.errConflictAlreadySettled");
+            setConfirmError(settledMsg);
+            setSectionError(settledMsg);
+            setConfirmState({ kind: "close_task", task, loadingVersion: false });
+            refreshAfterMutationOrError();
+            return;
+          }
+          setConfirmState({
+            kind: "close_task",
+            task,
+            expectedUpdatedAt: freshUpdatedAt,
+            loadingVersion: false,
+          });
+          return;
+        }
+        setConfirmState({ kind: "close_task", task, loadingVersion: false });
+      })
+      .catch(() => {
+        if (!isCurrentContext(epoch, capturedKey) || confirmTokenRef.current !== token) {
+          return;
+        }
+        setConfirmState({ kind: "close_task", task, loadingVersion: false });
+      });
+  };
+
   const handleTogglePin = async (thr: BotGraphBotThreadSummary) => {
     if (busyPinThreadId !== null) return;
     if (!actorMemberId) {
@@ -678,6 +975,9 @@ export function BotGraphDrawerThreadsSection({
       return;
     }
     if (!hostEntry?.updateBotThread) return;
+    const epoch = contextEpochRef.current;
+    const capturedKey = contextKey;
+    const token = ++pinTokenRef.current;
     const currentlyPinned = Boolean(metaById[thr.threadId]?.pinnedAt);
     const nextPinned = !currentlyPinned;
     setBusyPinThreadId(thr.threadId);
@@ -689,7 +989,7 @@ export function BotGraphDrawerThreadsSection({
         actorMemberId,
         pinned: nextPinned,
       });
-      if (!mountedRef.current) return;
+      if (!isCurrentContext(epoch, capturedKey) || pinTokenRef.current !== token) return;
       setMetaById(buildMetaMapFromList(res.activeThreads));
       setMetaLoaded(true);
       emitToast(
@@ -698,13 +998,13 @@ export function BotGraphDrawerThreadsSection({
       );
       onMutated();
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!isCurrentContext(epoch, capturedKey) || pinTokenRef.current !== token) return;
       const msg = resolveErrorText(err);
       setSectionError(msg);
       emitToast("bad", msg);
       refreshAfterMutationOrError();
     } finally {
-      if (mountedRef.current) {
+      if (isCurrentContext(epoch, capturedKey) && pinTokenRef.current === token) {
         setBusyPinThreadId(null);
       }
     }
@@ -719,6 +1019,9 @@ export function BotGraphDrawerThreadsSection({
       return;
     }
     if (!hostEntry?.nudgeBotDelegation) return;
+    const epoch = contextEpochRef.current;
+    const capturedKey = contextKey;
+    const token = ++nudgeTokenRef.current;
     setBusyNudgeDelId(delegation.delegationId);
     setSectionError(null);
     try {
@@ -726,7 +1029,7 @@ export function BotGraphDrawerThreadsSection({
         delegationId: delegation.delegationId,
         actorMemberId,
       });
-      if (!mountedRef.current) return;
+      if (!isCurrentContext(epoch, capturedKey) || nudgeTokenRef.current !== token) return;
       if (res.action === "nudged") {
         if (
           typeof res.retryAfterMs === "number" &&
@@ -774,13 +1077,13 @@ export function BotGraphDrawerThreadsSection({
         refreshAfterMutationOrError();
       }
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!isCurrentContext(epoch, capturedKey) || nudgeTokenRef.current !== token) return;
       const msg = resolveErrorText(err);
       setSectionError(msg);
       emitToast("bad", msg);
       refreshAfterMutationOrError();
     } finally {
-      if (mountedRef.current) {
+      if (isCurrentContext(epoch, capturedKey) && nudgeTokenRef.current === token) {
         setBusyNudgeDelId(null);
       }
     }
@@ -788,37 +1091,42 @@ export function BotGraphDrawerThreadsSection({
 
   const handleConfirmSubmit = async () => {
     if (!confirmState || submittingRef.current) return;
+    if (confirmState.kind === "close_task" && confirmState.loadingVersion) return;
     if (!actorMemberId) {
       const msg = t("botGraph.botThreadsErrMissingActor");
       setConfirmError(msg);
       setSectionError(msg);
       return;
     }
+    const epoch = contextEpochRef.current;
+    const capturedKey = contextKey;
+    const token = ++confirmTokenRef.current;
+    const activeConfirm = confirmState;
     submittingRef.current = true;
     setConfirmSubmitting(true);
     setConfirmError(null);
     setSectionError(null);
 
     try {
-      if (confirmState.kind === "archive_thread") {
+      if (activeConfirm.kind === "archive_thread") {
         if (!hostEntry?.updateBotThread) {
           throw new Error("Thread archive RPC unavailable");
         }
-        const targetId = confirmState.thread.threadId;
+        const targetId = activeConfirm.thread.threadId;
         const res = await hostEntry.updateBotThread({
           botId: bot.botId,
           threadId: targetId,
           actorMemberId,
           archived: true,
         });
-        if (!mountedRef.current) return;
+        if (!isCurrentContext(epoch, capturedKey) || confirmTokenRef.current !== token) return;
         setLocallyArchivedIds((prev) => ({ ...prev, [targetId]: true }));
         setMetaById(buildMetaMapFromList(res.activeThreads));
         setMetaLoaded(true);
         setConfirmState(null);
         emitToast("ok", t("botGraph.botThreadsToastArchived"));
         onMutated();
-      } else if (confirmState.kind === "batch_archive_settled") {
+      } else if (activeConfirm.kind === "batch_archive_settled") {
         if (!hostEntry?.batchArchiveBotThreads) {
           throw new Error("Batch archive RPC unavailable");
         }
@@ -828,7 +1136,7 @@ export function BotGraphDrawerThreadsSection({
           mode: { kind: "settled" },
           reason: "user",
         });
-        if (!mountedRef.current) return;
+        if (!isCurrentContext(epoch, capturedKey) || confirmTokenRef.current !== token) return;
         setLocallyArchivedIds((prev) => {
           const next = { ...prev };
           res.archivedThreadIds.forEach((id) => {
@@ -846,54 +1154,54 @@ export function BotGraphDrawerThreadsSection({
           });
           setSectionError(partialMsg);
           emitToast("warn", partialMsg);
+          onMutated();
+        } else if (res.archivedThreadIds.length === 0) {
+          const emptyMsg = t("botGraph.botThreadsToastBatchEmpty");
+          setSectionError(emptyMsg);
+          emitToast("warn", emptyMsg);
+          refreshAfterMutationOrError();
         } else {
+          const archivedCount = res.archivedThreadIds.length;
           emitToast(
             "ok",
-            t("botGraph.botThreadsToastBatchArchived", { count: res.archivedThreadIds.length }),
+            t(
+              archivedCount === 1
+                ? "botGraph.botThreadsToastBatchArchivedOne"
+                : "botGraph.botThreadsToastBatchArchived",
+              { count: archivedCount },
+            ),
           );
+          onMutated();
         }
-        onMutated();
-      } else if (confirmState.kind === "close_task") {
+      } else if (activeConfirm.kind === "close_task") {
         if (!hostEntry?.taskAction) {
           throw new Error("Task action RPC unavailable");
         }
-        const targetTask = confirmState.task;
-        let expectedUpdatedAt: string | undefined;
-        if (hostEntry.getBotTask) {
-          const fresh = await hostEntry.getBotTask({ actorMemberId, taskId: targetTask.taskId });
-          if (fresh.found && fresh.detail) {
-            if (isBotTaskTerminalStatus(fresh.detail.task.status)) {
-              setClosedTaskIds((prev) => ({ ...prev, [targetTask.taskId]: true }));
-              const settledMsg = t("botGraph.errConflictAlreadySettled");
-              setConfirmError(settledMsg);
-              setSectionError(settledMsg);
-              refreshAfterMutationOrError();
-              return;
-            }
-            expectedUpdatedAt = fresh.detail.task.updatedAt;
-          }
-        }
+        if (!isCurrentContext(epoch, capturedKey) || confirmTokenRef.current !== token) return;
+        const targetTask = activeConfirm.task;
+        // Pass the version frozen when the dialog opened so concurrent writes fail with CONFLICT_STALE_VERSION.
+        const expectedUpdatedAt = activeConfirm.expectedUpdatedAt;
         await hostEntry.taskAction({
           actorMemberId,
           taskId: targetTask.taskId,
           action: "close",
           ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
         });
-        if (!mountedRef.current) return;
+        if (!isCurrentContext(epoch, capturedKey) || confirmTokenRef.current !== token) return;
         setClosedTaskIds((prev) => ({ ...prev, [targetTask.taskId]: true }));
         setConfirmState(null);
         emitToast("ok", t("botGraph.botThreadsToastTaskClosed"));
         onMutated();
-      } else if (confirmState.kind === "cancel_delegation") {
+      } else if (activeConfirm.kind === "cancel_delegation") {
         if (!hostEntry?.cancelBotDelegation) {
           throw new Error("Cancel delegation RPC unavailable");
         }
-        const targetDel = confirmState.delegation;
+        const targetDel = activeConfirm.delegation;
         const res = await hostEntry.cancelBotDelegation({
           delegationId: targetDel.delegationId,
           actorMemberId,
         });
-        if (!mountedRef.current) return;
+        if (!isCurrentContext(epoch, capturedKey) || confirmTokenRef.current !== token) return;
         if (!res.found) {
           setTerminalDelegationIds((prev) => ({ ...prev, [targetDel.delegationId]: true }));
           const notFoundMsg = t("botGraph.botThreadsErrDelegationNotFound");
@@ -914,15 +1222,15 @@ export function BotGraphDrawerThreadsSection({
         refreshAfterMutationOrError();
       }
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!isCurrentContext(epoch, capturedKey) || confirmTokenRef.current !== token) return;
       const msg = resolveErrorText(err);
       setConfirmError(msg);
       setSectionError(msg);
       emitToast("bad", msg);
       refreshAfterMutationOrError();
     } finally {
-      submittingRef.current = false;
-      if (mountedRef.current) {
+      if (isCurrentContext(epoch, capturedKey) && confirmTokenRef.current === token) {
+        submittingRef.current = false;
         setConfirmSubmitting(false);
       }
     }
@@ -955,13 +1263,32 @@ export function BotGraphDrawerThreadsSection({
       submitLabel = t("botGraph.botThreadsConfirmArchiveSubmit");
     } else if (confirmState.kind === "batch_archive_settled") {
       title = t("botGraph.botThreadsBatchArchiveTitle");
-      body =
+      const baseBody =
         confirmState.extraNonDelegationCount > 0
-          ? t("botGraph.botThreadsBatchArchiveBodyExtra", {
-              count: confirmState.count,
-              other: confirmState.extraNonDelegationCount,
-            })
-          : t("botGraph.botThreadsBatchArchiveBody", { count: confirmState.count });
+          ? t(
+              confirmState.count === 1
+                ? "botGraph.botThreadsBatchArchiveBodyExtraOne"
+                : "botGraph.botThreadsBatchArchiveBodyExtra",
+              {
+                count: confirmState.count,
+                other: confirmState.extraNonDelegationCount,
+              },
+            )
+          : t(
+              confirmState.count === 1
+                ? "botGraph.botThreadsBatchArchiveBodyOne"
+                : "botGraph.botThreadsBatchArchiveBody",
+              { count: confirmState.count },
+            );
+      body =
+        confirmState.outsideListCount > 0
+          ? `${baseBody} ${t(
+              confirmState.outsideListCount === 1
+                ? "botGraph.botThreadsBatchArchiveOutsideNoteOne"
+                : "botGraph.botThreadsBatchArchiveOutsideNote",
+              { outside: confirmState.outsideListCount },
+            )}`
+          : baseBody;
       submitLabel = t("botGraph.botThreadsConfirmArchiveSubmit");
     } else if (confirmState.kind === "close_task") {
       title = t("botGraph.botThreadsCloseTaskConfirmTitle");
@@ -1051,8 +1378,18 @@ export function BotGraphDrawerThreadsSection({
               <Pressable
                 testID="bot-graph-threads-confirm-submit-btn"
                 accessibilityRole="button"
-                accessibilityState={{ disabled: confirmSubmitting, busy: confirmSubmitting }}
-                disabled={confirmSubmitting}
+                accessibilityState={{
+                  disabled:
+                    confirmSubmitting ||
+                    (confirmState.kind === "close_task" && Boolean(confirmState.loadingVersion)),
+                  busy:
+                    confirmSubmitting ||
+                    (confirmState.kind === "close_task" && Boolean(confirmState.loadingVersion)),
+                }}
+                disabled={
+                  confirmSubmitting ||
+                  (confirmState.kind === "close_task" && Boolean(confirmState.loadingVersion))
+                }
                 onPress={() => {
                   void handleConfirmSubmit();
                 }}
@@ -1061,11 +1398,18 @@ export function BotGraphDrawerThreadsSection({
                   {
                     borderColor: submitBg,
                     backgroundColor: submitBg,
-                    opacity: confirmSubmitting ? 0.72 : 1,
+                    opacity:
+                      confirmSubmitting ||
+                      (confirmState.kind === "close_task" && Boolean(confirmState.loadingVersion))
+                        ? 0.72
+                        : 1,
                   },
                 ]}
               >
-                {confirmSubmitting ? <Loading /> : null}
+                {confirmSubmitting ||
+                (confirmState.kind === "close_task" && Boolean(confirmState.loadingVersion)) ? (
+                  <Loading />
+                ) : null}
                 <Text style={{ fontSize: 12, fontWeight: "600", color: submitFg }}>
                   {confirmSubmitting ? t("botGraph.botThreadsConfirmSubmitting") : submitLabel}
                 </Text>
@@ -1243,7 +1587,7 @@ export function BotGraphDrawerThreadsSection({
             </Text>
           </Pressable>
 
-          {hostEntry?.updateBotThread ? (
+          {canEditBot && hostEntry?.updateBotThread ? (
             <Pressable
               testID={`bot-graph-drawer-pin-thread-${thr.threadId}`}
               accessibilityRole="button"
@@ -1281,10 +1625,15 @@ export function BotGraphDrawerThreadsSection({
             </Pressable>
           ) : null}
 
-          {linkedDelegation && hostEntry?.nudgeBotDelegation ? (
+          {canEditBot && linkedDelegation && hostEntry?.nudgeBotDelegation ? (
             <Pressable
               testID={`bot-graph-drawer-nudge-thread-${thr.threadId}`}
               accessibilityRole="button"
+              accessibilityLabel={
+                cooldownSec > 0
+                  ? t("botGraph.botThreadActionNudgeCooldownA11y", { seconds: cooldownSec })
+                  : t("botGraph.botThreadActionNudge")
+              }
               accessibilityState={{ disabled: isNudging || cooldownSec > 0 }}
               disabled={isNudging || cooldownSec > 0}
               hitSlop={4}
@@ -1294,6 +1643,7 @@ export function BotGraphDrawerThreadsSection({
               style={[
                 styles.smallBtn,
                 !wideDesktop && styles.compactTouchBtn,
+                cooldownSec > 0 && styles.cooldownCompactBtn,
                 {
                   borderColor: theme.colors.border,
                   backgroundColor: theme.colors.surface1,
@@ -1322,12 +1672,13 @@ export function BotGraphDrawerThreadsSection({
             </Pressable>
           ) : null}
 
-          {hostEntry?.updateBotThread && !isPrimary ? (
+          {canEditBot && hostEntry?.updateBotThread && !isPrimary ? (
             <Pressable
               testID={`bot-graph-drawer-archive-thread-${thr.threadId}`}
               accessibilityRole="button"
               hitSlop={4}
               onPress={() => {
+                confirmTokenRef.current += 1;
                 setConfirmError(null);
                 setConfirmState({ kind: "archive_thread", thread: thr });
               }}
@@ -1344,15 +1695,14 @@ export function BotGraphDrawerThreadsSection({
             </Pressable>
           ) : null}
 
-          {linkedTask && hostEntry?.taskAction ? (
+          {linkedTask &&
+          hostEntry?.taskAction &&
+          (taskCanEditById[linkedTask.taskId] ?? canEditBot) !== false ? (
             <Pressable
               testID={`bot-graph-drawer-close-task-${thr.threadId}`}
               accessibilityRole="button"
               hitSlop={4}
-              onPress={() => {
-                setConfirmError(null);
-                setConfirmState({ kind: "close_task", task: linkedTask });
-              }}
+              onPress={() => handleOpenCloseTaskConfirm(linkedTask)}
               style={[
                 styles.smallBtn,
                 !wideDesktop && styles.compactTouchBtn,
@@ -1369,12 +1719,13 @@ export function BotGraphDrawerThreadsSection({
             </Pressable>
           ) : null}
 
-          {linkedDelegation && hostEntry?.cancelBotDelegation ? (
+          {canEditBot && linkedDelegation && hostEntry?.cancelBotDelegation ? (
             <Pressable
               testID={`bot-graph-drawer-cancel-del-${thr.threadId}`}
               accessibilityRole="button"
               hitSlop={4}
               onPress={() => {
+                confirmTokenRef.current += 1;
                 setConfirmError(null);
                 setConfirmState({
                   kind: "cancel_delegation",
@@ -1441,7 +1792,7 @@ export function BotGraphDrawerThreadsSection({
           </Text>
         </View>
 
-        {hasLoadedThreads ? (
+        {hasLoadedThreads && canEditBot ? (
           <Pressable
             testID="bot-graph-drawer-batch-archive-btn"
             accessibilityRole="button"
@@ -1449,11 +1800,13 @@ export function BotGraphDrawerThreadsSection({
             disabled={!canBatchArchive}
             onPress={() => {
               if (!canBatchArchive) return;
+              confirmTokenRef.current += 1;
               setConfirmError(null);
               setConfirmState({
                 kind: "batch_archive_settled",
                 count: counts.settledBatchCount,
                 extraNonDelegationCount: counts.humanReadyCount,
+                outsideListCount: counts.settledOutsideListCount,
               });
             }}
             style={[
@@ -1719,8 +2072,10 @@ export function BotGraphDrawerThreadsSection({
                       accessibilityLabel={t("botGraph.botThreadsGroupToggleA11y", {
                         label: groupLabel,
                       })}
-                      accessibilityState={{ expanded: !isCollapsed }}
+                      accessibilityState={{ expanded: !isCollapsed, disabled: hasActiveFilter }}
+                      disabled={hasActiveFilter}
                       onPress={() => {
+                        if (hasActiveFilter) return;
                         setCollapsedByGroup((prev) => ({
                           ...prev,
                           [group]: !prev[group],
@@ -1734,11 +2089,13 @@ export function BotGraphDrawerThreadsSection({
                         },
                       ]}
                     >
-                      <Icon
-                        name={isCollapsed ? "ChevronRight" : "ChevronDown"}
-                        size={12}
-                        color={theme.colors.foregroundMuted}
-                      />
+                      {hasActiveFilter ? null : (
+                        <Icon
+                          name={isCollapsed ? "ChevronRight" : "ChevronDown"}
+                          size={12}
+                          color={theme.colors.foregroundMuted}
+                        />
+                      )}
                       <View style={[styles.statusDot, { backgroundColor: groupColor }]} />
                       <Text
                         style={{
@@ -1760,7 +2117,12 @@ export function BotGraphDrawerThreadsSection({
                             { fontSize: 10, color: theme.colors.foregroundMuted },
                           ]}
                         >
-                          {t("botGraph.botThreadsGroupOver48hHint", { count: over48hInGroup })}
+                          {t(
+                            over48hInGroup === 1
+                              ? "botGraph.botThreadsGroupOver48hHintOne"
+                              : "botGraph.botThreadsGroupOver48hHint",
+                            { count: over48hInGroup },
+                          )}
                         </Text>
                       ) : null}
                       <View
@@ -1976,6 +2338,9 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     paddingHorizontal: 8,
     paddingVertical: 4,
+  },
+  cooldownCompactBtn: {
+    paddingHorizontal: 6,
   },
   compactTouchBtn: {
     minHeight: 36,

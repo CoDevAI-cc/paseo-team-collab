@@ -13,10 +13,12 @@ import type {
 } from "../shared/contracts.js";
 import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import {
+  ACTIVE_DELEGATION_STATUSES,
   classifyDrawerThreadGroup,
   computeDrawerThreadCounts,
   filterAndSortDrawerThreads,
   isDrawerThreadOver48h,
+  isThreadSettledDelegationCandidate,
   THREAD_OVER_48H_MS,
   type DrawerThreadMetadata,
 } from "../client/bot-graph-drawer-threads-section.js";
@@ -413,6 +415,7 @@ describe("PR-B drawer triage helpers & UI governance", () => {
       over48h: 2,
       other: 1,
       settledBatchCount: 2,
+      settledOutsideListCount: 0,
       humanReadyCount: 1,
     });
 
@@ -692,7 +695,8 @@ describe("PR-B drawer triage helpers & UI governance", () => {
     });
     const nudgeBtn = findByTestId(tree.root, "bot-graph-drawer-nudge-thread-thr-run");
     expect(nudgeBtn.props.disabled).toBe(true);
-    expect(collectText(nudgeBtn).join("")).toContain("冷却");
+    expect(collectText(nudgeBtn).join("")).toMatch(/\d+s 冷却/);
+    expect(nudgeBtn.props.accessibilityLabel).toMatch(/催办冷却中，剩余 \d+ 秒/);
 
     // 3. Batch archive settled modal shows exact settled count (2) + extra non-delegation note (1)
     await act(async () => {
@@ -810,5 +814,670 @@ describe("PR-B drawer triage helpers & UI governance", () => {
       findByTestId(tree.root, "bot-graph-drawer-edge-show-all-btn").props.onPress();
     });
     expect(onClearEdgeFilter).toHaveBeenCalledTimes(1);
+  });
+
+  it("covers R1 #2/#3: excludes unsafe states & active delegations from settled count, counts outside-list settled threads, and treats needs_input/waiting_permission as active", async () => {
+    expect(ACTIVE_DELEGATION_STATUSES.has("needs_input")).toBe(true);
+    expect(ACTIVE_DELEGATION_STATUSES.has("waiting_permission")).toBe(true);
+
+    const thrDelegWaiting = makeThread({
+      threadId: "thr-dw",
+      kind: "delegation",
+      lifecycleState: "ready_to_archive",
+      runtimeStatus: "delegation_waiting",
+    });
+    const thrNeedsInput = makeThread({
+      threadId: "thr-ni",
+      kind: "delegation",
+      lifecycleState: "ready_to_archive",
+      runtimeStatus: "needs_input",
+      needsReply: true,
+    });
+    const thrError = makeThread({
+      threadId: "thr-err",
+      kind: "delegation",
+      lifecycleState: "ready_to_archive",
+      runtimeStatus: "error",
+    });
+    const thrClean = makeThread({
+      threadId: "thr-clean",
+      kind: "delegation",
+      lifecycleState: "ready_to_archive",
+      runtimeStatus: "idle",
+    });
+    const baseMeta: DrawerThreadMetadata = {
+      pinnedAt: null,
+      delegationSettledAt: pastIso(60),
+      archivedAt: null,
+      isPrimary: false,
+      kind: "delegation",
+    };
+
+    expect(isThreadSettledDelegationCandidate(thrDelegWaiting, baseMeta)).toBe(false);
+    expect(isThreadSettledDelegationCandidate(thrNeedsInput, baseMeta)).toBe(false);
+    expect(isThreadSettledDelegationCandidate(thrError, baseMeta)).toBe(false);
+    expect(isThreadSettledDelegationCandidate(thrClean, baseMeta, true)).toBe(false);
+    expect(
+      isThreadSettledDelegationCandidate(thrClean, { ...baseMeta, lastTurnAsksUser: true }),
+    ).toBe(false);
+    expect(isThreadSettledDelegationCandidate(thrClean, baseMeta)).toBe(true);
+
+    // Extra settled delegation outside drawer slice is counted in settledBatchCount
+    const counts = computeDrawerThreadCounts(
+      [thrDelegWaiting, thrClean],
+      {
+        "thr-dw": baseMeta,
+        "thr-clean": baseMeta,
+        "thr-outside-51": { ...baseMeta, liveStatus: "idle" },
+      },
+      BASE_MS,
+    );
+    expect(counts.settledBatchCount).toBe(2);
+    expect(counts.settledOutsideListCount).toBe(1);
+
+    // Edge delegations with needs_input and waiting_permission render nudge/cancel buttons
+    setPlatformOs("web");
+    const { bot, topology, fullThreads } = buildFixture();
+    const tPerm = makeThread({
+      threadId: "thr-perm-del",
+      title: "Permission delegation",
+      kind: "delegation",
+      runtimeStatus: "waiting_permission",
+    });
+    const tInput = makeThread({
+      threadId: "thr-input-del",
+      title: "Needs input delegation",
+      kind: "delegation",
+      runtimeStatus: "needs_input",
+      needsReply: true,
+    });
+    const botWithDels: BotGraphTopologyBotNode = {
+      ...bot,
+      activeThreadCount: 2,
+      threadSummaries: [tPerm, tInput],
+      extraThreads: [],
+    };
+    const topoWithDels: BotGraphTopologyPayload = {
+      ...topology,
+      bots: [botWithDels],
+      edges: [
+        {
+          edgeKey: "e:perm",
+          kind: "delegation",
+          layer: "active",
+          fromNodeKey: "bot:acme-coo",
+          toNodeKey: "thread:thr-perm-del",
+          count: 1,
+          severity: "danger",
+          rootTaskIds: [],
+          items: [
+            {
+              kind: "delegation",
+              id: "del-perm",
+              title: "Perm del",
+              status: "waiting_permission",
+              rootTaskId: null,
+              createdAt: pastIso(5),
+            },
+          ],
+        },
+        {
+          edgeKey: "e:input",
+          kind: "delegation",
+          layer: "active",
+          fromNodeKey: "bot:acme-coo",
+          toNodeKey: "thread:thr-input-del",
+          count: 1,
+          severity: "warning",
+          rootTaskIds: [],
+          items: [
+            {
+              kind: "delegation",
+              id: "del-input",
+              title: "Input del",
+              status: "needs_input",
+              rootTaskId: null,
+              createdAt: pastIso(5),
+            },
+          ],
+        },
+      ],
+    };
+
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(async () => ({}) as never),
+      fetchSnapshot: vi.fn(async () => ({}) as never),
+      getBot: vi.fn(async () => ({
+        found: true,
+        summary: {
+          hostId: "mac-studio-01",
+          status: "needs_input" as const,
+          unreadCount: 0,
+          activeThreadCount: fullThreads.length + 1,
+          canEdit: true,
+          threads: [
+            makeFullThreadMeta(tPerm),
+            makeFullThreadMeta(tInput),
+            makeFullThreadMeta(thrClean, { delegationSettledAt: pastIso(60) }),
+          ],
+          bot: { id: bot.botId, name: bot.name } as never,
+        } as never,
+      })),
+      batchArchiveBotThreads: vi.fn(async () => ({
+        ok: true,
+        archivedThreadIds: [],
+        failed: [],
+        activeThreads: [makeFullThreadMeta(tPerm), makeFullThreadMeta(tInput)],
+        archivedThreads: [],
+      })),
+      nudgeBotDelegation: vi.fn(async () => ({
+        ok: true,
+        found: true,
+        delegation: null,
+        action: "nudged" as const,
+      })),
+      cancelBotDelegation: vi.fn(async () => ({
+        ok: true,
+        found: true,
+        delegation: null,
+        canceled: true,
+        alreadyTerminal: false,
+      })),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      latestSnapshot: null,
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: botWithDels }}
+          hostId="mac-studio-01"
+          actorMemberId="acme-owner"
+          topology={topoWithDels}
+          flow={null}
+          wideDesktop
+          theme={DARK_THEME}
+          layout={{ compact: false, platform: "web" }}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    expect(findByTestId(tree.root, "bot-graph-drawer-nudge-thread-thr-perm-del")).toBeDefined();
+    expect(findByTestId(tree.root, "bot-graph-drawer-cancel-del-thr-perm-del")).toBeDefined();
+    expect(findByTestId(tree.root, "bot-graph-drawer-nudge-thread-thr-input-del")).toBeDefined();
+    expect(findByTestId(tree.root, "bot-graph-drawer-cancel-del-thr-input-del")).toBeDefined();
+
+    // Outside-list settled thread note shown in batch modal + empty batch result emits warn toast (not green)
+    await act(async () => {
+      findByTestId(tree.root, "bot-graph-drawer-batch-archive-btn").props.onPress();
+      await flush();
+    });
+    expect(
+      collectText(findByTestId(tree.root, "bot-graph-threads-confirm-text")).join(""),
+    ).toContain("其中 1 条不在当前展示列表中");
+    await act(async () => {
+      findByTestId(tree.root, "bot-graph-threads-confirm-submit-btn").props.onPress();
+      await flush();
+    });
+    expect(
+      collectText(findByTestId(tree.root, "bot-graph-drawer-threads-error")).join(""),
+    ).toContain("没有符合条件的已完结委派线程");
+    expect(toastShowSpy).toHaveBeenCalledWith(
+      "没有符合条件的已完结委派线程",
+      expect.objectContaining({ variant: "warning" }),
+    );
+  });
+
+  it("covers R1 #1/#4/#5: guards cross-bot async writes, avoids double archive deduction, and freezes expectedUpdatedAt on close_task open", async () => {
+    setPlatformOs("web");
+    const { bot, topology, fullThreads } = buildFixture();
+    let resolveStalePin!: (val: unknown) => void;
+    const stalePinPromise = new Promise((resolve) => {
+      resolveStalePin = resolve;
+    });
+
+    const botB: BotGraphTopologyBotNode = {
+      ...bot,
+      nodeKey: "bot:acme-cto",
+      botId: "acme-cto",
+      name: "Acme CTO",
+      activeThreadCount: 1,
+      threadSummaries: [
+        makeThread({
+          threadId: "thr-cto-1",
+          botId: "acme-cto",
+          title: "CTO thread",
+          isPrimary: true,
+        }),
+      ],
+      extraThreads: [],
+    };
+
+    const updateBotThread = vi.fn(
+      (input: { botId: string; threadId: string; pinned?: boolean }) => {
+        if (input.botId === "acme-ops" && input.pinned !== undefined) {
+          return stalePinPromise as never;
+        }
+        return Promise.resolve({
+          ok: true,
+          thread: fullThreads[0]!,
+          activeThreads:
+            input.botId === "acme-cto"
+              ? [makeFullThreadMeta(botB.threadSummaries[0]!)]
+              : fullThreads.filter((thr) => thr.threadId !== input.threadId),
+          archivedThreads: [],
+        });
+      },
+    );
+
+    let getBotTaskCall = 0;
+    const getBotTask = vi.fn(async () => {
+      getBotTaskCall += 1;
+      return {
+        found: true,
+        canEdit: true,
+        detail: {
+          task: {
+            taskId: "tsk-ops-1",
+            rootTaskId: "tsk-ops-1",
+            title: "Rotate staging token",
+            status: "blocked",
+            ownerBotId: "acme-ops",
+            createdAt: BASE_ISO,
+            updatedAt:
+              getBotTaskCall === 1 ? "2026-12-31T07:50:00.000Z" : "2026-12-31T07:59:00.000Z",
+          },
+          events: [],
+          links: [],
+          childTasks: [],
+          deliverables: [],
+          completedItems: [],
+          delegations: [],
+          outboundDelegations: [],
+          decisions: [],
+        } as never,
+      };
+    });
+    const taskAction = vi.fn(async () => ({
+      ok: true,
+      task: {} as never,
+      action: "close" as const,
+      previousStatus: "blocked" as const,
+      previousOwnerBotId: "acme-ops",
+      eventId: "evt-1",
+      replayed: false,
+    }));
+
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(async () => ({}) as never),
+      fetchSnapshot: vi.fn(async () => ({}) as never),
+      getBot: vi.fn(async (input) => ({
+        found: true,
+        summary: {
+          hostId: "mac-studio-01",
+          status: "idle" as const,
+          unreadCount: 0,
+          activeThreadCount: input.botId === "acme-cto" ? 1 : fullThreads.length,
+          canEdit: true,
+          threads:
+            input.botId === "acme-cto"
+              ? [makeFullThreadMeta(botB.threadSummaries[0]!)]
+              : fullThreads,
+          bot: { id: input.botId, name: input.botId } as never,
+        } as never,
+      })),
+      updateBotThread,
+      getBotTask,
+      taskAction,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      latestSnapshot: null,
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot }}
+          hostId="mac-studio-01"
+          actorMemberId="acme-owner"
+          topology={topology}
+          flow={null}
+          wideDesktop
+          theme={DARK_THEME}
+          layout={{ compact: false, platform: "web" }}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    // #5 Frozen expectedUpdatedAt: modal captures v1 even if backend moves to v2 before confirm submit
+    await act(async () => {
+      findByTestId(tree.root, "bot-graph-drawer-close-task-thr-action").props.onPress();
+      await flush();
+    });
+    // Simulate backend update while modal is open
+    await act(async () => {
+      await getBotTask();
+    });
+    await act(async () => {
+      findByTestId(tree.root, "bot-graph-threads-confirm-submit-btn").props.onPress();
+      await flush();
+    });
+    expect(taskAction).toHaveBeenCalledWith({
+      actorMemberId: "acme-owner",
+      taskId: "tsk-ops-1",
+      action: "close",
+      expectedUpdatedAt: "2026-12-31T07:50:00.000Z",
+    });
+
+    // #4 No double deduction after snapshot updates with archived thread removed
+    await act(async () => {
+      findByTestId(tree.root, "bot-graph-drawer-archive-thread-thr-other-pinned").props.onPress();
+      await flush();
+    });
+    await act(async () => {
+      findByTestId(tree.root, "bot-graph-threads-confirm-submit-btn").props.onPress();
+      await flush();
+    });
+    expect(
+      collectText(findByTestId(tree.root, "bot-graph-drawer-bot-threads-count")).join(""),
+    ).toBe("5");
+    const nextBot: BotGraphTopologyBotNode = {
+      ...bot,
+      activeThreadCount: 5,
+      threadSummaries: bot.threadSummaries.filter((t) => t.threadId !== "thr-other-pinned"),
+      extraThreads: bot.extraThreads.filter((t) => t.threadId !== "thr-other-pinned"),
+    };
+    await act(async () => {
+      tree.update(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: nextBot }}
+          hostId="mac-studio-01"
+          actorMemberId="acme-owner"
+          topology={{ ...topology, generatedAt: "2026-12-31T08:01:00.000Z", bots: [nextBot] }}
+          flow={null}
+          wideDesktop
+          theme={DARK_THEME}
+          layout={{ compact: false, platform: "web" }}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      collectText(findByTestId(tree.root, "bot-graph-drawer-bot-threads-count")).join(""),
+    ).toBe("5");
+
+    // #1 Stale async pin from Bot A must not emit toast or pollute Bot B after switching
+    toastShowSpy.mockClear();
+    await act(async () => {
+      findByTestId(tree.root, "bot-graph-drawer-pin-thread-thr-action").props.onPress();
+    });
+    await act(async () => {
+      tree.update(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: botB }}
+          hostId="mac-studio-01"
+          actorMemberId="acme-owner"
+          topology={{ ...topology, bots: [botB] }}
+          flow={null}
+          wideDesktop
+          theme={DARK_THEME}
+          layout={{ compact: false, platform: "web" }}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+    await act(async () => {
+      resolveStalePin({
+        ok: true,
+        thread: fullThreads[0]!,
+        activeThreads: fullThreads,
+        archivedThreads: [],
+      });
+      await flush();
+    });
+    expect(toastShowSpy).not.toHaveBeenCalled();
+    expect(findByTestId(tree.root, "bot-graph-drawer-pin-thread-thr-cto-1").props.disabled).toBe(
+      false,
+    );
+  });
+
+  it("covers R1 #6/#7: hides write actions when canEdit=false, hydrates >12 active task threads in waves, and disables group toggle under active filter", async () => {
+    setPlatformOs("web");
+    const { bot, topology, fullThreads } = buildFixture();
+
+    // Read-only bot hides write buttons while preserving Open
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(async () => ({}) as never),
+      fetchSnapshot: vi.fn(async () => ({}) as never),
+      getBot: vi.fn(async () => ({
+        found: true,
+        summary: {
+          hostId: "mac-studio-01",
+          status: "needs_input" as const,
+          unreadCount: 0,
+          activeThreadCount: fullThreads.length,
+          canEdit: false,
+          threads: fullThreads,
+          bot: { id: bot.botId, name: bot.name } as never,
+        } as never,
+      })),
+      updateBotThread: vi.fn(async () => {
+        throw new Error("should not call");
+      }),
+      batchArchiveBotThreads: vi.fn(async () => {
+        throw new Error("should not call");
+      }),
+      nudgeBotDelegation: vi.fn(async () => {
+        throw new Error("should not call");
+      }),
+      cancelBotDelegation: vi.fn(async () => {
+        throw new Error("should not call");
+      }),
+      taskAction: vi.fn(async () => {
+        throw new Error("should not call");
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      latestSnapshot: null,
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot }}
+          hostId="mac-studio-01"
+          actorMemberId="acme-owner"
+          topology={topology}
+          flow={null}
+          wideDesktop
+          theme={DARK_THEME}
+          layout={{ compact: false, platform: "web" }}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    expect(findByTestId(tree.root, "bot-graph-drawer-open-bot-thread-thr-action")).toBeDefined();
+    expect(maybeFindByTestId(tree.root, "bot-graph-drawer-batch-archive-btn")).toBeNull();
+    expect(maybeFindByTestId(tree.root, "bot-graph-drawer-pin-thread-thr-action")).toBeNull();
+    expect(maybeFindByTestId(tree.root, "bot-graph-drawer-nudge-thread-thr-run")).toBeNull();
+    expect(maybeFindByTestId(tree.root, "bot-graph-drawer-cancel-del-thr-run")).toBeNull();
+    expect(maybeFindByTestId(tree.root, "bot-graph-drawer-close-task-thr-action")).toBeNull();
+
+    // #7 Group header toggle is disabled while filter is active
+    await act(async () => {
+      findByTestId(tree.root, "bot-graph-drawer-threads-filter-over_48h").props.onPress();
+      await flush();
+    });
+    expect(
+      findByTestId(tree.root, "bot-graph-drawer-threads-group-toggle-archivable").props.disabled,
+    ).toBe(true);
+
+    // #6 Wave hydration covers >12 active task threads (14 threads -> #13 and #14 hydrated)
+    const manyThreads = Array.from({ length: 14 }, (_, idx) =>
+      makeThread({
+        threadId: `thr-many-${idx + 1}`,
+        title: `Task thread ${idx + 1}`,
+        runtimeStatus: "running",
+      }),
+    );
+    const manyTasks = manyThreads.map((thr, idx) => ({
+      nodeKey: `task:tsk-many-${idx + 1}`,
+      taskId: `tsk-many-${idx + 1}`,
+      rootTaskId: `tsk-many-${idx + 1}`,
+      threadId: thr.threadId,
+      ownerBotId: "acme-ops",
+      title: `Task ${idx + 1}`,
+      status: "in_progress" as const,
+      driftState: "none" as const,
+      executorKind: "bot" as const,
+      delegationDepth: 0,
+      delegationDepthLimitReached: false,
+      delegationRunCount: 1,
+      reopenCount: 0,
+      isExpanded: true,
+    }));
+    const getBotTaskWave = vi.fn(async (input: { taskId: string }) => ({
+      found: true,
+      canEdit: true,
+      detail: {
+        task: {
+          taskId: input.taskId,
+          rootTaskId: input.taskId,
+          title: input.taskId,
+          status: "in_progress",
+          ownerBotId: "acme-ops",
+          createdAt: BASE_ISO,
+          updatedAt: BASE_ISO,
+        },
+        events: [],
+        links: [],
+        childTasks: [],
+        deliverables: [],
+        completedItems: [],
+        delegations: [
+          {
+            delegationId: `del-${input.taskId}`,
+            callerAgentId: "ag-coo",
+            botId: "acme-ops",
+            botThreadId: input.taskId.replace("tsk-", "thr-"),
+            botAgentId: "ag-ops",
+            status: "running",
+            attemptIndex: 1,
+            callbackDelivered: false,
+            createdAt: BASE_ISO,
+            updatedAt: BASE_ISO,
+          },
+        ],
+        outboundDelegations: [],
+        decisions: [],
+      } as never,
+    }));
+
+    resetTeamCollabHostRegistry();
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(async () => ({}) as never),
+      fetchSnapshot: vi.fn(async () => ({}) as never),
+      getBot: vi.fn(async () => ({
+        found: true,
+        summary: {
+          hostId: "mac-studio-01",
+          status: "running" as const,
+          unreadCount: 0,
+          activeThreadCount: 14,
+          canEdit: true,
+          threads: manyThreads.map((t) => makeFullThreadMeta(t)),
+          bot: { id: "acme-ops", name: "Acme Release Ops" } as never,
+        } as never,
+      })),
+      getBotTask: getBotTaskWave,
+      nudgeBotDelegation: vi.fn(async () => ({
+        ok: true,
+        found: true,
+        delegation: null,
+        action: "nudged" as const,
+      })),
+      cancelBotDelegation: vi.fn(async () => ({
+        ok: true,
+        found: true,
+        delegation: null,
+        canceled: true,
+        alreadyTerminal: false,
+      })),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      latestSnapshot: null,
+    });
+
+    const waveBot: BotGraphTopologyBotNode = {
+      ...bot,
+      botId: "acme-ops",
+      activeThreadCount: 14,
+      threadSummaries: manyThreads.slice(0, 10),
+      extraThreads: manyThreads.slice(10),
+    };
+    const waveTopo: BotGraphTopologyPayload = {
+      ...topology,
+      bots: [waveBot],
+      edges: [],
+      tasks: manyTasks,
+    };
+
+    let waveTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      waveTree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: waveBot }}
+          hostId="mac-studio-01"
+          actorMemberId="acme-owner"
+          topology={waveTopo}
+          flow={null}
+          wideDesktop
+          theme={DARK_THEME}
+          layout={{ compact: false, platform: "web" }}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+      await flush();
+      await flush();
+    });
+
+    expect(getBotTaskWave).toHaveBeenCalledTimes(14);
+    expect(findByTestId(waveTree.root, "bot-graph-drawer-nudge-thread-thr-many-14")).toBeDefined();
+    expect(findByTestId(waveTree.root, "bot-graph-drawer-cancel-del-thr-many-14")).toBeDefined();
   });
 });
