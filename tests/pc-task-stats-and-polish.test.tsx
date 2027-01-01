@@ -446,4 +446,188 @@ describe("PR-P2 & Phase 1 slim: PC task stats copy, runtime-vs-queue clarity, an
     expect(unmatchedText).not.toContain("Unrelated bot question");
     await act(async () => unmatchedTree.unmount());
   });
+
+  it("filters hidden bots consistently across desktop and mobile, expands footer idle pill cleanly, and distinguishes mobile empty filter state", async () => {
+    setPlatformOs("web");
+    localeBox.current = "zh-CN";
+    const base = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const hiddenBot = {
+      ...base.bots[0]!,
+      botId: "hidden-bot-guard",
+      nodeKey: "bot:hidden-bot-guard",
+      shortName: "Hidden",
+      name: "Hidden Bot",
+      hidden: true,
+      status: "idle" as const,
+      waitingPermissionCount: 0,
+      needsReplyThreadCount: 0,
+      driftAlertTaskCount: 0,
+      unreadThreadCount: 0,
+      activeTaskCount: 0,
+      outgoingSummary: { workspaceCount: 0, agentCount: 0, blockedCount: 0 },
+    };
+    const idleBot = {
+      ...base.bots[0]!,
+      botId: "silent-idle-guard",
+      nodeKey: "bot:silent-idle-guard",
+      shortName: "IdleG",
+      name: "Silent Idle Bot",
+      hidden: false,
+      status: "idle" as const,
+      waitingPermissionCount: 0,
+      needsReplyThreadCount: 0,
+      driftAlertTaskCount: 0,
+      unreadThreadCount: 0,
+      activeTaskCount: 0,
+      activeThreadCount: 0,
+      upcomingSchedules: [],
+      relatedTaskIds: [],
+      outgoingSummary: { workspaceCount: 0, agentCount: 0, blockedCount: 0 },
+    };
+    const topo: BotGraphTopologyPayload = {
+      ...base,
+      bots: [...base.bots.filter((b) => !b.hidden), hiddenBot, idleBot],
+      rootTaskChoices: base.rootTaskChoices.map((rc) => ({
+        ...rc,
+        status: "in_progress" as const,
+        blockedTasks: 0,
+        pendingConfirmTasks: 0,
+        progress: rc.progress
+          ? {
+              ...rc.progress,
+              ...(rc.progress.subtree
+                ? {
+                    subtree: {
+                      ...rc.progress.subtree,
+                      blocked: 0,
+                      failed: 0,
+                      stuck: false,
+                    },
+                  }
+                : {}),
+            }
+          : undefined,
+      })),
+    };
+
+    // Desktop collapsed -> hidden excluded, footer idle pill has expanded: false
+    let deskCollapsed!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      deskCollapsed = TestRenderer.create(
+        <BotGraphLiveView
+          topology={topo}
+          show30dOverlay={false}
+          showIdleBots={false}
+          selectedKey={null}
+          containerWidth={1440}
+          theme={DARK_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      deskCollapsed.root.findAll((n) => n.props?.testID === "graph-node-bot:hidden-bot-guard"),
+    ).toHaveLength(0);
+    const footerCollapsed = findByTestId(deskCollapsed.root, "bot-live-footer-idle-bots");
+    expect(footerCollapsed.props.accessibilityState).toEqual({ expanded: false });
+    await act(async () => deskCollapsed.unmount());
+
+    // Desktop expanded -> hidden STILL excluded, footer pill flips to 收起空闲助手
+    let deskExpanded!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      deskExpanded = TestRenderer.create(
+        <BotGraphLiveView
+          topology={topo}
+          show30dOverlay={false}
+          showIdleBots
+          selectedKey={null}
+          containerWidth={1440}
+          theme={DARK_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      deskExpanded.root.findAll((n) => n.props?.testID === "graph-node-bot:hidden-bot-guard"),
+    ).toHaveLength(0);
+    const footerExpanded = findByTestId(deskExpanded.root, "bot-live-footer-idle-bots");
+    expect(footerExpanded.props.accessibilityState).toEqual({ expanded: true });
+    expect(collectText(footerExpanded).join("")).toContain("收起空闲助手");
+    await act(async () => deskExpanded.unmount());
+
+    // Mobile -> hidden excluded on indicator list & empty filter shows mobileTaskFilterEmpty
+    let mobileTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      mobileTree = TestRenderer.create(
+        <BotGraphLiveView
+          topology={topo}
+          show30dOverlay={false}
+          showIdleBots
+          mobileCompact
+          mobileLivePane="indicator"
+          selectedKey={null}
+          containerWidth={390}
+          theme={DARK_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
+      await flush();
+    });
+    expect(
+      mobileTree.root.findAll((n) => n.props?.testID === "mobile-indicator-bot-hidden-bot-guard"),
+    ).toHaveLength(0);
+    await act(async () => mobileTree.unmount());
+
+    let mobileTasks!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      mobileTasks = TestRenderer.create(
+        <BotGraphLiveView
+          topology={topo}
+          show30dOverlay={false}
+          showIdleBots={false}
+          mobileCompact
+          mobileLivePane="tasks"
+          selectedKey={null}
+          containerWidth={390}
+          theme={DARK_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
+      await flush();
+    });
+    await act(async () => {
+      findByTestId(mobileTasks.root, "cc-task-filter-blocked").props.onPress();
+      await flush();
+    });
+    expect(collectText(findByTestId(mobileTasks.root, "mobile-task-empty-hint")).join("")).toBe(
+      "当前筛选下无主任务",
+    );
+    await act(async () => mobileTasks.unmount());
+  });
 });

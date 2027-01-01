@@ -383,15 +383,16 @@ export function BotGraphLiveView({
   );
 
   const silentIdleBots = useMemo(
-    () => topology.bots.filter((bot) => isSilentIdleBot(bot, visibleWorkspaces)),
+    () =>
+      topology.bots.filter((bot) => bot.hidden !== true && isSilentIdleBot(bot, visibleWorkspaces)),
     [topology.bots, visibleWorkspaces],
   );
 
   const visibleBots = useMemo(
     () =>
-      showIdleBots
-        ? topology.bots
-        : topology.bots.filter((bot) => !isSilentIdleBot(bot, visibleWorkspaces)),
+      topology.bots.filter(
+        (bot) => bot.hidden !== true && (showIdleBots || !isSilentIdleBot(bot, visibleWorkspaces)),
+      ),
     [topology.bots, visibleWorkspaces, showIdleBots],
   );
 
@@ -716,9 +717,11 @@ export function BotGraphLiveView({
             <Pressable
               testID={`bot-live-root-handle-blocked-${choice.rootTaskId}`}
               accessibilityRole="button"
+              hitSlop={mobileCompact ? { top: 8, bottom: 8, left: 6, right: 6 } : undefined}
               onPress={() => onOpenBlockedForRoot(choice)}
               style={({ pressed }) => [
                 styles.handleBlockedBtn,
+                mobileCompact && styles.handleBlockedBtnCompact,
                 {
                   borderColor: withColorAlpha(theme.colors.statusDanger, 0.45),
                   backgroundColor: withColorAlpha(theme.colors.statusDanger, 0.08),
@@ -1788,6 +1791,7 @@ export function BotGraphLiveView({
             <Pressable
               testID="bot-live-footer-idle-bots"
               accessibilityRole="button"
+              accessibilityState={{ expanded: showIdleBots }}
               onPress={onToggleIdleBots}
               style={[
                 styles.foldPill,
@@ -1805,12 +1809,18 @@ export function BotGraphLiveView({
                   { color: showIdleBots ? theme.colors.accent : theme.colors.foreground },
                 ]}
               >
-                {idleBotNames
-                  ? t("botGraph.liveFooterIdleBotsNamed", {
+                {(() => {
+                  if (showIdleBots) {
+                    return t("botGraph.liveHideIdleBots", { count: omittedIdleBotsCount });
+                  }
+                  if (idleBotNames) {
+                    return t("botGraph.liveFooterIdleBotsNamed", {
                       names: idleBotNames,
                       count: omittedIdleBotsCount,
-                    })
-                  : t("botGraph.liveFooterIdleBots", { count: omittedIdleBotsCount })}
+                    });
+                  }
+                  return t("botGraph.liveFooterIdleBots", { count: omittedIdleBotsCount });
+                })()}
               </Text>
             </Pressable>
           ) : null}
@@ -1843,59 +1853,87 @@ export function BotGraphLiveView({
             </Text>
           </View>
         </View>
-        <ScrollView
-          style={styles.sideScroll}
-          contentContainerStyle={styles.sideScrollContent}
-          onLayout={(ev) => {
-            const h = Math.round(ev.nativeEvent.layout.height);
-            if (h > 0) setP1ViewportHeight(h);
-          }}
-          onContentSizeChange={(_, h) => {
-            const rounded = Math.round(h);
-            if (rounded > 0) setP1ContentHeight(rounded);
-          }}
-        >
-          <View
-            testID="bot-live-p1-note"
+        <View style={styles.p1ScrollWrap}>
+          <ScrollView
+            style={styles.sideScroll}
+            contentContainerStyle={styles.sideScrollContent}
             onLayout={(ev) => {
               const h = Math.round(ev.nativeEvent.layout.height);
-              if (h > 0 && Math.abs(h - p1NoteHeight) >= 1) {
-                setP1NoteHeight(h);
-              }
+              if (h > 0) setP1ViewportHeight(h);
             }}
-            style={[
-              styles.stageNote,
-              { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-            ]}
+            onContentSizeChange={(_, h) => {
+              const rounded = Math.round(h);
+              if (rounded > 0) setP1ContentHeight(rounded);
+            }}
           >
-            <Text style={[styles.stageNoteText, { color: theme.colors.foregroundMuted }]}>
-              {`${t(
-                runningAgentCount === 1
-                  ? "botGraph.liveP1NoteActiveOne"
-                  : "botGraph.liveP1NoteActive",
-                { running: runningAgentCount },
-              )} ${
-                stoppedMismatchCount > 0
-                  ? translateCount(
-                      t,
-                      stoppedMismatchCount,
-                      "botGraph.liveP1NoteStoppedMismatchOne",
-                      "botGraph.liveP1NoteStoppedMismatch",
-                    )
-                  : t("botGraph.liveP1NoteAllClear")
-              }`}
-            </Text>
-          </View>
-          {sortedRootTasks.length === 0 ? (
-            <Text style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}>
-              {t("botGraph.liveP1Empty")}
-            </Text>
-          ) : (
-            sortedRootTasks.map((item) =>
-              renderRootTaskCard(item.choice, item.stage, item.progress),
-            )
-          )}
-        </ScrollView>
+            <View
+              testID="bot-live-p1-note"
+              onLayout={(ev) => {
+                const h = Math.round(ev.nativeEvent.layout.height);
+                if (h > 0 && Math.abs(h - p1NoteHeight) >= 1) {
+                  setP1NoteHeight(h);
+                }
+              }}
+              style={[
+                styles.stageNote,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text style={[styles.stageNoteText, { color: theme.colors.foregroundMuted }]}>
+                {`${t(
+                  runningAgentCount === 1
+                    ? "botGraph.liveP1NoteActiveOne"
+                    : "botGraph.liveP1NoteActive",
+                  { running: runningAgentCount },
+                )} ${
+                  stoppedMismatchCount > 0
+                    ? translateCount(
+                        t,
+                        stoppedMismatchCount,
+                        "botGraph.liveP1NoteStoppedMismatchOne",
+                        "botGraph.liveP1NoteStoppedMismatch",
+                      )
+                    : t("botGraph.liveP1NoteAllClear")
+                }`}
+              </Text>
+            </View>
+            {sortedRootTasks.length === 0 ? (
+              <Text style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}>
+                {t("botGraph.liveP1Empty")}
+              </Text>
+            ) : (
+              sortedRootTasks.map((item) =>
+                renderRootTaskCard(item.choice, item.stage, item.progress),
+              )
+            )}
+          </ScrollView>
+          {p1ScrollHint ? (
+            <View
+              testID="bot-live-p1-scroll-fade"
+              pointerEvents="none"
+              style={styles.p1ScrollFadeBottom}
+            >
+              <View
+                style={[
+                  styles.p1ScrollFadeStep,
+                  { backgroundColor: withColorAlpha(theme.colors.surface1, 0.25) },
+                ]}
+              />
+              <View
+                style={[
+                  styles.p1ScrollFadeStep,
+                  { backgroundColor: withColorAlpha(theme.colors.surface1, 0.62) },
+                ]}
+              />
+              <View
+                style={[
+                  styles.p1ScrollFadeStep,
+                  { backgroundColor: withColorAlpha(theme.colors.surface1, 0.94) },
+                ]}
+              />
+            </View>
+          ) : null}
+        </View>
         {p1ScrollHint ? (
           <View
             testID="bot-live-p1-scroll-hint"
@@ -1990,7 +2028,7 @@ export function BotGraphLiveView({
       if (mobileTaskFilter === "pending_confirm") return item.stage === "pending_confirm";
       return item.stage === "in_progress" || item.stage === "pending_review";
     });
-    const listBots = showIdleBots ? topology.bots.filter((b) => !b.hidden) : visibleBots;
+    const listBots = visibleBots;
     let mobilePaneContent: React.ReactNode;
     if (activeMobilePane === "office") {
       mobilePaneContent = (
@@ -1999,6 +2037,7 @@ export function BotGraphLiveView({
             topology={topology}
             selectedKey={selectedKey}
             containerWidth={containerWidth}
+            compact
             theme={theme}
             onSelect={onSelect}
             onOpenBotSchedules={onOpenBotSchedules}
@@ -2200,8 +2239,13 @@ export function BotGraphLiveView({
           </ScrollView>
           <ScrollView style={styles.rootScroll} contentContainerStyle={styles.stackedContent}>
             {filteredMobileTasks.length === 0 ? (
-              <Text style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}>
-                {t("botGraph.liveP1Empty")}
+              <Text
+                testID="mobile-task-empty-hint"
+                style={[styles.emptyHint, { color: theme.colors.foregroundMuted }]}
+              >
+                {mobileTaskFilter !== "all" && sortedRootTasks.length > 0
+                  ? t("botGraph.mobileTaskFilterEmpty")
+                  : t("botGraph.liveP1Empty")}
               </Text>
             ) : (
               filteredMobileTasks.map((item) =>
@@ -2650,11 +2694,17 @@ const styles = StyleSheet.create({
   sideCardFlex: {
     flex: 1,
   },
+  p1ScrollWrap: {
+    flex: 1,
+    position: "relative",
+    minHeight: 0,
+  },
   sideScroll: {
     flex: 1,
   },
   sideScrollContent: {
     padding: 10,
+    paddingBottom: 18,
     gap: 8,
   },
   countBadge: {
@@ -2701,6 +2751,11 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     paddingHorizontal: 8,
     paddingVertical: 3,
+  },
+  handleBlockedBtnCompact: {
+    minHeight: 34,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
   },
   handleBlockedBtnText: {
     fontSize: 11,
@@ -2757,6 +2812,18 @@ const styles = StyleSheet.create({
     fontSize: 12,
     paddingVertical: 12,
     textAlign: "center",
+  },
+  p1ScrollFadeBottom: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 24,
+    flexDirection: "column",
+  },
+  p1ScrollFadeStep: {
+    flex: 1,
+    width: "100%",
   },
   p1ScrollHintBar: {
     flexDirection: "row",

@@ -186,6 +186,11 @@ describe("PR-M2 mobile IA reorg, drawers, and touch targets", () => {
 
       // Layer 1 mobile title row is hidden on native compact (uses host CompactHeader)
       expect(findAllByTestId(tree.root, "bot-graph-mobile-title-row")).toHaveLength(0);
+      const controlsRowStyle = StyleSheet.flatten(
+        findByTestId(tree.root, "bot-graph-controls-row").props.style,
+      ) as { flexDirection?: string; width?: string | number };
+      expect(controlsRowStyle.flexDirection).toBe("row");
+      expect(controlsRowStyle.width).toBe("100%");
       expect(findByTestId(tree.root, "bot-graph-mobile-status-bar")).toBeDefined();
       const menuBtn = findByTestId(tree.root, "bot-graph-mobile-menu-btn");
       expect(findByTestId(menuBtn, "bot-graph-mobile-menu-badge")).toBeDefined();
@@ -430,5 +435,60 @@ describe("PR-M2 mobile IA reorg, drawers, and touch targets", () => {
       DARK_THEME.colors.foregroundMuted,
     );
     await act(async () => noHostTree.unmount());
+  });
+
+  it("keeps mobile ?view=office inside BotGraphLiveView with 3-pane switcher and fallback card list", async () => {
+    setPlatformOs("web");
+    const topology = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const reg = registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(),
+      fetchSnapshot: vi.fn(),
+      openUsageScreen: vi.fn(),
+      openSettingsScreen: vi.fn(),
+      getBotTopology: async () => topology,
+    });
+    try {
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <BotGraphScreen
+            theme={DARK_THEME}
+            host={{ id: "mac-studio-01", label: "m4" } as never}
+            layout={{ compact: true, platform: "web", width: 390, height: 844 } as never}
+            params={{ hostId: "mac-studio-01", viewMode: "office" }}
+            navigation={{ openAgent: vi.fn(), openWorkspace: vi.fn() } as never}
+          />,
+        );
+        await flush();
+        await flush();
+      });
+      expect(findByTestId(tree.root, "cc-mobile-live-pane-toggle")).toBeDefined();
+      expect(
+        findByTestId(tree.root, "cc-mobile-live-pane-office").props.accessibilityState?.selected,
+      ).toBe(true);
+      expect(findByTestId(tree.root, "office-fallback-list")).toBeDefined();
+      expect(findAllByTestId(tree.root, "office-iso-stage")).toHaveLength(0);
+
+      // Update params to viewMode="indicator" without livePane -> switches back out of office cleanly
+      await act(async () => {
+        tree.update(
+          <BotGraphScreen
+            theme={DARK_THEME}
+            host={{ id: "mac-studio-01", label: "m4" } as never}
+            layout={{ compact: true, platform: "web", width: 390, height: 844 } as never}
+            params={{ hostId: "mac-studio-01", viewMode: "indicator" }}
+            navigation={{ openAgent: vi.fn(), openWorkspace: vi.fn() } as never}
+          />,
+        );
+        await flush();
+      });
+      expect(
+        findByTestId(tree.root, "cc-mobile-live-pane-indicator").props.accessibilityState?.selected,
+      ).toBe(true);
+      await act(async () => tree.unmount());
+    } finally {
+      reg.dispose();
+    }
   });
 });

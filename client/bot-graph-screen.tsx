@@ -601,7 +601,28 @@ export function BotGraphScreen({
     }
     if (params.viewMode !== undefined) {
       const parsedViewMode = BotGraphFutureViewModeSchema.safeParse(params.viewMode);
-      setFutureViewMode(parsedViewMode.success ? parsedViewMode.data : "indicator");
+      const nextFuture = parsedViewMode.success ? parsedViewMode.data : "indicator";
+      setFutureViewMode(nextFuture);
+      if (params.livePane === undefined) {
+        if (nextFuture === "office") {
+          setMobileLivePane("office");
+        } else {
+          setMobileLivePane((cur) => (cur === "office" ? "indicator" : cur));
+        }
+      }
+    }
+    if (params.livePane !== undefined) {
+      const rawPane = params.livePane;
+      if (rawPane === "tasks") setMobileLivePane("tasks");
+      else if (rawPane === "office") setMobileLivePane("office");
+      else if (
+        rawPane === "indicator" ||
+        rawPane === "eco" ||
+        rawPane === "views" ||
+        rawPane === "flow"
+      ) {
+        setMobileLivePane("indicator");
+      }
     }
     const nextParamRoots = paramRootTaskIdsRef.current;
     if (nextParamRoots.length > 0) {
@@ -624,6 +645,7 @@ export function BotGraphScreen({
   }, [
     params.tab,
     params.viewMode,
+    params.livePane,
     params.ecoView,
     paramRootTaskIdsKey,
     paramTaskId,
@@ -3432,14 +3454,15 @@ export function BotGraphScreen({
             return (
               <>
                 {viewMode === "topology" && loadingTopo && !topology ? <Loading /> : null}
-                {viewMode === "topology" && futureViewMode === "office" && topology ? (
+                {viewMode === "topology" &&
+                !isMobileCompact &&
+                futureViewMode === "office" &&
+                topology ? (
                   <BotDigitalOfficeView
                     topology={topology}
                     selectedKey={selectedKey}
                     containerWidth={
-                      wideDesktop && resolvedSelection
-                        ? containerWidth - 396
-                        : containerWidth - (isMobileCompact ? 8 : 24)
+                      wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
                     }
                     theme={theme}
                     onSelect={(nextSel) => setSelection(nextSel)}
@@ -3447,7 +3470,9 @@ export function BotGraphScreen({
                     onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
                   />
                 ) : null}
-                {viewMode === "topology" && futureViewMode !== "office" && topology ? (
+                {viewMode === "topology" &&
+                (isMobileCompact || futureViewMode !== "office") &&
+                topology ? (
                   <View style={styles.visibleLiveViewWrap}>
                     <BotGraphLiveView
                       topology={topology}
@@ -3740,11 +3765,6 @@ const styles = StyleSheet.create({
     minWidth: 0,
     flexShrink: 1,
     flexWrap: "wrap",
-  },
-  mobileTabsRowWithPlus: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
   },
   mobileTabsStretchWrap: {
     flex: 1,
