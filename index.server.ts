@@ -2825,11 +2825,16 @@ export default function contribute(
       topologySyncEnabled: cachedSettings.topologySyncEnabled,
       topologySyncPaseoUrl: cachedSettings.topologySyncPaseoUrl,
     }),
-    getTopology: async () => {
+    getRoster: async () => {
+      await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
+      return secretStore.getEffectiveRoster(cachedSettings.members);
+    },
+    getTopology: async (_signal, context) => {
       const servicePaseo = resolveServicePaseo();
       await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
       await resolveHostIdentity(servicePaseo);
       return botGraphService.getTopology({
+        actorMemberId: context?.actorMemberId ?? null,
         includeHistory30d: true,
         mode: "full",
         includeHidden: false,

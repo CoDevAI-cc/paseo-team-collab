@@ -1,5 +1,6 @@
 import { normalizeHubBaseUrl } from "../shared/bots.js";
-import type { BotGraphTopologyPayload } from "../shared/contracts.js";
+import type { BotGraphTopologyPayload, TeamMemberProfile } from "../shared/contracts.js";
+import { SYSTEM_BOT_MEMBER_ID } from "../shared/settings.js";
 import {
   HUB_TOPOLOGY_BOT_ID_PATTERN,
   HUB_TOPOLOGY_MAX_BOTS,
@@ -645,12 +646,184 @@ export async function postTopologySnapshot(
   }
 }
 
+export type TopologyActorResolutionReason =
+  | "invalid_owner_hint"
+  | "ambiguous_owner"
+  | "owner_mismatch"
+  | "no_matching_member"
+  | "no_roster_members"
+  | "no_bound_hub_user"
+  | "owner_disabled";
+
+export type TopologyActorResolutionSource =
+  | "credential_owner_and_hub_user_id"
+  | "credential_owner_member_id"
+  | "credential_hub_user_id"
+  | "single_bound_roster_member";
+
+export type TopologyActorResolutionResult =
+  | { ok: true; actorMemberId: string; source: TopologyActorResolutionSource }
+  | { ok: false; reason: TopologyActorResolutionReason };
+
+export type TopologyRosterMember = Pick<TeamMemberProfile, "id" | "hubUserId"> & {
+  enabled?: boolean;
+};
+
+function normalizeRosterMemberId(raw: unknown): string {
+  return typeof raw === "string" ? raw.trim().toLowerCase() : "";
+}
+
+function isPositiveSafeInt(raw: unknown): raw is number {
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0;
+}
+
+/**
+ * Resolve the single member ID that owns the host's Hub environment binding.
+ *
+ * Security invariants (strict fail-closed):
+ * - Explicit invalid or conflicting credential owner hints never fall back to roster heuristics.
+ * - Explicit `ownerMemberId` / `hubUserId` must uniquely match an enabled human roster member
+ *   (and both must agree on the same member when both are provided).
+ * - When credentials carry no owner ID, fallback is allowed ONLY when the effective human roster
+ *   contains a single enabled member with a bound positive safe integer `hubUserId`.
+ *   Any multi-member host or unbound single member fails closed.
+ */
+export function resolveTopologyActorMemberId(params: {
+  hub: Pick<HubCredentials, "hubUserId" | "ownerMemberId">;
+  roster: readonly TopologyRosterMember[];
+}): TopologyActorResolutionResult {
+  const { hub, roster } = params;
+
+  if (hub.hubUserId === null || hub.ownerMemberId === null) {
+    return { ok: false, reason: "invalid_owner_hint" };
+  }
+
+  let hasExplicitHubUserId = false;
+  let explicitHubUserId: number | undefined;
+  if (hub.hubUserId !== undefined) {
+    if (!isPositiveSafeInt(hub.hubUserId)) {
+      return { ok: false, reason: "invalid_owner_hint" };
+    }
+    hasExplicitHubUserId = true;
+    explicitHubUserId = hub.hubUserId;
+  }
+
+  let hasExplicitOwnerMemberId = false;
+  let explicitOwnerNorm = "";
+  if (hub.ownerMemberId !== undefined) {
+    explicitOwnerNorm = normalizeRosterMemberId(hub.ownerMemberId);
+    if (!explicitOwnerNorm || explicitOwnerNorm === SYSTEM_BOT_MEMBER_ID) {
+      return { ok: false, reason: "invalid_owner_hint" };
+    }
+    hasExplicitOwnerMemberId = true;
+  }
+
+  const humanRoster = roster.filter((member) => {
+    const id = normalizeRosterMemberId(member.id);
+    return id.length > 0 && id !== SYSTEM_BOT_MEMBER_ID;
+  });
+  if (humanRoster.length === 0) {
+    return { ok: false, reason: "no_roster_members" };
+  }
+
+  if (hasExplicitOwnerMemberId && hasExplicitHubUserId) {
+    const ownerMatches = humanRoster.filter(
+      (member) => normalizeRosterMemberId(member.id) === explicitOwnerNorm,
+    );
+    const hubMatches = humanRoster.filter(
+      (member) => isPositiveSafeInt(member.hubUserId) && member.hubUserId === explicitHubUserId,
+    );
+    if (ownerMatches.length > 1 || hubMatches.length > 1) {
+      return { ok: false, reason: "ambiguous_owner" };
+    }
+    if (ownerMatches.length === 0 || hubMatches.length === 0) {
+      return { ok: false, reason: "no_matching_member" };
+    }
+    if (
+      normalizeRosterMemberId(ownerMatches[0]!.id) !== normalizeRosterMemberId(hubMatches[0]!.id)
+    ) {
+      return { ok: false, reason: "owner_mismatch" };
+    }
+    if (ownerMatches[0]!.enabled === false) {
+      return { ok: false, reason: "owner_disabled" };
+    }
+    return {
+      ok: true,
+      actorMemberId: ownerMatches[0]!.id,
+      source: "credential_owner_and_hub_user_id",
+    };
+  }
+
+  if (hasExplicitOwnerMemberId) {
+    const ownerMatches = humanRoster.filter(
+      (member) => normalizeRosterMemberId(member.id) === explicitOwnerNorm,
+    );
+    if (ownerMatches.length === 0) {
+      return { ok: false, reason: "no_matching_member" };
+    }
+    if (ownerMatches.length > 1) {
+      return { ok: false, reason: "ambiguous_owner" };
+    }
+    if (ownerMatches[0]!.enabled === false) {
+      return { ok: false, reason: "owner_disabled" };
+    }
+    return {
+      ok: true,
+      actorMemberId: ownerMatches[0]!.id,
+      source: "credential_owner_member_id",
+    };
+  }
+
+  if (hasExplicitHubUserId) {
+    const hubMatches = humanRoster.filter(
+      (member) => isPositiveSafeInt(member.hubUserId) && member.hubUserId === explicitHubUserId,
+    );
+    if (hubMatches.length === 0) {
+      return { ok: false, reason: "no_matching_member" };
+    }
+    if (hubMatches.length > 1) {
+      return { ok: false, reason: "ambiguous_owner" };
+    }
+    if (hubMatches[0]!.enabled === false) {
+      return { ok: false, reason: "owner_disabled" };
+    }
+    return {
+      ok: true,
+      actorMemberId: hubMatches[0]!.id,
+      source: "credential_hub_user_id",
+    };
+  }
+
+  // Fallback without explicit credential owner ID: only allowed for a sole bound human member.
+  if (humanRoster.length !== 1) {
+    return { ok: false, reason: "ambiguous_owner" };
+  }
+  const sole = humanRoster[0]!;
+  if (sole.enabled === false) {
+    return { ok: false, reason: "owner_disabled" };
+  }
+  if (!isPositiveSafeInt(sole.hubUserId)) {
+    return { ok: false, reason: "no_bound_hub_user" };
+  }
+  return {
+    ok: true,
+    actorMemberId: sole.id,
+    source: "single_bound_roster_member",
+  };
+}
+
+export interface TopologyReporterContext {
+  actorMemberId: string | null;
+  envId: number;
+}
+
 export interface TopologyReporterSettings {
   topologySyncEnabled?: boolean;
   topologySyncPaseoUrl?: string;
 }
 
 export interface TopologyReporterLogger {
+  info?: (message: string) => void;
   warn: (message: string) => void;
   error?: (message: string) => void;
 }
@@ -659,7 +832,11 @@ export type TopologyReportRunResult =
   | { status: "disposed" }
   | { status: "in_flight" }
   | { status: "backoff"; nextAttemptAtMs: number }
-  | { status: "skipped"; reason: "disabled" | "no_credentials" | "invalid_credentials" }
+  | {
+      status: "skipped";
+      reason: "disabled" | "no_credentials" | "invalid_credentials" | "unresolved_actor";
+      actorReason?: TopologyActorResolutionReason;
+    }
   | { status: "ok"; httpStatus: number }
   | {
       status: "error";
@@ -680,7 +857,11 @@ export type TopologyReportRunResult =
 
 export interface CreateTopologyReporterOptions {
   getSettings: () => TopologyReporterSettings;
-  getTopology: (signal: AbortSignal) => Promise<BotGraphTopologyPayload | null>;
+  getRoster?: () => readonly TopologyRosterMember[] | Promise<readonly TopologyRosterMember[]>;
+  getTopology: (
+    signal: AbortSignal,
+    context?: TopologyReporterContext,
+  ) => Promise<BotGraphTopologyPayload | null>;
   loadCredentials?: () => HubCredentialsLoadResult;
   postSnapshot?: (options: PostTopologySnapshotOptions) => Promise<PostTopologySnapshotResult>;
   intervalMs?: number;
@@ -699,13 +880,17 @@ export interface TopologyReporter {
 export function createTopologyReporter(options: CreateTopologyReporterOptions): TopologyReporter {
   const {
     getSettings,
+    getRoster,
     getTopology,
     loadCredentials = loadHubCredentials,
     postSnapshot = postTopologySnapshot,
     intervalMs = DEFAULT_TOPOLOGY_SYNC_INTERVAL_MS,
     timeoutMs = DEFAULT_TOPOLOGY_POST_TIMEOUT_MS,
     now = () => Date.now(),
-    logger = { warn: (msg: string) => console.warn(msg) },
+    logger = {
+      info: (msg: string) => console.info(msg),
+      warn: (msg: string) => console.warn(msg),
+    },
     fetchImpl,
   } = options;
 
@@ -715,6 +900,13 @@ export function createTopologyReporter(options: CreateTopologyReporterOptions): 
   let activeAbort: AbortController | null = null;
   let nextAttemptAtMs = 0;
   let consecutiveFailures = 0;
+  let lastReportedSummary: {
+    status: number;
+    bots: number;
+    edges: number;
+    envId: number;
+  } | null = null;
+  let lastUnresolvedActorKey: string | null = null;
 
   const computeBackoffMs = (kind: "auth" | "transient"): number => {
     consecutiveFailures += 1;
@@ -754,9 +946,51 @@ export function createTopologyReporter(options: CreateTopologyReporterOptions): 
     activeAbort = controller;
 
     try {
+      let actorMemberId: string | null = null;
+      if (getRoster) {
+        let roster: readonly TopologyRosterMember[];
+        try {
+          roster = await getRoster();
+        } catch {
+          if (disposed) {
+            return { status: "disposed" };
+          }
+          const backoffMs = computeBackoffMs("transient");
+          nextAttemptAtMs = nowMs + backoffMs;
+          logger.warn(`[TeamCollab] Hub topology snapshot build failed backoffMs=${backoffMs}`);
+          return { status: "error", reason: "snapshot_error", nextAttemptAtMs };
+        }
+        if (disposed) {
+          return { status: "disposed" };
+        }
+        const actorResolution = resolveTopologyActorMemberId({
+          hub: credResult.hub,
+          roster,
+        });
+        if (!actorResolution.ok) {
+          const warnKey = `${credResult.hub.envId}:${actorResolution.reason}`;
+          if (lastUnresolvedActorKey !== warnKey) {
+            lastUnresolvedActorKey = warnKey;
+            logger.warn(
+              `[TeamCollab] Hub topology snapshot skipped reason=unresolved_actor actorReason=${actorResolution.reason} envId=${credResult.hub.envId}`,
+            );
+          }
+          return {
+            status: "skipped",
+            reason: "unresolved_actor",
+            actorReason: actorResolution.reason,
+          };
+        }
+        lastUnresolvedActorKey = null;
+        actorMemberId = actorResolution.actorMemberId;
+      }
+
       let payload: HubTopologySnapshotPayload;
       try {
-        const topology = await getTopology(controller.signal);
+        const topology = await getTopology(controller.signal, {
+          actorMemberId,
+          envId: credResult.hub.envId,
+        });
         if (disposed) {
           return { status: "disposed" };
         }
@@ -794,6 +1028,26 @@ export function createTopologyReporter(options: CreateTopologyReporterOptions): 
       if (res.kind === "ok") {
         consecutiveFailures = 0;
         nextAttemptAtMs = 0;
+        const summary = {
+          status: res.status,
+          bots: payload.bots.length,
+          edges: payload.edges.length,
+          envId: credResult.hub.envId,
+        };
+        const prevSummary = lastReportedSummary;
+        const isFirst = prevSummary === null;
+        const changed =
+          isFirst ||
+          prevSummary.status !== summary.status ||
+          prevSummary.bots !== summary.bots ||
+          prevSummary.edges !== summary.edges ||
+          prevSummary.envId !== summary.envId;
+        if (changed) {
+          lastReportedSummary = summary;
+          logger.info?.(
+            `[TeamCollab] Hub topology snapshot sent status=${summary.status} bots=${summary.bots} edges=${summary.edges} envId=${summary.envId} changed=${!isFirst}`,
+          );
+        }
         return { status: "ok", httpStatus: res.status };
       }
 

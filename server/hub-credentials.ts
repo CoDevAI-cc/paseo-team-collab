@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { normalizeHubBaseUrl } from "../shared/bots.js";
+import { normalizeHubBaseUrl, TeamMemberIdSchema } from "../shared/bots.js";
 
 const ENV_CREDENTIAL_PREFIX = "cdah_env_";
 const MAX_ENV_SLUG_LENGTH = 64;
@@ -11,6 +11,10 @@ export interface HubCredentials {
   envCredential: string;
   envId: number;
   envSlug: string;
+  /** Positive Hub user ID when present in credential metadata; `null` signals an invalid/conflicting explicit hint. */
+  hubUserId?: number | null;
+  /** Bound roster member ID when present in credential metadata; `null` signals an invalid explicit hint. */
+  ownerMemberId?: string | null;
 }
 
 export interface HubIdentitySummary {
@@ -127,6 +131,39 @@ export function loadHubCredentials(): HubCredentialsLoadResult {
     return { ok: false, reason: "invalid_hub_url" };
   }
 
+  const hasHubUserId = record.hubUserId !== undefined && record.hubUserId !== null;
+  const hasOwnerUserId = record.ownerUserId !== undefined && record.ownerUserId !== null;
+  let hubUserIdField: { hubUserId: number | null } | undefined;
+  if (hasHubUserId || hasOwnerUserId) {
+    const parsedHubUserId = hasHubUserId ? parsePositiveEnvId(record.hubUserId) : undefined;
+    const parsedOwnerUserId = hasOwnerUserId ? parsePositiveEnvId(record.ownerUserId) : undefined;
+    if (
+      parsedHubUserId === null ||
+      parsedOwnerUserId === null ||
+      (parsedHubUserId !== undefined &&
+        parsedOwnerUserId !== undefined &&
+        parsedHubUserId !== parsedOwnerUserId)
+    ) {
+      hubUserIdField = { hubUserId: null };
+    } else {
+      const resolved = parsedHubUserId ?? parsedOwnerUserId;
+      hubUserIdField = { hubUserId: resolved ?? null };
+    }
+  }
+
+  const hasOwnerMemberId = record.ownerMemberId !== undefined && record.ownerMemberId !== null;
+  let ownerMemberIdField: { ownerMemberId: string | null } | undefined;
+  if (hasOwnerMemberId) {
+    if (typeof record.ownerMemberId === "string") {
+      const normalized = record.ownerMemberId.trim().toLowerCase();
+      ownerMemberIdField = TeamMemberIdSchema.safeParse(normalized).success
+        ? { ownerMemberId: normalized }
+        : { ownerMemberId: null };
+    } else {
+      ownerMemberIdField = { ownerMemberId: null };
+    }
+  }
+
   return {
     ok: true,
     hub: {
@@ -134,6 +171,8 @@ export function loadHubCredentials(): HubCredentialsLoadResult {
       envCredential,
       envId,
       envSlug,
+      ...hubUserIdField,
+      ...ownerMemberIdField,
     },
   };
 }

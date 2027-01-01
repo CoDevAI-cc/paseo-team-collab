@@ -232,4 +232,89 @@ describe("hub-credentials lazy loader", () => {
     expect(JSON.stringify(summary)).not.toContain(FAKE_CREDENTIAL);
     expect("envCredential" in summary).toBe(false);
   });
+
+  it("parses optional hubUserId, ownerUserId, and ownerMemberId without affecting legacy files", () => {
+    writeCredFile({
+      hubUrl: "https://hub.example.test",
+      envCredential: FAKE_CREDENTIAL,
+      envId: 10,
+      envSlug: "dev-10",
+      hubUserId: 42,
+      ownerMemberId: " Alice ",
+    });
+    expect(loadHubCredentials()).toEqual({
+      ok: true,
+      hub: {
+        hubUrl: "https://hub.example.test",
+        envCredential: FAKE_CREDENTIAL,
+        envId: 10,
+        envSlug: "dev-10",
+        hubUserId: 42,
+        ownerMemberId: "alice",
+      },
+    });
+
+    writeCredFile({
+      hubUrl: "https://hub.example.test",
+      envCredential: FAKE_CREDENTIAL,
+      envId: 10,
+      envSlug: "dev-10",
+      ownerUserId: "7",
+    });
+    expect(loadHubCredentials()).toMatchObject({
+      ok: true,
+      hub: { hubUserId: 7 },
+    });
+
+    // Explicitly null values are treated as absent (legacy omission).
+    writeCredFile({
+      hubUrl: "https://hub.example.test",
+      envCredential: FAKE_CREDENTIAL,
+      envId: 10,
+      envSlug: "dev-10",
+      hubUserId: null,
+      ownerMemberId: null,
+    });
+    const nullResult = loadHubCredentials();
+    expect(nullResult.ok).toBe(true);
+    if (nullResult.ok) {
+      expect("hubUserId" in nullResult.hub).toBe(false);
+      expect("ownerMemberId" in nullResult.hub).toBe(false);
+    }
+
+    // Conflicting hubUserId vs ownerUserId or invalid values set explicit null sentinel.
+    for (const badOwner of [
+      { hubUserId: 3, ownerUserId: 4 },
+      { hubUserId: 0 },
+      { hubUserId: "not-a-number" },
+    ]) {
+      writeCredFile({
+        hubUrl: "https://hub.example.test",
+        envCredential: FAKE_CREDENTIAL,
+        envId: 10,
+        envSlug: "dev-10",
+        ...badOwner,
+      });
+      const res = loadHubCredentials();
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.hub.hubUserId).toBeNull();
+      }
+    }
+
+    for (const badMember of ["", "   ", "../bad", 123]) {
+      writeCredFile({
+        hubUrl: "https://hub.example.test",
+        envCredential: FAKE_CREDENTIAL,
+        envId: 10,
+        envSlug: "dev-10",
+        ownerMemberId: badMember,
+      });
+      const res = loadHubCredentials();
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.hub.ownerMemberId).toBeNull();
+      }
+    }
+  });
 });

@@ -1,10 +1,15 @@
 // @vitest-environment node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  SYSTEM_BOT_MEMBER_ID,
   teamCollabSettings,
   TeamCollabSettingsSchema,
   type BotGraphTopologyPayload,
+  type TeamMemberProfile,
 } from "../shared/contracts.js";
 import {
   HUB_TOPOLOGY_MAX_COUNT,
@@ -14,12 +19,18 @@ import {
   NonNegativeIntSchema,
   validateTopologyPaseoUrl,
 } from "../shared/hub-topology-schema.js";
+import { BotGraphService } from "../server/bot-graph-service.js";
+import { BotMemoryStore } from "../server/bot-memory.js";
+import { BotStore } from "../server/bot-store.js";
+import { BotTaskService } from "../server/bot-task-service.js";
 import type { HubCredentials } from "../server/hub-credentials.js";
 import {
   buildSanitizedTopologySnapshot,
   createTopologyReporter,
   postTopologySnapshot,
+  resolveTopologyActorMemberId,
 } from "../server/hub-topology-reporter.js";
+import { makeBotDefinition } from "./helpers/bot-fixtures.js";
 
 const SECRET_CREDENTIAL = "cdah_env_ultra_secret_topology_token_123456";
 const TEST_HUB: HubCredentials = {
@@ -1171,5 +1182,499 @@ describe("hub-topology-reporter", () => {
 
     expect(await pendingRun).toEqual({ status: "disposed" });
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("resolveTopologyActorMemberId handles single-owner, multi-member, unmatched, ambiguous, and invalid hints fail-closed", () => {
+    const alice = { id: "alice", hubUserId: 11, enabled: true };
+    const bob = { id: "bob", hubUserId: 22, enabled: true };
+    const unboundCarol = { id: "carol", enabled: true };
+    const disabledBob = { id: "bob", hubUserId: 22, enabled: false };
+    const sysBot = { id: SYSTEM_BOT_MEMBER_ID, hubUserId: 99, enabled: true };
+
+    // Single-owner host with legacy credentials (no owner ID in credential file)
+    expect(resolveTopologyActorMemberId({ hub: {}, roster: [alice] })).toEqual({
+      ok: true,
+      actorMemberId: "alice",
+      source: "single_bound_roster_member",
+    });
+    // system-bot is ignored when checking sole human member
+    expect(resolveTopologyActorMemberId({ hub: {}, roster: [sysBot, alice] })).toEqual({
+      ok: true,
+      actorMemberId: "alice",
+      source: "single_bound_roster_member",
+    });
+
+    // Fail-closed fallback cases
+    expect(resolveTopologyActorMemberId({ hub: {}, roster: [] })).toEqual({
+      ok: false,
+      reason: "no_roster_members",
+    });
+    expect(resolveTopologyActorMemberId({ hub: {}, roster: [unboundCarol] })).toEqual({
+      ok: false,
+      reason: "no_bound_hub_user",
+    });
+    expect(resolveTopologyActorMemberId({ hub: {}, roster: [disabledBob] })).toEqual({
+      ok: false,
+      reason: "owner_disabled",
+    });
+    // Multi-member hosts ALWAYS fail closed when credentials lack owner ID
+    expect(resolveTopologyActorMemberId({ hub: {}, roster: [alice, unboundCarol] })).toEqual({
+      ok: false,
+      reason: "ambiguous_owner",
+    });
+    expect(resolveTopologyActorMemberId({ hub: {}, roster: [alice, disabledBob] })).toEqual({
+      ok: false,
+      reason: "ambiguous_owner",
+    });
+    expect(resolveTopologyActorMemberId({ hub: {}, roster: [alice, bob] })).toEqual({
+      ok: false,
+      reason: "ambiguous_owner",
+    });
+
+    // Explicit hubUserId / ownerMemberId on multi-member hosts
+    expect(resolveTopologyActorMemberId({ hub: { hubUserId: 11 }, roster: [alice, bob] })).toEqual({
+      ok: true,
+      actorMemberId: "alice",
+      source: "credential_hub_user_id",
+    });
+    expect(
+      resolveTopologyActorMemberId({ hub: { ownerMemberId: "BOB" }, roster: [alice, bob] }),
+    ).toEqual({
+      ok: true,
+      actorMemberId: "bob",
+      source: "credential_owner_member_id",
+    });
+    expect(
+      resolveTopologyActorMemberId({
+        hub: { ownerMemberId: "alice", hubUserId: 11 },
+        roster: [alice, bob],
+      }),
+    ).toEqual({
+      ok: true,
+      actorMemberId: "alice",
+      source: "credential_owner_and_hub_user_id",
+    });
+
+    // Unmatched, mismatch, duplicate, disabled, and invalid hints
+    expect(resolveTopologyActorMemberId({ hub: { hubUserId: 999 }, roster: [alice, bob] })).toEqual(
+      { ok: false, reason: "no_matching_member" },
+    );
+    expect(
+      resolveTopologyActorMemberId({ hub: { ownerMemberId: "dave" }, roster: [alice, bob] }),
+    ).toEqual({ ok: false, reason: "no_matching_member" });
+    expect(
+      resolveTopologyActorMemberId({
+        hub: { ownerMemberId: "alice", hubUserId: 22 },
+        roster: [alice, bob],
+      }),
+    ).toEqual({ ok: false, reason: "owner_mismatch" });
+    expect(
+      resolveTopologyActorMemberId({
+        hub: { hubUserId: 11 },
+        roster: [alice, { id: "alice-dup", hubUserId: 11, enabled: true }],
+      }),
+    ).toEqual({ ok: false, reason: "ambiguous_owner" });
+    expect(
+      resolveTopologyActorMemberId({ hub: { hubUserId: 22 }, roster: [alice, disabledBob] }),
+    ).toEqual({ ok: false, reason: "owner_disabled" });
+    expect(
+      resolveTopologyActorMemberId({
+        hub: { ownerMemberId: SYSTEM_BOT_MEMBER_ID },
+        roster: [alice],
+      }),
+    ).toEqual({ ok: false, reason: "invalid_owner_hint" });
+    // Explicit invalid/conflicting sentinels MUST NOT fall back even on a single-member host
+    expect(resolveTopologyActorMemberId({ hub: { hubUserId: null }, roster: [alice] })).toEqual({
+      ok: false,
+      reason: "invalid_owner_hint",
+    });
+    expect(resolveTopologyActorMemberId({ hub: { ownerMemberId: null }, roster: [alice] })).toEqual(
+      { ok: false, reason: "invalid_owner_hint" },
+    );
+  });
+
+  it("logs redacted info only on first report or status/bots/edges/envId changes, never on steady-state repeats", async () => {
+    const info = vi.fn();
+    const warn = vi.fn();
+    let currentCred: HubCredentials = { ...TEST_HUB, envId: 77 };
+    let currentTopology = {
+      bots: [
+        { botId: "secret-bot-alpha", name: "Secret Alpha Name", scope: "personal", status: "idle" },
+        {
+          botId: "secret-bot-beta",
+          name: "Secret Beta Name",
+          scope: "personal",
+          status: "running",
+        },
+      ],
+      edges: [
+        {
+          kind: "delegation",
+          layer: "active",
+          fromNodeKey: "bot:secret-bot-alpha",
+          toNodeKey: "bot:secret-bot-beta",
+          count: 1,
+        },
+      ],
+      tasks: [
+        {
+          taskId: "tsk_private_1",
+          ownerBotId: "secret-bot-alpha",
+          title: "Confidential Task Title",
+          status: "in_progress",
+        },
+      ],
+      workspaceGroups: [],
+    };
+    let nextHttpStatus = 200;
+
+    const reporter = createTopologyReporter({
+      getSettings: () => ({ topologySyncEnabled: true }),
+      getRoster: () => [{ id: "private-member-id", hubUserId: 11, enabled: true }],
+      getTopology: async () => currentTopology as unknown as BotGraphTopologyPayload,
+      loadCredentials: () => ({ ok: true, hub: currentCred }),
+      postSnapshot: async () => ({ kind: "ok", status: nextHttpStatus }),
+      logger: { info, warn },
+    });
+
+    // First report logs once with changed=false
+    expect(await reporter.runOnce(1_000)).toEqual({ status: "ok", httpStatus: 200 });
+    expect(info).toHaveBeenCalledTimes(1);
+    const firstLine = String(info.mock.calls[0]?.[0]);
+    expect(firstLine).toBe(
+      "[TeamCollab] Hub topology snapshot sent status=200 bots=2 edges=1 envId=77 changed=false",
+    );
+    for (const forbidden of [
+      SECRET_CREDENTIAL,
+      "cdah_env_",
+      "secret-bot-alpha",
+      "Secret Alpha Name",
+      "Confidential Task Title",
+      "private-member-id",
+    ]) {
+      expect(firstLine).not.toContain(forbidden);
+    }
+
+    // Steady-state repeat stays completely silent
+    expect(await reporter.runOnce(61_000)).toEqual({ status: "ok", httpStatus: 200 });
+    expect(info).toHaveBeenCalledTimes(1);
+
+    // Changing bots count logs changed=true
+    currentTopology = { ...currentTopology, bots: currentTopology.bots.slice(0, 1), edges: [] };
+    expect(await reporter.runOnce(121_000)).toEqual({ status: "ok", httpStatus: 200 });
+    expect(info).toHaveBeenCalledTimes(2);
+    expect(info.mock.calls[1]?.[0]).toBe(
+      "[TeamCollab] Hub topology snapshot sent status=200 bots=1 edges=0 envId=77 changed=true",
+    );
+
+    // Repeating changed state stays silent
+    expect(await reporter.runOnce(181_000)).toEqual({ status: "ok", httpStatus: 200 });
+    expect(info).toHaveBeenCalledTimes(2);
+
+    // Changing HTTP status logs changed=true
+    nextHttpStatus = 202;
+    expect(await reporter.runOnce(241_000)).toEqual({ status: "ok", httpStatus: 202 });
+    expect(info).toHaveBeenCalledTimes(3);
+    expect(info.mock.calls[2]?.[0]).toBe(
+      "[TeamCollab] Hub topology snapshot sent status=202 bots=1 edges=0 envId=77 changed=true",
+    );
+
+    // Changing envId logs changed=true
+    currentCred = { ...TEST_HUB, envId: 78 };
+    expect(await reporter.runOnce(301_000)).toEqual({ status: "ok", httpStatus: 202 });
+    expect(info).toHaveBeenCalledTimes(4);
+    expect(info.mock.calls[3]?.[0]).toBe(
+      "[TeamCollab] Hub topology snapshot sent status=202 bots=1 edges=0 envId=78 changed=true",
+    );
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("fails closed with a single deduplicated redacted warn when actorMemberId cannot be resolved", async () => {
+    const info = vi.fn();
+    const warn = vi.fn();
+    const getTopology = vi.fn(async () => null);
+    const postSnapshot = vi.fn(async () => ({ kind: "ok" as const, status: 200 }));
+    let roster: Array<{ id: string; hubUserId?: number; enabled?: boolean }> = [
+      { id: "alice-secret", hubUserId: 11, enabled: true },
+      { id: "bob-secret", hubUserId: 22, enabled: true },
+    ];
+    let currentCred: HubCredentials = { ...TEST_HUB, envId: 55 };
+
+    const reporter = createTopologyReporter({
+      getSettings: () => ({ topologySyncEnabled: true }),
+      getRoster: () => roster,
+      getTopology,
+      loadCredentials: () => ({ ok: true, hub: currentCred }),
+      postSnapshot,
+      logger: { info, warn },
+    });
+
+    // Multi-member without hubUserId -> skipped, no getTopology, no postSnapshot, 1 redacted warn
+    expect(await reporter.runOnce(1_000)).toEqual({
+      status: "skipped",
+      reason: "unresolved_actor",
+      actorReason: "ambiguous_owner",
+    });
+    expect(getTopology).not.toHaveBeenCalled();
+    expect(postSnapshot).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    const warnLine = String(warn.mock.calls[0]?.[0]);
+    expect(warnLine).toBe(
+      "[TeamCollab] Hub topology snapshot skipped reason=unresolved_actor actorReason=ambiguous_owner envId=55",
+    );
+    expect(warnLine).not.toContain("alice-secret");
+    expect(warnLine).not.toContain("bob-secret");
+    expect(warnLine).not.toContain(SECRET_CREDENTIAL);
+
+    // Steady-state repeat does NOT spam warn
+    expect(await reporter.runOnce(61_000)).toEqual({
+      status: "skipped",
+      reason: "unresolved_actor",
+      actorReason: "ambiguous_owner",
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    // State change (different actorReason) logs 1 new warn
+    roster = [{ id: "alice-secret", enabled: true }];
+    expect(await reporter.runOnce(121_000)).toEqual({
+      status: "skipped",
+      reason: "unresolved_actor",
+      actorReason: "no_bound_hub_user",
+    });
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn.mock.calls[1]?.[0]).toBe(
+      "[TeamCollab] Hub topology snapshot skipped reason=unresolved_actor actorReason=no_bound_hub_user envId=55",
+    );
+
+    // Recovery clears dedupe so a subsequent failure warns again
+    currentCred = { ...TEST_HUB, envId: 55, hubUserId: 11 };
+    roster = [{ id: "alice-secret", hubUserId: 11, enabled: true }];
+    expect(await reporter.runOnce(181_000)).toEqual({ status: "ok", httpStatus: 200 });
+    expect(getTopology).toHaveBeenCalledTimes(1);
+    expect(postSnapshot).toHaveBeenCalledTimes(1);
+
+    currentCred = { ...TEST_HUB, envId: 55, hubUserId: 999 };
+    expect(await reporter.runOnce(241_000)).toEqual({
+      status: "skipped",
+      reason: "unresolved_actor",
+      actorReason: "no_matching_member",
+    });
+    expect(warn).toHaveBeenCalledTimes(3);
+    expect(info).toHaveBeenCalledTimes(1);
+  });
+
+  it("integrates with BotGraphService to report owner personal bots/edges while strictly excluding other members' personal bots", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-topo-auth-"));
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    const members: TeamMemberProfile[] = [
+      {
+        id: "alice",
+        name: "Alice",
+        email: "alice@example.test",
+        teams: ["core"],
+        hubUserId: 11,
+        enabled: true,
+      },
+      {
+        id: "bob",
+        name: "Bob",
+        email: "bob@example.test",
+        teams: ["core"],
+        hubUserId: 22,
+        enabled: true,
+      },
+    ];
+    const taskService = new BotTaskService({
+      botStore,
+      memoryStore,
+      getHostId: () => "test-host",
+      getRosterMembers: () => members,
+    });
+    const graphService = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "test-host",
+      getRosterMembers: () => members,
+      listWorkspaces: async () => [],
+    });
+
+    try {
+      botStore.upsertBot(
+        makeBotDefinition({
+          id: "alice-chief",
+          name: "Alice Chief",
+          scope: "personal",
+          ownerMemberId: "alice",
+          teamSlug: null,
+          primaryAgentId: "ag_alice_chief",
+        }),
+      );
+      botStore.upsertBot(
+        makeBotDefinition({
+          id: "alice-ops",
+          name: "Alice Ops",
+          scope: "personal",
+          ownerMemberId: "alice",
+          teamSlug: null,
+          primaryAgentId: "ag_alice_ops",
+        }),
+      );
+      botStore.upsertBot(
+        makeBotDefinition({
+          id: "bob-private",
+          name: "Bob Secret Bot",
+          scope: "personal",
+          ownerMemberId: "bob",
+          teamSlug: null,
+          primaryAgentId: "ag_bob_private",
+        }),
+      );
+      botStore.upsertBot(
+        makeBotDefinition({
+          id: "bob-helper",
+          name: "Bob Secret Helper",
+          scope: "personal",
+          ownerMemberId: "bob",
+          teamSlug: null,
+          primaryAgentId: "ag_bob_helper",
+        }),
+      );
+
+      const nowIso = "2027-01-01T00:00:00.000Z";
+      memoryStore.createDelegation({
+        delegationId: "del_alice_1",
+        callerAgentId: "ag_alice_chief",
+        callerWorkspaceId: null,
+        callerBotId: "alice-chief",
+        callerTitle: "Alice Private Task",
+        botId: "alice-ops",
+        botName: "Alice Ops",
+        botThreadId: "thr_alice_1",
+        botAgentId: "ag_alice_ops_1",
+        actorMemberId: "alice",
+        taskSummary: "Check status",
+        intent: "task",
+        mode: "auto",
+        status: "running",
+        resultSummary: null,
+        callbackDelivered: false,
+        updatedAt: nowIso,
+        completedAt: null,
+        createdAt: nowIso,
+      });
+      memoryStore.createDelegation({
+        delegationId: "del_bob_1",
+        callerAgentId: "ag_bob_private",
+        callerWorkspaceId: null,
+        callerBotId: "bob-private",
+        callerTitle: "Bob Private Task",
+        botId: "bob-helper",
+        botName: "Bob Secret Helper",
+        botThreadId: "thr_bob_1",
+        botAgentId: "ag_bob_helper_1",
+        actorMemberId: "bob",
+        taskSummary: "Bob secret work",
+        intent: "task",
+        mode: "auto",
+        status: "running",
+        resultSummary: null,
+        callbackDelivered: false,
+        updatedAt: nowIso,
+        completedAt: null,
+        createdAt: nowIso,
+      });
+
+      // Baseline proof: omitting actorMemberId yields 0 personal bots and 0 edges.
+      const emptyTopology = await graphService.getTopology({
+        includeHistory30d: true,
+        mode: "full",
+        includeHidden: false,
+        nowMs: Date.parse(nowIso),
+      });
+      expect(emptyTopology.bots).toHaveLength(0);
+      expect(emptyTopology.edges).toHaveLength(0);
+
+      // With explicit hubUserId=11, ONLY Alice's personal bots & edges are reported (zero Bob leak).
+      const capturedPayloads: unknown[] = [];
+      const info = vi.fn();
+      const warn = vi.fn();
+      const loadCredentials = vi.fn(() => ({
+        ok: true as const,
+        hub: { ...TEST_HUB, envId: 88, hubUserId: 11 },
+      }));
+      const reporter = createTopologyReporter({
+        getSettings: () => ({ topologySyncEnabled: true }),
+        getRoster: () => members,
+        getTopology: async (_signal, context) =>
+          graphService.getTopology({
+            actorMemberId: context?.actorMemberId ?? null,
+            includeHistory30d: true,
+            mode: "full",
+            includeHidden: false,
+            nowMs: Date.parse(nowIso),
+          }),
+        loadCredentials,
+        postSnapshot: async ({ payload }) => {
+          capturedPayloads.push(payload);
+          return { kind: "ok", status: 200 };
+        },
+        logger: { info, warn },
+      });
+
+      expect(await reporter.runOnce(Date.parse(nowIso))).toEqual({ status: "ok", httpStatus: 200 });
+      expect(loadCredentials).toHaveBeenCalledTimes(1);
+      expect(capturedPayloads).toHaveLength(1);
+      const sent = HubTopologySnapshotPayloadSchema.parse(capturedPayloads[0]);
+      expect(sent.envId).toBe(88);
+      expect(sent.scope).toBe("personal");
+      expect(sent.bots.map((b) => b.botId).sort()).toEqual(["alice-chief", "alice-ops"]);
+      expect(sent.edges).toHaveLength(1);
+      expect(sent.edges[0]).toMatchObject({
+        sourceBotId: "alice-chief",
+        targetBotId: "alice-ops",
+        kind: "delegation",
+      });
+      const serialized = JSON.stringify(sent);
+      expect(serialized).not.toContain("bob-private");
+      expect(serialized).not.toContain("bob-helper");
+      expect(serialized).not.toContain("Bob Secret");
+      expect(info).toHaveBeenCalledWith(
+        "[TeamCollab] Hub topology snapshot sent status=200 bots=2 edges=1 envId=88 changed=false",
+      );
+      expect(warn).not.toHaveBeenCalled();
+
+      // Multi-member host with NO hubUserId in credentials fails closed with zero post.
+      const multiCredReporter = createTopologyReporter({
+        getSettings: () => ({ topologySyncEnabled: true }),
+        getRoster: () => members,
+        getTopology: async (_signal, context) =>
+          graphService.getTopology({
+            actorMemberId: context?.actorMemberId ?? null,
+            includeHistory30d: true,
+            mode: "full",
+            includeHidden: false,
+            nowMs: Date.parse(nowIso),
+          }),
+        loadCredentials: () => ({ ok: true, hub: { ...TEST_HUB, envId: 88 } }),
+        postSnapshot: async ({ payload }) => {
+          capturedPayloads.push(payload);
+          return { kind: "ok", status: 200 };
+        },
+        logger: { info, warn },
+      });
+      expect(await multiCredReporter.runOnce(Date.parse(nowIso))).toEqual({
+        status: "skipped",
+        reason: "unresolved_actor",
+        actorReason: "ambiguous_owner",
+      });
+      expect(capturedPayloads).toHaveLength(1);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      taskService.dispose();
+      memoryStore.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
