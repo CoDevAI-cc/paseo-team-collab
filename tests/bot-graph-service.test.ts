@@ -4777,5 +4777,238 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       expect(nodePerm.waitingPermissionCount).toBe(1);
       expect(nodePerm.needsReplyThreadCount).toBe(1);
     });
+
+    it("derives PR-C additive thread fields from real tables with secret redaction, URL validation, and batched non-N+1 queries", async () => {
+      const coo = makeTeamBot("coo", "Acme COO");
+      const ops = makeTeamBot("ops", "Acme OPS");
+      const hiddenBot: BotDefinition = {
+        ...makeTeamBot("secret_bot", "Hidden Bot"),
+        hidden: true,
+      };
+      botStore.upsertBot(coo);
+      botStore.upsertBot(ops);
+      botStore.upsertBot(hiddenBot);
+
+      // Thread 1: delegated from coo -> ops, with result_summary containing secrets & valid PR deliverable
+      memoryStore.upsertThread({
+        threadId: "thr_coo_main",
+        botId: coo.id,
+        agentId: "ag_coo_main",
+        title: "COO main",
+        kind: "human",
+        isPrimary: true,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-30T08:00:00.000Z",
+        lastActivityAt: "2026-12-30T09:00:00.000Z",
+      });
+      memoryStore.upsertThread({
+        threadId: "thr_ops_del",
+        botId: ops.id,
+        agentId: "ag_ops_del",
+        title: "Staging token rollout",
+        kind: "delegation",
+        isPrimary: false,
+        createdByMemberId: null,
+        createdAt: "2026-12-30T08:30:00.000Z",
+        lastActivityAt: "2026-12-30T09:50:00.000Z",
+      });
+      memoryStore.recordThreadTurnCompletion("thr_ops_del", {
+        stopKind: "asks_user",
+        asksUser: true,
+        completedAt: "2026-12-30T09:50:00.000Z",
+      });
+      memoryStore.createDelegation({
+        delegationId: "del_prc_1",
+        callerAgentId: "ag_coo_main",
+        callerWorkspaceId: null,
+        callerTitle: "COO main",
+        callerBotId: coo.id,
+        callerThreadId: "thr_coo_main",
+        callerTaskId: null,
+        depth: 1,
+        delegationChain: [coo.id],
+        botId: ops.id,
+        botName: ops.name,
+        botThreadId: "thr_ops_del",
+        botAgentId: "ag_ops_del",
+        actorMemberId: "alice",
+        taskSummary: "Verify staging token rotation",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary:
+          "Verified with Bearer secret_tok_987654321\nand token=abcd1234567890 ok for deploy",
+        outcomeKind: null,
+        callbackDelivered: false,
+        callbackDeliveredAt: null,
+        callbackAttempts: 0,
+        callbackLastError: null,
+        callbackRetryability: null,
+        callbackNextRetryAt: null,
+        syncFallback: false,
+        lastNotifiedTaskStatus: null,
+        taskId: null,
+        createdAt: "2026-12-30T08:31:00.000Z",
+        updatedAt: "2026-12-30T09:49:00.000Z",
+        completedAt: null,
+      });
+      const task1 = memoryStore.createTask({
+        title: "Ops staging task",
+        ownerBotId: ops.id,
+        requesterKind: "bot",
+        requesterId: coo.id,
+        sourceThreadId: "thr_ops_del",
+        status: "in_progress",
+        nowIso: "2026-12-30T08:32:00.000Z",
+      });
+      memoryStore.addTaskDeliverable(task1.taskId, {
+        kind: "pr",
+        label: "Malicious link",
+        ref: "javascript:alert(1)",
+        createdBy: ops.id,
+      });
+      memoryStore.addTaskDeliverable(task1.taskId, {
+        kind: "pr",
+        label: "Valid PR",
+        ref: "https://github.com/acme/platform/pull/233",
+        createdBy: ops.id,
+      });
+
+      // Thread 2: created by hidden bot -> originBotId must NOT leak hidden bot ID
+      memoryStore.upsertThread({
+        threadId: "thr_ops_hidden_origin",
+        botId: ops.id,
+        agentId: "ag_ops_hidden_origin",
+        title: "Internal check",
+        kind: "delegation",
+        isPrimary: false,
+        createdByMemberId: null,
+        createdAt: "2026-12-30T08:40:00.000Z",
+        lastActivityAt: "2026-12-30T08:45:00.000Z",
+      });
+      memoryStore.createDelegation({
+        delegationId: "del_prc_hidden",
+        callerAgentId: "ag_hidden",
+        callerWorkspaceId: null,
+        callerTitle: "Hidden",
+        callerBotId: hiddenBot.id,
+        callerThreadId: null,
+        callerTaskId: null,
+        depth: 1,
+        delegationChain: [hiddenBot.id],
+        botId: ops.id,
+        botName: ops.name,
+        botThreadId: "thr_ops_hidden_origin",
+        botAgentId: "ag_ops_hidden_origin",
+        actorMemberId: null,
+        taskSummary: "Hidden caller check",
+        intent: "task",
+        mode: "async",
+        status: "completed",
+        verdict: null,
+        resultSummary: null,
+        outcomeKind: null,
+        callbackDelivered: true,
+        callbackDeliveredAt: "2026-12-30T08:45:00.000Z",
+        callbackAttempts: 1,
+        callbackLastError: null,
+        callbackRetryability: null,
+        callbackNextRetryAt: null,
+        syncFallback: false,
+        lastNotifiedTaskStatus: null,
+        taskId: null,
+        createdAt: "2026-12-30T08:40:00.000Z",
+        updatedAt: "2026-12-30T08:45:00.000Z",
+        completedAt: "2026-12-30T08:45:00.000Z",
+      });
+
+      // Thread 3: member-originated thread with task event fallback snippet
+      memoryStore.upsertThread({
+        threadId: "thr_ops_member",
+        botId: ops.id,
+        agentId: "ag_ops_member",
+        title: "Member question",
+        kind: "human",
+        isPrimary: true,
+        createdByMemberId: "alice",
+        createdAt: "2026-12-30T08:00:00.000Z",
+        lastActivityAt: "2026-12-30T09:00:00.000Z",
+      });
+      const taskMember = memoryStore.createTask({
+        title: "Member task",
+        ownerBotId: ops.id,
+        requesterKind: "member",
+        requesterId: "alice",
+        sourceThreadId: "thr_ops_member",
+        status: "in_progress",
+        nowIso: "2026-12-30T08:10:00.000Z",
+      });
+      memoryStore.appendTaskEvent({
+        taskId: taskMember.taskId,
+        eventKind: "progress_note",
+        actorKind: "bot",
+        actorId: ops.id,
+        summary: "Draft ready with api_key=sk-live-secret987654321",
+        createdAt: "2026-12-30T09:10:00.000Z",
+      });
+
+      // Add 96 more threads to assert batch queries stay O(1) calls (no N+1)
+      for (let i = 0; i < 96; i += 1) {
+        memoryStore.upsertThread({
+          threadId: `thr_ops_scale_${i}`,
+          botId: ops.id,
+          agentId: `ag_ops_scale_${i}`,
+          title: `Scale thread ${i}`,
+          kind: "human",
+          isPrimary: false,
+          createdByMemberId: "alice",
+          createdAt: "2026-12-30T07:00:00.000Z",
+          lastActivityAt: "2026-12-30T07:30:00.000Z",
+        });
+      }
+
+      const spyDelegations = vi.spyOn(memoryStore, "listDelegationsForThreads");
+      const spyDeliverables = vi.spyOn(memoryStore, "listTaskDeliverablesForTasks");
+      const spyEvents = vi.spyOn(memoryStore, "listLatestTaskEventsForTasks");
+
+      const graphSvc = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+        listWorkspaces: async () => [],
+        topologyCacheTtlMs: 0,
+      });
+
+      const topo = await graphSvc.getTopology({ actorMemberId: "alice" });
+      expect(spyDelegations).toHaveBeenCalledTimes(1);
+      expect(spyDeliverables).toHaveBeenCalledTimes(1);
+      expect(spyEvents).toHaveBeenCalledTimes(1);
+
+      const opsNode = topo.bots.find((b) => b.botId === ops.id)!;
+      const allOpsThreads = [...opsNode.threadSummaries, ...opsNode.extraThreads];
+      const delThr = allOpsThreads.find((t) => t.threadId === "thr_ops_del")!;
+      expect(delThr.originBotId).toBe(coo.id);
+      expect(delThr.originMemberId).toBe("alice");
+      expect(delThr.edgeKey).toBe("bot:coo->bot:ops:a");
+      expect(delThr.waitingOnLabel).toBe(coo.shortName);
+      expect(delThr.lastReplySnippet).toContain("Bearer [REDACTED]");
+      expect(delThr.lastReplySnippet).toContain("token=[REDACTED]");
+      expect(delThr.lastReplySnippet).not.toContain("secret_tok_987654321");
+      expect(delThr.lastReplySnippet).not.toContain("abcd1234567890");
+      expect(delThr.relatedPrUrl).toBe("https://github.com/acme/platform/pull/233");
+
+      const hiddenOriginThr = allOpsThreads.find((t) => t.threadId === "thr_ops_hidden_origin")!;
+      expect(hiddenOriginThr.originBotId).toBeUndefined();
+      expect(hiddenOriginThr.edgeKey).toBeUndefined();
+
+      const memberThr = allOpsThreads.find((t) => t.threadId === "thr_ops_member")!;
+      expect(memberThr.originMemberId).toBe("alice");
+      expect(memberThr.edgeKey).toBe("member:alice->bot:ops:a");
+      expect(memberThr.lastReplySnippet).toContain("[REDACTED_KEY]");
+      expect(memberThr.lastReplySnippet).not.toContain("sk-live-secret987654321");
+    });
   });
 });

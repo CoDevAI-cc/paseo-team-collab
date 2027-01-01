@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
+  BotGraphBotThreadSummarySchema,
   BotGraphFutureViewModeSchema,
   BotGraphHiddenSummarySchema,
   BotGraphOfficePresenceSummarySchema,
@@ -26,11 +27,14 @@ import {
   filterTopologyEdgesByKind,
   foldArchivedAgentsByWorkspace,
   formatCronHumanReadable,
+  formatLiveTopologyEdgeKey,
   formatTaskDurationCompact,
   formatWorkspaceDisplayLabel,
   getActiveTopologyTruncationKeys,
   hasAnyTopologyTruncation,
   mergeDynamicBotToBotEdges,
+  sanitizeRelatedPrUrl,
+  sanitizeThreadReplySnippet,
   sortBotGraphThreadSummaries,
   sortBotGraphTopologyThreads,
   summarizeMemberBotLifecycle,
@@ -1893,5 +1897,69 @@ describe("shared/bot-graph-model", () => {
         omittedIdleBots: 2,
       }),
     ).toEqual({ omittedTriggers: 20, omittedEmptyWorkspaces: 10, omittedIdleBots: 2 });
+  });
+
+  it("supports PR-C optional thread summary fields with backward compatibility, secret redaction, and strict PR URL validation", () => {
+    // Old client payload without any PR-C optional fields parses cleanly
+    const legacy = BotGraphBotThreadSummarySchema.parse({
+      threadId: "thr_legacy_1",
+      botId: "ops",
+      agentId: "ag_ops",
+      title: "Legacy thread",
+      lastActivityAt: "2026-12-30T10:00:00.000Z",
+    });
+    expect(legacy.originMemberId).toBeUndefined();
+    expect(legacy.originBotId).toBeUndefined();
+    expect(legacy.edgeKey).toBeUndefined();
+    expect(legacy.waitingOnLabel).toBeUndefined();
+    expect(legacy.lastReplySnippet).toBeUndefined();
+    expect(legacy.relatedPrUrl).toBeUndefined();
+
+    // Canonical edge key format matches live canvas pairKey
+    expect(formatLiveTopologyEdgeKey("bot:coo", "bot:ops")).toBe("bot:coo->bot:ops:a");
+    expect(formatLiveTopologyEdgeKey("bot:coo", "bot:ops", true)).toBe("bot:coo->bot:ops:h");
+
+    // Secret redaction & safe truncation
+    expect(
+      sanitizeThreadReplySnippet("auth Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123\nnext line"),
+    ).toBe("auth Bearer [REDACTED] next line");
+    expect(sanitizeThreadReplySnippet("key=sk-proj-1234567890abcdef1234")).toBe(
+      "key=[REDACTED_KEY]",
+    );
+    expect(sanitizeThreadReplySnippet("gh=ghp_1234567890abcdef1234")).toBe("gh=[REDACTED_TOKEN]");
+    expect(sanitizeThreadReplySnippet("aws=AKIAIOSFODNN7EXAMPLE")).toBe("aws=[REDACTED_KEY]");
+    expect(
+      sanitizeThreadReplySnippet("token=mysecretvalue123 password=pass1234 secret=s3cr3tval"),
+    ).toBe("token=[REDACTED] password=[REDACTED] secret=[REDACTED]");
+    expect(
+      sanitizeThreadReplySnippet(
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQE\n-----END RSA PRIVATE KEY-----\ndone",
+      ),
+    ).toBe("[REDACTED_PRIVATE_KEY] done");
+
+    // Truncation must not leave half of [REDACTED...] or a dangling sensitive prefix
+    const padPrefix = "a".repeat(29);
+    const truncated = sanitizeThreadReplySnippet(`${padPrefix} Bearer supersecrettoken123`, 40);
+    expect(truncated).not.toBeNull();
+    expect(truncated!.length).toBeLessThanOrEqual(40);
+    expect(truncated).not.toContain("supersecrettoken123");
+    expect(truncated).not.toMatch(/\[R(?:E(?:D(?:A(?:C(?:T(?:E(?:D)?)?)?)?)?)?)?$/);
+    expect(truncated).not.toMatch(/\bBearer…$/);
+
+    // Strict PR URL validation
+    expect(sanitizeRelatedPrUrl("https://github.com/acme/web/pull/42")).toBe(
+      "https://github.com/acme/web/pull/42",
+    );
+    expect(sanitizeRelatedPrUrl("http://git.internal.local/acme/api/pulls/7")).toBe(
+      "http://git.internal.local/acme/api/pulls/7",
+    );
+    expect(sanitizeRelatedPrUrl("javascript:alert(1)")).toBeNull();
+    expect(sanitizeRelatedPrUrl("data:text/html,<script>alert(1)</script>")).toBeNull();
+    expect(sanitizeRelatedPrUrl("//github.com/acme/web/pull/42")).toBeNull();
+    expect(sanitizeRelatedPrUrl("https://user:pass@github.com/acme/web/pull/42")).toBeNull();
+    expect(sanitizeRelatedPrUrl("https://@github.com/acme/web/pull/42")).toBeNull();
+    expect(sanitizeRelatedPrUrl("https://github.com/acme/web/pull/42\nEvil")).toBeNull();
+    expect(sanitizeRelatedPrUrl("not-a-url")).toBeNull();
+    expect(sanitizeRelatedPrUrl("")).toBeNull();
   });
 });

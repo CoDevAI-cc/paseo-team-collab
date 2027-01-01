@@ -26,9 +26,11 @@ import {
   BotTaskUnmetDependencySchema,
 } from "./bot-tasks.js";
 import { TriagePermissionSummarySchema } from "./permission-view.js";
+import { redactSecrets, truncateCodePoints } from "./turn-classifier.js";
 
 export const BOT_GRAPH_HISTORY_WINDOW_DAYS = 30 as const;
 export const BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT = 5 as const;
+export const BOT_GRAPH_THREAD_REPLY_SNIPPET_MAX_CHARS = 140 as const;
 
 export const BOT_GRAPH_TOPOLOGY_MAX_THREADS_PER_BOT = 3 as const;
 export const BOT_GRAPH_TOPOLOGY_MAX_VISIBLE_THREADS = 24 as const;
@@ -324,8 +326,98 @@ export const BotGraphBotThreadSummarySchema = z.object({
   waitingSince: z.string().nullable().default(null),
   waitingDurationMs: z.number().nonnegative().nullable().default(null),
   lastActivityAt: z.string().min(1),
+  originMemberId: z.string().nullable().optional(),
+  originBotId: z.string().nullable().optional(),
+  edgeKey: z.string().nullable().optional(),
+  waitingOnLabel: z.string().nullable().optional(),
+  lastReplySnippet: z.string().nullable().optional(),
+  relatedPrUrl: z.string().nullable().optional(),
 });
 export type BotGraphBotThreadSummary = z.infer<typeof BotGraphBotThreadSummarySchema>;
+
+export function formatLiveTopologyEdgeKey(
+  fromNodeKey: string,
+  toNodeKey: string,
+  isHistory = false,
+): string {
+  return `${fromNodeKey}->${toNodeKey}:${isHistory ? "h" : "a"}`;
+}
+
+const EXTRA_AWS_KEY_RE = /\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b/g;
+const EXTRA_SECRET_ASSIGNMENT_RE =
+  /(\b(?:x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|token|secret|password|passwd)\s*[:=：]\s*(?:["'`]?))(?!\[REDACTED(?:_[A-Z_]+)?\])([^\s"',;}{]{3,512})(["'`]?)/gi;
+const EXTRA_SK_SHORT_RE = /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}\b/g;
+const EXTRA_GHP_SHORT_RE = /\bgh[pousr]_[A-Za-z0-9_]{8,}\b/g;
+const TRAILING_PARTIAL_REDACTED_RE =
+  /\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?:_[A-Z_]*)?)?)?)?)?)?)?)?)?$/;
+const TRAILING_SENSITIVE_PREFIX_RE =
+  /(?:\s|^)(?:Bearer|sk-|gh[pousr]_|glpat-|github_pat_|AKIA|ASIA|(?:api[_-]?key|apikey|token|secret|password|passwd)\s*[:=：])$/i;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+export function sanitizeThreadReplySnippet(
+  raw: string | null | undefined,
+  maxChars: number = BOT_GRAPH_THREAD_REPLY_SNIPPET_MAX_CHARS,
+): string | null {
+  if (typeof raw !== "string") return null;
+  if (!raw.trim()) return null;
+  const boundedMax = Math.max(16, Math.floor(maxChars));
+
+  // Redact on the full raw text first so multiline PEM blocks and assignments never leave partial secrets.
+  let redacted = redactSecrets(raw)
+    .replace(EXTRA_AWS_KEY_RE, "[REDACTED_KEY]")
+    .replace(EXTRA_SK_SHORT_RE, "[REDACTED_KEY]")
+    .replace(EXTRA_GHP_SHORT_RE, "[REDACTED_TOKEN]")
+    .replace(EXTRA_SECRET_ASSIGNMENT_RE, "$1[REDACTED]$3");
+
+  const collapsed = redacted.replace(/\s+/g, " ").trim();
+  if (!collapsed) return null;
+
+  const chars = Array.from(collapsed);
+  if (chars.length <= boundedMax) {
+    return collapsed;
+  }
+
+  let cut = truncateCodePoints(collapsed, Math.max(1, boundedMax - 1));
+  if (TRAILING_PARTIAL_REDACTED_RE.test(cut)) {
+    cut = cut.replace(TRAILING_PARTIAL_REDACTED_RE, "").trimEnd();
+  }
+  if (TRAILING_SENSITIVE_PREFIX_RE.test(cut)) {
+    cut = cut.replace(TRAILING_SENSITIVE_PREFIX_RE, "").trimEnd();
+  }
+  if (!cut) return null;
+  return `${cut}…`;
+}
+
+export function sanitizeRelatedPrUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (CONTROL_CHAR_RE.test(trimmed)) return null;
+  if (trimmed.startsWith("//")) return null;
+  if (/\s/.test(trimmed)) return null;
+
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(trimmed);
+  if (!schemeMatch) return null;
+  const scheme = schemeMatch[1]!.toLowerCase();
+  if (scheme !== "http" && scheme !== "https") return null;
+
+  // Reject any userinfo marker (@) in the raw authority even when username/password are empty.
+  const afterScheme = trimmed.slice(schemeMatch[0].length);
+  const authorityEnd = afterScheme.search(/[/?#]/);
+  const rawAuthority = authorityEnd >= 0 ? afterScheme.slice(0, authorityEnd) : afterScheme;
+  if (!rawAuthority || rawAuthority.includes("@")) return null;
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username !== "" || parsed.password !== "") return null;
+    if (!parsed.hostname) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
 
 function threadSummaryPriorityRank(thread: BotGraphBotThreadSummary): number {
   if (thread.runtimeStatus === "waiting_permission") return 0;
