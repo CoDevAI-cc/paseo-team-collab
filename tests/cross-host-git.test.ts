@@ -913,4 +913,41 @@ describe("cross-host-git: working tree digest, branch planning, packaging & land
     git(repoDir, ["commit", "-m", "add unicode doc"]);
     expect(await collectBranchChangedFiles(repoDir)).toEqual(["docs/说明.md"]);
   });
+
+  it("streams small untracked files and hashes metadata deterministically for files exceeding maxUntrackedFullReadBytes", async () => {
+    const repoDir = path.join(tempRoot, "digest-large-untracked");
+    fs.mkdirSync(repoDir, { recursive: true });
+    git(repoDir, ["init", "-b", "main"]);
+    git(repoDir, ["config", "user.name", "Test"]);
+    git(repoDir, ["config", "user.email", "test@example.com"]);
+    fs.writeFileSync(path.join(repoDir, "base.txt"), "base\n", "utf8");
+    git(repoDir, ["add", "base.txt"]);
+    git(repoDir, ["commit", "-m", "base"]);
+
+    const bigPath = path.join(repoDir, "big.bin");
+    fs.writeFileSync(bigPath, "0123456789abcdef0123456789abcdef", "utf8");
+
+    // Above cap: metadata hash is stable across repeated calls
+    const meta1 = await inspectWorkingTreeDigest(repoDir, { maxUntrackedFullReadBytes: 8 });
+    const meta2 = await inspectWorkingTreeDigest(repoDir, { maxUntrackedFullReadBytes: 8 });
+    expect(meta1.ok && meta2.ok).toBe(true);
+    if (!meta1.ok || !meta2.ok) return;
+    expect(meta1.workingTreeDigest).toBe(meta2.workingTreeDigest);
+
+    // Same size & different content under full-read mode MUST change digest
+    const full1 = await inspectWorkingTreeDigest(repoDir, { maxUntrackedFullReadBytes: 1024 });
+    fs.writeFileSync(bigPath, "fedcba9876543210fedcba9876543210", "utf8");
+    const full2 = await inspectWorkingTreeDigest(repoDir, { maxUntrackedFullReadBytes: 1024 });
+    expect(full1.ok && full2.ok).toBe(true);
+    if (!full1.ok || !full2.ok) return;
+    expect(full1.workingTreeDigest).not.toBe(full2.workingTreeDigest);
+    expect(meta1.workingTreeDigest).not.toBe(full1.workingTreeDigest);
+
+    // Metadata mode detects size change deterministically
+    fs.writeFileSync(bigPath, "0123456789abcdef0123456789abcdefEXTRA", "utf8");
+    const meta3 = await inspectWorkingTreeDigest(repoDir, { maxUntrackedFullReadBytes: 8 });
+    expect(meta3.ok).toBe(true);
+    if (!meta3.ok) return;
+    expect(meta3.workingTreeDigest).not.toBe(meta1.workingTreeDigest);
+  });
 });

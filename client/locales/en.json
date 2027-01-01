@@ -676,7 +676,8 @@
     "actionBotRoutingEscalationBlocked": "Escalation blocked",
     "actionBotRoutingAdvisorFailed": "Advisor failed",
     "actionBotDispatchLeafBlocked": "Leaf dispatch blocked",
-    "actionBotDispatchReadonlyBlocked": "Read-only blocked"
+    "actionBotDispatchReadonlyBlocked": "Read-only blocked",
+    "actionBotDispatchReadonlyViolation": "Read-only violation"
   },
   "sidebarView": {
     "title": "Team Collab",

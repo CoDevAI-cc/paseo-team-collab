@@ -255,24 +255,125 @@
 
 - **叶节点防嵌套**：内置预设默认 `leaf: true`，写入 `TEAM_COLLAB_DISPATCH_LEAF=1`，在 `agent.open.before` 剥离嵌套派发工具并拦截 `bot_dispatch_agent` 调用（记录 `bot.dispatch.leaf_blocked`）。`LAZY_TOOL_CONFIG` 仅放行安全相对路径，拒绝 `..`、前导斜杠、控制字符与 shell 元字符。
 - **权限守卫顺序与 `maxToolCalls` / `maxTurns` 硬熔断**：`agent.permission.before` 严格按 **`AttributionGuard → ReadonlyDispatchGuard → Plan Gate`** 执行。`kind === "plan"` 请求无条件放行通过 `ReadonlyDispatchGuard`；只读子代理上的写文件/编辑工具与变更类 shell 命令会在进入 Plan Gate 前被拒绝，并脱敏记录 `bot.dispatch.readonly_blocked`。默认 `review` 预设采用分档预算（`softMaxToolCalls: 35`、`maxToolCalls: 50`、`incrementalSoftMaxToolCalls: 15`、`incrementalMaxToolCalls: 25`、`maxTurns: 40`）；调用 `bot_dispatch_agent` 时传 `reviewMode: "incremental"` 自动选用增量档。预算控制由三部分组成：(1) 创建与 `agent.open.before` 注入 `[Tool Call Budget]` system prompt 约束；(2) `agent.permission.before` 汇总已拦截次数、宿主快照 `sessionMetrics`（`Tool calls`）与历史回合计数并在超限或已熔断时立即拒绝；(3) `agent.turn.after` 按 `turnId` 去重累计工具数与轮次，达软阈值写一次 `turn_after_soft_limit` 审计，超 `maxToolCalls` 或达 `maxTurns` 时写一次 `turn_after_hard_breaker` 审计、调用宿主 `stop` / `cancel`（回退 `archive`）终止会话，并将派发记录置为 `aborted`（附 `NO_APPROVE / budget exceeded` 原因，严禁视为 APPROVE）。由于 `@getpaseo/plugin` 不提供逐工具 `agent.tool.before` 事件，免审批只读或 `full-access` 工具在单回合内无法中途阻断，会在本回合结束时触发硬熔断。
+- **事后工作区脏检（方案 C）与只读旁路收口**：本机创建（`executeCreate`、`executeUnroutedCreate` 与 `armFirstByteWatch` 接力新建）及远端创建（`executeRemoteCreate`）均在 `readonlyGuardMode: "strict"`（默认）下执行 `readonly` 能力硬拒，阻断 `prompt_only` provider（返回 `readonly_unsupported`；在宿主暴露原生只读模式前 `codex` 不进入 `review`/`scout`）。本机 `readonly: true` 派发在 `agents.create` 前调用 `inspectWorkingTreeDigest` 采集 SHA-256 基线并持久化至 `metadata["team-collab.routing"].readonlyBaseline`，追单 `executeSend` 前按需刷新基线且不重跑 `ModelRouter`；非 Git、bare 或空仓库记 `warn` 并跳过脏检，继续依赖沙箱/权限护栏而不阻塞创建或追单。`agent.turn.after` 与 `agent.close.after`（先读基线并复核工作树，再执行清理）发现工作树指纹漂移时，写入脱敏审计 `bot.dispatch.readonly_violation`（`policy_guard`，按 `(agentId, baselineDigest, currentDigest)` 去重，不记录文件明文）并在结果摘要前注入 `[READONLY_VIOLATION -> NO_APPROVE]`。
 
-### 9.6 11 类路由与派发守卫审计事件
+### 9.6 12 类路由与派发守卫审计事件
 
-| 动作 ID                          | 分类                  | 风险   | 触发说明                                                       |
-| :------------------------------- | :-------------------- | :----- | :------------------------------------------------------------- |
-| `bot.routing.selected`           | `workspace_lifecycle` | info   | 派发子代理完成初始路由选型。                                   |
-| `bot.routing.fallback`           | `policy_guard`        | medium | 命中回退候选、首字节超时转移或 `heterogeneous_degraded` 降级。 |
-| `bot.routing.switched`           | `workspace_lifecycle` | info   | 会话显式切换 `profile` 或 `provider`。                         |
-| `bot.routing.step_down`          | `workspace_lifecycle` | info   | Plan Gate 审批通过后执行自动降档。                             |
-| `bot.routing.step_down_skipped`  | `workspace_lifecycle` | info   | 跳过自动降档（未启用、已处于目标预设或不符合条件）。           |
-| `bot.routing.step_down_failed`   | `policy_guard`        | medium | 自动降档失败，但不阻断 Plan Gate 审批结果。                    |
-| `bot.routing.escalated`          | `policy_guard`        | medium | 触发 `advisor` 或 `takeover` 自动升档。                        |
-| `bot.routing.escalation_blocked` | `policy_guard`        | medium | 自动升档被 `maxAutoStepsPerTask`、Bot 策略或预算护栏拦截。     |
-| `bot.routing.advisor_failed`     | `policy_guard`        | high   | 只读 `advisor` 诊断会话启动或运行失败。                        |
-| `bot.dispatch.leaf_blocked`      | `policy_guard`        | high   | `leaf` 叶节点子代理被剥离或拦截嵌套派发调用。                  |
-| `bot.dispatch.readonly_blocked`  | `policy_guard`        | high   | `readonly` 只读子代理上的写工具或变更命令被拒绝。              |
+| 动作 ID                           | 分类                  | 风险   | 触发说明                                                                    |
+| :-------------------------------- | :-------------------- | :----- | :-------------------------------------------------------------------------- |
+| `bot.routing.selected`            | `workspace_lifecycle` | info   | 派发子代理完成初始路由选型。                                                |
+| `bot.routing.fallback`            | `policy_guard`        | medium | 命中回退候选、首字节超时转移或 `heterogeneous_degraded` 降级。              |
+| `bot.routing.switched`            | `workspace_lifecycle` | info   | 会话显式切换 `profile` 或 `provider`。                                      |
+| `bot.routing.step_down`           | `workspace_lifecycle` | info   | Plan Gate 审批通过后执行自动降档。                                          |
+| `bot.routing.step_down_skipped`   | `workspace_lifecycle` | info   | 跳过自动降档（未启用、已处于目标预设或不符合条件）。                        |
+| `bot.routing.step_down_failed`    | `policy_guard`        | medium | 自动降档失败，但不阻断 Plan Gate 审批结果。                                 |
+| `bot.routing.escalated`           | `policy_guard`        | medium | 触发 `advisor` 或 `takeover` 自动升档。                                     |
+| `bot.routing.escalation_blocked`  | `policy_guard`        | medium | 自动升档被 `maxAutoStepsPerTask`、Bot 策略或预算护栏拦截。                  |
+| `bot.routing.advisor_failed`      | `policy_guard`        | high   | 只读 `advisor` 诊断会话启动或运行失败。                                     |
+| `bot.dispatch.leaf_blocked`       | `policy_guard`        | high   | `leaf` 叶节点子代理被剥离或拦截嵌套派发调用。                               |
+| `bot.dispatch.readonly_blocked`   | `policy_guard`        | high   | `readonly` 只读子代理上的写工具、变更命令或无只读能力 provider 被拦截。     |
+| `bot.dispatch.readonly_violation` | `policy_guard`        | high   | `readonly` 只读子代理结束时工作树指纹相对 `readonlyBaseline` 发生新增改动。 |
 
 ![审计日志中展示模型路由与派发守卫的中文标签及原始动作 ID](../assets/screenshots/audit-log.png)
+
+### 9.7 7 类 L3 场景与 10 条专家配方示例及 Dry-Run 核验
+
+具体厂商模型名仅写在运维侧宿主机配置 `teamCollabSettings.modelRouting.scenarios`，不硬编码进插件源码。每条规则遵循 `RoutingScenarioRuleSchema` 字段：`id`、`enabled`、`matchRecipes`、`matchTags`、`presetId`、`tier`、`preferredModels`、`requiredCaps`、`readonly`、`heterogeneous`、`thinkingOptionId`。
+
+| 场景 ID             | 匹配配方（`matchRecipes`，10/10 全覆盖）            | 基准档位与约束                                    | `requiredCaps`         |
+| :------------------ | :-------------------------------------------------- | :------------------------------------------------ | :--------------------- |
+| `patrol-scheduled`  | `ops-host-patrol`、`ops-ci-perf-triage`             | `fast`、`readonly: true`                          | `tools`                |
+| `ui-visual-qa`      | `cto-ui-visual-qa`、`cmo-media-final-review`        | `standard`、`readonly: true`                      | `vision`、`tools`      |
+| `impl-fullstack`    | `cto-frontend-impl`                                 | `standard`                                        | `coding`、`tools`      |
+| `b2b-content-ops`   | `cmo-b2b-copy`、`cmo-html-ppt`、`cmo-batch-pricing` | `standard`                                        | `chineseCopy`          |
+| `architecture-plan` | OpenSpec / 架构设计任务（显式传 `scenario` 或标签） | `plan`                                            | `longContext`、`tools` |
+| `high-risk-review`  | `cto-high-risk-review`                              | `review`、`readonly: true`、`heterogeneous: true` | `coding`、`tools`      |
+| `deep-debug-peak`   | `cto-bug-triage`                                    | `standard`（升档走 `plan`/`max`）                 | `coding`、`tools`      |
+
+以下为 `team-collab.json` 配置示例（将占位 `provider/model` 替换为宿主机模型池内的真实条目；`readonly: true` 场景仅填入通过 `readonlyGuardMode: "strict"` 校验的 provider）：
+
+```json
+{
+  "modelRouting": {
+    "readonlyGuardMode": "strict",
+    "scenarios": {
+      "patrol-scheduled": {
+        "id": "patrol-scheduled",
+        "enabled": true,
+        "matchRecipes": ["ops-host-patrol", "ops-ci-perf-triage"],
+        "tier": "fast",
+        "readonly": true,
+        "requiredCaps": ["tools"],
+        "preferredModels": ["provider-a/fast-readonly"]
+      },
+      "ui-visual-qa": {
+        "id": "ui-visual-qa",
+        "enabled": true,
+        "matchRecipes": ["cto-ui-visual-qa", "cmo-media-final-review"],
+        "tier": "standard",
+        "readonly": true,
+        "requiredCaps": ["vision", "tools"],
+        "preferredModels": ["provider-a/vision-readonly"]
+      },
+      "impl-fullstack": {
+        "id": "impl-fullstack",
+        "enabled": true,
+        "matchRecipes": ["cto-frontend-impl"],
+        "tier": "standard",
+        "requiredCaps": ["coding", "tools"],
+        "preferredModels": ["provider-a/coding-std", "provider-b/coding-std"]
+      },
+      "b2b-content-ops": {
+        "id": "b2b-content-ops",
+        "enabled": true,
+        "matchRecipes": ["cmo-b2b-copy", "cmo-html-ppt", "cmo-batch-pricing"],
+        "tier": "standard",
+        "requiredCaps": ["chineseCopy"],
+        "preferredModels": ["provider-a/copy-std"]
+      },
+      "architecture-plan": {
+        "id": "architecture-plan",
+        "enabled": true,
+        "matchTags": ["architecture", "openspec"],
+        "tier": "plan",
+        "requiredCaps": ["longContext", "tools"],
+        "preferredModels": ["provider-a/plan-pro"]
+      },
+      "high-risk-review": {
+        "id": "high-risk-review",
+        "enabled": true,
+        "matchRecipes": ["cto-high-risk-review"],
+        "presetId": "review",
+        "tier": "review",
+        "readonly": true,
+        "heterogeneous": true,
+        "requiredCaps": ["coding", "tools"],
+        "preferredModels": ["provider-a/review-pro"]
+      },
+      "deep-debug-peak": {
+        "id": "deep-debug-peak",
+        "enabled": true,
+        "matchRecipes": ["cto-bug-triage"],
+        "tier": "standard",
+        "requiredCaps": ["coding", "tools"],
+        "preferredModels": ["provider-a/coding-std", "provider-b/coding-std"]
+      }
+    }
+  }
+}
+```
+
+**Dry-run 试算核验（`team_collab.model_routing.preview.request`）**：可在 **Settings → Plugins → Team Collab & Bots** 顶部的实时路由试算预览条，或直接调用只读 `daemon.read` RPC 进行零副作用核验（不预占并发槽位、不修改熔断状态、不写审计）。入参字段：`presetId`（必填），以及可选 `draftSettings`、`scenario`、`recipeId`、`tags`、`risk`、`triggerSource`、`producerProvider`、`producerFamily`、`requiredCaps`、`botId`。出参返回 `ok`、`loadBalanceMode`、`trace`（逐候选淘汰阶段与原因，如 `readonly_unsupported`），成功时附 `decision`/`summary`，失败时附 `failureReason`/`failureMessage`。
+
+```json
+{
+  "presetId": "review",
+  "recipeId": "cto-high-risk-review@v1",
+  "risk": "high",
+  "triggerSource": "dispatch",
+  "producerProvider": "provider-b/coding-std"
+}
+```
 
 ## 10. 数据归属与存储位置
 

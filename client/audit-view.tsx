@@ -186,6 +186,7 @@ export const AUDIT_ACTION_LABEL_KEYS = {
   "bot.routing.advisor_failed": "audit.actionBotRoutingAdvisorFailed",
   "bot.dispatch.leaf_blocked": "audit.actionBotDispatchLeafBlocked",
   "bot.dispatch.readonly_blocked": "audit.actionBotDispatchReadonlyBlocked",
+  "bot.dispatch.readonly_violation": "audit.actionBotDispatchReadonlyViolation",
 } as const;
 
 export type AuditActionLabelKey =
@@ -212,6 +213,7 @@ export function resolveAuditActionTone(action: string): StatusTone {
     case "bot.routing.advisor_failed":
     case "bot.dispatch.leaf_blocked":
     case "bot.dispatch.readonly_blocked":
+    case "bot.dispatch.readonly_violation":
       return "danger";
     default:
       return "neutral";

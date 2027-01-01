@@ -13,6 +13,8 @@ import {
   TEAM_COLLAB_ATTACHED_BOT_ROLES_META_KEY,
   TEAM_COLLAB_ATTACHED_BOTS_META_KEY,
 } from "../shared/bots.js";
+import { captureReadonlyBaseline, clearReadonlyViolationDedup } from "../server/dispatch-guards.js";
+import { UsageLedger } from "../server/usage-ledger.js";
 import * as Contracts from "../shared/contracts.js";
 import {
   appearanceSettings,
@@ -2681,5 +2683,121 @@ describe("index.server.ts entry point", () => {
     expect(received[2]).toMatchObject({ eventKind: "sync", botIds: [] });
 
     ac.abort();
+  });
+
+  it("verifies readonly baseline on agent.close.after before cleanup and deduplicates repeated close/turn events", async () => {
+    const repoDir = path.join(tmpDir, "repo-close-ro");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"], {
+      stdio: "ignore",
+    });
+    fs.writeFileSync(path.join(repoDir, "index.ts"), "export const v = 1;\n", "utf8");
+    execFileSync("git", ["-C", repoDir, "add", "index.ts"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+
+    const agentId = "ag_close_ro_1";
+    const baseline = await captureReadonlyBaseline(repoDir, { agentId });
+    expect(baseline).not.toBeNull();
+    const routingMeta = {
+      presetId: "review",
+      tier: "review",
+      plannedProvider: "prov-a/m1",
+      actualProvider: "prov-a/m1",
+      providerFamily: "google",
+      readonly: true,
+      readonlyBaseline: baseline!,
+      leaf: true,
+      heterogeneous: true,
+      heterogeneousDegraded: false,
+      fallbackUsed: false,
+      reason: "preset:review",
+      triggerSource: "dispatch",
+      risk: "normal",
+      decidedAt: "2027-01-01T00:00:00.000Z",
+    };
+
+    const mock = createMockServer();
+    const cleanup = contribute(mock.server as unknown as PluginServerContext, { dataDir: tmpDir });
+    teardown = cleanup;
+    try {
+      const openBeforeHook = mock.registeredHooks.get("agent.open.before")?.[0];
+      const closeHook = mock.registeredHooks.get("agent.close.after")?.[0];
+      expect(openBeforeHook).toBeTypeOf("function");
+      expect(closeHook).toBeTypeOf("function");
+
+      // Register baseline in modelRouter's active routing map (simulate close hook receiving agent without metadata)
+      await openBeforeHook!(
+        {
+          request: {
+            agentId,
+            cwd: repoDir,
+            metadata: { [Contracts.TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(routingMeta) },
+            labels: {},
+            env: {},
+          },
+        },
+        { paseo: {} },
+      );
+
+      // Mutate working tree after session opened
+      fs.writeFileSync(path.join(repoDir, "index.ts"), "export const v = 2;\n", "utf8");
+
+      await closeHook!(
+        {
+          agent: {
+            id: agentId,
+            cwd: repoDir,
+            workspaceId: "ws_close_ro",
+            metadata: {},
+            labels: {},
+          },
+        },
+        { paseo: {} },
+      );
+      // Fire close a second time with a stale older baseline in metadata — pickLatestReadonlyBaseline must keep the newer registry baseline (still deduped)
+      const staleOlderRoutingMeta = {
+        ...routingMeta,
+        readonlyBaseline: {
+          ...baseline!,
+          workingTreeDigest: "f".repeat(64),
+          capturedAt: "2020-01-01T00:00:00.000Z",
+        },
+      };
+      await closeHook!(
+        {
+          agent: {
+            id: agentId,
+            cwd: repoDir,
+            workspaceId: "ws_close_ro",
+            metadata: {
+              [Contracts.TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(staleOlderRoutingMeta),
+            },
+            labels: {},
+          },
+        },
+        { paseo: {} },
+      );
+
+      const ledger = new UsageLedger({ dataDir: tmpDir });
+      try {
+        const events = ledger
+          .queryAuditEvents({ category: "policy_guard", limit: 50 })
+          .events.filter(
+            (e) => e.agentId === agentId && e.action === "bot.dispatch.readonly_violation",
+          );
+        expect(events).toHaveLength(1);
+        expect(events[0]?.actorSource).toBe("policy_guard");
+        expect(events[0]?.summary).toContain("[READONLY_VIOLATION -> NO_APPROVE]");
+        expect(events[0]?.detail).toContain('"source":"close_after"');
+      } finally {
+        ledger.close();
+      }
+    } finally {
+      clearReadonlyViolationDedup(agentId);
+      teardown = undefined;
+      cleanup?.();
+    }
   });
 });

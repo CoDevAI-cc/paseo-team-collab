@@ -869,15 +869,22 @@ export type InspectWorkingTreeDigestResult =
       message: string;
     };
 
+export const MAX_DIGEST_UNTRACKED_FULL_READ_BYTES = 16 * 1024 * 1024;
+
 /** Computes a deterministic SHA-256 digest of HEAD, branch, status, diff bytes, and untracked files (excluding `.paseo/HANDOFF.md`). */
 export async function inspectWorkingTreeDigest(
   cwd: string,
+  options?: { maxUntrackedFullReadBytes?: number },
 ): Promise<InspectWorkingTreeDigestResult> {
   const eligibility = await inspectGitEligibilityAndFingerprint(cwd);
   if (!eligibility.ok) {
     return eligibility;
   }
 
+  const maxFullReadBytes = Math.max(
+    0,
+    options?.maxUntrackedFullReadBytes ?? MAX_DIGEST_UNTRACKED_FULL_READ_BYTES,
+  );
   const { gitTopLevel, fingerprint } = eligibility;
   const excludeSpec = ":(exclude).paseo/HANDOFF.md";
   const subExcludeSpec = fingerprint.relativeSubdir
@@ -911,12 +918,21 @@ export async function inspectWorkingTreeDigest(
     if (!rel || isEmbeddedGitPath(rel)) continue;
     const fullPath = path.resolve(gitTopLevel, rel);
     try {
-      const lst = fs.lstatSync(fullPath);
+      const lst = await fs.promises.lstat(fullPath);
       if (lst.isSymbolicLink()) {
-        hash.update(`UNTRACKED_LINK:${rel}:${fs.readlinkSync(fullPath)}\n`);
+        hash.update(`UNTRACKED_LINK:${rel}:${await fs.promises.readlink(fullPath)}\n`);
       } else if (lst.isFile()) {
-        hash.update(`UNTRACKED_FILE:${rel}:${lst.mode & 0o777}:${lst.size}\n`);
-        hash.update(fs.readFileSync(fullPath));
+        if (lst.size > maxFullReadBytes) {
+          hash.update(
+            `UNTRACKED_FILE_META:${rel}:${lst.mode & 0o777}:${lst.size}:${lst.ino}:${Math.trunc(lst.mtimeMs)}:large_file_meta:\n`,
+          );
+        } else {
+          hash.update(`UNTRACKED_FILE:${rel}:${lst.mode & 0o777}:${lst.size}\n`);
+          const stream = fs.createReadStream(fullPath);
+          for await (const chunk of stream) {
+            hash.update(chunk);
+          }
+        }
       } else if (lst.isDirectory()) {
         hash.update(`UNTRACKED_DIR:${rel}\n`);
       }

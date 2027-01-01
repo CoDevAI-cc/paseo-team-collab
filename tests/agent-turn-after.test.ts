@@ -1,5 +1,6 @@
 // @vitest-environment node
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -15,15 +16,19 @@ import {
 import { BotNotifier } from "../server/bot-notifier.js";
 import { BotScheduler } from "../server/bot-scheduler.js";
 import {
+  captureReadonlyBaseline,
   clearDispatchToolCallBudget,
+  clearReadonlyViolationDedup,
   evaluateReadonlyDispatchPermissionGuard,
   recordObservedTurnToolCalls,
+  verifyReadonlyWorkingTree,
 } from "../server/dispatch-guards.js";
 import { ModelRouter } from "../server/model-router.js";
 import type { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
 import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  pickLatestReadonlyBaseline,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   TEAM_COLLAB_INTERNAL_META_KEY,
@@ -2225,6 +2230,245 @@ describe("server/agent-turn-after.ts", () => {
       expect(bindFallbackSpy).not.toHaveBeenCalled();
       expect(recordTurnEndSpy.mock.calls[1]![0].dispatchId).toBe("dsp_direct");
     } finally {
+      ledger.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits bot.dispatch.readonly_violation and injects [READONLY_VIOLATION -> NO_APPROVE] on dirty changes, and stays silent when clean", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "tc-ata-ro-dirty-"));
+    const repoDir = join(tmpDir, "repo");
+    const ledger = new UsageLedger({ dataDir: tmpDir });
+    const agentId = "ag-ro-dirty-1";
+    const cleanAgentId = "ag-ro-clean-1";
+    try {
+      execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"], {
+        stdio: "ignore",
+      });
+      writeFileSync(join(repoDir, "tracked.txt"), "initial\n", "utf8");
+      execFileSync("git", ["-C", repoDir, "add", "tracked.txt"], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+
+      const baseline = await captureReadonlyBaseline(repoDir, { agentId });
+      expect(baseline).not.toBeNull();
+
+      const makeMeta = () => ({
+        [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify({
+          presetId: "review",
+          tier: "review",
+          plannedProvider: "prov-a/m1",
+          actualProvider: "prov-a/m1",
+          providerFamily: "google",
+          readonly: true,
+          readonlyBaseline: baseline!,
+          leaf: true,
+          heterogeneous: true,
+          heterogeneousDegraded: false,
+          fallbackUsed: false,
+          reason: "preset:review",
+          triggerSource: "dispatch",
+          risk: "normal",
+          decidedAt: "2027-01-01T00:00:00.000Z",
+        }),
+      });
+
+      const makeFetchWorkspace = (wsId: string) =>
+        vi.fn(async () => ({
+          id: wsId,
+          name: "ws-ro",
+          title: "Readonly Workspace",
+          projectName: "team-collab",
+          labels: [],
+          workspaceDirectory: repoDir,
+          projectRootPath: repoDir,
+          branch: "main",
+          metadata: {},
+        }));
+
+      const makeAttributionGuard = (wsId: string) =>
+        ({
+          resolveAgentEffectiveOwner: vi.fn(async () => ({
+            owner: null,
+            workspaceId: wsId,
+            cwd: repoDir,
+          })),
+          handleAgentTurnAfterReloadIfNeeded: vi.fn(async () => {}),
+        }) as unknown as AgentTurnAfterDeps["attributionGuard"];
+
+      const cleanDispatchAfterSpy = vi.fn().mockResolvedValue(undefined);
+      const cleanHarness = createDepsHarness({
+        usageLedger: ledger,
+        attributionGuard: makeAttributionGuard("ws_ro_clean"),
+        fetchWorkspaceSnapshot: makeFetchWorkspace("ws_ro_clean"),
+        botRuntime: {
+          handleDispatchedAgentTurnAfter: cleanDispatchAfterSpy,
+        } as unknown as AgentTurnAfterDeps["botRuntime"],
+        fetchTimelineForTurn: vi.fn(async (_h, turnId) => ({
+          entries: [
+            { turnId: turnId ?? "t_clean", item: { type: "user_message", text: "Review" } },
+            { turnId: turnId ?? "t_clean", item: { type: "assistant_message", text: "APPROVE" } },
+          ],
+          hasOlder: false,
+        })),
+      });
+      await handleAgentTurnAfter(
+        makePayload({
+          agent: {
+            ...makePayload().agent!,
+            id: cleanAgentId,
+            cwd: repoDir,
+            metadata: makeMeta(),
+          },
+          turnId: "t_clean",
+        }),
+        { paseo: cleanHarness.contextPaseo, signal: new AbortController().signal },
+        cleanHarness.deps,
+      );
+      expect(cleanDispatchAfterSpy.mock.calls[0]?.[0]?.resultSummary).toBe("APPROVE");
+      expect(
+        ledger
+          .queryAuditEvents({ category: "policy_guard", limit: 50 })
+          .events.filter((e) => e.action === "bot.dispatch.readonly_violation"),
+      ).toHaveLength(0);
+
+      // Mutate working tree with secret-like content; audit MUST redact and NEVER leak file content
+      const secretContent = "SECRET_TOKEN=sk-1234567890abcdefghijklmnop\n";
+      writeFileSync(join(repoDir, "tracked.txt"), `modified\n${secretContent}`, "utf8");
+      const dirtyDispatchAfterSpy = vi.fn().mockResolvedValue(undefined);
+      const dirtyRecordTurnEndSpy = vi.spyOn(ledger, "recordTurnEnd");
+      const dirtyHarness = createDepsHarness({
+        usageLedger: ledger,
+        attributionGuard: makeAttributionGuard("ws_ro_dirty"),
+        fetchWorkspaceSnapshot: makeFetchWorkspace("ws_ro_dirty"),
+        botRuntime: {
+          handleDispatchedAgentTurnAfter: dirtyDispatchAfterSpy,
+        } as unknown as AgentTurnAfterDeps["botRuntime"],
+        fetchTimelineForTurn: vi.fn(async (_h, turnId) => ({
+          entries: [
+            { turnId: turnId ?? "t_dirty", item: { type: "user_message", text: "Review" } },
+            { turnId: turnId ?? "t_dirty", item: { type: "assistant_message", text: "APPROVE" } },
+          ],
+          hasOlder: false,
+        })),
+      });
+      await handleAgentTurnAfter(
+        makePayload({
+          agent: {
+            ...makePayload().agent!,
+            id: agentId,
+            cwd: repoDir,
+            metadata: makeMeta(),
+          },
+          turnId: "t_dirty",
+        }),
+        { paseo: dirtyHarness.contextPaseo, signal: new AbortController().signal },
+        dirtyHarness.deps,
+      );
+
+      expect(dirtyDispatchAfterSpy.mock.calls[0]?.[0]?.resultSummary).toContain(
+        "[READONLY_VIOLATION -> NO_APPROVE]",
+      );
+      expect(dirtyRecordTurnEndSpy.mock.calls[0]?.[0]?.resultSummary).toContain(
+        "[READONLY_VIOLATION -> NO_APPROVE]",
+      );
+      const violationEvents = ledger
+        .queryAuditEvents({ category: "policy_guard", limit: 50 })
+        .events.filter(
+          (e) => e.agentId === agentId && e.action === "bot.dispatch.readonly_violation",
+        );
+      expect(violationEvents).toHaveLength(1);
+      expect(violationEvents[0]?.actorSource).toBe("policy_guard");
+      expect(violationEvents[0]?.riskLevel).toBe("high");
+      expect(violationEvents[0]?.summary).toContain("[READONLY_VIOLATION -> NO_APPROVE]");
+      expect(violationEvents[0]?.detail ?? "").not.toContain("sk-1234567890abcdefghijklmnop");
+      expect(violationEvents[0]?.detail ?? "").not.toContain("modified");
+    } finally {
+      clearReadonlyViolationDedup(agentId);
+      clearReadonlyViolationDedup(cleanAgentId);
+      ledger.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("picks latest readonlyBaseline by capturedAt and scopes violation dedup key by capturedAt", async () => {
+    const older = {
+      workingTreeDigest: "1".repeat(64),
+      capturedAt: "2027-01-01T00:00:00.000Z",
+    };
+    const newer = {
+      workingTreeDigest: "2".repeat(64),
+      capturedAt: "2027-01-01T00:05:00.000Z",
+    };
+    const invalid = {
+      workingTreeDigest: "3".repeat(64),
+      capturedAt: "not-a-date",
+    };
+    expect(pickLatestReadonlyBaseline(older, newer)).toBe(newer);
+    expect(pickLatestReadonlyBaseline(newer, older)).toBe(newer);
+    expect(pickLatestReadonlyBaseline(invalid, older)).toBe(older);
+    expect(pickLatestReadonlyBaseline(older, invalid)).toBe(older);
+    expect(pickLatestReadonlyBaseline(null, undefined)).toBeNull();
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "tc-ata-ro-dedup-"));
+    const repoDir = join(tmpDir, "repo");
+    const ledger = new UsageLedger({ dataDir: tmpDir });
+    const agentId = "ag-ro-dedup-round";
+    try {
+      execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"], {
+        stdio: "ignore",
+      });
+      writeFileSync(join(repoDir, "file.txt"), "clean\n", "utf8");
+      execFileSync("git", ["-C", repoDir, "add", "file.txt"], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+
+      const baseRound1 = await captureReadonlyBaseline(repoDir, {
+        agentId,
+        nowIso: "2027-01-01T00:01:00.000Z",
+      });
+      const baseRound2 = await captureReadonlyBaseline(repoDir, {
+        agentId,
+        nowIso: "2027-01-01T00:02:00.000Z",
+      });
+      expect(baseRound1?.workingTreeDigest).toBe(baseRound2?.workingTreeDigest);
+
+      writeFileSync(join(repoDir, "file.txt"), "dirty\n", "utf8");
+      const first = await verifyReadonlyWorkingTree({
+        agentId,
+        cwd: repoDir,
+        baseline: baseRound1,
+        source: "turn_after",
+        usageLedger: ledger,
+      });
+      const dupSameRound = await verifyReadonlyWorkingTree({
+        agentId,
+        cwd: repoDir,
+        baseline: baseRound1,
+        source: "close_after",
+        usageLedger: ledger,
+      });
+      const secondRound = await verifyReadonlyWorkingTree({
+        agentId,
+        cwd: repoDir,
+        baseline: baseRound2,
+        source: "turn_after",
+        usageLedger: ledger,
+      });
+      expect(first.violated && !first.duplicate).toBe(true);
+      expect(dupSameRound.violated && dupSameRound.duplicate).toBe(true);
+      expect(secondRound.violated && !secondRound.duplicate).toBe(true);
+
+      const events = ledger
+        .queryAuditEvents({ category: "policy_guard", limit: 50 })
+        .events.filter(
+          (e) => e.agentId === agentId && e.action === "bot.dispatch.readonly_violation",
+        );
+      expect(events).toHaveLength(2);
+    } finally {
+      clearReadonlyViolationDedup(agentId);
       ledger.close();
       rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -8,6 +8,7 @@ import {
   TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY,
   TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   type AgentRoutingMetadata,
+  type ReadonlyBaseline,
   type RepoTeamCollabConfig,
 } from "../shared/contracts.js";
 import { redactSecrets } from "../shared/turn-classifier.js";
@@ -16,6 +17,7 @@ import {
   MAX_BLOCKING_PERMISSION_DENY_MESSAGE_CHARS,
   type PermissionHookBlockingDecision,
 } from "./attribution-guard.js";
+import { inspectWorkingTreeDigest } from "./cross-host-git.js";
 import { sanitizeLazyToolConfig, type ModelRouter } from "./model-router.js";
 import {
   evaluateReadonlyShellCommand,
@@ -110,6 +112,7 @@ function recordGuardAudit(
     action:
       | "bot.dispatch.leaf_blocked"
       | "bot.dispatch.readonly_blocked"
+      | "bot.dispatch.readonly_violation"
       | "bot.dispatch.budget_exceeded";
     riskLevel: "medium" | "high";
     agentId?: string | null;
@@ -980,4 +983,185 @@ export function evaluateReadonlyDispatchPermissionGuard(params: {
   }
 
   return undefined;
+}
+
+export const READONLY_VIOLATION_PREFIX = "[READONLY_VIOLATION -> NO_APPROVE]" as const;
+const MAX_REPORTED_READONLY_VIOLATION_PATHS = 20;
+const MAX_REPORTED_READONLY_VIOLATION_PATH_CHARS = 160;
+const MAX_READONLY_VIOLATION_DEDUP_ENTRIES = 500;
+
+const reportedReadonlyViolationKeyByAgentId = new Map<string, string>();
+
+function recordReadonlyViolationDedupKey(agentId: string, dedupKey: string): void {
+  const cleanId = agentId.trim();
+  if (!cleanId) return;
+  if (reportedReadonlyViolationKeyByAgentId.has(cleanId)) {
+    reportedReadonlyViolationKeyByAgentId.delete(cleanId);
+  } else if (reportedReadonlyViolationKeyByAgentId.size >= MAX_READONLY_VIOLATION_DEDUP_ENTRIES) {
+    const oldestKey = reportedReadonlyViolationKeyByAgentId.keys().next().value;
+    if (oldestKey !== undefined) {
+      reportedReadonlyViolationKeyByAgentId.delete(oldestKey);
+    }
+  }
+  reportedReadonlyViolationKeyByAgentId.set(cleanId, dedupKey);
+}
+
+/** Clears cached readonly dirty-check violation dedup state (for an agent or all entries). */
+export function clearReadonlyViolationDedup(agentId?: string | null): void {
+  if (!agentId) {
+    reportedReadonlyViolationKeyByAgentId.clear();
+    return;
+  }
+  reportedReadonlyViolationKeyByAgentId.delete(agentId.trim());
+}
+
+/** Captures a Scheme C working-tree digest baseline for a readonly dispatch. Logs a warning and returns `null` for non-Git, bare, empty, or unreadable directories without blocking dispatch. */
+export async function captureReadonlyBaseline(
+  cwd: string | null | undefined,
+  options?: {
+    agentId?: string | null;
+    context?: string;
+    nowIso?: string;
+  },
+): Promise<ReadonlyBaseline | null> {
+  const cleanCwd = cwd?.trim();
+  if (!cleanCwd) {
+    console.warn(
+      `[TeamCollab] Skipping readonly dirty-guard baseline (${options?.context ?? "dispatch"}, agent=${options?.agentId ?? "pending"}): missing workspace directory; continuing with sandbox/permission guards.`,
+    );
+    return null;
+  }
+  try {
+    const res = await inspectWorkingTreeDigest(cleanCwd);
+    if (!res.ok) {
+      console.warn(
+        `[TeamCollab] Skipping readonly dirty-guard baseline (${options?.context ?? "dispatch"}, agent=${options?.agentId ?? "pending"}): ${res.errorCode} (${redactSecrets(res.message)}); continuing with sandbox/permission guards.`,
+      );
+      return null;
+    }
+    return {
+      workingTreeDigest: res.workingTreeDigest,
+      sourceHeadSha: res.sourceHeadSha,
+      sourceBranch: res.sourceBranch,
+      isDirty: res.isDirty,
+      dirtyFileCount: res.dirtyFileCount,
+      capturedAt: options?.nowIso ?? new Date().toISOString(),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[TeamCollab] Failed to capture readonly dirty-guard baseline (${options?.context ?? "dispatch"}, agent=${options?.agentId ?? "pending"}): ${redactSecrets(msg)}; continuing with sandbox/permission guards.`,
+    );
+    return null;
+  }
+}
+
+export interface VerifyReadonlyWorkingTreeResult {
+  readonly violated: boolean;
+  readonly duplicate: boolean;
+  readonly summaryLine: string | null;
+  readonly currentDigest?: string;
+}
+
+/** Verifies the current Git working tree digest against a recorded readonly baseline and emits `bot.dispatch.readonly_violation` at most once per `(agentId, baselineDigest, currentDigest)` pair. */
+export async function verifyReadonlyWorkingTree(params: {
+  agentId: string;
+  workspaceId?: string | null;
+  cwd?: string | null;
+  baseline: ReadonlyBaseline | null | undefined;
+  source: "turn_after" | "close_after";
+  usageLedger?: Pick<UsageLedger, "recordAuditEvent">;
+}): Promise<VerifyReadonlyWorkingTreeResult> {
+  const cleanAgentId = params.agentId.trim();
+  const baselineDigest = params.baseline?.workingTreeDigest?.trim();
+  const cleanCwd = params.cwd?.trim();
+  if (!cleanAgentId || !baselineDigest || !cleanCwd) {
+    return { violated: false, duplicate: false, summaryLine: null };
+  }
+  let res: Awaited<ReturnType<typeof inspectWorkingTreeDigest>>;
+  try {
+    res = await inspectWorkingTreeDigest(cleanCwd);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[TeamCollab] Readonly dirty-guard verification failed (${params.source}, agent=${cleanAgentId}): ${redactSecrets(msg)}.`,
+    );
+    return { violated: false, duplicate: false, summaryLine: null };
+  }
+  if (!res.ok) {
+    console.warn(
+      `[TeamCollab] Skipping readonly dirty-guard verification (${params.source}, agent=${cleanAgentId}): ${res.errorCode} (${redactSecrets(res.message)}).`,
+    );
+    return { violated: false, duplicate: false, summaryLine: null };
+  }
+  if (res.workingTreeDigest === baselineDigest) {
+    return {
+      violated: false,
+      duplicate: false,
+      summaryLine: null,
+      currentDigest: res.workingTreeDigest,
+    };
+  }
+
+  const headChanged =
+    params.baseline?.sourceHeadSha !== undefined &&
+    params.baseline.sourceHeadSha !== res.sourceHeadSha;
+  const branchChanged =
+    params.baseline?.sourceBranch !== undefined &&
+    params.baseline.sourceBranch !== res.sourceBranch;
+  const summaryLine = redactSecrets(
+    `${READONLY_VIOLATION_PREFIX} Read-only session '${cleanAgentId}' modified the working tree (${params.source}, dirtyFiles=${res.dirtyFileCount}, baseline=${baselineDigest.slice(0, 12)}, current=${res.workingTreeDigest.slice(0, 12)}).`,
+  );
+
+  const baselineCapturedAt = params.baseline?.capturedAt?.trim() || "";
+  const dedupKey = `${baselineCapturedAt}:${baselineDigest}:${res.workingTreeDigest}`;
+  if (reportedReadonlyViolationKeyByAgentId.get(cleanAgentId) === dedupKey) {
+    return {
+      violated: true,
+      duplicate: true,
+      summaryLine,
+      currentDigest: res.workingTreeDigest,
+    };
+  }
+  recordReadonlyViolationDedupKey(cleanAgentId, dedupKey);
+
+  const samplePaths = res.dirtyFiles
+    .slice(0, MAX_REPORTED_READONLY_VIOLATION_PATHS)
+    .map((p) => redactSecrets(p).slice(0, MAX_REPORTED_READONLY_VIOLATION_PATH_CHARS));
+  const detailPayload = {
+    source: params.source,
+    baselineWorkingTreeDigest: baselineDigest,
+    currentWorkingTreeDigest: res.workingTreeDigest,
+    ...(params.baseline?.sourceHeadSha !== undefined
+      ? { baselineHeadSha: params.baseline.sourceHeadSha }
+      : {}),
+    currentHeadSha: res.sourceHeadSha,
+    ...(params.baseline?.isDirty !== undefined ? { baselineIsDirty: params.baseline.isDirty } : {}),
+    currentIsDirty: res.isDirty,
+    ...(params.baseline?.dirtyFileCount !== undefined
+      ? { baselineDirtyFileCount: params.baseline.dirtyFileCount }
+      : {}),
+    currentDirtyFileCount: res.dirtyFileCount,
+    headChanged,
+    branchChanged,
+    changedPathCount: res.dirtyFiles.length,
+    changedPathsTruncated: res.dirtyFiles.length > MAX_REPORTED_READONLY_VIOLATION_PATHS,
+    samplePaths,
+  };
+
+  recordGuardAudit(params.usageLedger, {
+    action: "bot.dispatch.readonly_violation",
+    riskLevel: "high",
+    agentId: cleanAgentId,
+    workspaceId: params.workspaceId ?? null,
+    summary: summaryLine,
+    detail: JSON.stringify(detailPayload),
+  });
+
+  return {
+    violated: true,
+    duplicate: false,
+    summaryLine,
+    currentDigest: res.workingTreeDigest,
+  };
 }
