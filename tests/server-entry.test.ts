@@ -24,12 +24,14 @@ import {
   TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
+  TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY,
   TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   TEAM_COLLAB_INTERNAL_META_KEY,
   TEAM_COLLAB_INTERNAL_NAMING_VALUE,
   TEAM_COLLAB_INTERNAL_OPTIMIZER_VALUE,
   TEAM_COLLAB_MODE_GUARD_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
+  TEAM_COLLAB_ROUTING_META_KEY,
   TEAM_COLLAB_TASK_ID_META_KEY,
   teamCollabBotsTaskGetRpc,
   teamCollabBotsTasksEventsSubscription,
@@ -1057,6 +1059,297 @@ describe("index.server.ts entry point", () => {
           String(args[0] ?? "").includes("Unattended child agent 'ag_off_child'"),
         ),
       ).toBe(false);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("preserves codex readonly mode on readonly dispatch in agent.create.before and suppresses false agent.create.after warnings", async () => {
+    const mock = createMockServer();
+    teardown = contribute(mock.server, { dataDir: tmpDir });
+    await mock.flushInitialReads();
+
+    const botStore = new BotStore({ dataDir: tmpDir });
+    const memoryStore = new BotMemoryStore(botStore);
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "codex-ro-bot",
+        ownerMemberId: "alice",
+        primaryAgentId: "ag_codex_ro_pri",
+        provider: "codex",
+        guardrails: {
+          dailyBudgetUsd: 5,
+          maxAutoRunsPerHour: 12,
+          eventCooldownSec: 60,
+          writePolicy: "auto",
+          allowedProjectKeys: [],
+          pausedByGuardrail: false,
+          taskReconcileGraceMinutes: 10,
+          unattendedChildModeGuard: "coerce",
+        },
+      }),
+    );
+    memoryStore.upsertThread({
+      threadId: "thr_codex_ro",
+      botId: "codex-ro-bot",
+      agentId: "ag_codex_ro_pri",
+      title: "Codex RO Primary",
+      isPrimary: true,
+      kind: "human",
+      createdByMemberId: "alice",
+      createdAt: "2027-01-01T00:00:00.000Z",
+      lastActivityAt: "2027-01-01T00:00:00.000Z",
+    });
+    memoryStore.close();
+
+    const beforeHook = mock.registeredHooks.get("agent.create.before")?.[0];
+    const afterHook = mock.registeredHooks.get("agent.create.after")?.[0];
+    expect(beforeHook).toBeTypeOf("function");
+    expect(afterHook).toBeTypeOf("function");
+
+    // Deliberately omit `isUnattended` on `readonly` to mirror live codex provider capabilities.
+    const ctxWithCodex = {
+      paseo: {
+        providers: {
+          snapshot: async () => ({
+            entries: [
+              {
+                provider: "codex",
+                enabled: true,
+                status: "ready",
+                defaultModeId: "default",
+                modes: [
+                  { id: "readonly" },
+                  { id: "default" },
+                  { id: "auto-review" },
+                  { id: "full-access", isUnattended: true },
+                ],
+              },
+            ],
+          }),
+        },
+      },
+    };
+
+    const routingMeta = {
+      presetId: "coordinator",
+      tier: "standard",
+      plannedProvider: "codex/gpt-6.2-sol",
+      actualProvider: "codex/gpt-6.2-sol",
+      providerFamily: "openai",
+      modeId: "readonly",
+      readonly: true,
+      leaf: true,
+      heterogeneous: false,
+      heterogeneousDegraded: false,
+      fallbackUsed: false,
+      reason: "readonly_probe",
+      triggerSource: "dispatch",
+      risk: "normal",
+      decidedAt: "2027-01-01T00:00:00.000Z",
+    };
+
+    // 1. Readonly label preserves codex readonly mode without coercion or audit
+    const labelRes = await beforeHook!(
+      {
+        request: {
+          config: { provider: "codex/gpt-6.2-sol", modeId: "readonly", cwd: tmpDir },
+          background: true,
+          parentAgentId: "ag_codex_ro_pri",
+          metadata: {},
+          labels: { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" },
+        },
+      },
+      ctxWithCodex,
+    );
+    expect(labelRes).toBeUndefined();
+
+    // 2. Readonly routing metadata (raw object and JSON string) preserves codex readonly mode
+    const metaObjRes = await beforeHook!(
+      {
+        request: {
+          config: { provider: "codex/gpt-6.2-sol", modeId: "readonly", cwd: tmpDir },
+          background: true,
+          parentAgentId: "ag_codex_ro_pri",
+          metadata: { [TEAM_COLLAB_ROUTING_META_KEY]: routingMeta },
+        },
+      },
+      ctxWithCodex,
+    );
+    expect(metaObjRes).toBeUndefined();
+
+    const metaStrRes = await beforeHook!(
+      {
+        request: {
+          config: { provider: "codex/gpt-6.2-sol", modeId: "readonly", cwd: tmpDir },
+          background: true,
+          parentAgentId: "ag_codex_ro_pri",
+          metadata: { [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(routingMeta) },
+        },
+      },
+      ctxWithCodex,
+    );
+    expect(metaStrRes).toBeUndefined();
+
+    // 3. Pre-stamped readonly_preserved mode-guard metadata short-circuits second-pass evaluation
+    const guardedRes = await beforeHook!(
+      {
+        request: {
+          config: { provider: "codex/gpt-6.2-sol", modeId: "readonly", cwd: tmpDir },
+          background: true,
+          parentAgentId: "ag_codex_ro_pri",
+          metadata: {
+            [TEAM_COLLAB_MODE_GUARD_META_KEY]: JSON.stringify({
+              action: "readonly_preserved",
+              modeId: "readonly",
+              reason: "readonly_mode_preserved",
+              botId: "codex-ro-bot",
+            }),
+          },
+        },
+      },
+      ctxWithCodex,
+    );
+    expect(guardedRes).toBeUndefined();
+
+    // No coerced audit events emitted for any of the readonly cases above
+    const ledgerCheck = new UsageLedger({ dataDir: tmpDir });
+    expect(
+      ledgerCheck
+        .queryAuditEvents({ category: "policy_guard", limit: 50 })
+        .events.some(
+          (e) => e.actorId === "bot:codex-ro-bot" && e.action === "bot.child_mode_guard.coerced",
+        ),
+    ).toBe(false);
+
+    // 4. Negative: readonly mode WITHOUT readonly label/metadata is still coerced
+    const nonReadonlyRes = (await beforeHook!(
+      {
+        request: {
+          config: { provider: "codex/gpt-6.2-sol", modeId: "readonly", cwd: tmpDir },
+          background: true,
+          parentAgentId: "ag_codex_ro_pri",
+          metadata: {},
+        },
+      },
+      ctxWithCodex,
+    )) as { config?: { modeId?: string } } | undefined;
+    expect(nonReadonlyRes?.config?.modeId).toBe("full-access");
+    expect(
+      ledgerCheck
+        .queryAuditEvents({ category: "policy_guard", limit: 50 })
+        .events.some(
+          (e) => e.actorId === "bot:codex-ro-bot" && e.action === "bot.child_mode_guard.coerced",
+        ),
+    ).toBe(true);
+
+    // 5. Negative: interactive 'default' mode with readonly label is blocked (never coerced to writable unattended mode)
+    await expect(
+      beforeHook!(
+        {
+          request: {
+            config: { provider: "codex/gpt-6.2-sol", modeId: "default", cwd: tmpDir },
+            background: true,
+            parentAgentId: "ag_codex_ro_pri",
+            metadata: {},
+            labels: { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" },
+          },
+        },
+        ctxWithCodex,
+      ),
+    ).rejects.toThrow(/readonly_requires_readonly_mode/);
+    ledgerCheck.close();
+
+    // 6. agent.create.after suppresses warning for preserved readonly child, still warns otherwise
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await afterHook!(
+        {
+          agent: {
+            id: "ag_codex_ro_label_child",
+            workspaceId: "ws-ro",
+            parentAgentId: "ag_codex_ro_pri",
+            provider: "codex",
+            cwd: tmpDir,
+            title: "Readonly Label Child",
+            background: true,
+            labels: { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" },
+            metadata: {},
+            currentModeId: "readonly",
+          },
+        },
+        ctxWithCodex,
+      );
+      await afterHook!(
+        {
+          agent: {
+            id: "ag_codex_ro_meta_child",
+            workspaceId: "ws-ro",
+            parentAgentId: "ag_codex_ro_pri",
+            provider: "codex",
+            cwd: tmpDir,
+            title: "Readonly Meta Child",
+            background: true,
+            metadata: { [TEAM_COLLAB_ROUTING_META_KEY]: routingMeta },
+            currentModeId: "readonly",
+          },
+        },
+        ctxWithCodex,
+      );
+      expect(
+        warnSpy.mock.calls.some(
+          (args) =>
+            String(args[0] ?? "").includes("ag_codex_ro_label_child") ||
+            String(args[0] ?? "").includes("ag_codex_ro_meta_child"),
+        ),
+      ).toBe(false);
+
+      // Interactive 'default' mode with readonly label (no guard meta) must still warn
+      await afterHook!(
+        {
+          agent: {
+            id: "ag_codex_ro_default_leak",
+            workspaceId: "ws-ro",
+            parentAgentId: "ag_codex_ro_pri",
+            provider: "codex",
+            cwd: tmpDir,
+            title: "Default Leak Child",
+            background: true,
+            labels: { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" },
+            metadata: {},
+            currentModeId: "default",
+          },
+        },
+        ctxWithCodex,
+      );
+      expect(
+        warnSpy.mock.calls.some((args) =>
+          String(args[0] ?? "").includes("Unattended child agent 'ag_codex_ro_default_leak'"),
+        ),
+      ).toBe(true);
+
+      // Readonly mode WITHOUT readonly label/metadata and without guard meta must still warn
+      await afterHook!(
+        {
+          agent: {
+            id: "ag_codex_unmarked_ro",
+            workspaceId: "ws-ro",
+            parentAgentId: "ag_codex_ro_pri",
+            provider: "codex",
+            cwd: tmpDir,
+            title: "Unmarked RO Child",
+            background: true,
+            metadata: {},
+            currentModeId: "readonly",
+          },
+        },
+        ctxWithCodex,
+      );
+      expect(
+        warnSpy.mock.calls.some((args) =>
+          String(args[0] ?? "").includes("Unattended child agent 'ag_codex_unmarked_ro'"),
+        ),
+      ).toBe(true);
     } finally {
       warnSpy.mockRestore();
     }

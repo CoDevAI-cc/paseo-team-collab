@@ -491,6 +491,146 @@ describe("DispatchExecutor (C6)", () => {
     ).toBe(true);
   });
 
+  it("writes TEAM_COLLAB_MODE_GUARD_META_KEY when readonly_mode_preserved passes on fallback-routed and routed dispatches", async () => {
+    const bot = makeBotDefinition({
+      id: "exec-ro-bot",
+      provider: "codex",
+      model: "gpt-6.2-sol",
+      guardrails: {
+        dailyBudgetUsd: 5,
+        maxAutoRunsPerHour: 12,
+        eventCooldownSec: 120,
+        writePolicy: "auto",
+        allowedProjectKeys: [],
+        pausedByGuardrail: false,
+        taskReconcileGraceMinutes: 10,
+        unattendedChildModeGuard: "coerce",
+      },
+    });
+    botStore.upsertBot(bot);
+
+    const created: Array<{
+      config: { modeId?: string };
+      metadata?: Record<string, string>;
+      labels?: Record<string, string>;
+    }> = [];
+    const paseo = {
+      ...makeProviderSnapshot([
+        {
+          provider: "codex",
+          models: [{ id: "gpt-6.2-sol" }, { id: "gpt-5" }],
+          defaultModeId: "default",
+          modes: [
+            { id: "readonly" },
+            { id: "default" },
+            { id: "auto-review" },
+            { id: "full-access", isUnattended: true },
+          ],
+        },
+      ]),
+      workspaces: {
+        ref: (wsId: string) => ({
+          refresh: async () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          current: () => ({ id: wsId, projectName: "repo", workspaceDirectory: tmpDir }),
+          agents: {
+            create: async (req: {
+              config: { modeId?: string };
+              metadata?: Record<string, string>;
+              labels?: Record<string, string>;
+            }) => {
+              created.push(req);
+              return { id: `ag_ro_${created.length}` };
+            },
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const unroutedExecutor = new DispatchExecutor({
+      hostId: "host-1",
+      botStore,
+      memoryStore,
+      usageLedger,
+      getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+    });
+    const settings = makeRoutingSettings();
+    const router = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+    });
+    const routedExecutor = new DispatchExecutor({
+      hostId: "host-1",
+      botStore,
+      memoryStore,
+      usageLedger,
+      modelRouter: router,
+      getHostModelRoutingSettings: () => settings,
+      getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+    });
+
+    // Fallback-routed readonly dispatch (explicit provider + modeId='readonly' + readonly: true)
+    const fallbackRoutedRes = await unroutedExecutor.executeCreate({
+      workspaceId: "ws_1",
+      prompt: "Inspect repo readonly",
+      provider: "codex/gpt-6.2-sol",
+      modeId: "readonly",
+      readonly: true,
+      notifyOnComplete: true,
+      paseo,
+    });
+    expect(fallbackRoutedRes.isError).not.toBe(true);
+    expect(created[0]?.config.modeId).toBe("readonly");
+    expect(created[0]?.labels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]).toBe("true");
+    const fallbackRoutedMeta = JSON.parse(
+      created[0]?.metadata?.[TEAM_COLLAB_ROUTING_META_KEY] ?? "null",
+    ) as Record<string, unknown> | null;
+    expect(fallbackRoutedMeta).toMatchObject({ readonly: true });
+    const fallbackRoutedGuard = JSON.parse(
+      created[0]?.metadata?.[TEAM_COLLAB_MODE_GUARD_META_KEY] ?? "null",
+    ) as Record<string, unknown> | null;
+    expect(fallbackRoutedGuard).toMatchObject({
+      action: "readonly_preserved",
+      modeId: "readonly",
+      reason: "readonly_mode_preserved",
+      botId: bot.id,
+    });
+
+    // Routed readonly dispatch (review profile -> codex/gpt-5 readonly)
+    const routedRes = await routedExecutor.executeCreate({
+      workspaceId: "ws_1",
+      prompt: "Review diff readonly",
+      profile: "review",
+      readonly: true,
+      notifyOnComplete: true,
+      paseo,
+    });
+    expect(routedRes.isError).not.toBe(true);
+    expect(created[1]?.config.modeId).toBe("readonly");
+    expect(created[1]?.labels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]).toBe("true");
+    const routedMeta = JSON.parse(
+      created[1]?.metadata?.[TEAM_COLLAB_ROUTING_META_KEY] ?? "null",
+    ) as Record<string, unknown> | null;
+    expect(routedMeta).toMatchObject({ presetId: "review", readonly: true });
+    const routedGuard = JSON.parse(
+      created[1]?.metadata?.[TEAM_COLLAB_MODE_GUARD_META_KEY] ?? "null",
+    ) as Record<string, unknown> | null;
+    expect(routedGuard).toMatchObject({
+      action: "readonly_preserved",
+      modeId: "readonly",
+      reason: "readonly_mode_preserved",
+      botId: bot.id,
+    });
+
+    expect(
+      usageLedger
+        .queryAuditEvents({ category: "policy_guard", limit: 50 })
+        .events.some(
+          (e) =>
+            (e.agentId === "ag_ro_1" || e.agentId === "ag_ro_2") &&
+            e.action === "bot.child_mode_guard.coerced",
+        ),
+    ).toBe(false);
+  });
+
   it("continues first-byte timeout across providers via RoutingExecutionKernel and propagates task links and review guardrails", async () => {
     vi.useFakeTimers();
     const bot = makeBotDefinition({ id: "exec-watch-bot", provider: "codex", model: "gpt-5" });
