@@ -513,6 +513,24 @@ export interface LiveAgentMetaProjection {
   backgroundWorkCount?: number;
   parentAgentId: string | null;
   metadataTaskId: string | null;
+  provider?: string | null;
+  model?: string | null;
+  thinkingOptionId?: string | null;
+  activeTurnStartedAt?: string | null;
+}
+
+function normalizeActiveTurnStartedAt(raw: unknown): string | null {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return new Date(raw).toISOString();
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const ms = Date.parse(trimmed);
+    if (!Number.isFinite(ms)) return null;
+    return new Date(ms).toISOString();
+  }
+  return null;
 }
 
 export function toLiveAgentMeta(agent: NormalizedHostAgent): LiveAgentMetaProjection {
@@ -536,6 +554,10 @@ export function toLiveAgentMeta(agent: NormalizedHostAgent): LiveAgentMetaProjec
     backgroundWorkCount: agent.backgroundWorkCount,
     parentAgentId: agent.parentAgentId,
     metadataTaskId: agent.metadataTaskId,
+    provider: agent.provider,
+    model: agent.model,
+    thinkingOptionId: agent.thinkingOptionId,
+    activeTurnStartedAt: normalizeActiveTurnStartedAt(agent.activeTurn?.startedAt),
   };
 }
 
