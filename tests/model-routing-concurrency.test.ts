@@ -7,7 +7,7 @@ import { z } from "zod";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotStore } from "../server/bot-store.js";
 import { createBotBuiltinTools } from "../server/bot-tools.js";
-import { ModelRouter } from "../server/model-router.js";
+import { adaptProviderParams, ModelRouter } from "../server/model-router.js";
 import {
   normalizeModelSpecKey,
   ProviderCircuitBreaker,
@@ -17,6 +17,7 @@ import {
 import { UsageLedger } from "../server/usage-ledger.js";
 import {
   cloneDefaultHostModelRoutingSettings,
+  evaluateUnattendedChildModeGuard,
   teamCollabModelRoutingPoolInspectRpc,
   teamCollabModelRoutingPreviewRpc,
   type HostModelRoutingSettings,
@@ -1108,5 +1109,143 @@ describe("PR-3: dual-layer concurrency accounting, 4-stage routing pipeline, and
     expect(unknownRes.ok).toBe(true);
     expect(unknownRes.decision?.actualProvider).toBe("prov-a/general");
     expect(unknownRes.decision?.reason).toContain("scenario_unknown:does-not-exist");
+  });
+
+  it("blocks mixed-mode readonly coercion (bypass A), omits undefined mode fallback on readonly (bypass B), and marks out-of-tier preset.primary as sameTier=false", async () => {
+    const bot = makeBotDefinition({ id: "round2-bot", ownerMemberId: "alex" });
+
+    // Bypass A (unit): evaluateUnattendedChildModeGuard never coerces readonly dispatch to writable unattended mode
+    const guardRes = evaluateUnattendedChildModeGuard({
+      writePolicy: "safe-auto",
+      guardAction: "coerce",
+      requestedModeId: "default",
+      readonly: true,
+      capabilities: {
+        defaultModeId: "default",
+        modes: [
+          { id: "default", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+      },
+    });
+    expect(guardRes.outcome).toBe("block");
+    expect(guardRes.reason).toBe("readonly_requires_readonly_mode");
+
+    // Bypass A (Stage 1): mixed-mode provider without native readonly mode is rejected as readonly_unsupported
+    const mixedSettings = cloneDefaultHostModelRoutingSettings();
+    mixedSettings.catalog = {
+      "prov-mixed/m1": makeCatalogEntry({ family: "fam-m", tiers: ["review"] }),
+      "prov-ro/m2": makeCatalogEntry({ family: "fam-r", tiers: ["review"] }),
+    };
+    mixedSettings.tierModels.review = ["prov-mixed/m1", "prov-ro/m2"];
+    const mixedPaseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "prov-mixed",
+              enabled: true,
+              status: "ready",
+              defaultModeId: "default",
+              models: [{ id: "m1" }],
+              modes: [
+                { id: "default", isUnattended: false },
+                { id: "full-access", isUnattended: true },
+              ],
+            },
+            {
+              provider: "prov-ro",
+              enabled: true,
+              status: "ready",
+              models: [{ id: "m2" }],
+              modes: [
+                { id: "read-only", isUnattended: true, isReadonly: true },
+                { id: "full-access", isUnattended: true },
+              ],
+            },
+          ],
+        }),
+      },
+    };
+    const mixedRoute = await new ModelRouter({
+      getHostModelRoutingSettings: () => mixedSettings,
+    }).resolvePreview({
+      bot,
+      paseo: mixedPaseo,
+      profile: "review",
+      readonly: true,
+    });
+    expect(mixedRoute.ok).toBe(true);
+    expect(mixedRoute.decision?.actualProvider).toBe("prov-ro/m2");
+    expect(mixedRoute.trace.find((t) => t.spec === "prov-mixed/m1")).toMatchObject({
+      status: "eliminated",
+      stage: 1,
+      reason: "readonly_unsupported",
+    });
+
+    // Bypass B: adaptProviderParams omits undefined fallback from modeCandidates when enforcing readonly mode
+    const adapted = adaptProviderParams({
+      providerSpec: "prov-ro/m2",
+      requestedModeId: null,
+      writePolicy: "safe-auto",
+      unattendedGuardAction: "coerce",
+      readonly: true,
+      catalog: [],
+      modeCapabilities: {
+        defaultModeId: "full-access",
+        modes: [
+          { id: "read-only", isUnattended: true, isReadonly: true },
+          { id: "plan", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+      },
+    });
+    expect(adapted.modeCandidates).toEqual(["read-only", "plan"]);
+    expect(adapted.modeCandidates).not.toContain(undefined);
+
+    // MEDIUM-1: cross-tier L3 scenario override marks old lower-tier preset.primary as sameTier=false
+    const crossTierSettings = cloneDefaultHostModelRoutingSettings();
+    crossTierSettings.catalog = {
+      "prov-std/primary": makeCatalogEntry({ family: "alpha", tiers: ["standard"] }),
+      "prov-rev/native": makeCatalogEntry({ family: "beta", tiers: ["review"] }),
+    };
+    crossTierSettings.tierModels = {
+      fast: [],
+      standard: ["prov-std/primary"],
+      plan: [],
+      review: ["prov-rev/native"],
+      max: [],
+    };
+    crossTierSettings.presets.impl = {
+      ...crossTierSettings.presets.impl!,
+      primary: "prov-std/primary",
+      tier: "standard",
+    };
+    crossTierSettings.scenarios = {
+      "cross-review": {
+        id: "cross-review",
+        enabled: true,
+        matchRecipes: [],
+        matchTags: [],
+        tier: "review",
+        preferredModels: [],
+        requiredCaps: [],
+      },
+    };
+    const crossTierRes = await new ModelRouter({
+      getHostModelRoutingSettings: () => crossTierSettings,
+    }).resolvePreview({
+      bot,
+      paseo: makeSnapshotPaseo([
+        { provider: "prov-std", models: [{ id: "primary" }] },
+        { provider: "prov-rev", models: [{ id: "native" }] },
+      ]),
+      profile: "impl",
+      scenario: "cross-review",
+    });
+    expect(crossTierRes.ok).toBe(true);
+    expect(crossTierRes.decision?.actualProvider).toBe("prov-rev/native");
+    const oldPrimaryTrace = crossTierRes.trace.find((t) => t.spec === "prov-std/primary");
+    expect(oldPrimaryTrace?.sameTier).toBe(false);
   });
 });

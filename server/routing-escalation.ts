@@ -847,7 +847,9 @@ export class RoutingEscalationService {
         !rawTarget!.includes("/") &&
         Object.prototype.hasOwnProperty.call(hostSettings.presets, rawTarget!);
       const targetPresetId = isPresetTarget ? rawTarget! : (existingRouting?.presetId ?? null);
-      const targetPreset = isPresetTarget ? hostSettings.presets[rawTarget!] : null;
+      const targetPreset = isPresetTarget
+        ? this.modelRouter.resolveEffectivePreset(bot, rawTarget!)
+        : null;
       const explicitTarget = isPresetTarget ? null : rawTarget;
       let targetTier: RoutingTier = nextTier;
       if (isPresetTarget) {

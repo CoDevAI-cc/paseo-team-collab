@@ -29,6 +29,7 @@ export interface ModelRoutingPreviewBarProps {
   ): Promise<TeamCollabModelRoutingPreviewOutput>;
   hostId?: string;
   active: boolean;
+  draftValidationError?: string | null;
 }
 
 const PREVIEW_DEBOUNCE_MS = 250;
@@ -99,6 +100,7 @@ export const ModelRoutingPreviewBar = memo(function ModelRoutingPreviewBar({
   previewRpc,
   hostId,
   active,
+  draftValidationError,
 }: ModelRoutingPreviewBarProps) {
   const { t } = useTeamCollabTranslation();
   const mono = monoFontFamily(layout.platform);
@@ -143,6 +145,13 @@ export const ModelRoutingPreviewBar = memo(function ModelRoutingPreviewBar({
       requestSeqRef.current = seq;
       setLoading(true);
       setErrorMsg(null);
+
+      if (draftValidationError) {
+        setResult(null);
+        setErrorMsg(draftValidationError);
+        setLoading(false);
+        return;
+      }
 
       const safeDraftResult = HostModelRoutingSettingsSchema.safeParse(draft);
       if (!safeDraftResult.success) {
@@ -195,6 +204,7 @@ export const ModelRoutingPreviewBar = memo(function ModelRoutingPreviewBar({
     active,
     draft,
     draftSignature,
+    draftValidationError,
     effectivePresetId,
     hostId,
     producerProvider,

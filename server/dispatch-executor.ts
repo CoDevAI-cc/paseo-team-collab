@@ -444,10 +444,17 @@ function resolveFallbackBotProvider(bot: BotDefinition): string | undefined {
     : trimmedBotProvider;
 }
 
-function hasExplicitDispatchRoutingParams(input: ExecuteDispatchCreateInput): boolean {
+function hasExplicitDispatchRoutingParams(
+  input: ExecuteDispatchCreateInput,
+  hostSettings?: HostModelRoutingSettings,
+): boolean {
+  const hasScenarios = Boolean(
+    hostSettings?.scenarios && Object.keys(hostSettings.scenarios).length > 0,
+  );
   return Boolean(
     input.profile ||
     input.scenario ||
+    (input.recipeId && hasScenarios) ||
     input.risk ||
     (input.targetPaths && input.targetPaths.length > 0) ||
     input.producerProvider ||
@@ -949,7 +956,9 @@ export class DispatchExecutor {
 
     const activeModelRouter =
       modelRouter ??
-      (hasExplicitDispatchRoutingParams(input) ? this.getOrCreateFallbackModelRouter() : undefined);
+      (hasExplicitDispatchRoutingParams(input, getHostModelRoutingSettings?.())
+        ? this.getOrCreateFallbackModelRouter()
+        : undefined);
     const cwdPath = getWorkspaceDirPath(resolvedWs.wsLike);
     const fallbackBotProvider = resolveFallbackBotProvider(liveBot);
     const sourceThreadId = input.sourceThreadId ?? null;
@@ -1431,6 +1440,8 @@ export class DispatchExecutor {
                 paseo,
                 cwd: session.cwd,
                 routing: session.routing,
+                recipeId: session.recipeId,
+                labels: session.labels,
                 hop,
                 triedProviders,
                 plannedProvider,

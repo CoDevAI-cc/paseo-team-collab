@@ -899,7 +899,9 @@ const uiStyles = StyleSheet.create({
   },
   segmentTrack: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
+    maxWidth: "100%",
     padding: 2,
     borderRadius: 8,
     borderWidth: 1,

@@ -1,5 +1,5 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
   Icon,
@@ -310,6 +310,8 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
   previewRoutingOverride,
 }: ModelRoutingSettingsSectionProps) {
   const { t } = useTeamCollabTranslation();
+  const windowDims = useWindowDimensions();
+  const isCompact = layout.compact || (windowDims.width > 0 && windowDims.width < 640);
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const mono = monoFontFamily(layout.platform);
   const controlsDisabled = !hostEditable || hostSaving;
@@ -1160,9 +1162,11 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
 
     const ok = await onSaveHostModelRoutingSettings(savePayload);
     if (ok) {
-      prevRemoteObjRef.current = parsed.data;
-      prevRemoteJsonRef.current = JSON.stringify(parsed.data);
-      applyRemoteToState(parsed.data);
+      // Compare against canonical cloned shape (matching remote load normalization) so omitting empty arrays does not trigger spurious re-sync.
+      const canonicalSaved = cloneRoutingSettings(savePayload);
+      prevRemoteObjRef.current = canonicalSaved;
+      prevRemoteJsonRef.current = JSON.stringify(canonicalSaved);
+      applyRemoteToState(canonicalSaved);
       isDirtyRef.current = false;
       setIsDirty(false);
     }
@@ -1221,6 +1225,13 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
   const activeTimeoutText =
     timeoutTextByPreset[activePresetId] ??
     String(activePreset.firstByteTimeoutSec ?? resolveDefaultFirstByteTimeoutSec(activePresetId));
+  const previewDraftValidationError = useMemo(() => {
+    const invalidId = presetIds.find((id) => {
+      const raw = timeoutTextByPreset[id];
+      return raw !== undefined && parseBoundedInt(raw, 5, 600) === null;
+    });
+    return invalidId ? t("modelRouting.validationTimeout", { preset: invalidId }) : null;
+  }, [presetIds, t, timeoutTextByPreset]);
   const activeMaxToolCallsText =
     maxToolCallsTextByPreset[activePresetId] ??
     (activePreset.maxToolCalls !== undefined ? String(activePreset.maxToolCalls) : "");
@@ -1335,6 +1346,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
               previewRpc={previewRoutingFn}
               hostId={hostId}
               active={expanded}
+              draftValidationError={previewDraftValidationError}
             />
 
             {/* Block ①: Dynamic Host Model Pool Management */}
@@ -1742,7 +1754,11 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                       </View>
                     </View>
 
-                    <View style={layout.compact ? styles.stackedFields : styles.gridTwoCols}>
+                    <View
+                      style={
+                        layout.compact || isCompact ? styles.stackedFields : styles.gridTwoCols
+                      }
+                    >
                       <View style={styles.fieldGroupCol}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldTier")}
@@ -1753,7 +1769,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                           options={tierOptions}
                           value={activePreset.tier}
                           disabled={controlsDisabled}
-                          compactLayout={layout.compact}
+                          compactLayout={isCompact}
                           theme={theme}
                           onChange={(nextTier) =>
                             updateActivePreset((prev) => ({ ...prev, tier: nextTier }))
@@ -1771,7 +1787,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                           options={loadBalanceOptions}
                           value={activePreset.loadBalanceMode ?? "priority"}
                           disabled={controlsDisabled}
-                          compactLayout={layout.compact}
+                          compactLayout={isCompact}
                           theme={theme}
                           onChange={(nextMode) =>
                             updateActivePreset((prev) => ({ ...prev, loadBalanceMode: nextMode }))
@@ -1780,7 +1796,11 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                       </View>
                     </View>
 
-                    <View style={layout.compact ? styles.stackedFields : styles.gridTwoCols}>
+                    <View
+                      style={
+                        layout.compact || isCompact ? styles.stackedFields : styles.gridTwoCols
+                      }
+                    >
                       <View style={styles.fieldGroupCol}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldPrimary")}
@@ -2077,7 +2097,11 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                       ) : null}
                     </View>
 
-                    <View style={layout.compact ? styles.stackedFields : styles.gridTwoCols}>
+                    <View
+                      style={
+                        layout.compact || isCompact ? styles.stackedFields : styles.gridTwoCols
+                      }
+                    >
                       <View style={styles.fieldGroupCol}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldEscalationTarget")}
@@ -2137,7 +2161,11 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                       </View>
                     </View>
 
-                    <View style={layout.compact ? styles.stackedFields : styles.gridThreeCols}>
+                    <View
+                      style={
+                        layout.compact || isCompact ? styles.stackedFields : styles.gridThreeCols
+                      }
+                    >
                       <View style={styles.fieldGroupCol}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldLazyToolConfig")}
@@ -2792,7 +2820,9 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                 {t("modelRouting.groupBreakerEscalation")}
               </Text>
 
-              <View style={layout.compact ? styles.stackedFields : styles.gridThreeCols}>
+              <View
+                style={layout.compact || isCompact ? styles.stackedFields : styles.gridThreeCols}
+              >
                 <View style={styles.fieldGroupCol}>
                   <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                     {t("modelRouting.cbFailureThresholdLabel")}
@@ -2873,7 +2903,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                 </View>
               </View>
 
-              <View style={layout.compact ? styles.stackedFields : styles.gridTwoCols}>
+              <View style={layout.compact || isCompact ? styles.stackedFields : styles.gridTwoCols}>
                 <View style={styles.fieldGroupCol}>
                   <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                     {t("modelRouting.escMaxAutoStepsLabel")}

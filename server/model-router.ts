@@ -21,6 +21,7 @@ import {
   matchRoutingScenario,
   NOOP_BUDGET_ROUTING_ADVISOR,
   RepoTeamCollabConfigSchema,
+  resolveCatalogEntryTiers,
   resolveDefaultFirstByteTimeoutSec,
   resolveOrderedTierModels,
   resolveReadonlyModeCandidates,
@@ -437,6 +438,11 @@ export function resolveProviderReadonlyCapability(
   providerSpec: string,
   providerReadonlySupport: Readonly<Record<string, RoutingReadonlyCapabilityLevel>> | undefined,
   modeCapabilities: ProviderModeCapabilities | null | undefined,
+  context?: {
+    readonly writePolicy?: BotWritePolicy;
+    readonly unattendedGuardAction?: BotUnattendedModeGuard;
+    readonly requestedModeId?: string | null;
+  },
 ): RoutingReadonlyCapabilityLevel | null {
   const cleanSpec = providerSpec.trim();
   const providerId = splitBotProviderSpec(cleanSpec).provider ?? cleanSpec;
@@ -480,6 +486,18 @@ export function resolveProviderReadonlyCapability(
     return rank !== null && rank >= 3;
   });
   if (allUnattendedOrAuto) {
+    return "prompt_only";
+  }
+  // Mixed-mode provider with no native read-only mode: if unattended coercion would promote
+  // default/requested mode to a writable unattended mode, reject as prompt_only.
+  const guardCheck = evaluateUnattendedChildModeGuard({
+    writePolicy: context?.writePolicy ?? "safe-auto",
+    guardAction: context?.unattendedGuardAction ?? "coerce",
+    requestedModeId: context?.requestedModeId ?? null,
+    capabilities: modeCapabilities,
+    readonly: false,
+  });
+  if (guardCheck.outcome === "coerce" && guardCheck.effectiveModeId) {
     return "prompt_only";
   }
   return null;
@@ -537,10 +555,11 @@ export function adaptProviderParams(input: ProviderParamAdaptInput): ProviderPar
     });
     if (isReadonly && (requestedIsReadonly || readonlyCandidates.length > 0)) {
       const preferredReadonly = effectiveRequestedMode ?? readonlyCandidates[0];
+      // Do NOT append `undefined` fallback when enforcing read-only mode, otherwise
+      // unsupported-mode retries would silently fall back to the provider's writable default mode.
       modeCandidates = [
         ...(preferredReadonly ? [preferredReadonly] : []),
         ...readonlyCandidates.filter((id) => id !== preferredReadonly),
-        undefined,
       ];
     } else if (modeGuard.outcome === "coerce" && modeGuard.effectiveModeId) {
       modeCandidates = [
@@ -1757,12 +1776,18 @@ export class ModelRouter {
       addTierMatchedCandidates();
     }
 
-    if (mergedPreset.primary?.trim()) {
+    const primarySpec = mergedPreset.primary?.trim();
+    if (primarySpec) {
+      const primaryEntry = lookupCatalogEntry(primarySpec, effectiveCatalog);
+      const primaryBelongsToEffectiveTier =
+        effectiveTier === mergedPreset.tier ||
+        (primaryEntry ? resolveCatalogEntryTiers(primaryEntry).includes(effectiveTier) : false) ||
+        orderedTierSpecs.includes(primarySpec);
       pushCandidate({
-        provider: mergedPreset.primary.trim(),
+        provider: primarySpec,
         thinkingOptionId: mergedPreset.thinkingOptionId,
         source: "preset_primary",
-        sameTier: true,
+        sameTier: primaryBelongsToEffectiveTier,
       });
     }
     if (effectiveTier === mergedPreset.tier && !explicitProvider) {
@@ -1928,6 +1953,11 @@ export class ModelRouter {
           cand.provider,
           hostSettings.providerReadonlySupport,
           snapshotState.modesByProvider.get(candProviderId) ?? null,
+          {
+            writePolicy: input.bot.guardrails.writePolicy,
+            unattendedGuardAction: input.bot.guardrails.unattendedChildModeGuard ?? "coerce",
+            requestedModeId: input.explicitModeId ?? null,
+          },
         );
         if (readonlyLevel === "prompt_only") {
           if (readonlyGuardMode !== "warn") {

@@ -758,4 +758,47 @@ describe("ModelRoutingSettingsSection (3-block productized UI)", () => {
     expect("fallbackChain" in saved.presets.impl!).toBe(false);
     await act(async () => tree.unmount());
   });
+
+  it("blocks preview RPC immediately when firstByteTimeoutSec text is out of range (e.g. '1')", async () => {
+    vi.useFakeTimers();
+    try {
+      const previewRpc = vi.fn(async (input: TeamCollabModelRoutingPreviewInput) =>
+        buildShowcaseModelRoutingPreview(input),
+      );
+      let tree!: TestRenderer.ReactTestRenderer;
+      await act(async () => {
+        tree = TestRenderer.create(
+          <ModelRoutingSettingsSection
+            theme={TEST_BOT_THEME}
+            layout={DESKTOP_LAYOUT}
+            hostModelRoutingSettings={cloneDefaultHostModelRoutingSettings()}
+            hostEditable
+            hostSaving={false}
+            defaultExpanded
+            onSaveHostModelRoutingSettings={async () => true}
+            inspectPoolOverride={async () => buildShowcaseModelRoutingPoolInspect()}
+            previewRoutingOverride={previewRpc}
+          />,
+        );
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      previewRpc.mockClear();
+
+      await act(async () => {
+        findByTestIdUnique(tree.root, "model-routing-preset-timeout-input").props.onChangeText("1");
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+
+      expect(previewRpc).not.toHaveBeenCalled();
+      const errNode = findByTestIdUnique(tree.root, "model-routing-preview-error-text");
+      expect(getAllText(errNode)).toContain("5");
+      await act(async () => tree.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

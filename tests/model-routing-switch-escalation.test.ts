@@ -3048,5 +3048,42 @@ describe("model routing switching, plan step-down, and auto-escalation (PR-3)", 
     });
     expect(resSpec.escalated).toBe(true);
     expect(createdProviders[1]).toBe("prov-a/heavy");
+
+    // 3. Preset ID escalationTarget respects bot.routingPolicy.presetOverrides[presetId].tier
+    h.botStore.upsertBot({
+      ...h.bot,
+      routingPolicy: {
+        ...h.bot.routingPolicy,
+        presetOverrides: {
+          peak: {
+            tier: "plan",
+          },
+        },
+      },
+    });
+    h.modelRouter.registerActiveRouting(
+      "ag_base_3",
+      makeRoutingMeta({ presetId: "impl", tier: "standard", actualProvider: "prov-a/base" }),
+    );
+    const t3 = h.memoryStore.createTask({
+      title: "Escalate respecting bot preset override",
+      ownerBotId: h.bot.id,
+      status: "in_progress",
+      initialLinks: [
+        { kind: "agent", targetId: "ag_base_3", workspaceId: "ws_1", targetBotId: h.bot.id },
+      ],
+    });
+    const resBotOverride = await h.routingEscalation.escalateTask({
+      taskId: t3.taskId,
+      mode: "advisor",
+      trigger: "manual_tool",
+      sourceAgentId: "ag_base_3",
+      sourceProvider: "prov-a/base",
+      workspaceId: "ws_1",
+      currentBlocker: "needs overridden peak tier (plan)",
+      paseo: mockPaseo as never,
+    });
+    expect(resBotOverride.escalated).toBe(true);
+    expect(createdProviders[2]).toBe("prov-a/heavy");
   });
 });

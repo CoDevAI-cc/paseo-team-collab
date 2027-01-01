@@ -2278,6 +2278,7 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
                 enabled: true,
                 status: "ready",
                 modes: [
+                  { id: "plan", isUnattended: false },
                   { id: "default", isUnattended: false },
                   { id: "bypass_permissions", isUnattended: true },
                 ],
@@ -2357,6 +2358,7 @@ describe("unified dispatch & dynamic model routing (PR-1)", () => {
                 enabled: true,
                 status: "ready",
                 modes: [
+                  { id: "plan", isUnattended: false },
                   { id: "default", isUnattended: false },
                   { id: "bypass_permissions", isUnattended: true },
                 ],
