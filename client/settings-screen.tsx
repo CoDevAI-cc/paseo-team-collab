@@ -73,11 +73,12 @@ import {
   type TeamMetadataEntry,
 } from "../shared/contracts.js";
 import {
-  hashIdentityColor,
   isDarkSurface,
+  hashIdentityColor,
   resolveIdentityForeground,
 } from "../shared/identity-palette.js";
 import { CUSTOM_FIELD_TO_FIELD_PLACEMENT } from "../shared/faceted-filters.js";
+import { validateTopologyPaseoUrl } from "../shared/hub-topology-schema.js";
 import { notifyTeamBotsChanged, useTeamCollabHosts } from "./host-registry.js";
 import { pickReadableForeground } from "./appearance.js";
 import { useTeamCollabTranslation } from "./messages.js";
@@ -610,6 +611,9 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
   );
   const [webBaseUrlDraft, setWebBaseUrlDraft] = useState<string>("");
   const [webBaseUrlError, setWebBaseUrlError] = useState<OptionalErrorText>(null);
+  const [topologySyncPaseoUrlDraft, setTopologySyncPaseoUrlDraft] = useState<string>("");
+  const [topologySyncPaseoUrlError, setTopologySyncPaseoUrlError] =
+    useState<OptionalErrorText>(null);
   const [modelsDevCachedCount, setModelsDevCachedCount] = useState<number | null>(null);
   const [modelsDevRefreshing, setModelsDevRefreshing] = useState(false);
   const [overridePatternDraft, setOverridePatternDraft] = useState("");
@@ -1137,6 +1141,15 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
       setWebBaseUrlError(null);
     }
   }, [persistedWebBaseUrl, settings.status]);
+
+  const persistedTopologySyncPaseoUrl =
+    settings.status === "ready" ? (settings.values.topologySyncPaseoUrl ?? "") : "";
+  useEffect(() => {
+    if (settings.status === "ready") {
+      setTopologySyncPaseoUrlDraft(persistedTopologySyncPaseoUrl);
+      setTopologySyncPaseoUrlError(null);
+    }
+  }, [persistedTopologySyncPaseoUrl, settings.status]);
 
   useEffect(() => {
     let cancelled = false;
@@ -3217,6 +3230,84 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                       const ok = await updatePolicy({ webBaseUrl: nextValue });
                       if (ok) {
                         setWebBaseUrlDraft(trimmed ? checked.value : "");
+                      }
+                    })();
+                  }}
+                />
+              </View>
+            </ResponsiveSettingsRow>
+            <SettingsSwitch
+              label={t("settings.policyTopologySync")}
+              hint={t("settings.policyTopologySyncHint")}
+              value={settings.status === "ready" && settings.values.topologySyncEnabled === true}
+              disabled={!policiesEditable}
+              onValueChange={(val) => void updatePolicy({ topologySyncEnabled: val })}
+            />
+            <ResponsiveSettingsRow
+              testID="settings-topology-sync-paseo-url-row"
+              label={t("settings.policyTopologySyncPaseoUrl")}
+              hint={t("settings.policyTopologySyncPaseoUrlHint")}
+              error={topologySyncPaseoUrlError}
+              compact={layout.compact}
+              theme={theme}
+            >
+              <View style={[styles.budgetInputRow, styles.endpointInputRow]}>
+                <TextInput
+                  testID="settings-topology-sync-paseo-url-input"
+                  value={topologySyncPaseoUrlDraft}
+                  onChangeText={(text) => {
+                    setTopologySyncPaseoUrlDraft(text);
+                    if (topologySyncPaseoUrlError) {
+                      setTopologySyncPaseoUrlError(null);
+                    }
+                  }}
+                  editable={policiesEditable}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  placeholder={t("settings.policyTopologySyncPaseoUrlPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.endpointInput,
+                    {
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: topologySyncPaseoUrlError
+                        ? theme.colors.statusDanger
+                        : theme.colors.border,
+                      fontFamily: mono,
+                    },
+                  ]}
+                />
+                <ActionButton
+                  testID="settings-topology-sync-paseo-url-save-btn"
+                  label={t("settings.saveBudgetAction")}
+                  variant="secondary"
+                  compactSize
+                  disabled={!policiesEditable || settings.saving}
+                  theme={theme}
+                  compactLayout={layout.compact}
+                  onPress={() => {
+                    void (async () => {
+                      const checked = validateTopologyPaseoUrl(topologySyncPaseoUrlDraft);
+                      if (!checked.ok) {
+                        let message = t("settings.validationTopologySyncPaseoUrlInvalid");
+                        if (checked.error === "disallowed_protocol") {
+                          message = t("settings.validationTopologySyncPaseoUrlProtocol");
+                        } else if (checked.error === "embedded_credentials") {
+                          message = t("settings.validationTopologySyncPaseoUrlCredentials");
+                        } else if (checked.error === "query_or_hash") {
+                          message = t("settings.validationTopologySyncPaseoUrlQueryOrHash");
+                        } else if (checked.error === "too_long") {
+                          message = t("settings.validationTopologySyncPaseoUrlTooLong");
+                        }
+                        setTopologySyncPaseoUrlError(message);
+                        toast.error(message);
+                        return;
+                      }
+                      setTopologySyncPaseoUrlError(null);
+                      const ok = await updatePolicy({ topologySyncPaseoUrl: checked.value });
+                      if (ok) {
+                        setTopologySyncPaseoUrlDraft(checked.value);
                       }
                     })();
                   }}

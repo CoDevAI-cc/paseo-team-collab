@@ -1,4 +1,5 @@
 import { isValidPluginWebBaseUrl } from "./web-surface-url.js";
+import { isValidTopologyPaseoUrl } from "./hub-topology-schema.js";
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { IDENTITY_COLOR_NAMES, type IdentityColorName } from "./identity-palette.js";
@@ -898,6 +899,16 @@ export const TeamCollabSettingsSchema = z.object({
     .refine((val) => !val || isValidPluginWebBaseUrl(val), "Invalid HTTP(S) web base URL")
     .optional()
     .catch(undefined),
+  topologySyncEnabled: z.boolean().catch(false).default(false),
+  topologySyncPaseoUrl: z
+    .string()
+    .trim()
+    .refine(
+      (val) => !val || isValidTopologyPaseoUrl(val),
+      "Invalid HTTP(S) topology sync Paseo URL",
+    )
+    .catch("")
+    .default(""),
 });
 export type TeamCollabSettings = z.infer<typeof TeamCollabSettingsSchema>;
 
@@ -921,6 +932,8 @@ export const DEFAULT_TEAM_COLLAB_SETTINGS: TeamCollabSettings = {
   hostAdminMemberIds: [],
   teamMetadata: {},
   prActivityWatchEnabled: false,
+  topologySyncEnabled: false,
+  topologySyncPaseoUrl: "",
 };
 
 export const teamCollabSettings = defineSettings({
