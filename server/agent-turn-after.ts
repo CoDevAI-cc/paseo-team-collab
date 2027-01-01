@@ -9,6 +9,7 @@ import {
   isManagedBotMetadata,
   parseAgentRoutingMetadata,
   parseWorkspaceSoundOverrideMetadata,
+  pickLatestReadonlyBaseline,
   resolveEffectiveAgentTitle,
   type BotDefinition,
   type TeamCollabSettings,
@@ -1150,8 +1151,10 @@ export async function handleAgentTurnAfter(
       effectiveReadonly = false;
     }
     let readonlyViolationSummary: string | null = null;
-    const readonlyBaseline =
-      effectiveTurnRoutingMeta?.readonlyBaseline ?? registryRouting?.readonlyBaseline ?? null;
+    const readonlyBaseline = pickLatestReadonlyBaseline(
+      effectiveTurnRoutingMeta?.readonlyBaseline,
+      registryRouting?.readonlyBaseline,
+    );
     if (effectiveReadonly === true && readonlyBaseline) {
       const readonlyCheck = await verifyReadonlyWorkingTree({
         agentId: agent.id,

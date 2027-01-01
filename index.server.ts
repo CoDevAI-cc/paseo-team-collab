@@ -123,6 +123,7 @@ import {
   parseWorkspaceOwnerMetadata,
   parseWorkspacePendingTeamMetadata,
   parseWorkspaceSoundOverrideMetadata,
+  pickLatestReadonlyBaseline,
   resolveEffectiveAgentTitle,
   TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
   TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY,
@@ -5242,13 +5243,19 @@ export default function contribute(
       (agent as { labels?: Readonly<Record<string, string>> }).labels?.[
         TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY
       ] === "true";
-    const readonlyBaseline =
-      metaRouting?.readonlyBaseline ?? registryRouting?.readonlyBaseline ?? null;
+    const readonlyBaseline = pickLatestReadonlyBaseline(
+      metaRouting?.readonlyBaseline,
+      registryRouting?.readonlyBaseline,
+    );
+    const closeCwd =
+      agent.cwd?.trim() ||
+      (agent.workspaceId ? workspaceSoundMetaCache.get(agent.workspaceId)?.workspaceDir : null) ||
+      null;
     if (isReadonlyClose && readonlyBaseline) {
       await verifyReadonlyWorkingTree({
         agentId: agent.id,
         workspaceId: agent.workspaceId ?? null,
-        cwd: agent.cwd ?? null,
+        cwd: closeCwd,
         baseline: readonlyBaseline,
         source: "close_after",
         usageLedger,

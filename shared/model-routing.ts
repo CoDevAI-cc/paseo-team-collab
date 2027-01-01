@@ -723,6 +723,25 @@ export const ReadonlyBaselineSchema = z.object({
 });
 export type ReadonlyBaseline = z.infer<typeof ReadonlyBaselineSchema>;
 
+/** Picks the newer `readonlyBaseline` by `capturedAt` timestamp, falling back to the entry with a valid date. */
+export function pickLatestReadonlyBaseline(
+  a: ReadonlyBaseline | null | undefined,
+  b: ReadonlyBaseline | null | undefined,
+): ReadonlyBaseline | null {
+  if (!a && !b) return null;
+  if (a && !b) return a;
+  if (!a && b) return b;
+  const aMs = Date.parse(a!.capturedAt);
+  const bMs = Date.parse(b!.capturedAt);
+  const aValid = Number.isFinite(aMs);
+  const bValid = Number.isFinite(bMs);
+  if (aValid && bValid) {
+    return bMs > aMs ? b! : a!;
+  }
+  if (bValid) return b!;
+  return a!;
+}
+
 export const AgentRoutingMetadataSchema = z.object({
   presetId: z.string().trim().min(1).max(64),
   tier: RoutingTierSchema,

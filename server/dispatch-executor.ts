@@ -18,6 +18,7 @@ import {
   isReadonlyModeCapability,
   isRemoteProjectAllowedByGuardrails,
   parseAgentRoutingMetadata,
+  pickLatestReadonlyBaseline,
   REMOTE_DISPATCH_AUTHZ_PROBE_RPC,
   resolveDefaultFirstByteTimeoutSec,
   resolveReadonlyModeCandidates,
@@ -557,7 +558,7 @@ function checkReadonlyProviderSupport(params: {
       requestedModeId: requestedModeId ?? null,
     },
   );
-  if (readonlyLevel === "prompt_only" && readonlyGuardMode !== "warn") {
+  if ((readonlyLevel === "prompt_only" || readonlyLevel === null) && readonlyGuardMode !== "warn") {
     const targetSuffix = serverId ? ` to '${serverId}'` : "";
     recordDispatchAudit(usageLedger, liveBot, {
       category: "policy_guard",
@@ -565,7 +566,7 @@ function checkReadonlyProviderSupport(params: {
       riskLevel: "high",
       actorSource: "policy_guard",
       workspaceId,
-      summary: `Blocked readonly ${scope} dispatch${targetSuffix} using unsupported provider '${providerSpec}' (readonlyGuardMode='${readonlyGuardMode}')`,
+      summary: `Blocked readonly ${scope} dispatch${targetSuffix} using unsupported provider '${providerSpec}' (readonlyLevel='${readonlyLevel ?? "unknown"}', readonlyGuardMode='${readonlyGuardMode}')`,
       detail: JSON.stringify({
         scope,
         ...(serverId ? { serverId } : {}),
@@ -575,7 +576,7 @@ function checkReadonlyProviderSupport(params: {
       }),
     });
     return {
-      text: `Blocked readonly ${scope} dispatch${targetSuffix}: provider '${providerSpec}' lacks native read-only enforcement under readonlyGuardMode='${readonlyGuardMode}'.`,
+      text: `Blocked readonly ${scope} dispatch${targetSuffix}: provider '${providerSpec}' lacks verified native read-only enforcement under readonlyGuardMode='${readonlyGuardMode}' (readonlyLevel='${readonlyLevel ?? "unknown"}').`,
       isError: true,
       structuredContent: {
         ok: false,
@@ -884,24 +885,46 @@ export class DispatchExecutor {
     } else if (typeof rawActiveTurn?.id === "string" && rawActiveTurn.id.trim()) {
       preexistingTurnId = rawActiveTurn.id.trim();
     }
-    const existingRouting =
-      parseAgentRoutingMetadata(ag.metadata) ??
-      this.deps.modelRouter?.getActiveRouting(input.agentId) ??
-      null;
+    const metaRouting = parseAgentRoutingMetadata(ag.metadata);
+    const registryRouting = this.deps.modelRouter?.getActiveRouting(input.agentId) ?? null;
+    const existingRouting = metaRouting ?? registryRouting;
+    const latestExistingBaseline = pickLatestReadonlyBaseline(
+      metaRouting?.readonlyBaseline,
+      registryRouting?.readonlyBaseline,
+    );
     const isReadonlySend =
-      existingRouting?.readonly === true ||
+      metaRouting?.readonly === true ||
+      registryRouting?.readonly === true ||
       (ag as { labels?: Readonly<Record<string, string>> }).labels?.[
         TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY
       ] === "true" ||
       (ag.metadata as Record<string, unknown> | null | undefined)?.[
         TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY
       ] === "true";
-    if (isReadonlySend) {
+    let refreshedBaselineRollback: {
+      previousRouting: AgentRoutingMetadata | null;
+      updated: boolean;
+    } | null = null;
+    // Do not overwrite an existing baseline while a previous turn is still active,
+    // otherwise unsettled dirty edits from the active turn would be masked.
+    const shouldRefreshReadonlyBaseline =
+      isReadonlySend && !(preexistingTurnId !== null && latestExistingBaseline !== null);
+    if (shouldRefreshReadonlyBaseline) {
       const refreshedBaseline = await captureReadonlyBaseline(ag.cwd, {
         agentId: input.agentId,
         context: "executeSend",
       });
       if (refreshedBaseline) {
+        const prevRoutingSnapshot = existingRouting
+          ? {
+              ...existingRouting,
+              ...(latestExistingBaseline ? { readonlyBaseline: latestExistingBaseline } : {}),
+            }
+          : null;
+        refreshedBaselineRollback = {
+          previousRouting: prevRoutingSnapshot,
+          updated: true,
+        };
         const nextRouting: AgentRoutingMetadata = existingRouting
           ? { ...existingRouting, readonly: true, readonlyBaseline: refreshedBaseline }
           : buildUnroutedReadonlyRoutingMeta({
@@ -956,6 +979,31 @@ export class DispatchExecutor {
         }
       }
     } catch (err) {
+      if (refreshedBaselineRollback?.updated) {
+        const prev = refreshedBaselineRollback.previousRouting;
+        if (prev) {
+          this.deps.modelRouter?.registerActiveRouting(input.agentId, prev);
+        } else {
+          this.deps.modelRouter?.forgetActiveRouting(input.agentId);
+        }
+        const setMetaFn = (
+          ref as { setMetadata?: (meta: Record<string, unknown>) => Promise<unknown> }
+        ).setMetadata;
+        if (typeof setMetaFn === "function") {
+          try {
+            await setMetaFn.call(ref, {
+              [TEAM_COLLAB_ROUTING_META_KEY]: prev ? JSON.stringify(prev) : null,
+            });
+          } catch (rollbackErr) {
+            console.warn(
+              `[TeamCollab] Failed to roll back readonly baseline metadata for agent '${input.agentId}':`,
+              redactSecrets(
+                rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
+              ),
+            );
+          }
+        }
+      }
       if (dispatch) {
         const failedAt = new Date().toISOString();
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -2523,7 +2571,9 @@ export class DispatchExecutor {
         remoteModeCapsReader.get(client as never, providerSpec),
         5_000,
       );
-      const isReadonlyRemote = input.readonly === true;
+      const isReadonlyRemote =
+        input.readonly === true ||
+        input.labels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true";
       if (isReadonlyRemote) {
         const blocked = checkReadonlyProviderSupport({
           usageLedger,
@@ -2580,7 +2630,7 @@ export class DispatchExecutor {
         ...input.labels,
         [TEAM_COLLAB_DISPATCH_LEAF_LABEL_KEY]: "true",
       };
-      if (input.readonly === true) {
+      if (isReadonlyRemote) {
         remoteLabels[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] = "true";
       } else {
         delete remoteLabels[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY];
@@ -2589,7 +2639,7 @@ export class DispatchExecutor {
         [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: liveBot.id,
         "team-collab.origin-host-id": input.originServerId,
         "team-collab.dispatch-id": dispatchId,
-        ...(input.readonly === true ? { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" } : {}),
+        ...(isReadonlyRemote ? { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" } : {}),
         ...(input.taskId ? { [TEAM_COLLAB_TASK_ID_META_KEY]: input.taskId } : {}),
         ...(input.allowInteractiveMode === true
           ? { [TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]: "true" }
@@ -2602,7 +2652,7 @@ export class DispatchExecutor {
         .filter(Boolean)
         .join("\n\n");
       const finalSystemPrompt = appendToolCallBudgetSystemPrompt(leafSystemPrompt, undefined, {
-        readonly: input.readonly === true,
+        readonly: isReadonlyRemote,
       });
       const attributedPrompt = `[dispatched by bot:${liveBot.id}@${input.originServerId}] ${input.prompt}`;
 
@@ -2642,7 +2692,7 @@ export class DispatchExecutor {
       recordDispatchAudit(usageLedger, liveBot, {
         category: "workspace_lifecycle",
         action: "bot.dispatch_agent.remote_create",
-        riskLevel: input.readonly === true ? "medium" : "high",
+        riskLevel: isReadonlyRemote ? "medium" : "high",
         workspaceId: input.workspaceId,
         agentId: handle.id,
         summary: `Bot '${liveBot.id}' created remote agent ${handle.id} in workspace '${input.workspaceId}' on '${input.serverId}'`,

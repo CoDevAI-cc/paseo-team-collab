@@ -1113,7 +1113,8 @@ export async function verifyReadonlyWorkingTree(params: {
     `${READONLY_VIOLATION_PREFIX} Read-only session '${cleanAgentId}' modified the working tree (${params.source}, dirtyFiles=${res.dirtyFileCount}, baseline=${baselineDigest.slice(0, 12)}, current=${res.workingTreeDigest.slice(0, 12)}).`,
   );
 
-  const dedupKey = `${baselineDigest}:${res.workingTreeDigest}`;
+  const baselineCapturedAt = params.baseline?.capturedAt?.trim() || "";
+  const dedupKey = `${baselineCapturedAt}:${baselineDigest}:${res.workingTreeDigest}`;
   if (reportedReadonlyViolationKeyByAgentId.get(cleanAgentId) === dedupKey) {
     return {
       violated: true,
