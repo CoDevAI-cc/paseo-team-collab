@@ -53,6 +53,7 @@ import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-di
 import { loadHubCredentials } from "./server/hub-credentials.js";
 import { HubLeaseBroker, maskLeaseIdForLog } from "./server/hub-lease-broker.js";
 import { HubRecipeRunsReporter } from "./server/hub-recipe-runs-reporter.js";
+import { createTopologyReporter } from "./server/hub-topology-reporter.js";
 import { LabelColorsReader } from "./server/label-colors.js";
 import { MemberPrefsStore } from "./server/member-prefs-store.js";
 import { recommendModelPool } from "./server/model-pool-recommender.js";
@@ -691,6 +692,8 @@ export default function contribute(
       "dailyWorkspaceBudgetUsd",
       "botThreadTaskAutoArchiveHours",
       "prActivityWatchEnabled",
+      "topologySyncEnabled",
+      "topologySyncPaseoUrl",
     ] as const;
 
     const changes: Record<string, { from: unknown; to: unknown }> = {};
@@ -2816,6 +2819,26 @@ export default function contribute(
     },
   });
   remoteDispatchReconciler.start();
+
+  const topologyReporter = createTopologyReporter({
+    getSettings: () => ({
+      topologySyncEnabled: cachedSettings.topologySyncEnabled,
+      topologySyncPaseoUrl: cachedSettings.topologySyncPaseoUrl,
+    }),
+    getTopology: async () => {
+      const servicePaseo = resolveServicePaseo();
+      await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
+      await resolveHostIdentity(servicePaseo);
+      return botGraphService.getTopology({
+        includeHistory30d: true,
+        mode: "full",
+        includeHidden: false,
+        paseo: servicePaseo,
+      });
+    },
+    loadCredentials: loadHubCredentials,
+  });
+  topologyReporter.start();
 
   // 4j. Cross-Host Handoff RPCs
   server.handle(teamCollabDispatchRemoteAuthzProbeRpc, async (input, { paseo }) => {
@@ -5319,6 +5342,7 @@ export default function contribute(
     void giteaUdsServer.dispose();
     void hubLeaseBroker.dispose();
     hubRecipeRunsReporter.dispose();
+    topologyReporter.dispose();
     botMemoryStore.close();
     usageLedger.close();
   };
