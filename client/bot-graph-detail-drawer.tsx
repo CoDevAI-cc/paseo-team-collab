@@ -218,6 +218,29 @@ function resolveAgentWorkspaceOwnerMeta(params: {
   return null;
 }
 
+function getDrawerSelectionKey(selection: BotGraphSelection | null): string | null {
+  if (!selection) return null;
+  if (selection.kind === "edge") return selection.edge.edgeKey;
+  if (selection.kind === "task_node") return selection.task.taskId;
+  if (selection.kind === "thread") return selection.thread.nodeKey;
+  if (selection.kind === "topology_task") return selection.task.nodeKey;
+  if (selection.kind === "handoff_target") return selection.target.nodeKey;
+  if (selection.kind === "workspace" || selection.kind === "archived_agents") {
+    return `${selection.kind}:${selection.workspace.nodeKey}`;
+  }
+  if (selection.kind === "empty_workspaces") return "empty_workspaces";
+  if (selection.kind === "member") return selection.member.nodeKey;
+  if (selection.kind === "trigger") return selection.trigger.nodeKey;
+  if (selection.kind === "bot") return selection.bot.nodeKey;
+  if (selection.kind === "bot_schedules") return `${selection.bot.nodeKey}:schedules`;
+  if (selection.kind === "bot_blocked") {
+    return selection.focusRootTaskId
+      ? `${selection.bot.nodeKey}:blocked:${selection.focusRootTaskId}`
+      : `${selection.bot.nodeKey}:blocked`;
+  }
+  return selection.agent.nodeKey;
+}
+
 export function BotGraphDetailDrawer({
   selection,
   hostId,
@@ -263,6 +286,12 @@ export function BotGraphDetailDrawer({
   const taskDetailSeqRef = useRef(0);
   const prevTaskKeyRef = useRef<string | null>(null);
   const prevActorMemberIdRef = useRef<string | null>(actorMemberId);
+  const scrollViewRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
+  const drawerSelectionKey = getDrawerSelectionKey(selection);
+
+  useEffect(() => {
+    scrollViewRef.current?.scrollTo?.({ y: 0, animated: false });
+  }, [drawerSelectionKey]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1477,18 +1506,69 @@ export function BotGraphDetailDrawer({
           {(() => {
             const allBotThreads = [...(b.threadSummaries ?? []), ...(b.extraThreads ?? [])];
             const hasLoadedThreads = allBotThreads.length > 0;
-            // Never pair "Active Threads (N)" with "No active threads" / "0 / N".
+            // Never pair "Unarchived threads (N)" with "No unarchived threads" / "0 / N".
             const threadSectionCount = hasLoadedThreads
               ? Math.max(b.activeThreadCount ?? 0, allBotThreads.length)
               : 0;
+            const pendingThreadCount = Math.max(
+              b.needsReplyThreadCount ?? 0,
+              allBotThreads.filter(
+                (thr) =>
+                  thr.needsReply ||
+                  thr.runtimeStatus === "needs_input" ||
+                  thr.runtimeStatus === "waiting_permission",
+              ).length,
+            );
             const truncatedCount = hasLoadedThreads
               ? Math.max(0, threadSectionCount - allBotThreads.length)
               : 0;
             return (
-              <View testID="bot-graph-drawer-bot-threads" style={styles.sectionBlock}>
-                <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-                  {t("botGraph.botThreadsSection", { count: threadSectionCount })}
-                </Text>
+              <View
+                testID="bot-graph-drawer-bot-threads"
+                accessibilityLabel={t("botGraph.botThreadsSection", {
+                  count: threadSectionCount,
+                })}
+                style={styles.sectionBlock}
+              >
+                <View style={styles.threadSectionHeaderRow}>
+                  <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+                    {t("botGraph.botThreadsSectionLabel")}
+                  </Text>
+                  <View
+                    testID="bot-graph-drawer-bot-threads-count"
+                    style={[
+                      styles.threadCountBadge,
+                      {
+                        backgroundColor: theme.colors.surface2,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[styles.threadCountBadgeText, { color: theme.colors.foregroundMuted }]}
+                    >
+                      {threadSectionCount}
+                    </Text>
+                  </View>
+                  {pendingThreadCount > 0 ? (
+                    <View style={styles.threadPendingInline}>
+                      <View
+                        testID="bot-graph-drawer-bot-threads-pending-dot"
+                        style={[styles.statusDot, { backgroundColor: theme.colors.statusWarning }]}
+                      />
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: "500",
+                          color: theme.colors.statusWarning,
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {t("botGraph.botThreadsPendingHint", { count: pendingThreadCount })}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
                 {allBotThreads.length === 0 ? (
                   <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
                     {t("botGraph.botThreadsEmptyHint")}
@@ -3423,9 +3503,15 @@ export function BotGraphDetailDrawer({
         <Modal.Content scrollable={false} style={styles.mobileModalContent}>
           <KeyboardAvoidingView
             behavior={Platform.OS === "ios" ? "padding" : undefined}
+            keyboardVerticalOffset={0}
             style={styles.mobileModalAvoiding}
           >
             <ScrollView
+              key={drawerSelectionKey ?? "empty"}
+              ref={scrollViewRef}
+              contentInsetAdjustmentBehavior={Platform.OS === "ios" ? "automatic" : undefined}
+              automaticallyAdjustKeyboardInsets={Platform.OS === "ios"}
+              keyboardShouldPersistTaps="handled"
               style={styles.mobileModalScroll}
               contentContainerStyle={styles.mobileModalScrollContent}
             >
@@ -3469,7 +3555,13 @@ export function BotGraphDetailDrawer({
           <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
         </Pressable>
       </View>
-      <ScrollView style={styles.drawerScroll} contentContainerStyle={styles.drawerScrollContent}>
+      <ScrollView
+        key={drawerSelectionKey ?? "empty"}
+        ref={scrollViewRef}
+        keyboardShouldPersistTaps="handled"
+        style={styles.drawerScroll}
+        contentContainerStyle={styles.drawerScrollContent}
+      >
         {renderBody()}
       </ScrollView>
     </View>
@@ -3481,14 +3573,17 @@ const styles = StyleSheet.create({
     width: 380,
     borderLeftWidth: 1,
     flexShrink: 0,
+    minHeight: 0,
+    overflow: "hidden",
   },
   drawerHeader: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    paddingHorizontal: 14,
+    paddingHorizontal: 16,
     paddingVertical: 12,
     borderBottomWidth: 1,
+    flexShrink: 0,
   },
   closeBtn: {
     minWidth: 36,
@@ -3501,6 +3596,7 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     minHeight: 0,
     padding: 0,
+    overflow: "hidden",
   },
   mobileModalAvoiding: {
     flexShrink: 1,
@@ -3511,8 +3607,9 @@ const styles = StyleSheet.create({
     minHeight: 0,
   },
   mobileModalScrollContent: {
-    padding: 12,
-    paddingBottom: 20,
+    paddingHorizontal: 16,
+    paddingTop: 16,
+    paddingBottom: Platform.OS === "ios" ? 28 : 20,
   },
   compactTouchBtn: {
     minHeight: 36,
@@ -3520,9 +3617,10 @@ const styles = StyleSheet.create({
   },
   drawerScroll: {
     flex: 1,
+    minHeight: 0,
   },
   drawerScrollContent: {
-    padding: 14,
+    padding: 16,
   },
   bodyStack: {
     gap: 12,
@@ -3531,11 +3629,35 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
+    flexShrink: 0,
   },
   metaChips: {
     flexDirection: "row",
     flexWrap: "wrap",
     gap: 6,
+    flexShrink: 0,
+  },
+  threadSectionHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  threadCountBadge: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  threadCountBadgeText: {
+    fontSize: 10,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
+  },
+  threadPendingInline: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
   },
   pill: {
     flexDirection: "row",

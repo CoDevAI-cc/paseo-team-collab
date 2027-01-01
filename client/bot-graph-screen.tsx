@@ -62,6 +62,7 @@ import { ActionButton, SegmentedTabs } from "./ui-primitives.js";
 import {
   getSidebarPreferences,
   isWebDocumentHidden,
+  setWebElementTitle,
   subscribeWebEscapeKey,
   subscribeWebVisibilityChange,
   updateSidebarPreferences,
@@ -1167,6 +1168,10 @@ export function BotGraphScreen({
     () => computeLiveRunningAgentCount(liveWorkspacesResult.visible),
     [liveWorkspacesResult.visible],
   );
+  const liveTotalAgentCount = useMemo(
+    () => liveWorkspacesResult.visible.reduce((acc, wg) => acc + wg.activeAgents.length, 0),
+    [liveWorkspacesResult.visible],
+  );
   const liveRunningBotsCount = useMemo(
     () => (topology ? topology.bots.filter((b) => b.status === "running").length : 0),
     [topology],
@@ -1185,6 +1190,16 @@ export function BotGraphScreen({
   );
   const droppedCounts = topology?.droppedCounts;
   const droppedActiveCount = topology?.droppedActiveCount ?? 0;
+  const droppedTotalCount = useMemo(() => {
+    if (!droppedCounts) return 0;
+    return (
+      Math.max(0, droppedCounts.tasks ?? 0) +
+      Math.max(0, droppedCounts.dispatches ?? 0) +
+      Math.max(0, droppedCounts.delegations ?? 0) +
+      Math.max(0, droppedCounts.triggerRuns ?? 0) +
+      Math.max(0, droppedCounts.taskEvents ?? 0)
+    );
+  }, [droppedCounts]);
 
   const isMobileCompact = layout.compact || containerWidth < 640;
   const viewOptions = useMemo(() => {
@@ -1642,107 +1657,56 @@ export function BotGraphScreen({
         )
       : null;
 
-  const renderWaitingPermissionPill = (compact = false) =>
-    waitingPermissionLabel ? (
-      <Pressable
-        testID="bot-graph-waiting-permission-summary"
-        accessibilityRole="button"
-        onPress={() => {
-          setViewMode("topology");
-          const permItem = liveP0Items.find((item) => item.kind === "permission");
-          const targetBot =
-            permItem?.bot ??
-            topology?.bots.find(
-              (b) => b.waitingPermissionCount > 0 || b.status === "waiting_permission",
-            );
-          if (targetBot) {
-            setSelection({ kind: "bot", bot: targetBot });
-          }
-        }}
-        style={[
-          styles.summaryPill,
-          compact && styles.summaryPillCompactWrap,
-          {
-            backgroundColor: theme.colors.statusWarning,
-            borderColor: theme.colors.statusWarning,
-          },
-        ]}
-      >
-        <View style={[styles.summaryDot, { backgroundColor: theme.colors.surface0 }]} />
-        <Text
-          numberOfLines={compact ? 2 : 1}
-          style={[
-            styles.summaryPillText,
-            compact && styles.summaryPillTextWrap,
-            { color: pickReadableForeground(theme.colors.statusWarning) },
-          ]}
-        >
-          {waitingPermissionLabel}
-        </Text>
-      </Pressable>
-    ) : null;
+  const waitingConfirmTotal =
+    (waitingPermissionSummary?.permissionCount ?? 0) + (needsReplySummary?.threadCount ?? 0);
 
-  const renderNeedsReplyPill = (compact = false) =>
-    needsReplyLabel ? (
-      <Pressable
-        testID="bot-graph-needs-reply-summary"
-        accessibilityRole="button"
-        onPress={() => {
-          setViewMode("topology");
-          if (liveP0Items[0]) {
-            setSelection({ kind: "bot", bot: liveP0Items[0].bot });
-          }
-        }}
-        style={[
-          styles.summaryPill,
-          compact && styles.summaryPillCompactWrap,
-          {
-            backgroundColor: withColorAlpha(theme.colors.statusWarning, 0.12),
-            borderColor: withColorAlpha(theme.colors.statusWarning, 0.45),
-          },
-        ]}
-      >
-        <View style={[styles.summaryDot, { backgroundColor: theme.colors.statusWarning }]} />
-        <Text
-          numberOfLines={compact ? 2 : 1}
-          style={[
-            styles.summaryPillText,
-            compact && styles.summaryPillTextWrap,
-            { color: theme.colors.statusWarning },
-          ]}
-        >
-          {needsReplyLabel}
-        </Text>
-      </Pressable>
-    ) : null;
-
-  const renderRunningPill = (compact = false) => {
-    const anyRunning = liveRunningBotsCount > 0 || liveRunningCount > 0;
-    let runningKey:
-      | "botGraph.runningSummary"
-      | "botGraph.runningSummaryOneBot"
-      | "botGraph.runningSummaryOneAgent"
-      | "botGraph.runningSummaryOneBoth" = "botGraph.runningSummary";
-    if (liveRunningBotsCount === 1 && liveRunningCount === 1) {
-      runningKey = "botGraph.runningSummaryOneBoth";
-    } else if (liveRunningBotsCount === 1) {
-      runningKey = "botGraph.runningSummaryOneBot";
-    } else if (liveRunningCount === 1) {
-      runningKey = "botGraph.runningSummaryOneAgent";
+  const renderMergedStatusPill = (compact = false) => {
+    const totalAgentsTooltip = t("botGraph.runningSummaryTotalAgentsTooltip", {
+      total: liveTotalAgentCount,
+    });
+    const waitingColor =
+      waitingConfirmTotal > 0 ? theme.colors.statusWarning : theme.colors.foregroundMuted;
+    const handleWaitingPress = () => {
+      setViewMode("topology");
+      if ((waitingPermissionSummary?.permissionCount ?? 0) > 0) {
+        const permItem = liveP0Items.find((item) => item.kind === "permission");
+        const targetBot =
+          permItem?.bot ??
+          topology?.bots.find(
+            (b) => b.waitingPermissionCount > 0 || b.status === "waiting_permission",
+          );
+        if (targetBot) {
+          setSelection({ kind: "bot", bot: targetBot });
+          return;
+        }
+      }
+      if (liveP0Items[0]) {
+        setSelection({ kind: "bot", bot: liveP0Items[0].bot });
+      }
+    };
+    let waitingTestID: string | undefined;
+    if (waitingPermissionLabel) {
+      waitingTestID = "bot-graph-waiting-permission-summary";
+    } else if (needsReplyLabel) {
+      waitingTestID = "bot-graph-needs-reply-summary";
     }
     return (
       <View
+        ref={(node) => setWebElementTitle(node, totalAgentsTooltip)}
         testID="bot-graph-running-summary"
+        accessibilityLabel={`${t("botGraph.runningSummary", {
+          bots: liveRunningBotsCount,
+          waiting: waitingConfirmTotal,
+          agents: liveRunningCount,
+          total: liveTotalAgentCount,
+        })}`}
+        accessibilityHint={totalAgentsTooltip}
         style={[
           styles.summaryPill,
           compact && styles.summaryPillCompactWrap,
           {
-            backgroundColor: anyRunning
-              ? withColorAlpha(theme.colors.statusSuccess, 0.12)
-              : theme.colors.surface2,
-            borderColor: anyRunning
-              ? withColorAlpha(theme.colors.statusSuccess, 0.45)
-              : theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.border,
           },
         ]}
       >
@@ -1750,9 +1714,10 @@ export function BotGraphScreen({
           style={[
             styles.summaryDot,
             {
-              backgroundColor: anyRunning
-                ? theme.colors.statusSuccess
-                : theme.colors.foregroundMuted,
+              backgroundColor:
+                liveRunningBotsCount > 0 || liveRunningCount > 0
+                  ? theme.colors.statusSuccess
+                  : theme.colors.foregroundMuted,
             },
           ]}
         />
@@ -1761,15 +1726,53 @@ export function BotGraphScreen({
           style={[
             styles.summaryPillText,
             compact && styles.summaryPillTextWrap,
-            {
-              color: anyRunning ? theme.colors.statusSuccess : theme.colors.foregroundMuted,
-            },
+            { color: theme.colors.foreground },
           ]}
         >
-          {t(runningKey, {
-            bots: liveRunningBotsCount,
+          {t("botGraph.runningSummaryPartBots", { bots: liveRunningBotsCount })}
+        </Text>
+        <Text style={[styles.summaryPillText, { color: theme.colors.foregroundMuted }]}>·</Text>
+        {waitingConfirmTotal > 0 ? (
+          <Pressable
+            testID={waitingTestID}
+            accessibilityRole="button"
+            onPress={handleWaitingPress}
+            style={styles.inlineStatusLink}
+          >
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.summaryPillText,
+                {
+                  color: waitingColor,
+                  fontWeight: "600",
+                },
+              ]}
+            >
+              {t("botGraph.runningSummaryPartWaiting", { waiting: waitingConfirmTotal })}
+            </Text>
+          </Pressable>
+        ) : (
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.summaryPillText,
+              {
+                color: theme.colors.foregroundMuted,
+              },
+            ]}
+          >
+            {t("botGraph.runningSummaryPartWaiting", { waiting: 0 })}
+          </Text>
+        )}
+        <Text style={[styles.summaryPillText, { color: theme.colors.foregroundMuted }]}>·</Text>
+        <Text
+          numberOfLines={1}
+          style={[styles.summaryPillText, { color: theme.colors.foregroundMuted }]}
+        >
+          {t("botGraph.runningSummaryPartAgents", {
             agents: liveRunningCount,
-            count: liveRunningCount,
+            total: liveTotalAgentCount,
           })}
         </Text>
       </View>
@@ -2325,6 +2328,12 @@ export function BotGraphScreen({
           </Pressable>
         </View>
         <View style={styles.truncatedList}>
+          <Text
+            testID="bot-graph-truncated-safe-note"
+            style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
+          >
+            {t("botGraph.truncatedLiveSafeNote")}
+          </Text>
           {droppedActiveCount > 0 ? (
             <View
               testID="bot-graph-truncated-active-warning"
@@ -2401,21 +2410,14 @@ export function BotGraphScreen({
 
   const renderTruncatedPill = (compact: boolean = false) => {
     if (activeTruncationKeys.length === 0) return null;
-    const droppedParts = activeTruncationKeys
-      .map((key) => {
-        const count = droppedCounts?.[key];
-        if (typeof count === "number" && count > 0) {
-          return `${t(TRUNCATION_LABEL_KEYS[key])} ${count}`;
-        }
-        return null;
-      })
-      .filter((part): part is string => Boolean(part));
-    const baseLabel = t("botGraph.truncatedPillLabel", { count: activeTruncationKeys.length });
+    const baseLabel =
+      droppedTotalCount > 0
+        ? t("botGraph.truncatedPillTotalLabel", { count: droppedTotalCount })
+        : t("botGraph.truncatedPillLabel", { count: activeTruncationKeys.length });
     let pillLabel = baseLabel;
     if (compact) {
-      pillLabel = String(activeTruncationKeys.length);
-    } else if (droppedParts.length > 0) {
-      pillLabel = `${baseLabel} · ${droppedParts.join(" / ")}`;
+      pillLabel =
+        droppedTotalCount > 0 ? String(droppedTotalCount) : String(activeTruncationKeys.length);
     }
     return (
       <View style={styles.truncatedAnchorWrap}>
@@ -2622,9 +2624,11 @@ export function BotGraphScreen({
                 <Pressable
                   testID="bot-graph-truncated-pill"
                   accessibilityRole="button"
-                  accessibilityLabel={t("botGraph.truncatedPillLabel", {
-                    count: activeTruncationKeys.length,
-                  })}
+                  accessibilityLabel={
+                    droppedTotalCount > 0
+                      ? t("botGraph.truncatedPillTotalLabel", { count: droppedTotalCount })
+                      : t("botGraph.truncatedPillLabel", { count: activeTruncationKeys.length })
+                  }
                   accessibilityState={{ expanded: mobileTruncExpanded }}
                   hitSlop={COMPACT_TOGGLE_CHIP_HIT_SLOP}
                   onPress={() => setMobileTruncExpanded((prev) => !prev)}
@@ -2641,7 +2645,9 @@ export function BotGraphScreen({
                 >
                   <Icon name="Info" size={12} color={theme.colors.statusWarning} />
                   <Text style={[styles.summaryPillText, { color: theme.colors.statusWarning }]}>
-                    {`${t("botGraph.truncatedPillLabel", { count: activeTruncationKeys.length })}`}
+                    {droppedTotalCount > 0
+                      ? t("botGraph.truncatedPillTotalLabel", { count: droppedTotalCount })
+                      : t("botGraph.truncatedPillLabel", { count: activeTruncationKeys.length })}
                   </Text>
                 </Pressable>
               </View>
@@ -2670,6 +2676,12 @@ export function BotGraphScreen({
               ) : null}
               {mobileTruncExpanded ? (
                 <View testID="bot-graph-truncated-popover" style={styles.truncatedList}>
+                  <Text
+                    testID="bot-graph-truncated-safe-note"
+                    style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
+                  >
+                    {t("botGraph.truncatedLiveSafeNote")}
+                  </Text>
                   {activeTruncationKeys.map((key) => {
                     const droppedCount = droppedCounts?.[key];
                     return (
@@ -3209,9 +3221,7 @@ export function BotGraphScreen({
               <View style={styles.desktopRightCluster}>
                 {viewMode === "topology" ? (
                   <>
-                    {renderWaitingPermissionPill()}
-                    {renderNeedsReplyPill()}
-                    {renderRunningPill()}
+                    {renderMergedStatusPill()}
                     {renderTruncatedPill(false)}
                     {renderFilterPopoverButton(false)}
                   </>
@@ -3373,9 +3383,7 @@ export function BotGraphScreen({
                       testID="bot-graph-narrow-status-pills"
                       style={styles.narrowStatusPillsWrap}
                     >
-                      {renderWaitingPermissionPill(true)}
-                      {renderNeedsReplyPill(true)}
-                      {renderRunningPill(true)}
+                      {renderMergedStatusPill(true)}
                     </View>
                     {renderFutureViewModeToggle(true)}
                   </View>
@@ -3477,6 +3485,9 @@ export function BotGraphScreen({
                     <BotGraphLiveView
                       topology={topology}
                       historyOverlayEdges={historyOverlayEdges}
+                      triggerRunSummary={
+                        topology.triggerRunSummary ?? triggersTopology?.triggerRunSummary
+                      }
                       show30dOverlay={show30dOverlay}
                       showIdleBots={showIdleBots}
                       hideRightRail={Boolean(resolvedSelection) && containerWidth < 1720}
@@ -4084,6 +4095,9 @@ const styles = StyleSheet.create({
   },
   summaryPillTextWrap: {
     flexShrink: 1,
+  },
+  inlineStatusLink: {
+    flexShrink: 0,
   },
   truncatedAnchorWrap: {
     position: "relative",
