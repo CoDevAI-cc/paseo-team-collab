@@ -1829,4 +1829,116 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
       }
     }
   });
+
+  it("keeps centered stage centered on 130% zoom with stageOffset, clamps scroll bounds, and resets scroll offsets on zoom reset", () => {
+    // Stage fits at rest: layoutWidth=872 inside viewportWidth=1000 => stageOffsetX=64.
+    const centeredAt130 = computeZoomAroundPoint({
+      prevZoom: 1,
+      nextZoom: 1.3,
+      prevPan: { x: 0, y: 0 },
+      anchorX: 500 - 64,
+      anchorY: 300 - 40,
+      scrollLeft: 0,
+      scrollTop: 0,
+      stageOffsetX: 64,
+      stageOffsetY: 40,
+      layoutWidth: 872,
+      layoutHeight: 520,
+      viewportWidth: 1000,
+      viewportHeight: 600,
+    });
+    const expectedScrollX = Math.round(436 * 1.3 - 500);
+    expect(centeredAt130.scroll.x).toBe(expectedScrollX);
+    expect(centeredAt130.pan.x).toBe(0);
+    // Left and right overflow should match within 1px instead of snapping toward right edge.
+    const scaledW = Math.round(872 * 1.3);
+    const leftOverflow = centeredAt130.scroll.x;
+    const rightOverflow = scaledW - 1000 - centeredAt130.scroll.x;
+    expect(Math.abs(leftOverflow - rightOverflow)).toBeLessThanOrEqual(1);
+
+    // Zooming near right edge must never return scroll past max scrollable range.
+    const rightEdge = computeZoomAroundPoint({
+      prevZoom: 1,
+      nextZoom: 1.3,
+      prevPan: { x: 0, y: 0 },
+      anchorX: 1200,
+      anchorY: 500,
+      scrollLeft: 0,
+      scrollTop: 0,
+      layoutWidth: 872,
+      layoutHeight: 520,
+      viewportWidth: 1000,
+      viewportHeight: 600,
+    });
+    expect(rightEdge.scroll.x).toBeLessThanOrEqual(
+      Math.max(0, Math.round(872 * 1.3 + rightEdge.pan.x - 1000)),
+    );
+
+    // Reset clears both scroll views back to (0, 0), and zoom-in commits scrollTo post-layout.
+    const topo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const scrollHCalls: Array<{ x?: number; animated?: boolean }> = [];
+    const scrollVCalls: Array<{ y?: number; animated?: boolean }> = [];
+    let tree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      tree = TestRenderer.create(
+        <BotGraphLiveView
+          topology={topo}
+          show30dOverlay={false}
+          showIdleBots={false}
+          selectedKey={null}
+          containerWidth={1440}
+          theme={DARK_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+        {
+          createNodeMock: (el) => {
+            if (el.type === "MockScrollView") {
+              if ((el.props as { horizontal?: boolean })?.horizontal) {
+                return {
+                  scrollTo: (opts: { x?: number; animated?: boolean }) => scrollHCalls.push(opts),
+                };
+              }
+              return {
+                scrollTo: (opts: { y?: number; animated?: boolean }) => scrollVCalls.push(opts),
+              };
+            }
+            return null;
+          },
+        },
+      );
+    });
+    act(() => {
+      findByTestId(tree.root, "bot-live-canvas-viewport").props.onLayout?.({
+        nativeEvent: { layout: { width: 1000, height: 600 } },
+      });
+    });
+    act(() => {
+      findByTestId(tree.root, "bot-live-zoom-in-btn").props.onPress?.();
+    });
+    act(() => {
+      findByTestId(tree.root, "bot-live-zoom-in-btn").props.onPress?.();
+    });
+    expect(collectText(findByTestId(tree.root, "bot-live-zoom-label")).join("")).toBe("130%");
+    expect(scrollHCalls.length).toBeGreaterThanOrEqual(1);
+    const lastZoomScrollX = scrollHCalls.at(-1)?.x ?? -1;
+    expect(lastZoomScrollX).toBeGreaterThanOrEqual(0);
+
+    scrollHCalls.length = 0;
+    scrollVCalls.length = 0;
+    act(() => {
+      findByTestId(tree.root, "bot-live-zoom-reset-btn").props.onPress?.();
+    });
+    expect(collectText(findByTestId(tree.root, "bot-live-zoom-label")).join("")).toBe("100%");
+    expect(scrollHCalls.at(-1)).toEqual({ x: 0, animated: false });
+    expect(scrollVCalls.at(-1)).toEqual({ y: 0, animated: false });
+    act(() => {
+      tree.unmount();
+    });
+  });
 });

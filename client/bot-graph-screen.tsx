@@ -2292,13 +2292,23 @@ export function BotGraphScreen({
         >
           <Text
             numberOfLines={1}
-            style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}
+            style={{
+              fontSize: 12,
+              fontWeight: "600",
+              color: theme.colors.foreground,
+              flexShrink: 0,
+            }}
           >
             {item.botLabel}
           </Text>
           <Text
             numberOfLines={1}
-            style={{ fontSize: 12, color: theme.colors.foregroundMuted, flexShrink: 1 }}
+            style={{
+              fontSize: 12,
+              color: theme.colors.foregroundMuted,
+              flexShrink: 1,
+              minWidth: 0,
+            }}
           >
             {summary}
           </Text>
@@ -2408,20 +2418,9 @@ export function BotGraphScreen({
           <View style={[styles.summaryDot, { backgroundColor: alertAccentColor }]} />
           <Text style={[styles.p0LabelText, { color: alertAccentColor }]}>{alertSummaryText}</Text>
         </View>
-        {isNarrowDesktopP0 ? (
-          <View style={styles.p0ScrollFlex}>
-            <View style={styles.p0ChipsWrapRow}>{chips}</View>
-          </View>
-        ) : (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            style={styles.p0ScrollFlex}
-            contentContainerStyle={styles.p0ChipsScroll}
-          >
-            {chips}
-          </ScrollView>
-        )}
+        <View style={styles.p0ScrollFlex}>
+          <View style={styles.p0ChipsWrapRow}>{chips}</View>
+        </View>
         {hasBlockedOrReply ? (
           <Pressable
             testID="cc-alert-primary-action-btn"
@@ -4420,8 +4419,7 @@ const styles = StyleSheet.create({
     rowGap: 4,
   },
   p0ScrollFlex: {
-    flexGrow: 1,
-    flexShrink: 1,
+    flex: 1,
     minWidth: 0,
   },
   p0StripCompact: {
@@ -4441,11 +4439,14 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
-    flexShrink: 0,
+    flexShrink: 1,
+    minWidth: 0,
   },
   p0LabelText: {
     fontSize: 11,
     fontWeight: "600",
+    flexShrink: 1,
+    minWidth: 0,
   },
   p0ChipsWrap: {
     flexDirection: "row",
@@ -4454,11 +4455,6 @@ const styles = StyleSheet.create({
     gap: 8,
     flex: 1,
     minWidth: 0,
-  },
-  p0ChipsScroll: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
   },
   p0ChipsWrapRow: {
     flexDirection: "row",
@@ -4486,6 +4482,8 @@ const styles = StyleSheet.create({
     paddingRight: 5,
     paddingVertical: 4,
     maxWidth: "100%",
+    minWidth: 0,
+    flexShrink: 1,
   },
   p0GoBtn: {
     borderRadius: 999,

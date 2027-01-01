@@ -43,6 +43,14 @@ function makeWorkspaceAgentCancelIdempotencyKey(workspaceId: string, agentId: st
   return `ws-cancel:${workspaceId}:${agentId}:${Date.now().toString(36)}-${cancelIdempCounter}`;
 }
 
+const CANCEL_OUTCOME_UNKNOWN_MESSAGE_RE =
+  /while cancelling|timed?\s*out|timeout|disconnected|disconnect|econnreset|socket hang up|connection closed|network|fetch failed|abort/i;
+
+export function isCancelOutcomeUnknownError(message: string | null | undefined): boolean {
+  if (!message) return false;
+  return CANCEL_OUTCOME_UNKNOWN_MESSAGE_RE.test(message);
+}
+
 export function getAgentCancelDisabledReasonLabelKey(
   reason: BotGraphAgentCancelDisabledReason | null | undefined,
 ):
@@ -232,7 +240,13 @@ export function WorkspaceAgentCancelModal({
       // Rotate idempotency key after any non-ok terminal outcome so retries never collide.
       rotateIdempotencyKey();
       if (res.code === "host_offline") {
-        setErrorMessage(t("botGraph.wsAgentCancelErrHostOffline"));
+        setErrorMessage(
+          t(
+            isCancelOutcomeUnknownError(res.message)
+              ? "botGraph.wsAgentCancelErrUnknownOutcome"
+              : "botGraph.wsAgentCancelErrHostOffline",
+          ),
+        );
         onRefreshRequested();
       } else if (res.code === "permission_denied") {
         setErrorMessage(t("botGraph.wsAgentCancelErrPermission"));
@@ -269,7 +283,12 @@ export function WorkspaceAgentCancelModal({
       if (!mountedRef.current || seq !== submitSeqRef.current) return;
       rotateIdempotencyKey();
       const msg = err instanceof Error ? err.message : String(err ?? "");
-      setErrorMessage(t("botGraph.wsAgentCancelErrGeneric", { message: msg }));
+      if (isCancelOutcomeUnknownError(msg)) {
+        setErrorMessage(t("botGraph.wsAgentCancelErrUnknownOutcome"));
+        onRefreshRequested();
+      } else {
+        setErrorMessage(t("botGraph.wsAgentCancelErrGeneric", { message: msg }));
+      }
     } finally {
       if (mountedRef.current && seq === submitSeqRef.current) {
         setBusy(false);

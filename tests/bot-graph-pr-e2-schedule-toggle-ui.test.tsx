@@ -616,4 +616,116 @@ describe("PR-E2 drawer 定时 Tab UI & showcase coverage", () => {
       renderer.unmount();
     });
   });
+
+  it("renders readable cron, raw cron tooltip/fallback, and enabled/paused badge on upcomingSchedules cards", async () => {
+    const toggleBotSchedule = vi.fn(
+      async (input: { botId: string; scheduleId: string; enabled: boolean }) => ({
+        ok: true,
+        botId: input.botId,
+        scheduleId: input.scheduleId,
+        enabled: input.enabled,
+        updatedAt: "2026-12-31T08:05:00.000Z",
+        note: "in_flight_not_interrupted" as const,
+      }),
+    );
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      toggleBotSchedule,
+    });
+    const topo = buildShowcaseBotTopology("mac-studio-01", {
+      density: "cc_v3",
+      mode: "live",
+    });
+    const coo = topo.bots.find((b) => b.botId === "acme-coo")!;
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotGraphDetailDrawer, {
+          selection: { kind: "bot_schedules", bot: coo },
+          hostId: "mac-studio-01",
+          actorMemberId: "alice",
+          topology: topo,
+          flow: null,
+          wideDesktop: true,
+          theme: DARK_THEME,
+          layout: { width: 1280, height: 800, isMobile: false } as never,
+          onClose: () => {},
+          onOpenTaskFlow: () => {},
+          onLocateInTopology: () => {},
+          onPermissionCompleted: () => {},
+        }),
+      );
+    });
+
+    // Common weekday cron renders readable ZH text + quiet raw cron + Enabled badge
+    expect(
+      collectText(findByTestId(renderer.root, "bot-graph-schedule-cron-sch_cc_coo_digest")),
+    ).toContain("工作日 09:00");
+    expect(
+      collectText(findByTestId(renderer.root, "bot-graph-schedule-raw-cron-sch_cc_coo_digest")),
+    ).toContain("0 9 * * 1-5");
+    expect(
+      collectText(findByTestId(renderer.root, "bot-graph-schedule-status-sch_cc_coo_digest")),
+    ).toContain("已启用");
+
+    // Complex cron falls back cleanly to raw cron without duplicate raw span
+    expect(
+      collectText(findByTestId(renderer.root, "bot-graph-schedule-cron-sch_cc_coo_monthly_audit")),
+    ).toContain("0 8 1 * *");
+    expect(
+      renderer.root.findAll(
+        (n) => n.props?.testID === "bot-graph-schedule-raw-cron-sch_cc_coo_monthly_audit",
+      ),
+    ).toHaveLength(0);
+
+    // Toggling pause updates status badge to Paused
+    await act(async () => {
+      findByTestId(renderer.root, "bot-graph-schedule-toggle-sch_cc_coo_digest").props.onPress();
+    });
+    expect(
+      collectText(findByTestId(renderer.root, "bot-graph-schedule-status-sch_cc_coo_digest")),
+    ).toContain("已暂停");
+
+    // EN locale renders English human-readable cron and status badge
+    localeBox.current = "en";
+    await act(async () => {
+      renderer.update(
+        React.createElement(BotGraphDetailDrawer, {
+          selection: { kind: "bot_schedules", bot: { ...coo } },
+          hostId: "mac-studio-01",
+          actorMemberId: "alice",
+          topology: topo,
+          flow: null,
+          wideDesktop: true,
+          theme: DARK_THEME,
+          layout: { width: 1280, height: 800, isMobile: false } as never,
+          onClose: () => {},
+          onOpenTaskFlow: () => {},
+          onLocateInTopology: () => {},
+          onPermissionCompleted: () => {},
+        }),
+      );
+    });
+    expect(
+      collectText(findByTestId(renderer.root, "bot-graph-schedule-cron-sch_cc_coo_digest")),
+    ).toContain("Weekdays 09:00");
+    expect(
+      collectText(findByTestId(renderer.root, "bot-graph-schedule-status-sch_cc_coo_digest")),
+    ).toContain("Paused");
+    expect(
+      collectText(
+        findByTestId(renderer.root, "bot-graph-schedule-status-sch_cc_coo_monthly_audit"),
+      ),
+    ).toContain("Enabled");
+
+    await act(async () => {
+      renderer.unmount();
+    });
+    localeBox.current = "zh-CN";
+  });
 });

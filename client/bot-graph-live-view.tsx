@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Platform, type LayoutChangeEvent, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
@@ -443,6 +443,7 @@ export function BotGraphLiveView({
     scrollTo?: (opts: { y?: number; animated?: boolean }) => void;
   } | null>(null);
   const stageOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const pendingScrollRef = useRef<{ x: number; y: number } | null>(null);
   const canvasStageRef = useRef<View | null>(null);
   const autoRefreshBtnRef = useRef<View | null>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
@@ -463,10 +464,16 @@ export function BotGraphLiveView({
       const prevZoom = canvasZoomRef.current;
       const prevPan = canvasPanRef.current;
       const scroll = scrollOffsetRef.current;
+      const offsetX = stageOffsetRef.current.x;
+      const offsetY = stageOffsetRef.current.y;
       const defaultAnchorX =
-        (metrics.viewportWidth > 0 ? metrics.viewportWidth : metrics.layoutWidth) / 2 + scroll.x;
+        (metrics.viewportWidth > 0 ? metrics.viewportWidth : metrics.layoutWidth) / 2 -
+        offsetX +
+        scroll.x;
       const defaultAnchorY =
-        (metrics.viewportHeight > 0 ? metrics.viewportHeight : metrics.layoutHeight) / 2 + scroll.y;
+        (metrics.viewportHeight > 0 ? metrics.viewportHeight : metrics.layoutHeight) / 2 -
+        offsetY +
+        scroll.y;
       const res = computeZoomAroundPoint({
         prevZoom,
         nextZoom: nextZoomRaw,
@@ -475,6 +482,8 @@ export function BotGraphLiveView({
         anchorY: anchorY ?? defaultAnchorY,
         scrollLeft: scroll.x,
         scrollTop: scroll.y,
+        stageOffsetX: offsetX,
+        stageOffsetY: offsetY,
         layoutWidth: metrics.layoutWidth,
         layoutHeight: metrics.layoutHeight,
         viewportWidth: metrics.viewportWidth,
@@ -482,15 +491,10 @@ export function BotGraphLiveView({
       });
       canvasZoomRef.current = res.zoom;
       canvasPanRef.current = res.pan;
+      scrollOffsetRef.current = res.scroll;
+      pendingScrollRef.current = res.scroll;
       setCanvasZoom(res.zoom);
       setCanvasPan(res.pan);
-      if (scrollHRef.current?.scrollTo) {
-        scrollHRef.current.scrollTo({ x: res.scroll.x, animated: false });
-      }
-      if (scrollVRef.current?.scrollTo) {
-        scrollVRef.current.scrollTo({ y: res.scroll.y, animated: false });
-      }
-      scrollOffsetRef.current = res.scroll;
       setScrollOffset(res.scroll);
     },
     [],
@@ -504,8 +508,13 @@ export function BotGraphLiveView({
   const handleZoomReset = useCallback(() => {
     canvasZoomRef.current = 1;
     canvasPanRef.current = { x: 0, y: 0 };
+    scrollOffsetRef.current = { x: 0, y: 0 };
+    pendingScrollRef.current = { x: 0, y: 0 };
     setCanvasZoom(1);
     setCanvasPan({ x: 0, y: 0 });
+    setScrollOffset({ x: 0, y: 0 });
+    scrollHRef.current?.scrollTo?.({ x: 0, animated: false });
+    scrollVRef.current?.scrollTo?.({ y: 0, animated: false });
   }, []);
   const hasRunningWorkspaceTimer = useMemo(
     () =>
@@ -566,8 +575,15 @@ export function BotGraphLiveView({
     setShowTriggerSummaryDetail(false);
     setHoveredEdgeKey(null);
     setFocusedEdgeKey(null);
+    canvasZoomRef.current = 1;
+    canvasPanRef.current = { x: 0, y: 0 };
+    scrollOffsetRef.current = { x: 0, y: 0 };
+    pendingScrollRef.current = { x: 0, y: 0 };
     setCanvasZoom(1);
     setCanvasPan({ x: 0, y: 0 });
+    setScrollOffset({ x: 0, y: 0 });
+    scrollHRef.current?.scrollTo?.({ x: 0, animated: false });
+    scrollVRef.current?.scrollTo?.({ y: 0, animated: false });
   }, [topology.hostId]);
 
   useEffect(() => {
@@ -925,6 +941,15 @@ export function BotGraphLiveView({
       ? Math.max(0, Math.round((viewportSize.height - canvasSpacerSize.height) / 2))
       : 0;
   stageOffsetRef.current = { x: stageOffsetX, y: stageOffsetY };
+
+  // Apply zoom/reset scroll offsets after the new canvasSpacerSize and justifyContent commit.
+  useLayoutEffect(() => {
+    const pending = pendingScrollRef.current;
+    if (!pending) return;
+    pendingScrollRef.current = null;
+    scrollHRef.current?.scrollTo?.({ x: pending.x, animated: false });
+    scrollVRef.current?.scrollTo?.({ y: pending.y, animated: false });
+  }, [canvasZoom, canvasPan.x, canvasPan.y, canvasSpacerSize.width, canvasSpacerSize.height]);
 
   const memberByKey = useMemo(
     () => new Map<string, BotGraphTopologyMemberNode>(topology.members.map((m) => [m.nodeKey, m])),

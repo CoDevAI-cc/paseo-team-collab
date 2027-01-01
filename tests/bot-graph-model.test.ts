@@ -1742,7 +1742,19 @@ describe("shared/bot-graph-model", () => {
     expect(formatCronHumanReadable("15 */2 * * *", "en")).toBe("15 */2 * * *");
     expect(formatCronHumanReadable("0 10 * * 0,6", "zh")).toBe("周末 10:00");
     expect(formatCronHumanReadable("0 8 * * 1", "zh")).toBe("每周一 08:00");
+    expect(formatCronHumanReadable("0 * * * *", "zh")).toBe("每小时");
+    expect(formatCronHumanReadable("0 * * * *", "en")).toBe("Hourly");
+    expect(formatCronHumanReadable("0 */2 * * 1-5", "zh")).toBe("工作日每 2 小时");
+    expect(formatCronHumanReadable("0 */2 * * 1-5", "en")).toBe("Weekdays every 2 hr");
+    expect(formatCronHumanReadable("0 */3 * * 0,6", "zh")).toBe("周末每 3 小时");
+    expect(formatCronHumanReadable("0 13,22 * * *", "zh")).toBe("每天 13:00、22:00");
+    expect(formatCronHumanReadable("0 13,22 * * *", "en")).toBe("Daily 13:00, 22:00");
+    expect(formatCronHumanReadable("every 30m", "zh")).toBe("每 30 分钟");
+    expect(formatCronHumanReadable("every 30m", "en")).toBe("Every 30 min");
+    expect(formatCronHumanReadable("every 1440m", "zh")).toBe("每 24 小时");
+    expect(formatCronHumanReadable("every 1440m", "en")).toBe("Every 24 hr");
     expect(formatCronHumanReadable("0 8 1 * *", "en")).toBe("0 8 1 * *");
+    expect(formatCronHumanReadable("0 9-17/2 * * 1,3,5", "zh")).toBe("0 9-17/2 * * 1,3,5");
     expect(formatCronHumanReadable(null, "zh")).toBeNull();
 
     // C3: fallback counts visible topology.bots with needs_input or needsReplyThreadCount > 0 even if member summary differs
