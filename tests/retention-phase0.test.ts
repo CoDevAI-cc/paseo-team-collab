@@ -251,6 +251,55 @@ describe("Phase 0: cross-version .bak global rotation", () => {
     ]);
     expect(res.deleted).toEqual(["bots.sqlite.pre-v15-2026-01-01T00-00-00-000Z.bak"]);
   });
+
+  it("M1: protects newly created backup against NTP clock skew and rotates excess backups on already-v21 startup", () => {
+    const dir = makeTempDir("team-collab-bak-protect-");
+    const newerA = path.join(dir, "bots.sqlite.pre-v20-2026-12-30T00-00-00-000Z.bak");
+    const newerB = path.join(dir, "bots.sqlite.pre-v20-2026-12-31T00-00-00-000Z.bak");
+    const clockSkewedNew = path.join(dir, "bots.sqlite.pre-v21-2026-01-01T00-00-00-000Z.bak");
+    fs.writeFileSync(newerA, "a");
+    fs.writeFileSync(newerB, "b");
+    fs.writeFileSync(clockSkewedNew, "new");
+    fs.utimesSync(newerA, 1_800_000_010, 1_800_000_010);
+    fs.utimesSync(newerB, 1_800_000_020, 1_800_000_020);
+    // Simulate NTP clock rollback putting the freshly created backup at an older mtime
+    fs.utimesSync(clockSkewedNew, 1_600_000_000, 1_600_000_000);
+
+    const res = rotatePreMigrationBackups(dir, "bots.sqlite", 2, {
+      protectNames: new Set(["bots.sqlite.pre-v21-2026-01-01T00-00-00-000Z.bak"]),
+    });
+    expect(res.kept).toEqual([
+      "bots.sqlite.pre-v21-2026-01-01T00-00-00-000Z.bak",
+      "bots.sqlite.pre-v20-2026-12-31T00-00-00-000Z.bak",
+    ]);
+    expect(res.deleted).toEqual(["bots.sqlite.pre-v20-2026-12-30T00-00-00-000Z.bak"]);
+
+    // Already-v21 startup still trims >2 stale backups and orphan sidecars
+    const dataDir = makeTempDir("team-collab-bak-v21-startup-");
+    const botStore = new BotStore({ dataDir });
+    const first = new BotMemoryStore(botStore);
+    first.close();
+
+    for (const [idx, name] of [
+      "bots.sqlite.pre-v17-2026-01-01T00-00-00-000Z.bak",
+      "bots.sqlite.pre-v18-2026-01-02T00-00-00-000Z.bak",
+      "bots.sqlite.pre-v20-2026-01-03T00-00-00-000Z.bak",
+    ].entries()) {
+      const full = path.join(botStore.botsRootDir, name);
+      fs.writeFileSync(full, name);
+      fs.utimesSync(full, 1_700_000_000 + idx * 10, 1_700_000_000 + idx * 10);
+      fs.writeFileSync(`${full}-wal`, "wal");
+    }
+
+    const second = new BotMemoryStore(botStore);
+    second.close();
+
+    const entries = fs.readdirSync(botStore.botsRootDir);
+    const remaining = entries.filter((n) => isPreMigrationBackupFilename(n, "bots.sqlite"));
+    expect(remaining).toHaveLength(2);
+    expect(entries).not.toContain("bots.sqlite.pre-v17-2026-01-01T00-00-00-000Z.bak");
+    expect(entries).not.toContain("bots.sqlite.pre-v17-2026-01-01T00-00-00-000Z.bak-wal");
+  });
 });
 
 describe("Phase 0: hub_sync_state migration & persistent reporter suppression", () => {
@@ -298,6 +347,225 @@ describe("Phase 0: hub_sync_state migration & persistent reporter suppression", 
     expect(mem2.deleteHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_bulk_0")).toBe(true);
     expect(mem2.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_bulk_0")).toBeNull();
     mem2.close();
+  });
+
+  it("H1 & M3: clears acked_at on acked->conflict/rejected transition and keeps watermark strictly monotonic", () => {
+    const dataDir = makeTempDir("team-collab-h1-m3-");
+    const botStore = new BotStore({ dataDir });
+    const mem = new BotMemoryStore(botStore);
+
+    // H1: acked -> conflict and acked -> rejected must clear acked_at to NULL
+    mem.upsertHubSyncState({
+      streamKey: HUB_SYNC_STREAM_RECIPE_RUNS,
+      entityId: "dsp_flip_conflict",
+      status: "acked",
+      ackedAt: "2026-12-30T01:00:00.000Z",
+      updatedAt: "2026-12-30T01:00:00.000Z",
+    });
+    mem.upsertHubSyncState({
+      streamKey: HUB_SYNC_STREAM_RECIPE_RUNS,
+      entityId: "dsp_flip_rejected",
+      status: "acked",
+      ackedAt: "2026-12-30T01:00:00.000Z",
+      updatedAt: "2026-12-30T01:00:00.000Z",
+    });
+    expect(mem.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_flip_conflict")?.ackedAt).toBe(
+      "2026-12-30T01:00:00.000Z",
+    );
+
+    mem.upsertHubSyncStates([
+      {
+        streamKey: HUB_SYNC_STREAM_RECIPE_RUNS,
+        entityId: "dsp_flip_conflict",
+        status: "conflict",
+        lastErrorCode: "CONFLICT_SCORE",
+        updatedAt: "2026-12-30T02:00:00.000Z",
+      },
+      {
+        streamKey: HUB_SYNC_STREAM_RECIPE_RUNS,
+        entityId: "dsp_flip_rejected",
+        status: "rejected",
+        lastErrorCode: "INVALID_FIELD",
+        updatedAt: "2026-12-30T02:00:00.000Z",
+      },
+    ]);
+    expect(
+      mem.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_flip_conflict")?.ackedAt,
+    ).toBeNull();
+    expect(
+      mem.getHubSyncState(HUB_SYNC_STREAM_RECIPE_RUNS, "dsp_flip_rejected")?.ackedAt,
+    ).toBeNull();
+
+    // Verify stale acked rows left the sparse index idx_hub_sync_state_acked
+    const rawDb = new DatabaseSync(mem.dbPath, { readOnly: true });
+    try {
+      const ackedCnt = (
+        rawDb
+          .prepare(
+            `SELECT COUNT(*) AS c FROM hub_sync_state INDEXED BY idx_hub_sync_state_acked
+             WHERE stream_key = ? AND acked_at IS NOT NULL`,
+          )
+          .get(HUB_SYNC_STREAM_RECIPE_RUNS) as { c: number }
+      ).c;
+      expect(ackedCnt).toBe(0);
+    } finally {
+      rawDb.close();
+    }
+
+    // M3: out-of-order older cursor must never regress watermark
+    expect(
+      mem.advanceHubSyncWatermark(HUB_SYNC_STREAM_RECIPE_RUNS, "2026-12-30T05:00:00.000Z"),
+    ).toBe(true);
+    expect(mem.setHubSyncWatermark(HUB_SYNC_STREAM_RECIPE_RUNS, "2026-12-30T03:00:00.000Z")).toBe(
+      false,
+    );
+    expect(mem.getHubSyncWatermark(HUB_SYNC_STREAM_RECIPE_RUNS)).toBe("2026-12-30T05:00:00.000Z");
+
+    // Atomic markDispatchesHubReportedWithSyncState advances watermark to max(completed_at ?? updated_at)
+    mem.createBotDispatch({
+      dispatchId: "dsp_wm_new",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag_wm",
+      action: "create",
+      recipeId: "code-review",
+      recipeVersion: "v1",
+      createdAt: "2026-12-30T05:30:00.000Z",
+    });
+    mem.updateBotDispatchStatus("dsp_wm_new", {
+      status: "completed",
+      completedAt: "2026-12-30T06:15:00.000Z",
+      updatedAt: "2026-12-30T06:15:00.000Z",
+    });
+    expect(
+      mem.markDispatchesHubReportedWithSyncState(
+        [{ dispatchId: "dsp_wm_new", expectedUpdatedAt: "2026-12-30T06:15:00.000Z" }],
+        "2026-12-30T06:20:00.000Z",
+        HUB_SYNC_STREAM_RECIPE_RUNS,
+      ),
+    ).toBe(1);
+    expect(mem.getHubSyncWatermark(HUB_SYNC_STREAM_RECIPE_RUNS)).toBe("2026-12-30T06:15:00.000Z");
+
+    mem.close();
+  });
+
+  it("H2: excludes synced/suppressed rows in SQL so >500 suppressed rows never starve an older pending dispatch", async () => {
+    const dataDir = makeTempDir("team-collab-h2-starvation-");
+    const botStore = new BotStore({ dataDir });
+    const bot = makeBotDefinition({
+      id: "bot-cto",
+      scope: "team",
+      ownerMemberId: "jerry",
+      teamSlug: "platform",
+    });
+    botStore.upsertBot(bot);
+
+    const mem = new BotMemoryStore(botStore);
+    const ledger = new UsageLedger({ dataDir });
+
+    // Seed 1 older unsynced valid dispatch
+    mem.createBotDispatch({
+      dispatchId: "dsp_old_valid",
+      sourceBotId: "bot-cto",
+      targetAgentId: "ag_old",
+      action: "create",
+      recipeId: "code-review",
+      recipeVersion: "v1",
+      createdAt: "2026-12-01T00:00:00.000Z",
+    });
+    mem.updateBotDispatchStatus("dsp_old_valid", {
+      status: "completed",
+      completedAt: "2026-12-01T00:01:00.000Z",
+      updatedAt: "2026-12-01T00:01:00.000Z",
+    });
+
+    // Seed 505 newer already-suppressed dispatches (exceeds max SQL queryLimit of 500)
+    const suppressBatch = [];
+    for (let i = 0; i < 505; i += 1) {
+      const id = `dsp_sup_${String(i).padStart(4, "0")}`;
+      const ts = new Date(Date.parse("2026-12-20T00:00:00.000Z") + i * 1000).toISOString();
+      mem.createBotDispatch({
+        dispatchId: id,
+        sourceBotId: "bot-cto",
+        targetAgentId: `ag_${id}`,
+        action: "create",
+        recipeId: "code-review",
+        recipeVersion: "v1",
+        createdAt: ts,
+      });
+      mem.updateBotDispatchStatus(id, {
+        status: "completed",
+        completedAt: ts,
+        updatedAt: ts,
+      });
+      suppressBatch.push({
+        streamKey: HUB_SYNC_STREAM_RECIPE_RUNS,
+        entityId: id,
+        status: "rejected" as const,
+        fingerprint: `fp_${id}`,
+        sourceUpdatedAt: ts,
+        lastErrorCode: "BAD_FIELD",
+        updatedAt: ts,
+      });
+    }
+    mem.upsertHubSyncStates(suppressBatch);
+
+    const sentIds: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { items: RecipeRunIngestItem[] };
+      sentIds.push(...parsed.items.map((item) => item.dispatchId));
+      return jsonResponse({
+        ok: true,
+        envId: TEST_HUB.envId,
+        envSlug: TEST_HUB.envSlug,
+        summary: {
+          total: parsed.items.length,
+          inserted: parsed.items.length,
+          updated: 0,
+          duplicate: 0,
+          conflict: 0,
+          rejected: 0,
+        },
+        results: parsed.items.map((item, index) => ({
+          index,
+          dispatchId: item.dispatchId,
+          status: "inserted",
+          runId: 100 + index,
+          droppedUnsafeTagCount: 0,
+        })),
+      });
+    });
+
+    const reporter = new HubRecipeRunsReporter({
+      botStore,
+      memoryStore: mem,
+      usageLedger: ledger,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchMock,
+      queryLimit: 500,
+      warn: () => {},
+    });
+
+    const r1 = await reporter.flush(Date.parse("2026-12-30T01:00:00.000Z"));
+    expect(r1).toMatchObject({ status: "ok", markedReported: 1 });
+    expect(sentIds).toEqual(["dsp_old_valid"]);
+    expect(reporter.getWatermark()).toBe("2026-12-01T00:01:00.000Z");
+
+    // Once dsp_old_valid is acked, SQL hasAnyPending returns empty -> fast idle without fetch/usage lookup
+    const lookupSpy = vi.spyOn(ledger, "lookupTurnEventsForDispatches");
+    expect(
+      mem.listPendingHubReportDispatches(1, {
+        terminalOnly: true,
+        excludeSyncedStreamKey: HUB_SYNC_STREAM_RECIPE_RUNS,
+      }),
+    ).toEqual([]);
+    const r2 = await reporter.flush(Date.parse("2026-12-30T01:01:00.000Z"));
+    expect(r2).toEqual({ status: "idle" });
+    expect(lookupSpy).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    reporter.dispose();
+    mem.close();
+    ledger.close();
   });
 
   it("persists conflict/rejected/invalid/acked states across store and reporter restarts", async () => {
@@ -638,6 +906,11 @@ describe("Phase 0: UsageLedger hub_acked_at gate, standalone floor, and settings
         ('ho_term_unacked', 'ws_1', 2, 'handoff', 'claimed', 'member', '2026-12-01T10:01:00.000Z', NULL),
         ('ho_term_acked', 'ws_1', 3, 'handoff', 'claimed', 'member', '2026-12-01T10:02:00.000Z', '2026-12-02T00:00:00.000Z'),
         ('ho_latest_acked', 'ws_1', 4, 'handoff', 'claimed', 'member', '2026-12-01T10:03:00.000Z', '2026-12-02T00:00:00.000Z');
+      INSERT INTO handoff_annotations (annotation_id, workspace_id, anchor_type, anchor_key, kind, status, author_id, author_name, body, created_at, resolved_at, hub_acked_at)
+      VALUES
+        ('ann_open_acked', 'ws_1', 'workspace', 'general', 'note', 'open', 'alice', 'Alice', 'Keep open', '2026-12-01T10:00:00.000Z', NULL, '2026-12-02T00:00:00.000Z'),
+        ('ann_res_unacked', 'ws_1', 'workspace', 'general', 'note', 'resolved', 'alice', 'Alice', 'Keep unacked', '2026-12-01T10:00:00.000Z', '2026-12-01T11:00:00.000Z', NULL),
+        ('ann_res_acked', 'ws_1', 'workspace', 'general', 'note', 'resolved', 'alice', 'Alice', 'Prune acked', '2026-12-01T10:00:00.000Z', '2026-12-01T11:00:00.000Z', '2026-12-02T00:00:00.000Z');
       INSERT INTO cross_host_source_commits (transfer_id, workspace_id, archived, migrated_to_json, committed_at)
       VALUES ('tr_commit_keep', 'ws_1', 1, '{}', '2026-12-01T10:00:00.000Z');
     `);
@@ -649,6 +922,7 @@ describe("Phase 0: UsageLedger hub_acked_at gate, standalone floor, and settings
     expect(res.deletedAuditEvents).toBe(1);
     expect(res.deletedBudgetAlerts).toBe(1);
     expect(res.deletedCrossHostTransfers).toBe(1);
+    expect(res.deletedHandoffAnnotations).toBe(1);
     expect(res.deletedHandoffEvents).toBe(1);
 
     const remainingTurns = (
@@ -678,6 +952,13 @@ describe("Phase 0: UsageLedger hub_acked_at gate, standalone floor, and settings
       }>
     ).map((r) => r.handoff_id);
     expect(remainingHandoffs).toEqual(["ho_nonterm_acked", "ho_term_unacked", "ho_latest_acked"]);
+
+    const remainingAnns = (
+      internalDb
+        .prepare("SELECT annotation_id FROM handoff_annotations ORDER BY annotation_id ASC")
+        .all() as Array<{ annotation_id: string }>
+    ).map((r) => r.annotation_id);
+    expect(remainingAnns).toEqual(["ann_open_acked", "ann_res_unacked"]);
 
     const sourceCommitsCnt = (
       internalDb.prepare("SELECT COUNT(*) AS c FROM cross_host_source_commits").get() as {
@@ -786,6 +1067,82 @@ describe("Phase 0: UsageLedger hub_acked_at gate, standalone floor, and settings
       internalDb.prepare("SELECT COUNT(*) AS c FROM daily_rollups").get() as { c: number }
     ).c;
     expect(rollupCount).toBe(5);
+
+    ledger.close();
+  });
+
+  it("M2: aligns recordAuditEvent and pruneExpiredRows audit cutoff when attached with hubRetentionDays=7, auditRetentionDays=7, retentionDays=90", () => {
+    const dataDir = makeTempDir("team-collab-m2-audit-");
+    const ledger = new UsageLedger({
+      dataDir,
+      getRetentionDays: () => 90,
+      getHubRetentionDays: () => 7,
+      getAuditRetentionDays: () => 7,
+      getHubBindingState: () => "attached",
+      getRequireHubAckBeforePrune: () => false,
+    });
+    const internalDb = (ledger as unknown as { db: DatabaseSync }).db;
+    const refMs = Date.parse("2026-12-30T12:00:00.000Z");
+
+    ledger.recordAuditEvent({
+      auditId: "aud_15d_old",
+      timestamp: "2026-12-15T10:00:00.000Z",
+      category: "workspace_lifecycle",
+      action: "workspace.archive",
+      riskLevel: "info",
+      actorSource: "system",
+      summary: "old 15d",
+      referenceNowMs: Date.parse("2026-12-15T12:00:00.000Z"),
+    });
+    // Trigger recordAuditEvent pruning at refMs (attached 7d should prune the 15d-old row)
+    ledger.recordAuditEvent({
+      auditId: "aud_today",
+      timestamp: "2026-12-30T10:00:00.000Z",
+      category: "workspace_lifecycle",
+      action: "workspace.archive",
+      riskLevel: "info",
+      actorSource: "system",
+      summary: "today",
+      referenceNowMs: refMs,
+    });
+    const idsAfterRecord = (
+      internalDb.prepare("SELECT audit_id FROM audit_events ORDER BY audit_id ASC").all() as Array<{
+        audit_id: string;
+      }>
+    ).map((r) => r.audit_id);
+    expect(idsAfterRecord).toEqual(["aud_today"]);
+
+    // Verify pruneExpiredRows computes the exact same 7d audit cutoff
+    ledger.recordAuditEvent({
+      auditId: "aud_15d_prune",
+      timestamp: "2026-12-15T10:00:00.000Z",
+      category: "workspace_lifecycle",
+      action: "workspace.archive",
+      riskLevel: "info",
+      actorSource: "system",
+      summary: "old 15d prune",
+      referenceNowMs: Date.parse("2026-12-15T12:00:00.000Z"),
+    });
+    const pruneRes = ledger.pruneExpiredRows({ referenceNowMs: refMs });
+    expect(pruneRes.auditCutoffDate).toBe("2026-12-23");
+    expect(pruneRes.deletedAuditEvents).toBe(1);
+
+    // Verify standalone floor keeps 15d-old audit event even when auditRetentionDays=7
+    ledger.recordAuditEvent({
+      auditId: "aud_15d_standalone",
+      timestamp: "2026-12-15T10:00:00.000Z",
+      category: "workspace_lifecycle",
+      action: "workspace.archive",
+      riskLevel: "info",
+      actorSource: "system",
+      summary: "standalone keep",
+      referenceNowMs: Date.parse("2026-12-15T12:00:00.000Z"),
+    });
+    const standaloneRes = ledger.pruneExpiredRows({
+      referenceNowMs: refMs,
+      hubBindingState: "standalone",
+    });
+    expect(standaloneRes.deletedAuditEvents).toBe(0);
 
     ledger.close();
   });

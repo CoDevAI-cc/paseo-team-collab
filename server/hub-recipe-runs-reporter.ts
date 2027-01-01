@@ -866,6 +866,7 @@ export class HubRecipeRunsReporter {
     try {
       const hasAnyPending = this.memoryStore.listPendingHubReportDispatches(1, {
         terminalOnly: true,
+        excludeSyncedStreamKey: this.streamKey,
       });
       if (hasAnyPending.length === 0) {
         return { status: "idle" };
@@ -896,6 +897,7 @@ export class HubRecipeRunsReporter {
       const pending = this.memoryStore.listPendingHubReportDispatches(this.queryLimit, {
         terminalOnly: true,
         excludeSourceBotIds,
+        excludeSyncedStreamKey: this.streamKey,
       });
       if (pending.length === 0) {
         return { status: "idle" };
@@ -1181,8 +1183,8 @@ export class HubRecipeRunsReporter {
     return this.memoryStore.getHubSyncWatermark(this.streamKey);
   }
 
-  setWatermark(cursor: string, updatedAt?: string): void {
-    this.memoryStore.setHubSyncWatermark(this.streamKey, cursor, updatedAt);
+  setWatermark(cursor: string, updatedAt?: string): boolean {
+    return this.memoryStore.advanceHubSyncWatermark(this.streamKey, cursor, updatedAt);
   }
 
   getSyncStateSummary(): HubRecipeRunsSyncSummary {

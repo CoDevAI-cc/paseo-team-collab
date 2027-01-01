@@ -3915,6 +3915,7 @@ export class UsageLedger {
     const auditDays = this.effectiveAuditRetentionDays({
       hubBindingState: policy.hubBindingState,
       retentionDays: policy.retentionDays,
+      hubRetentionDays: policy.retentionDays,
       auditRetentionDays: options?.auditRetentionDays,
     });
     const auditCutoffDate = computeCutoffDateLocal(refMs, auditDays);
@@ -3966,26 +3967,24 @@ export class UsageLedger {
   private effectiveAuditRetentionDays(overrides?: {
     hubBindingState?: UsageHubBindingState | null;
     retentionDays?: number;
+    hubRetentionDays?: number;
     auditRetentionDays?: number;
   }): number {
-    const state = normalizeHubBindingState(
-      overrides?.hubBindingState !== undefined
-        ? overrides.hubBindingState
-        : this.getHubBindingState(),
-    );
-    const configuredRetention = overrides?.retentionDays ?? this.getRetentionDays();
+    const resolved = resolveEffectiveRetentionDays({
+      hubBindingState:
+        overrides?.hubBindingState !== undefined
+          ? overrides.hubBindingState
+          : this.getHubBindingState(),
+      retentionDays: overrides?.retentionDays ?? this.getRetentionDays(),
+      hubRetentionDays: overrides?.hubRetentionDays ?? this.getHubRetentionDays(),
+    });
     const configuredAudit = overrides?.auditRetentionDays ?? this.getAuditRetentionDays();
-    const safeAudit = sanitizeRetentionDaysWithFallback(
-      configuredAudit,
-      Math.max(180, STANDALONE_RETENTION_DAYS_DEFAULT),
-    );
-    const safeRetention = sanitizeRetentionDaysWithFallback(
-      configuredRetention,
-      state === "attached" ? HUB_BOUND_RETENTION_DAYS_DEFAULT : STANDALONE_RETENTION_DAYS_DEFAULT,
-    );
     const floor =
-      state === "attached" ? HUB_BOUND_RETENTION_DAYS_MIN : STANDALONE_RETENTION_DAYS_DEFAULT;
-    return Math.max(floor, Math.max(safeAudit, safeRetention));
+      resolved.hubBindingState === "attached"
+        ? HUB_BOUND_RETENTION_DAYS_MIN
+        : STANDALONE_RETENTION_DAYS_DEFAULT;
+    const safeAudit = sanitizeRetentionDaysWithFallback(configuredAudit, Math.max(180, floor));
+    return Math.max(floor, Math.max(safeAudit, resolved.retentionDays));
   }
 
   private mapAuditEventRow(row: AuditEventRow): AuditEvent {
