@@ -169,6 +169,7 @@ function cloneRoutingSettings(src: HostModelRoutingSettings): HostModelRoutingSe
     enabled: Boolean(src.enabled),
     catalog,
     tierModels,
+    scenarios: cloneRoutingScenarios(src.scenarios),
     presets,
     triggerRules: {
       scheduledTier: src.triggerRules?.scheduledTier ?? "fast",
@@ -194,6 +195,29 @@ function cloneRoutingSettings(src: HostModelRoutingSettings): HostModelRoutingSe
       : {}),
     readonlyGuardMode: src.readonlyGuardMode ?? "strict",
   };
+}
+
+function cloneRoutingScenarios(
+  scenarios?: HostModelRoutingSettings["scenarios"],
+): HostModelRoutingSettings["scenarios"] {
+  const out: HostModelRoutingSettings["scenarios"] = {};
+  Object.entries(scenarios ?? {}).forEach(([key, rule]) => {
+    if (!rule) return;
+    out[key] = {
+      id: rule.id,
+      enabled: rule.enabled !== false,
+      matchRecipes: [...(rule.matchRecipes ?? [])],
+      matchTags: [...(rule.matchTags ?? [])],
+      ...(rule.presetId !== undefined ? { presetId: rule.presetId } : {}),
+      ...(rule.tier !== undefined ? { tier: rule.tier } : {}),
+      preferredModels: [...(rule.preferredModels ?? [])],
+      requiredCaps: [...(rule.requiredCaps ?? [])],
+      ...(rule.readonly !== undefined ? { readonly: rule.readonly } : {}),
+      ...(rule.heterogeneous !== undefined ? { heterogeneous: rule.heterogeneous } : {}),
+      ...(rule.thinkingOptionId !== undefined ? { thinkingOptionId: rule.thinkingOptionId } : {}),
+    };
+  });
+  return out;
 }
 
 function orderPresetIds(presets: Readonly<Record<string, RoutingPreset>>): string[] {
@@ -1084,6 +1108,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
       enabled: draft.enabled,
       catalog: normalizedCatalog,
       tierModels: draft.tierModels ?? cloneEmptyTierModels(),
+      scenarios: cloneRoutingScenarios(draft.scenarios),
       presets: normalizedPresets,
       triggerRules: draft.triggerRules,
       circuitBreaker: {

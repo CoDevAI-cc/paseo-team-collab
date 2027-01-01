@@ -3980,7 +3980,10 @@
     "cap": {
       "vision": "vision",
       "tools": "tools",
-      "longContext": "longContext"
+      "longContext": "longContext",
+      "coding": "coding",
+      "computerUse": "computerUse",
+      "chineseCopy": "chineseCopy"
     },
     "fieldFallbackChain": "回退候选链（{{count}}/16）",
     "fallbackAdd": "新增候选",

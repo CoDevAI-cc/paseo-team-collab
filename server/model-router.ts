@@ -18,6 +18,7 @@ import {
   getBotModePermissivenessRank,
   inferProviderFamily,
   isReadonlyModeCapability,
+  matchRoutingScenario,
   NOOP_BUDGET_ROUTING_ADVISOR,
   RepoTeamCollabConfigSchema,
   resolveDefaultFirstByteTimeoutSec,
@@ -679,6 +680,10 @@ export interface ModelRouteResolveInput {
   readonly explicitThinkingOptionId?: string | null;
   readonly allowInteractiveOverride?: boolean;
   readonly profile?: string | null;
+  readonly scenario?: string | null;
+  readonly recipeId?: string | null;
+  readonly labels?: Readonly<Record<string, string | undefined>> | null;
+  readonly tags?: readonly string[] | null;
   readonly triggerSource?: RoutingTriggerSource;
   readonly tierOverride?: RoutingTier | null;
   readonly risk?: RoutingRiskLevel;
@@ -1479,11 +1484,25 @@ export class ModelRouter {
     const risk: RoutingRiskLevel = input.risk ?? "normal";
 
     const explicitProfile = input.profile?.trim() || "";
+    const scenarioMatch = matchRoutingScenario({
+      scenarios: hostSettings.scenarios,
+      scenario: input.scenario,
+      recipeId: input.recipeId,
+      labels: input.labels,
+      tags: input.tags,
+    });
+    const matchedScenario = scenarioMatch.rule;
+
     let presetId: string;
     let triggerTierOverride: RoutingTier | undefined;
 
     if (explicitProfile) {
       presetId = explicitProfile;
+    } else if (
+      matchedScenario?.presetId &&
+      Object.prototype.hasOwnProperty.call(hostSettings.presets, matchedScenario.presetId)
+    ) {
+      presetId = matchedScenario.presetId;
     } else if (triggerSource === "scheduled") {
       presetId = hostSettings.presets.scheduled ? "scheduled" : "impl";
       triggerTierOverride = hostSettings.triggerRules.scheduledTier;
@@ -1533,7 +1552,11 @@ export class ModelRouter {
     }
 
     const loadBalanceMode: RoutingLoadBalanceMode = mergedPreset.loadBalanceMode ?? "priority";
-    const readonlyFlag = input.readonly ?? mergedPreset.readonly;
+    const readonlyFlag =
+      Boolean(input.readonly ?? mergedPreset.readonly) || matchedScenario?.readonly === true;
+    const effectiveHeterogeneous = Boolean(
+      mergedPreset.heterogeneous || matchedScenario?.heterogeneous,
+    );
     const leafFlag = input.leaf ?? mergedPreset.leaf;
     const rawLazyToolConfig =
       input.lazyToolConfig !== undefined ? input.lazyToolConfig : mergedPreset.lazyToolConfig;
@@ -1553,11 +1576,17 @@ export class ModelRouter {
     const requiredCaps = Array.from(
       new Set<RoutingCapabilityRequirement>([
         ...mergedPreset.requiredCaps,
+        ...(matchedScenario?.requiredCaps ?? []),
         ...(input.requiredCaps ?? []),
       ]),
     );
 
     const reasonParts: string[] = [`preset:${presetId}`];
+    if (matchedScenario) {
+      reasonParts.push(`scenario:${matchedScenario.id}`);
+    } else if (scenarioMatch.unknownExplicitScenario) {
+      reasonParts.push(`scenario_unknown:${scenarioMatch.unknownExplicitScenario}`);
+    }
     if (
       explicitProfile &&
       !Object.prototype.hasOwnProperty.call(hostSettings.presets, explicitProfile)
@@ -1568,6 +1597,9 @@ export class ModelRouter {
     if (input.tierOverride) {
       effectiveTier = input.tierOverride;
       reasonParts.push(`tier_override:${effectiveTier}`);
+    } else if (matchedScenario?.tier) {
+      effectiveTier = matchedScenario.tier;
+      reasonParts.push(`scenario_tier:${effectiveTier}`);
     }
 
     const matchedHighRiskPaths = matchesHighRiskPaths(input.targetPaths, repoConfig?.highRiskPaths);
@@ -1633,6 +1665,33 @@ export class ModelRouter {
     const explicitProvider = input.explicitProvider?.trim() || "";
     if (explicitProvider) {
       pushCandidate({ provider: explicitProvider, source: "explicit", sameTier: true });
+    }
+
+    // L3 scenario preferredModels are prepended ahead of L2 tierModels as same-tier priority items.
+    if (matchedScenario && matchedScenario.preferredModels.length > 0 && !explicitProvider) {
+      const scenarioThinking = matchedScenario.thinkingOptionId?.trim() || undefined;
+      for (const rawPattern of matchedScenario.preferredModels) {
+        const pattern = rawPattern.trim();
+        if (!pattern) continue;
+        const matchedSpecs = findMatchingKnownSpecs([pattern], knownAvailableSpecs);
+        if (matchedSpecs.length > 0) {
+          for (const spec of matchedSpecs) {
+            pushCandidate({
+              provider: spec,
+              thinkingOptionId: scenarioThinking,
+              source: "scenario",
+              sameTier: true,
+            });
+          }
+        } else if (pattern.includes("/")) {
+          pushCandidate({
+            provider: pattern,
+            thinkingOptionId: scenarioThinking,
+            source: "scenario",
+            sameTier: true,
+          });
+        }
+      }
     }
 
     const pushPreferredMatchesForPreset = (preset: RoutingPreset) => {
@@ -2165,7 +2224,7 @@ export class ModelRouter {
     let selectionPool: EvaluatedCandidate[] = stage2Survivors;
     let heterogeneousDegraded = false;
     const needsHeterogeneousCheck =
-      mergedPreset.heterogeneous && Boolean(producerProvider || producerFamily);
+      effectiveHeterogeneous && Boolean(producerProvider || producerFamily);
 
     if (needsHeterogeneousCheck) {
       const producerProviderId = producerProvider
@@ -2253,7 +2312,7 @@ export class ModelRouter {
           trace: buildOrderedTrace(),
         };
       }
-    } else if (mergedPreset.heterogeneous) {
+    } else if (effectiveHeterogeneous) {
       reasonParts.push("heterogeneous_skipped:no_producer");
     }
 
@@ -2378,17 +2437,19 @@ export class ModelRouter {
       selectedModelOption?.thinkingOptions?.find((opt) => opt.isDefault)?.id?.trim() ||
       undefined;
     // Thinking priority (Decision 2B):
-    // 1. explicitThinkingOptionId -> 2. fallbackChain item thinkingOptionId ->
-    // 3. catalog[selected].thinkingOptionId -> 4. mergedPreset.thinkingOptionId ->
-    // 5. snapshot defaultThinkingOptionId (with non-fallback candidate thinking fallback)
+    // 1. explicitThinkingOptionId -> 2. scenario.thinkingOptionId ->
+    // 3. fallbackChain item thinkingOptionId -> 4. catalog[selected].thinkingOptionId ->
+    // 5. mergedPreset.thinkingOptionId -> 6. snapshot defaultThinkingOptionId
     const fallbackThinking = selected.source === "fallback" ? selected.thinkingOptionId : undefined;
     const candidateThinking =
       selected.source !== "fallback" ? selected.thinkingOptionId : undefined;
+    const scenarioThinking = matchedScenario?.thinkingOptionId?.trim() || undefined;
     const catalogThinking =
       lookupCatalogEntry(selected.provider, effectiveCatalog)?.thinkingOptionId?.trim() ||
       undefined;
     const requestedThinking =
       input.explicitThinkingOptionId?.trim() ||
+      scenarioThinking ||
       fallbackThinking ||
       catalogThinking ||
       mergedPreset.thinkingOptionId ||
@@ -2449,7 +2510,7 @@ export class ModelRouter {
       readonly: readonlyFlag,
       leaf: leafFlag,
       ...(lazyConfigCheck.value ? { lazyToolConfig: lazyConfigCheck.value } : {}),
-      heterogeneous: mergedPreset.heterogeneous,
+      heterogeneous: effectiveHeterogeneous,
       heterogeneousDegraded,
       fallbackUsed,
       reason: reasonParts.join(", ").slice(0, 400),

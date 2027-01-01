@@ -962,4 +962,151 @@ describe("PR-3: dual-layer concurrency accounting, 4-stage routing pipeline, and
     expect(overrideRes.ok).toBe(true);
     expect(overrideRes.decision?.actualProvider).toBe("prov-auto/m1");
   });
+
+  it("matches L3 scenarios deterministically (explicit > recipe@vN > tag), merges caps/readonly/heterogeneous, and orders thinkingOptionId per Decision 2B", async () => {
+    const bot = makeBotDefinition({ id: "scenario-bot", ownerMemberId: "alex" });
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.catalog = {
+      "prov-a/general": makeCatalogEntry({
+        family: "fam-a",
+        tiers: ["standard"],
+        caps: { tools: true, coding: true },
+        thinkingOptionId: "low",
+      }),
+      "prov-b/vision-fast": makeCatalogEntry({
+        family: "fam-b",
+        tiers: ["standard"],
+        caps: { tools: true, vision: true, computerUse: true },
+        thinkingOptionId: "low",
+      }),
+      "prov-c/copywriter": makeCatalogEntry({
+        family: "fam-c",
+        tiers: ["standard"],
+        caps: { tools: true, chineseCopy: true },
+        thinkingOptionId: "low",
+      }),
+    };
+    settings.tierModels.standard = ["prov-a/general", "prov-b/vision-fast", "prov-c/copywriter"];
+    settings.presets.impl = {
+      ...settings.presets.impl!,
+      thinkingOptionId: "high",
+      readonly: false,
+    };
+    settings.scenarios = {
+      "ui-visual-qa": {
+        id: "ui-visual-qa",
+        enabled: true,
+        matchRecipes: ["cto-ui-visual-qa"],
+        matchTags: ["visual"],
+        preferredModels: ["prov-b/vision-fast"],
+        requiredCaps: ["vision", "computerUse"],
+        readonly: true,
+        thinkingOptionId: "medium",
+      },
+      "b2b-content-ops": {
+        id: "b2b-content-ops",
+        enabled: true,
+        matchRecipes: ["cmo-b2b-copy"],
+        matchTags: ["copy"],
+        preferredModels: ["prov-c/copywriter"],
+        requiredCaps: ["chineseCopy"],
+      },
+    };
+
+    const router = new ModelRouter({ getHostModelRoutingSettings: () => settings });
+    const paseo = makeSnapshotPaseo([
+      {
+        provider: "prov-a",
+        models: [
+          {
+            id: "general",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+          },
+        ],
+      },
+      {
+        provider: "prov-b",
+        models: [
+          {
+            id: "vision-fast",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "XHigh" },
+            ],
+          },
+        ],
+      },
+      { provider: "prov-c", models: [{ id: "copywriter" }] },
+    ]);
+
+    // 1. Recipe match strips @vN suffix, prepends preferredModels with source="scenario", merges caps & readonly, and scenario thinking beats catalog/preset
+    const recipeRes = await router.resolvePreview({
+      bot,
+      paseo,
+      profile: "impl",
+      recipeId: "cto-ui-visual-qa@v2",
+    });
+    expect(recipeRes.ok).toBe(true);
+    expect(recipeRes.decision?.actualProvider).toBe("prov-b/vision-fast");
+    expect(recipeRes.decision?.readonly).toBe(true);
+    expect(recipeRes.decision?.thinkingOptionId).toBe("medium");
+    expect(recipeRes.decision?.reason).toContain("scenario:ui-visual-qa");
+    expect(recipeRes.trace.find((t) => t.spec === "prov-b/vision-fast")?.source).toBe("scenario");
+    expect(recipeRes.trace.find((t) => t.spec === "prov-a/general")).toMatchObject({
+      status: "eliminated",
+      stage: 1,
+      reason: "missing_caps",
+    });
+
+    // 2. Explicit thinkingOptionId overrides scenario thinkingOptionId
+    const explicitThinkRes = await router.resolvePreview({
+      bot,
+      paseo,
+      profile: "impl",
+      recipeId: "cto-ui-visual-qa@v2",
+      explicitThinkingOptionId: "xhigh",
+    });
+    expect(explicitThinkRes.ok).toBe(true);
+    expect(explicitThinkRes.decision?.thinkingOptionId).toBe("xhigh");
+
+    // 3. Explicit scenario overrides recipe match
+    const explicitScenarioRes = await router.resolvePreview({
+      bot,
+      paseo,
+      profile: "impl",
+      scenario: "b2b-content-ops",
+      recipeId: "cto-ui-visual-qa@v2",
+    });
+    expect(explicitScenarioRes.ok).toBe(true);
+    expect(explicitScenarioRes.decision?.actualProvider).toBe("prov-c/copywriter");
+    expect(explicitScenarioRes.decision?.reason).toContain("scenario:b2b-content-ops");
+
+    // 4. Tag match when no explicit scenario or matching recipe
+    const tagRes = await router.resolvePreview({
+      bot,
+      paseo,
+      profile: "impl",
+      labels: { tags: "frontend, copy" },
+    });
+    expect(tagRes.ok).toBe(true);
+    expect(tagRes.decision?.actualProvider).toBe("prov-c/copywriter");
+    expect(tagRes.decision?.reason).toContain("scenario:b2b-content-ops");
+
+    // 5. Unknown explicit scenario falls back cleanly to L2 tierModels without throwing
+    const unknownRes = await router.resolvePreview({
+      bot,
+      paseo,
+      profile: "impl",
+      scenario: "does-not-exist",
+    });
+    expect(unknownRes.ok).toBe(true);
+    expect(unknownRes.decision?.actualProvider).toBe("prov-a/general");
+    expect(unknownRes.decision?.reason).toContain("scenario_unknown:does-not-exist");
+  });
 });

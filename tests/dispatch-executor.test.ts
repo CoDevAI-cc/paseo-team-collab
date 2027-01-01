@@ -1096,4 +1096,74 @@ describe("DispatchExecutor (C6)", () => {
       failover.dispose();
     }
   });
+
+  it("preserves Prompt Cache session stickiness on executeSend without invoking ModelRouter even if L3 scenario or saturation changes", async () => {
+    const bot = botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot_sticky_send",
+        ownerMemberId: "alex",
+      }),
+    );
+    const settings = cloneDefaultHostModelRoutingSettings();
+    settings.scenarios = {
+      "impl-fullstack": {
+        id: "impl-fullstack",
+        enabled: true,
+        matchRecipes: [],
+        matchTags: ["coding"],
+        preferredModels: ["prov-b/new-preferred"],
+        requiredCaps: ["coding"],
+      },
+    };
+    const router = new ModelRouter({ getHostModelRoutingSettings: () => settings });
+    const resolveSpy = vi.spyOn(router, "resolve");
+    const sendSpy = vi.fn(async () => ({}));
+    const setModelSpy = vi.fn(async () => ({}));
+    const paseo = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              workspaceId: "ws_sticky",
+              cwd: "/tmp/sticky",
+              provider: "prov-a/original",
+              status: "idle",
+            },
+          }),
+          current: () => ({
+            id,
+            workspaceId: "ws_sticky",
+            cwd: "/tmp/sticky",
+            provider: "prov-a/original",
+            status: "idle",
+          }),
+          send: sendSpy,
+          setModel: setModelSpy,
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const executor = new DispatchExecutor({
+      hostId: "host-1",
+      botStore,
+      memoryStore,
+      usageLedger,
+      modelRouter: router,
+      getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+      getHostModelRoutingSettings: () => settings,
+    });
+
+    const outcome = await executor.executeSend({
+      agentId: "ag_sticky_1",
+      prompt: "Follow-up task keeping KV cache warm",
+      notifyOnComplete: true,
+      paseo,
+    });
+
+    expect(outcome.isError).toBeUndefined();
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(resolveSpy).not.toHaveBeenCalled();
+    expect(setModelSpy).not.toHaveBeenCalled();
+  });
 });

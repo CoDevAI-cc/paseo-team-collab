@@ -3980,7 +3980,10 @@
     "cap": {
       "vision": "vision",
       "tools": "tools",
-      "longContext": "longContext"
+      "longContext": "longContext",
+      "coding": "coding",
+      "computerUse": "computerUse",
+      "chineseCopy": "chineseCopy"
     },
     "fieldFallbackChain": "Fallback chain ({{count}}/16)",
     "fallbackAdd": "Add candidate",
