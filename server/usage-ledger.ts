@@ -3656,7 +3656,8 @@ export class UsageLedger {
       row.category === "workspace_lifecycle" ||
       row.category === "handoff" ||
       row.category === "budget_alert" ||
-      row.category === "decision_proxy"
+      row.category === "decision_proxy" ||
+      row.category === "agent"
         ? row.category
         : "workspace_lifecycle";
     const riskLevel: AuditRiskLevel =

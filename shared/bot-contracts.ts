@@ -2291,3 +2291,59 @@ export type TeamCollabBotsScheduleRerunInput = z.infer<typeof teamCollabBotsSche
 export type TeamCollabBotsScheduleRerunOutput = z.infer<
   typeof teamCollabBotsScheduleRerunRpc.output
 >;
+
+export const WORKSPACE_AGENT_CANCEL_REASON_MAX_CHARS = 240 as const;
+export const WORKSPACE_AGENT_CANCEL_DIRTY_PREVIEW_LIMIT = 12 as const;
+
+export const WorkspaceAgentCancelErrorCodeSchema = z.enum([
+  "ok",
+  "dirty_confirmation_required",
+  "host_offline",
+  "permission_denied",
+  "internal_bot_protected",
+  "turn_conflict",
+  "not_found",
+  "not_running",
+  "cancel_unsupported",
+  "cancel_failed",
+]);
+export type WorkspaceAgentCancelErrorCode = z.infer<typeof WorkspaceAgentCancelErrorCodeSchema>;
+
+export const teamCollabWorkspacesAgentCancelRpc = definePermittedRpc({
+  name: "team_collab.workspaces.agent.cancel",
+  permissions: ["workspace.write", "hub.execute"],
+  input: z
+    .object({
+      workspaceId: z.string().trim().min(1).max(200),
+      agentId: z.string().trim().min(1).max(200),
+      actorMemberId: TeamMemberIdSchema,
+      expectedTurnId: z.string().trim().min(1).max(200),
+      idempotencyKey: z.string().trim().min(1).max(128),
+      serverId: z.string().trim().min(1).max(200).nullable().optional(),
+      confirmDirty: z.boolean().optional().default(false),
+      reason: z.string().trim().max(WORKSPACE_AGENT_CANCEL_REASON_MAX_CHARS).optional(),
+    })
+    .strict(),
+  output: z.object({
+    ok: z.boolean(),
+    workspaceId: z.string(),
+    agentId: z.string(),
+    serverId: z.string().nullable(),
+    cancelledTurnId: z.string(),
+    replayed: z.boolean().default(false),
+    code: WorkspaceAgentCancelErrorCodeSchema.default("ok"),
+    message: z.string().nullable().optional(),
+    isDirty: z.boolean().nullable().optional(),
+    dirtyUnknown: z.boolean().optional(),
+    dirtyFileCount: z.number().int().nonnegative().nullable().optional(),
+    dirtyFiles: z.array(z.string()).optional(),
+    dirtyReason: z.string().nullable().optional(),
+    currentTurnId: z.string().nullable().optional(),
+  }),
+});
+export type TeamCollabWorkspacesAgentCancelInput = z.infer<
+  typeof teamCollabWorkspacesAgentCancelRpc.input
+>;
+export type TeamCollabWorkspacesAgentCancelOutput = z.infer<
+  typeof teamCollabWorkspacesAgentCancelRpc.output
+>;

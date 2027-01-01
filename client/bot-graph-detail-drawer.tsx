@@ -43,7 +43,12 @@ import {
   type DispatchedBlockedThreadEntry,
   type PendingBlockedRetryEntry,
 } from "./bot-graph-blocked-drawer-body.js";
-import { ensureContrastColor, pickReadableForeground, withColorAlpha } from "./appearance.js";
+import {
+  blendOpaqueColor,
+  ensureContrastColor,
+  pickReadableForeground,
+  withColorAlpha,
+} from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotTaskDecisionsSection } from "./bot-task-decisions-section.js";
 import {
@@ -51,7 +56,7 @@ import {
   matchesThreadEdgeFilter,
   type BotGraphEdgeFilterState,
 } from "./bot-graph-drawer-threads-section.js";
-import { readLocalStorageItem, writeLocalStorageItem } from "./web.js";
+import { readLocalStorageItem, setWebElementTitle, writeLocalStorageItem } from "./web.js";
 import {
   filterCleanUpcomingSchedules,
   formatCompactModelLabel,
@@ -89,6 +94,11 @@ import {
 } from "./host-registry.js";
 import { InPlacePermissionPanel } from "./in-place-actions.js";
 import { translateCount, useTeamCollabTranslation } from "./messages.js";
+import {
+  getAgentCancelDisabledReasonLabelKey,
+  WorkspaceAgentCancelModal,
+  type WorkspaceAgentCancelTarget,
+} from "./workspace-agent-cancel-modal.js";
 
 export type BotGraphDrawerBotTab = "threads" | "schedules" | "workspaces" | "stats";
 
@@ -182,6 +192,8 @@ export interface BotGraphDetailDrawerProps {
   onClearEdgeFilter?(): void;
   onConfirmModalOpenChange?(open: boolean): void;
   onToast?(toast: { tone: "ok" | "warn" | "bad"; message: string }): void;
+  pendingCancelTarget?: WorkspaceAgentCancelTarget | null;
+  onConsumePendingCancelTarget?(): void;
 }
 
 function isHttpUrl(ref: string): boolean {
@@ -387,6 +399,8 @@ export function BotGraphDetailDrawer({
   onClearEdgeFilter,
   onConfirmModalOpenChange,
   onToast,
+  pendingCancelTarget,
+  onConsumePendingCancelTarget,
 }: BotGraphDetailDrawerProps) {
   const { t, locale } = useTeamCollabTranslation();
   const accentBtnBg = ensureContrastColor(theme.colors.accent, theme.colors.accentForeground, 4.5);
@@ -438,6 +452,7 @@ export function BotGraphDetailDrawer({
     Record<string, { serverVersion: string | null; enabled: boolean }>
   >({});
   const [scheduleNowMs, setScheduleNowMs] = useState(() => Date.now());
+  const [cancelTarget, setCancelTarget] = useState<WorkspaceAgentCancelTarget | null>(null);
   const toggleActionSeqRef = useRef(0);
   const rerunActionSeqRef = useRef(0);
   const rerunIdempotencyKeyRef = useRef<Map<string, string>>(new Map());
@@ -856,6 +871,7 @@ export function BotGraphDetailDrawer({
     setRerunBusyKey(null);
     setConfirmingRerunKey(null);
     setScheduleError(null);
+    setCancelTarget(null);
     rerunIdempotencyKeyRef.current.clear();
   }, [drawerSelectionKey, hostId, actorMemberId]);
 
@@ -863,6 +879,85 @@ export function BotGraphDetailDrawer({
     setConfirmingRerunKey(null);
     rerunIdempotencyKeyRef.current.clear();
   }, [activeBotTab, topology?.generatedAt]);
+
+  useEffect(() => {
+    if (!pendingCancelTarget) return;
+    setCancelTarget(pendingCancelTarget);
+    onConsumePendingCancelTarget?.();
+  }, [pendingCancelTarget, onConsumePendingCancelTarget]);
+
+  const renderWorkspaceAgentCancelControl = (
+    wg: BotGraphTopologyWorkspaceGroup,
+    ag: BotGraphTopologyAgentSummary,
+  ) => {
+    const isRunning = ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing";
+    if (!isRunning) return null;
+    const hostEntry = getTeamCollabHostEntry(hostId);
+    const hasCancelApi = Boolean(hostEntry?.cancelWorkspaceAgent);
+    const disabledReason = ag.cancelDisabledReason ?? null;
+    const canCancelNow =
+      hasCancelApi &&
+      ag.canCancel === true &&
+      !disabledReason &&
+      Boolean(ag.activeTurnId) &&
+      Boolean(wg.workspaceId) &&
+      Boolean(actorMemberId);
+    const disabledReasonKey =
+      getAgentCancelDisabledReasonLabelKey(disabledReason) ??
+      (!ag.activeTurnId ? "botGraph.wsAgentCancelDisabledMissingTurn" : null);
+    const tooltipText = !canCancelNow && disabledReasonKey ? t(disabledReasonKey) : undefined;
+    const warnBg = blendOpaqueColor(theme.colors.surface0, theme.colors.statusWarning, 0.12);
+    const warnFg = ensureContrastColor(theme.colors.statusWarning, warnBg, 4.5);
+
+    return (
+      <Pressable
+        testID={`ws-agent-cancel-btn-${ag.agentId}`}
+        accessibilityRole="button"
+        accessibilityLabel={
+          tooltipText
+            ? `${t("botGraph.wsAgentCancelAction")}: ${tooltipText}`
+            : t("botGraph.wsAgentCancelAction")
+        }
+        accessibilityState={{ disabled: !canCancelNow }}
+        disabled={!canCancelNow}
+        hitSlop={!wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : 4}
+        ref={(node) => {
+          if (Platform.OS === "web") {
+            setWebElementTitle(node, tooltipText ?? undefined);
+          }
+        }}
+        onPress={() => {
+          setCancelTarget({ workspace: wg, agent: ag });
+        }}
+        style={[
+          styles.smallBtn,
+          !wideDesktop && styles.compactTouchBtn,
+          {
+            borderColor: canCancelNow
+              ? withColorAlpha(theme.colors.statusWarning, 0.45)
+              : theme.colors.border,
+            backgroundColor: canCancelNow ? warnBg : theme.colors.surface1,
+            opacity: canCancelNow ? 1 : 0.5,
+          },
+        ]}
+      >
+        <Icon
+          name="Square"
+          size={10}
+          color={canCancelNow ? warnFg : theme.colors.foregroundMuted}
+        />
+        <Text
+          style={{
+            fontSize: 11,
+            color: canCancelNow ? warnFg : theme.colors.foregroundMuted,
+            fontWeight: canCancelNow ? "500" : "400",
+          }}
+        >
+          {t("botGraph.wsAgentCancelAction")}
+        </Text>
+      </Pressable>
+    );
+  };
 
   const effectiveTriggerPool =
     topology?.triggers && topology.triggers.length > 0
@@ -2468,9 +2563,12 @@ export function BotGraphDetailDrawer({
                           {ag.title}
                         </Text>
                       </View>
-                      <Text style={{ fontSize: 10, color: agColor }}>
-                        {t(getAgentRuntimeStatusLabelKey(ag.runtimeStatus))}
-                      </Text>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <Text style={{ fontSize: 10, color: agColor }}>
+                          {t(getAgentRuntimeStatusLabelKey(ag.runtimeStatus))}
+                        </Text>
+                        {renderWorkspaceAgentCancelControl(wg, ag)}
+                      </View>
                     </View>
                   );
                 })}
@@ -3553,33 +3651,36 @@ export function BotGraphDetailDrawer({
                     <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
                       {t(getAgentRuntimeStatusLabelKey(ag.runtimeStatus))}
                     </Text>
-                    {navigation?.openAgent ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        onPress={() =>
-                          openAgentWithHistory(navigation, {
-                            agentId: ag.agentId,
-                            serverId: hostId,
-                            ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
-                          })
-                        }
-                        hitSlop={
-                          !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
-                        }
-                        style={[
-                          styles.smallBtn,
-                          !wideDesktop && styles.compactTouchBtn,
-                          {
-                            borderColor: theme.colors.border,
-                            backgroundColor: theme.colors.surface1,
-                          },
-                        ]}
-                      >
-                        <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                          {t("botGraph.openAgentAction")}
-                        </Text>
-                      </Pressable>
-                    ) : null}
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      {renderWorkspaceAgentCancelControl(wg, ag)}
+                      {navigation?.openAgent ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            openAgentWithHistory(navigation, {
+                              agentId: ag.agentId,
+                              serverId: hostId,
+                              ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
+                            })
+                          }
+                          hitSlop={
+                            !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
+                          }
+                          style={[
+                            styles.smallBtn,
+                            !wideDesktop && styles.compactTouchBtn,
+                            {
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface1,
+                            },
+                          ]}
+                        >
+                          <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                            {t("botGraph.openAgentAction")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
                   </View>
                   {ag.pendingPermissions.length > 0
                     ? renderPermissionList(
@@ -3616,33 +3717,36 @@ export function BotGraphDetailDrawer({
                     <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
                       {t(getAgentRuntimeStatusLabelKey(ag.runtimeStatus))}
                     </Text>
-                    {navigation?.openAgent ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        onPress={() =>
-                          openAgentWithHistory(navigation, {
-                            agentId: ag.agentId,
-                            serverId: hostId,
-                            ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
-                          })
-                        }
-                        hitSlop={
-                          !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
-                        }
-                        style={[
-                          styles.smallBtn,
-                          !wideDesktop && styles.compactTouchBtn,
-                          {
-                            borderColor: theme.colors.border,
-                            backgroundColor: theme.colors.surface1,
-                          },
-                        ]}
-                      >
-                        <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
-                          {t("botGraph.openAgentAction")}
-                        </Text>
-                      </Pressable>
-                    ) : null}
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      {renderWorkspaceAgentCancelControl(wg, ag)}
+                      {navigation?.openAgent ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            openAgentWithHistory(navigation, {
+                              agentId: ag.agentId,
+                              serverId: hostId,
+                              ...(ag.title?.trim() ? { label: ag.title.trim() } : {}),
+                            })
+                          }
+                          hitSlop={
+                            !wideDesktop ? { top: 4, bottom: 4, left: 2, right: 2 } : undefined
+                          }
+                          style={[
+                            styles.smallBtn,
+                            !wideDesktop && styles.compactTouchBtn,
+                            {
+                              borderColor: theme.colors.border,
+                              backgroundColor: theme.colors.surface1,
+                            },
+                          ]}
+                        >
+                          <Text style={{ fontSize: 11, color: theme.colors.foreground }}>
+                            {t("botGraph.openAgentAction")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
                   </View>
                 </View>
               ))}
@@ -5122,98 +5226,122 @@ export function BotGraphDetailDrawer({
     );
   };
 
+  const cancelModal = (
+    <WorkspaceAgentCancelModal
+      target={cancelTarget}
+      hostId={hostId}
+      actorMemberId={actorMemberId}
+      theme={theme}
+      onClose={() => setCancelTarget(null)}
+      onSuccess={() => {
+        onPermissionCompleted();
+      }}
+      onRefreshRequested={() => {
+        onPermissionCompleted();
+      }}
+      onToast={onToast}
+      onOpenChange={onConfirmModalOpenChange}
+    />
+  );
+
   if (!wideDesktop) {
     return (
-      <Modal
-        open={Boolean(selection)}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) onClose();
-        }}
-        title={headerTitle}
-        icon={<Icon name="Layers" size={16} color={theme.colors.accent} />}
-      >
-        <Modal.Content scrollable={false} style={styles.mobileModalContent}>
-          <KeyboardAvoidingView
-            behavior={Platform.OS === "ios" ? "padding" : undefined}
-            keyboardVerticalOffset={0}
-            style={styles.mobileModalAvoiding}
-          >
-            <ScrollView
-              key={drawerSelectionKey ?? "empty"}
-              ref={scrollViewRef}
-              contentInsetAdjustmentBehavior={Platform.OS === "ios" ? "automatic" : undefined}
-              keyboardShouldPersistTaps="handled"
-              style={styles.mobileModalScroll}
-              contentContainerStyle={styles.mobileModalScrollContent}
+      <>
+        <Modal
+          open={Boolean(selection)}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) onClose();
+          }}
+          title={headerTitle}
+          icon={<Icon name="Layers" size={16} color={theme.colors.accent} />}
+        >
+          <Modal.Content scrollable={false} style={styles.mobileModalContent}>
+            <KeyboardAvoidingView
+              behavior={Platform.OS === "ios" ? "padding" : undefined}
+              keyboardVerticalOffset={0}
+              style={styles.mobileModalAvoiding}
             >
-              {renderBody()}
-            </ScrollView>
-          </KeyboardAvoidingView>
-        </Modal.Content>
-      </Modal>
+              <ScrollView
+                key={drawerSelectionKey ?? "empty"}
+                ref={scrollViewRef}
+                contentInsetAdjustmentBehavior={Platform.OS === "ios" ? "automatic" : undefined}
+                keyboardShouldPersistTaps="handled"
+                style={styles.mobileModalScroll}
+                contentContainerStyle={styles.mobileModalScrollContent}
+              >
+                {renderBody()}
+              </ScrollView>
+            </KeyboardAvoidingView>
+          </Modal.Content>
+        </Modal>
+        {cancelModal}
+      </>
     );
   }
 
   return (
-    <View
-      testID="bot-graph-detail-drawer"
-      accessibilityViewIsModal
-      accessibilityLabel={headerTitle}
-      {...(Platform.OS === "web" ? ({ role: "dialog", "aria-modal": true } as object) : {})}
-      style={[
-        styles.dockedDrawer,
-        {
-          width: drawerWidth,
-          backgroundColor: theme.colors.surface1,
-          borderColor: theme.colors.border,
-        },
-      ]}
-    >
-      {Platform.OS === "web" ? (
-        <View
-          testID="bot-graph-drawer-resize-handle"
-          accessibilityLabel={t("botGraph.drawerResizeHandleA11y")}
-          {...({
-            role: "separator",
-            "aria-orientation": "vertical",
-            "aria-valuemin": BOT_GRAPH_DRAWER_MIN_WIDTH,
-            "aria-valuemax": resolveEffectiveDrawerMaxWidth(viewportWidth),
-            "aria-valuenow": drawerWidth,
-            tabIndex: 0,
-            onPointerDown: handleResizePointerDown,
-            onKeyDown: handleResizeKeyDown,
-          } as object)}
-          style={styles.resizeHandle}
-        />
-      ) : null}
-      <View style={[styles.drawerHeader, { borderBottomColor: theme.colors.border }]}>
-        <Text
-          numberOfLines={1}
-          style={{ fontSize: 14, fontWeight: "700", color: theme.colors.foreground, flex: 1 }}
-        >
-          {headerTitle}
-        </Text>
-        <Pressable
-          testID="bot-graph-drawer-close-btn"
-          accessibilityRole="button"
-          accessibilityLabel={t("botGraph.closeDrawerA11y")}
-          onPress={onClose}
-          hitSlop={4}
-          style={styles.closeBtn}
-        >
-          <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
-        </Pressable>
-      </View>
-      <ScrollView
-        key={drawerSelectionKey ?? "empty"}
-        ref={scrollViewRef}
-        keyboardShouldPersistTaps="handled"
-        style={styles.drawerScroll}
-        contentContainerStyle={styles.drawerScrollContent}
+    <>
+      <View
+        testID="bot-graph-detail-drawer"
+        accessibilityViewIsModal
+        accessibilityLabel={headerTitle}
+        {...(Platform.OS === "web" ? ({ role: "dialog", "aria-modal": true } as object) : {})}
+        style={[
+          styles.dockedDrawer,
+          {
+            width: drawerWidth,
+            backgroundColor: theme.colors.surface1,
+            borderColor: theme.colors.border,
+          },
+        ]}
       >
-        {renderBody()}
-      </ScrollView>
-    </View>
+        {Platform.OS === "web" ? (
+          <View
+            testID="bot-graph-drawer-resize-handle"
+            accessibilityLabel={t("botGraph.drawerResizeHandleA11y")}
+            {...({
+              role: "separator",
+              "aria-orientation": "vertical",
+              "aria-valuemin": BOT_GRAPH_DRAWER_MIN_WIDTH,
+              "aria-valuemax": resolveEffectiveDrawerMaxWidth(viewportWidth),
+              "aria-valuenow": drawerWidth,
+              tabIndex: 0,
+              onPointerDown: handleResizePointerDown,
+              onKeyDown: handleResizeKeyDown,
+            } as object)}
+            style={styles.resizeHandle}
+          />
+        ) : null}
+        <View style={[styles.drawerHeader, { borderBottomColor: theme.colors.border }]}>
+          <Text
+            numberOfLines={1}
+            style={{ fontSize: 14, fontWeight: "700", color: theme.colors.foreground, flex: 1 }}
+          >
+            {headerTitle}
+          </Text>
+          <Pressable
+            testID="bot-graph-drawer-close-btn"
+            accessibilityRole="button"
+            accessibilityLabel={t("botGraph.closeDrawerA11y")}
+            onPress={onClose}
+            hitSlop={4}
+            style={styles.closeBtn}
+          >
+            <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        </View>
+        <ScrollView
+          key={drawerSelectionKey ?? "empty"}
+          ref={scrollViewRef}
+          keyboardShouldPersistTaps="handled"
+          style={styles.drawerScroll}
+          contentContainerStyle={styles.drawerScrollContent}
+        >
+          {renderBody()}
+        </ScrollView>
+      </View>
+      {cancelModal}
+    </>
   );
 }
 

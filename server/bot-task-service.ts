@@ -377,6 +377,8 @@ export interface LiveAgentMeta {
   model?: string | null;
   thinkingOptionId?: string | null;
   activeTurnStartedAt?: string | null;
+  activeTurnId?: string | null;
+  isInternalBot?: boolean;
 }
 
 export interface IdleReconcileTaskItem {

@@ -39,6 +39,7 @@ import {
   BotGraphDetailDrawer,
   type BotGraphSelection,
 } from "./bot-graph-detail-drawer.js";
+import type { WorkspaceAgentCancelTarget } from "./workspace-agent-cancel-modal.js";
 import type { BotGraphEdgeFilterState } from "./bot-graph-drawer-threads-section.js";
 import {
   computeLiveRunningAgentCount,
@@ -372,6 +373,9 @@ export function BotGraphScreen({
   const [drawerWidth, setDrawerWidth] = useState<number>(BOT_GRAPH_DRAWER_DEFAULT_WIDTH);
   const tabRequestIdRef = useRef(0);
   const [drawerConfirmModalOpen, setDrawerConfirmModalOpen] = useState(false);
+  const [pendingCancelTarget, setPendingCancelTarget] = useState<WorkspaceAgentCancelTarget | null>(
+    null,
+  );
   const [pendingBlockedRetries, setPendingBlockedRetries] = useState<
     Record<string, PendingBlockedRetryEntry>
   >({});
@@ -3705,6 +3709,7 @@ export function BotGraphScreen({
                   <View style={styles.visibleLiveViewWrap}>
                     <BotGraphLiveView
                       topology={topology}
+                      hostId={resolvedHostId}
                       historyOverlayEdges={historyOverlayEdges}
                       triggerRunSummary={
                         topology.triggerRunSummary ?? triggersTopology?.triggerRunSummary
@@ -3759,6 +3764,11 @@ export function BotGraphScreen({
                       onOpenBotBlockedTasks={(bot) => {
                         setEdgeFilter(null);
                         setSelection({ kind: "bot_blocked", bot });
+                      }}
+                      onRequestCancelAgent={(workspace, agent) => {
+                        setEdgeFilter(null);
+                        setSelection({ kind: "workspace", workspace });
+                        setPendingCancelTarget({ workspace, agent });
                       }}
                       onOpenBlockedForRoot={(choice) => {
                         const blockedSubtask = (topology.tasks ?? []).find(
@@ -3940,6 +3950,8 @@ export function BotGraphScreen({
           }}
           onConfirmModalOpenChange={setDrawerConfirmModalOpen}
           onToast={showCommandCenterToast}
+          pendingCancelTarget={pendingCancelTarget}
+          onConsumePendingCancelTarget={() => setPendingCancelTarget(null)}
         />
       </View>
 

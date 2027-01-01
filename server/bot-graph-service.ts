@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { HostSnapshotService, toLiveAgentMeta } from "./host-snapshot-service.js";
+import { checkWorkspaceEditAuthorization } from "./workspace-agent-cancel.js";
 import {
   BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT,
   BOT_GRAPH_HISTORY_WINDOW_DAYS,
@@ -139,6 +140,7 @@ export interface GraphWorkspaceSnapshot {
   metadata?: unknown;
   hostId?: string | null;
   serverId?: string | null;
+  canMemberEdit?: boolean | null;
   isDirty?: boolean | null;
   prState?: string | null;
   prUrl?: string | null;
@@ -150,6 +152,8 @@ export interface GraphWorkspaceSnapshot {
 }
 
 interface ResolvedWorkspaceInfo extends WorkspaceMetadataLike {
+  metadata?: unknown;
+  canMemberEdit?: boolean | null;
   ownerKind: WorkspaceOwnerKind | null;
   hostId: string | null;
   isDirty: boolean | null;
@@ -636,6 +640,10 @@ export class BotGraphService {
             projectRootPath: typeof rec.projectRootPath === "string" ? rec.projectRootPath : null,
             branch: typeof rec.branch === "string" ? rec.branch : null,
             metadata: rec.metadata,
+            canMemberEdit:
+              typeof (rec as { canMemberEdit?: unknown }).canMemberEdit === "boolean"
+                ? (rec as { canMemberEdit?: boolean }).canMemberEdit!
+                : null,
             hostId: typeof rec.hostId === "string" ? rec.hostId : null,
             serverId: typeof rec.serverId === "string" ? rec.serverId : null,
             isDirty: typeof rec.isDirty === "boolean" ? rec.isDirty : null,
@@ -667,6 +675,8 @@ export class BotGraphService {
         name: pickWorkspaceDisplayName(ws),
         projectName: pickWorkspaceProjectName(ws),
         branch: typeof ws.branch === "string" && ws.branch.trim() ? ws.branch.trim() : null,
+        metadata: ws.metadata,
+        canMemberEdit: typeof ws.canMemberEdit === "boolean" ? ws.canMemberEdit : null,
         ownerId: owner?.id ?? null,
         ownerName: owner?.name ?? null,
         ownerKind: owner?.kind ?? null,
@@ -3541,6 +3551,8 @@ export class BotGraphService {
           ...(live.model ? { model: live.model } : {}),
           ...(live.thinkingOptionId ? { thinkingOptionId: live.thinkingOptionId } : {}),
           ...(live.activeTurnStartedAt ? { startedAt: live.activeTurnStartedAt } : {}),
+          ...(live.activeTurnId ? { activeTurnId: live.activeTurnId } : {}),
+          ...(typeof live.isInternalBot === "boolean" ? { isInternalBot: live.isInternalBot } : {}),
           ...(originMeta.callerBotId ? { callerBotId: originMeta.callerBotId } : {}),
           ...(originMeta.requester ? { requester: originMeta.requester } : {}),
           ...(originMeta.sourceThreadId ? { sourceThreadId: originMeta.sourceThreadId } : {}),
@@ -3859,8 +3871,51 @@ export class BotGraphService {
               }
             : null;
 
+        const canMemberEditWs = checkWorkspaceEditAuthorization({
+          wsSnap: wsInfo
+            ? {
+                metadata: wsInfo.metadata,
+                ...(typeof wsInfo.canMemberEdit === "boolean"
+                  ? { canMemberEdit: wsInfo.canMemberEdit }
+                  : {}),
+              }
+            : null,
+          actorMemberId: params.actorMemberId ?? "",
+          botStore: {
+            getBot: (botId) => allBotMap.get(botId) ?? this.botStore.getBot(botId) ?? null,
+          },
+        }).allowed;
+        const projectedActiveAgents = wsGroup.activeAgents.map((ag) => {
+          const isRunning = ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing";
+          let cancelDisabledReason:
+            | "not_running"
+            | "host_offline"
+            | "permission_denied"
+            | "internal_bot_protected"
+            | "missing_turn_id"
+            | null = null;
+          if (ag.isInternalBot === true) {
+            cancelDisabledReason = "internal_bot_protected";
+          } else if (!isRunning) {
+            cancelDisabledReason = "not_running";
+          } else if (hostStatus === "offline" || hostStatus === "error") {
+            cancelDisabledReason = "host_offline";
+          } else if (!canMemberEditWs) {
+            cancelDisabledReason = "permission_denied";
+          } else if (!ag.activeTurnId) {
+            cancelDisabledReason = "missing_turn_id";
+          }
+          return {
+            ...ag,
+            ...(resolvedHostId ? { serverId: resolvedHostId } : {}),
+            canCancel: cancelDisabledReason === null,
+            cancelDisabledReason,
+          };
+        });
+
         return {
           ...wsGroup,
+          activeAgents: projectedActiveAgents,
           outgoingSummary,
           ...(resolvedHostId ? { hostId: resolvedHostId } : {}),
           ...(hostStatus ? { hostStatus } : {}),

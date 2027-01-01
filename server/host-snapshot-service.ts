@@ -1,5 +1,6 @@
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { BotTaskIdSchema, TEAM_COLLAB_TASK_ID_META_KEY } from "../shared/bot-tasks.js";
+import { isInternalBotAgentRecord } from "../shared/bots.js";
 import {
   buildTriagePermissionSummary,
   type PermissionRequestLike,
@@ -517,6 +518,8 @@ export interface LiveAgentMetaProjection {
   model?: string | null;
   thinkingOptionId?: string | null;
   activeTurnStartedAt?: string | null;
+  activeTurnId?: string | null;
+  isInternalBot?: boolean;
 }
 
 const MAX_VALID_EPOCH_MS = 8_640_000_000_000_000;
@@ -567,6 +570,8 @@ export function toLiveAgentMeta(agent: NormalizedHostAgent): LiveAgentMetaProjec
     model: agent.model,
     thinkingOptionId: agent.thinkingOptionId,
     activeTurnStartedAt: normalizeActiveTurnStartedAt(agent.activeTurn?.startedAt),
+    activeTurnId: pickNonEmptyString(agent.activeTurn?.id, agent.activeTurn?.turnId),
+    isInternalBot: isInternalBotAgentRecord(agent),
   };
 }
 
