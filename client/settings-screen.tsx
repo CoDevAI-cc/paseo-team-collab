@@ -3288,7 +3288,8 @@ export const TeamCollabSettingsScreen = memo(function TeamCollabSettingsScreen({
                   compactLayout={layout.compact}
                   onPress={() => {
                     void (async () => {
-                      const checked = validateTopologyPaseoUrl(topologySyncPaseoUrlDraft);
+                      const trimmed = topologySyncPaseoUrlDraft.trim();
+                      const checked = validateTopologyPaseoUrl(trimmed);
                       if (!checked.ok) {
                         let message = t("settings.validationTopologySyncPaseoUrlInvalid");
                         if (checked.error === "disallowed_protocol") {

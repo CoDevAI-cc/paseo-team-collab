@@ -124,6 +124,9 @@ export function validateTopologyPaseoUrl(
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return { ok: false, error: "disallowed_protocol" };
   }
+  if (!/^https?:\/\//i.test(raw)) {
+    return { ok: false, error: "invalid_url" };
+  }
   if (!parsed.hostname) {
     return { ok: false, error: "invalid_url" };
   }

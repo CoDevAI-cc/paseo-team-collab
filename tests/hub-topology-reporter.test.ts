@@ -895,6 +895,9 @@ describe("hub-topology-reporter", () => {
 
     for (const badUrl of [
       "https://@paseo.example.com",
+      "http:example.com",
+      "http:@example.com",
+      "http:example.com/a/../b",
       " https://paseo.example.com",
       "https://paseo.example.com ",
       "https://paseo.example.com/a b",
