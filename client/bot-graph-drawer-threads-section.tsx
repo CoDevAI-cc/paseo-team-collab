@@ -1479,7 +1479,7 @@ export function BotGraphDrawerThreadsSection({
             backgroundColor: isArchivable ? theme.colors.surface1 : theme.colors.surface0,
             borderColor:
               group === "action_needed" ? theme.colors.statusWarning : theme.colors.border,
-            opacity: isArchivable ? 0.8 : 1,
+            opacity: isArchivable ? 0.9 : 1,
           },
         ]}
       >

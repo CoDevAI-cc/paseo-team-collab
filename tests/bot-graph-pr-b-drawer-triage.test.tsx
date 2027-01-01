@@ -695,7 +695,7 @@ describe("PR-B drawer triage helpers & UI governance", () => {
     });
     const nudgeBtn = findByTestId(tree.root, "bot-graph-drawer-nudge-thread-thr-run");
     expect(nudgeBtn.props.disabled).toBe(true);
-    expect(collectText(nudgeBtn).join("")).toMatch(/\d+s 冷却/);
+    expect(collectText(nudgeBtn).join("")).toMatch(/^\d+s$/);
     expect(nudgeBtn.props.accessibilityLabel).toMatch(/催办冷却中，剩余 \d+ 秒/);
 
     // 3. Batch archive settled modal shows exact settled count (2) + extra non-delegation note (1)
