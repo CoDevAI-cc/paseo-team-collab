@@ -4901,7 +4901,7 @@ describe("Team Bots Phase 3: BotGraphService", () => {
         botName: ops.name,
         botThreadId: "thr_ops_hidden_origin",
         botAgentId: "ag_ops_hidden_origin",
-        actorMemberId: null,
+        actorMemberId: "alice",
         taskSummary: "Hidden caller check",
         intent: "task",
         mode: "async",
@@ -4923,7 +4923,7 @@ describe("Team Bots Phase 3: BotGraphService", () => {
         completedAt: "2026-12-30T08:45:00.000Z",
       });
 
-      // Thread 3: member-originated thread with task event fallback snippet
+      // Thread 3: member-originated thread with non-PR deliverable (must NOT populate relatedPrUrl) & task event snippet
       memoryStore.upsertThread({
         threadId: "thr_ops_member",
         botId: ops.id,
@@ -4943,6 +4943,24 @@ describe("Team Bots Phase 3: BotGraphService", () => {
         sourceThreadId: "thr_ops_member",
         status: "in_progress",
         nowIso: "2026-12-30T08:10:00.000Z",
+      });
+      memoryStore.addTaskDeliverable(taskMember.taskId, {
+        kind: "url",
+        label: "Design doc",
+        ref: "https://docs.acme.example/specs/pr-c",
+        createdBy: ops.id,
+      });
+      memoryStore.addTaskDeliverable(taskMember.taskId, {
+        kind: "artifact",
+        label: "Build artifact",
+        ref: "https://artifacts.acme.example/builds/101",
+        createdBy: ops.id,
+      });
+      memoryStore.addTaskDeliverable(taskMember.taskId, {
+        kind: "note",
+        label: "Reference note",
+        ref: "https://notes.acme.example/runbook",
+        createdBy: ops.id,
       });
       memoryStore.appendTaskEvent({
         taskId: taskMember.taskId,
@@ -5002,6 +5020,8 @@ describe("Team Bots Phase 3: BotGraphService", () => {
 
       const hiddenOriginThr = allOpsThreads.find((t) => t.threadId === "thr_ops_hidden_origin")!;
       expect(hiddenOriginThr.originBotId).toBeUndefined();
+      // LOW-3: hidden bot delegation must not leak actorMemberId into a direct member edge
+      expect(hiddenOriginThr.originMemberId).toBeUndefined();
       expect(hiddenOriginThr.edgeKey).toBeUndefined();
 
       const memberThr = allOpsThreads.find((t) => t.threadId === "thr_ops_member")!;
@@ -5009,6 +5029,92 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       expect(memberThr.edgeKey).toBe("member:alice->bot:ops:a");
       expect(memberThr.lastReplySnippet).toContain("[REDACTED_KEY]");
       expect(memberThr.lastReplySnippet).not.toContain("sk-live-secret987654321");
+      // MEDIUM-2: non-PR deliverable (kind: "doc") must NOT populate relatedPrUrl
+      expect(memberThr.relatedPrUrl).toBeUndefined();
+    });
+
+    it("sorts listDelegationsForThreads globally descending across >200 thread batches", () => {
+      const bot = makeTeamBot("ops_batch", "Ops Batch");
+      botStore.upsertBot(bot);
+      const threadIds: string[] = [];
+      for (let i = 0; i < 205; i += 1) {
+        threadIds.push(`thr_batch_${String(i).padStart(3, "0")}`);
+      }
+      // Older delegation in batch 1 (index 0)
+      memoryStore.createDelegation({
+        delegationId: "del_batch_old",
+        callerAgentId: "ag_caller",
+        callerWorkspaceId: null,
+        callerTitle: "Old",
+        callerBotId: null,
+        callerThreadId: null,
+        callerTaskId: null,
+        depth: 0,
+        delegationChain: [],
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: threadIds[0]!,
+        botAgentId: "ag_old",
+        actorMemberId: "alice",
+        taskSummary: "Old batch 1",
+        intent: "task",
+        mode: "async",
+        status: "completed",
+        verdict: null,
+        resultSummary: "old",
+        outcomeKind: null,
+        callbackDelivered: true,
+        callbackDeliveredAt: "2026-12-30T01:00:00.000Z",
+        callbackAttempts: 1,
+        callbackLastError: null,
+        callbackRetryability: null,
+        callbackNextRetryAt: null,
+        syncFallback: false,
+        lastNotifiedTaskStatus: null,
+        taskId: null,
+        createdAt: "2026-12-30T01:00:00.000Z",
+        updatedAt: "2026-12-30T01:00:00.000Z",
+        completedAt: "2026-12-30T01:00:00.000Z",
+      });
+      // Newer delegation in batch 2 (index 203)
+      memoryStore.createDelegation({
+        delegationId: "del_batch_new",
+        callerAgentId: "ag_caller",
+        callerWorkspaceId: null,
+        callerTitle: "New",
+        callerBotId: null,
+        callerThreadId: null,
+        callerTaskId: null,
+        depth: 0,
+        delegationChain: [],
+        botId: bot.id,
+        botName: bot.name,
+        botThreadId: threadIds[203]!,
+        botAgentId: "ag_new",
+        actorMemberId: "alice",
+        taskSummary: "New batch 2",
+        intent: "task",
+        mode: "async",
+        status: "completed",
+        verdict: null,
+        resultSummary: "new",
+        outcomeKind: null,
+        callbackDelivered: true,
+        callbackDeliveredAt: "2026-12-30T12:00:00.000Z",
+        callbackAttempts: 1,
+        callbackLastError: null,
+        callbackRetryability: null,
+        callbackNextRetryAt: null,
+        syncFallback: false,
+        lastNotifiedTaskStatus: null,
+        taskId: null,
+        createdAt: "2026-12-30T12:00:00.000Z",
+        updatedAt: "2026-12-30T12:00:00.000Z",
+        completedAt: "2026-12-30T12:00:00.000Z",
+      });
+
+      const merged = memoryStore.listDelegationsForThreads(threadIds);
+      expect(merged.map((d) => d.delegationId)).toEqual(["del_batch_new", "del_batch_old"]);
     });
   });
 });

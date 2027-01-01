@@ -10149,6 +10149,14 @@ export class BotMemoryStore {
         out.push(this.mapDelegationRow(row));
       }
     }
+    if (unique.length > BATCH_SIZE && out.length > 1) {
+      out.sort((a, b) => {
+        const tsA = a.completedAt ?? a.updatedAt ?? a.createdAt;
+        const tsB = b.completedAt ?? b.updatedAt ?? b.createdAt;
+        if (tsA !== tsB) return tsB.localeCompare(tsA);
+        return b.delegationId.localeCompare(a.delegationId);
+      });
+    }
     return out;
   }
 

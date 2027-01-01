@@ -1935,10 +1935,17 @@ export class BotGraphService {
           }
         }
 
-        // Derive originMemberId strictly from bot_threads.created_by_member_id, delegation actor, or task requester.
+        // Derive originMemberId strictly from bot_threads.created_by_member_id, visible delegation actor, or task requester.
         let originMemberId: string | null = thr.createdByMemberId?.trim() || null;
         if (!originMemberId) {
           for (const del of inboundDels) {
+            if (
+              del.callerBotId &&
+              del.callerBotId !== thr.botId &&
+              !visibleBotIdSet.has(del.callerBotId)
+            ) {
+              continue;
+            }
             if (del.actorMemberId?.trim()) {
               originMemberId = del.actorMemberId.trim();
               break;
@@ -2017,26 +2024,19 @@ export class BotGraphService {
         }
         const lastReplySnippet = sanitizeThreadReplySnippet(rawSnippet);
 
-        // Extract relatedPrUrl strictly from hydrated bot_task_deliverables (prefer kind === "pr"), validated as safe http/https URL.
+        // Extract relatedPrUrl strictly from hydrated bot_task_deliverables with kind === "pr", validated as safe http/https URL.
         let relatedPrUrl: string | null = null;
-        let fallbackHttpUrl: string | null = null;
         for (const tk of thrTasks) {
           const deliverables = tk.deliverables ?? [];
           for (const deliv of deliverables) {
+            if (deliv.kind !== "pr") continue;
             const safeUrl = sanitizeRelatedPrUrl(deliv.ref);
-            if (!safeUrl) continue;
-            if (deliv.kind === "pr") {
+            if (safeUrl) {
               relatedPrUrl = safeUrl;
               break;
             }
-            if (!fallbackHttpUrl) {
-              fallbackHttpUrl = safeUrl;
-            }
           }
           if (relatedPrUrl) break;
-        }
-        if (!relatedPrUrl && fallbackHttpUrl) {
-          relatedPrUrl = fallbackHttpUrl;
         }
 
         const summary: BotGraphBotThreadSummary = {

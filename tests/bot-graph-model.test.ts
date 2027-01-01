@@ -1946,6 +1946,27 @@ describe("shared/bot-graph-model", () => {
     expect(truncated).not.toMatch(/\[R(?:E(?:D(?:A(?:C(?:T(?:E(?:D)?)?)?)?)?)?)?$/);
     expect(truncated).not.toMatch(/\bBearer…$/);
 
+    // HIGH-1: >600 char access_token JWT must be redacted completely (zero tail leakage)
+    const longJwt = `eyJhbGciOiJSUzI1NiJ9.${"a".repeat(580)}.TAIL_SECRET_XYZ`;
+    const redactedLong = sanitizeThreadReplySnippet(`ok access_token=${longJwt} done`, 140);
+    expect(redactedLong).toBe("ok access_token=[REDACTED] done");
+    expect(redactedLong).not.toContain("TAIL_SECRET_XYZ");
+    expect(redactedLong).not.toContain("a".repeat(20));
+
+    // MEDIUM-4: trimEnd before stripping extended sensitive assignment prefixes + optional quote
+    const prefixCut1 = sanitizeThreadReplySnippet(
+      `${"x".repeat(24)} access_token="secretvalue123"`,
+      40,
+    );
+    expect(prefixCut1).not.toMatch(/access_token=.*…$/i);
+    const prefixCut2 = sanitizeThreadReplySnippet(
+      `${"x".repeat(22)} client_secret: supersecret`,
+      40,
+    );
+    expect(prefixCut2).not.toMatch(/client_secret:.*…$/i);
+    const prefixCut3 = sanitizeThreadReplySnippet(`${"x".repeat(25)} api_key= mysecretval`, 40);
+    expect(prefixCut3).not.toMatch(/api_key=.*…$/i);
+
     // Strict PR URL validation
     expect(sanitizeRelatedPrUrl("https://github.com/acme/web/pull/42")).toBe(
       "https://github.com/acme/web/pull/42",

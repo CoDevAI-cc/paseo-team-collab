@@ -345,13 +345,13 @@ export function formatLiveTopologyEdgeKey(
 
 const EXTRA_AWS_KEY_RE = /\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\b/g;
 const EXTRA_SECRET_ASSIGNMENT_RE =
-  /(\b(?:x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|token|secret|password|passwd)\s*[:=：]\s*(?:["'`]?))(?!\[REDACTED(?:_[A-Z_]+)?\])([^\s"',;}{]{3,512})(["'`]?)/gi;
+  /(\b(?:x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|token|secret|password|passwd)\s*[:=：]\s*(?:["'`]?))(?!\[REDACTED(?:_[A-Z_]+)?\])([^\s"',;`\x7d\x7b]{3,})(["'`]?)/gi;
 const EXTRA_SK_SHORT_RE = /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}\b/g;
 const EXTRA_GHP_SHORT_RE = /\bgh[pousr]_[A-Za-z0-9_]{8,}\b/g;
 const TRAILING_PARTIAL_REDACTED_RE =
   /\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D(?:_[A-Z_]*)?)?)?)?)?)?)?)?)?$/;
 const TRAILING_SENSITIVE_PREFIX_RE =
-  /(?:\s|^)(?:Bearer|sk-|gh[pousr]_|glpat-|github_pat_|AKIA|ASIA|(?:api[_-]?key|apikey|token|secret|password|passwd)\s*[:=：])$/i;
+  /(?:\s|^)(?:Bearer|sk-|gh[pousr]_|glpat-|github_pat_|AKIA|ASIA|(?:x-api-key|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|aws[_-]?secret[_-]?access[_-]?key|token|secret|password|passwd)\s*[:=：]\s*["'`]?)$/i;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
@@ -380,8 +380,9 @@ export function sanitizeThreadReplySnippet(
 
   let cut = truncateCodePoints(collapsed, Math.max(1, boundedMax - 1));
   if (TRAILING_PARTIAL_REDACTED_RE.test(cut)) {
-    cut = cut.replace(TRAILING_PARTIAL_REDACTED_RE, "").trimEnd();
+    cut = cut.replace(TRAILING_PARTIAL_REDACTED_RE, "");
   }
+  cut = cut.trimEnd();
   if (TRAILING_SENSITIVE_PREFIX_RE.test(cut)) {
     cut = cut.replace(TRAILING_SENSITIVE_PREFIX_RE, "").trimEnd();
   }
