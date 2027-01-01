@@ -2756,14 +2756,24 @@ describe("index.server.ts entry point", () => {
         },
         { paseo: {} },
       );
-      // Fire close a second time — dedup must suppress duplicate audit event
+      // Fire close a second time with a stale older baseline in metadata — pickLatestReadonlyBaseline must keep the newer registry baseline (still deduped)
+      const staleOlderRoutingMeta = {
+        ...routingMeta,
+        readonlyBaseline: {
+          ...baseline!,
+          workingTreeDigest: "f".repeat(64),
+          capturedAt: "2020-01-01T00:00:00.000Z",
+        },
+      };
       await closeHook!(
         {
           agent: {
             id: agentId,
             cwd: repoDir,
             workspaceId: "ws_close_ro",
-            metadata: { [Contracts.TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(routingMeta) },
+            metadata: {
+              [Contracts.TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(staleOlderRoutingMeta),
+            },
             labels: {},
           },
         },

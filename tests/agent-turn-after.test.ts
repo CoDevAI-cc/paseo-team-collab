@@ -21,12 +21,14 @@ import {
   clearReadonlyViolationDedup,
   evaluateReadonlyDispatchPermissionGuard,
   recordObservedTurnToolCalls,
+  verifyReadonlyWorkingTree,
 } from "../server/dispatch-guards.js";
 import { ModelRouter } from "../server/model-router.js";
 import type { SecretStore } from "../server/secret-store.js";
 import { UsageLedger } from "../server/usage-ledger.js";
 import {
   DEFAULT_TEAM_COLLAB_SETTINGS,
+  pickLatestReadonlyBaseline,
   TEAM_COLLAB_BOT_ID_META_KEY,
   TEAM_COLLAB_BOT_THREAD_ID_META_KEY,
   TEAM_COLLAB_INTERNAL_META_KEY,
@@ -2385,6 +2387,88 @@ describe("server/agent-turn-after.ts", () => {
     } finally {
       clearReadonlyViolationDedup(agentId);
       clearReadonlyViolationDedup(cleanAgentId);
+      ledger.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("picks latest readonlyBaseline by capturedAt and scopes violation dedup key by capturedAt", async () => {
+    const older = {
+      workingTreeDigest: "1".repeat(64),
+      capturedAt: "2027-01-01T00:00:00.000Z",
+    };
+    const newer = {
+      workingTreeDigest: "2".repeat(64),
+      capturedAt: "2027-01-01T00:05:00.000Z",
+    };
+    const invalid = {
+      workingTreeDigest: "3".repeat(64),
+      capturedAt: "not-a-date",
+    };
+    expect(pickLatestReadonlyBaseline(older, newer)).toBe(newer);
+    expect(pickLatestReadonlyBaseline(newer, older)).toBe(newer);
+    expect(pickLatestReadonlyBaseline(invalid, older)).toBe(older);
+    expect(pickLatestReadonlyBaseline(older, invalid)).toBe(older);
+    expect(pickLatestReadonlyBaseline(null, undefined)).toBeNull();
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "tc-ata-ro-dedup-"));
+    const repoDir = join(tmpDir, "repo");
+    const ledger = new UsageLedger({ dataDir: tmpDir });
+    const agentId = "ag-ro-dedup-round";
+    try {
+      execFileSync("git", ["init", "-b", "main", repoDir], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"], {
+        stdio: "ignore",
+      });
+      writeFileSync(join(repoDir, "file.txt"), "clean\n", "utf8");
+      execFileSync("git", ["-C", repoDir, "add", "file.txt"], { stdio: "ignore" });
+      execFileSync("git", ["-C", repoDir, "commit", "-m", "init"], { stdio: "ignore" });
+
+      const baseRound1 = await captureReadonlyBaseline(repoDir, {
+        agentId,
+        nowIso: "2027-01-01T00:01:00.000Z",
+      });
+      const baseRound2 = await captureReadonlyBaseline(repoDir, {
+        agentId,
+        nowIso: "2027-01-01T00:02:00.000Z",
+      });
+      expect(baseRound1?.workingTreeDigest).toBe(baseRound2?.workingTreeDigest);
+
+      writeFileSync(join(repoDir, "file.txt"), "dirty\n", "utf8");
+      const first = await verifyReadonlyWorkingTree({
+        agentId,
+        cwd: repoDir,
+        baseline: baseRound1,
+        source: "turn_after",
+        usageLedger: ledger,
+      });
+      const dupSameRound = await verifyReadonlyWorkingTree({
+        agentId,
+        cwd: repoDir,
+        baseline: baseRound1,
+        source: "close_after",
+        usageLedger: ledger,
+      });
+      const secondRound = await verifyReadonlyWorkingTree({
+        agentId,
+        cwd: repoDir,
+        baseline: baseRound2,
+        source: "turn_after",
+        usageLedger: ledger,
+      });
+      expect(first.violated && !first.duplicate).toBe(true);
+      expect(dupSameRound.violated && dupSameRound.duplicate).toBe(true);
+      expect(secondRound.violated && !secondRound.duplicate).toBe(true);
+
+      const events = ledger
+        .queryAuditEvents({ category: "policy_guard", limit: 50 })
+        .events.filter(
+          (e) => e.agentId === agentId && e.action === "bot.dispatch.readonly_violation",
+        );
+      expect(events).toHaveLength(2);
+    } finally {
+      clearReadonlyViolationDedup(agentId);
       ledger.close();
       rmSync(tmpDir, { recursive: true, force: true });
     }

@@ -1924,4 +1924,325 @@ describe("DispatchExecutor (C6)", () => {
     expect(blockedEvents).toHaveLength(2);
     expect(blockedEvents.every((e) => e.actorSource === "policy_guard")).toBe(true);
   });
+
+  it("fails closed when readonlyLevel is null (empty modes / snapshot failure) or readonly label bypass is used on remote/unrouted create", async () => {
+    const repoDir = initTempGitRepo(path.join(tmpDir, "repo-fail-closed"));
+    const bot = makeBotDefinition({
+      id: "bot-ro-fc",
+      name: "Readonly Fail-Closed Bot",
+      provider: "mystery/m1",
+      guardrails: {
+        ...makeBotDefinition().guardrails,
+        allowedRemoteProjectKeys: ["ez-dev1:core-api"],
+      },
+    });
+    botStore.upsertBot(bot);
+    const strictSettings: HostModelRoutingSettings = {
+      ...makeRoutingSettings(),
+      readonlyGuardMode: "strict",
+    };
+    const executor = new DispatchExecutor({
+      hostId: "host-1",
+      botStore,
+      memoryStore,
+      usageLedger,
+      getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+      getHostModelRoutingSettings: () => strictSettings,
+    });
+
+    const createdRemote: Array<{ config: { provider: string; modeId?: string } }> = [];
+    const makeRemotePaseo = (snapshotImpl: () => Promise<unknown>) =>
+      ({
+        hosts: {
+          list: async () => ({ hosts: [{ serverId: "ez-dev1", status: "online" }] }),
+          client: async () => ({
+            plugins: {
+              invoke: async () => ({
+                ok: true,
+                authorized: true,
+                authzSource: "roster_member",
+                workspaceId: "ws_remote_fc",
+                projectCandidates: ["core-api"],
+                isManagedBot: false,
+              }),
+            },
+            providers: { snapshot: snapshotImpl },
+            workspaces: {
+              ref: () => ({
+                refresh: async () => ({
+                  id: "ws_remote_fc",
+                  projectName: "core-api",
+                  metadata: {},
+                }),
+                current: () => null,
+                agents: {
+                  create: async (req: { config: { provider: string; modeId?: string } }) => {
+                    createdRemote.push(req);
+                    return { id: "ag_remote_fc_1" };
+                  },
+                },
+              }),
+            },
+            dispose: async () => {},
+          }),
+        },
+      }) as unknown as PaseoApi;
+
+    // 1. Remote create with empty modes (readonlyLevel === null) -> blocked
+    const emptyModesRes = await executor.executeRemoteCreate({
+      serverId: "ez-dev1",
+      originServerId: "m4",
+      originMemberId: "alice",
+      workspaceId: "ws_remote_fc",
+      prompt: "Readonly empty modes",
+      provider: "mystery/m1",
+      readonly: true,
+      confirmed: true,
+      confirmServerId: "ez-dev1",
+      notifyOnComplete: true,
+      paseo: makeRemotePaseo(async () => ({
+        entries: [
+          {
+            id: "mystery",
+            provider: "mystery",
+            enabled: true,
+            status: "ready",
+            models: [{ id: "m1" }],
+            modes: [],
+          },
+        ],
+      })),
+    });
+    expect(emptyModesRes.isError).toBe(true);
+    expect(emptyModesRes.structuredContent).toMatchObject({ errorCode: "readonly_unsupported" });
+
+    // 2. Remote create with snapshot rejection (providerCaps === null) -> blocked
+    const snapshotErrRes = await executor.executeRemoteCreate({
+      serverId: "ez-dev1",
+      originServerId: "m4",
+      originMemberId: "alice",
+      workspaceId: "ws_remote_fc",
+      prompt: "Readonly snapshot error",
+      provider: "mystery/m1",
+      readonly: true,
+      confirmed: true,
+      confirmServerId: "ez-dev1",
+      notifyOnComplete: true,
+      paseo: makeRemotePaseo(async () => {
+        throw new Error("remote snapshot timed out");
+      }),
+    });
+    expect(snapshotErrRes.isError).toBe(true);
+    expect(snapshotErrRes.structuredContent).toMatchObject({ errorCode: "readonly_unsupported" });
+
+    // 3. Remote create with readonly label only (input.readonly omitted) -> still treated as readonly & blocked
+    const labelOnlyRes = await executor.executeRemoteCreate({
+      serverId: "ez-dev1",
+      originServerId: "m4",
+      originMemberId: "alice",
+      workspaceId: "ws_remote_fc",
+      prompt: "Readonly via label",
+      provider: "mystery/m1",
+      labels: { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" },
+      confirmed: true,
+      confirmServerId: "ez-dev1",
+      notifyOnComplete: true,
+      paseo: makeRemotePaseo(async () => ({
+        entries: [
+          {
+            id: "mystery",
+            provider: "mystery",
+            enabled: true,
+            status: "ready",
+            models: [{ id: "m1" }],
+            modes: [],
+          },
+        ],
+      })),
+    });
+    expect(labelOnlyRes.isError).toBe(true);
+    expect(labelOnlyRes.structuredContent).toMatchObject({ errorCode: "readonly_unsupported" });
+    expect(createdRemote).toHaveLength(0);
+
+    // 4. Unrouted create with empty modes (readonlyLevel === null) -> blocked
+    const callUnrouted = (
+      executor as unknown as {
+        executeUnroutedCreate: (
+          params: Record<string, unknown>,
+        ) => Promise<
+          | { ok: true }
+          | { ok: false; error: { isError?: boolean; structuredContent?: Record<string, unknown> } }
+        >;
+      }
+    ).executeUnroutedCreate.bind(executor);
+    const unroutedNullRes = await callUnrouted({
+      liveBot: bot,
+      session: {
+        botId: bot.id,
+        sourceThreadId: null,
+        parentAgentId: null,
+        workspaceId: "ws_local_fc",
+        cwd: repoDir,
+        prompt: "Unrouted null readonly",
+        labels: {},
+        notifyOnComplete: true,
+        taskId: null,
+        routing: {
+          explicitProvider: "mystery/m1",
+          allowInteractiveMode: false,
+          readonly: true,
+        },
+      },
+      wsRef: {
+        agents: {
+          create: async () => ({ id: "ag_unrouted_should_not_exist" }),
+        },
+      },
+      paseo: {
+        providers: {
+          snapshot: async () => ({
+            entries: [
+              {
+                id: "mystery",
+                provider: "mystery",
+                enabled: true,
+                status: "ready",
+                models: [{ id: "m1" }],
+                modes: [],
+              },
+            ],
+          }),
+        },
+      } as unknown as PaseoApi,
+    });
+    expect(unroutedNullRes.ok).toBe(false);
+    if (!unroutedNullRes.ok) {
+      expect(unroutedNullRes.error.structuredContent).toMatchObject({
+        errorCode: "readonly_unsupported",
+      });
+    }
+  });
+
+  it("skips baseline refresh on executeSend while a previous turn is active and rolls back baseline if ref.send fails", async () => {
+    const repoDir = initTempGitRepo(path.join(tmpDir, "repo-send-rollback"));
+    const bot = makeBotDefinition({
+      id: "bot-send-rb",
+      name: "Send Rollback Bot",
+      provider: "prov-a/m1",
+    });
+    botStore.upsertBot(bot);
+    const settings = makeRoutingSettings();
+    const modelRouter = new ModelRouter({ getHostModelRoutingSettings: () => settings });
+
+    const originalBaseline = {
+      workingTreeDigest: "a".repeat(64),
+      sourceHeadSha: "0".repeat(40),
+      sourceBranch: "main",
+      isDirty: false,
+      dirtyFileCount: 0,
+      capturedAt: "2027-01-01T00:00:00.000Z",
+    };
+    const originalRouting: AgentRoutingMetadata = {
+      presetId: "review",
+      tier: "review",
+      plannedProvider: "prov-a/m1",
+      actualProvider: "prov-a/m1",
+      providerFamily: "google",
+      readonly: true,
+      readonlyBaseline: originalBaseline,
+      leaf: true,
+      heterogeneous: false,
+      heterogeneousDegraded: false,
+      fallbackUsed: false,
+      reason: "preset:review",
+      triggerSource: "dispatch",
+      risk: "normal",
+      decidedAt: "2027-01-01T00:00:00.000Z",
+    };
+    modelRouter.registerActiveRouting("ag_send_rb", originalRouting);
+
+    let persistedMeta: Record<string, unknown> = {
+      [TEAM_COLLAB_ROUTING_META_KEY]: JSON.stringify(originalRouting),
+    };
+    let activeTurn: { turnId: string } | null = { turnId: "t_running_1" };
+    let sendShouldThrow = false;
+    const setMetadataCalls: Array<Record<string, unknown>> = [];
+
+    const paseo = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              workspaceId: "ws_send_rb",
+              cwd: repoDir,
+              provider: "prov-a/m1",
+              status: "running",
+              ...(activeTurn ? { activeTurn } : {}),
+              labels: { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" },
+              metadata: persistedMeta,
+            },
+          }),
+          current: () => ({ id, cwd: repoDir, metadata: persistedMeta }),
+          setMetadata: async (meta: Record<string, unknown>) => {
+            setMetadataCalls.push(meta);
+            persistedMeta = { ...persistedMeta, ...meta };
+          },
+          send: async () => {
+            if (sendShouldThrow) {
+              throw new Error("send transport failed");
+            }
+            return {};
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const executor = new DispatchExecutor({
+      hostId: "host-1",
+      botStore,
+      memoryStore,
+      usageLedger,
+      modelRouter,
+      getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+      getHostModelRoutingSettings: () => settings,
+    });
+
+    // Mutate repo while turn is active; executeSend MUST keep originalBaseline
+    fs.writeFileSync(path.join(repoDir, "dirty.txt"), "unsettled edit\n", "utf8");
+    const queuedRes = await executor.executeSend({
+      agentId: "ag_send_rb",
+      prompt: "Queue behind active turn",
+      notifyOnComplete: true,
+      paseo,
+    });
+    expect(queuedRes.isError).toBeUndefined();
+    expect(setMetadataCalls).toHaveLength(0);
+    expect(modelRouter.getActiveRouting("ag_send_rb")?.readonlyBaseline?.workingTreeDigest).toBe(
+      originalBaseline.workingTreeDigest,
+    );
+
+    // Idle agent (no activeTurn), but ref.send fails -> MUST roll back both memory and metadata
+    activeTurn = null;
+    sendShouldThrow = true;
+    await expect(
+      executor.executeSend({
+        agentId: "ag_send_rb",
+        prompt: "Will fail to send",
+        notifyOnComplete: true,
+        paseo,
+      }),
+    ).rejects.toThrow("send transport failed");
+    expect(setMetadataCalls).toHaveLength(2);
+    expect(modelRouter.getActiveRouting("ag_send_rb")?.readonlyBaseline?.workingTreeDigest).toBe(
+      originalBaseline.workingTreeDigest,
+    );
+    const rolledBackMeta = JSON.parse(
+      persistedMeta[TEAM_COLLAB_ROUTING_META_KEY] as string,
+    ) as AgentRoutingMetadata;
+    expect(rolledBackMeta.readonlyBaseline?.workingTreeDigest).toBe(
+      originalBaseline.workingTreeDigest,
+    );
+    expect(rolledBackMeta.readonlyBaseline?.capturedAt).toBe(originalBaseline.capturedAt);
+  });
 });
