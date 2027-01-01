@@ -1633,4 +1633,98 @@ describe("hub-recipe-runs-reporter (P3-3a)", () => {
     memoryStore.close();
     usageLedger.close();
   });
+
+  it("R2 F1 & F3b: keeps backfill watermark pinned across chunks when chunk 1 has unsettled or duplicate-masked results", async () => {
+    const { botStore, memoryStore, usageLedger } = setupStores();
+    const baseMs = Date.parse("2026-11-01T00:00:00.000Z");
+    // 5 rows with queryLimit = 2 -> 3 chunks: [0,1], [2,3], [4]
+    for (let i = 0; i < 5; i += 1) {
+      const id = `dsp_mc_${i}`;
+      const ts = new Date(baseMs + i * 1_000).toISOString();
+      memoryStore.createBotDispatch({
+        dispatchId: id,
+        sourceBotId: "bot-cto",
+        targetAgentId: `ag_mc_${i}`,
+        action: "create",
+        recipeId: null,
+        createdAt: ts,
+      });
+      memoryStore.updateBotDispatchStatus(id, {
+        status: "completed",
+        completedAt: ts,
+        updatedAt: ts,
+      });
+    }
+
+    let callIdx = 0;
+    let mode: "unsettled_chunk1" | "ok" = "unsettled_chunk1";
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { items: RecipeRunIngestItem[] };
+      callIdx += 1;
+      if (mode === "unsettled_chunk1" && callIdx === 1) {
+        // Return row 0 TWICE as conflict and omit row 1 -> F3b dedup must still report unsettledCount=1
+        const dupId = parsed.items[0]!.dispatchId;
+        return jsonResponse(
+          makeOkBody([
+            {
+              index: 0,
+              dispatchId: dupId,
+              status: "conflict" as const,
+              code: "CONFLICT_SCORE",
+              error: "dup-1",
+            },
+            {
+              index: 1,
+              dispatchId: dupId,
+              status: "conflict" as const,
+              code: "CONFLICT_SCORE",
+              error: "dup-2",
+            },
+          ]),
+        );
+      }
+      return jsonResponse(
+        makeOkBody(
+          parsed.items.map((item, index) => ({
+            index,
+            dispatchId: item.dispatchId,
+            status: "inserted" as const,
+          })),
+        ),
+      );
+    });
+
+    const reporter = new HubRecipeRunsReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchMock,
+      queryLimit: 2,
+      warn: () => {},
+    });
+
+    // Chunk 1 has unsettled dsp_mc_1; Chunks 2 & 3 succeed completely.
+    // Watermark must NOT advance past Chunk 1!
+    const run1 = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(run1).toMatchObject({
+      status: "ok",
+      batchesSent: 3,
+      markedReported: 3,
+      conflicts: 1,
+    });
+    expect(reporter.getBackfillWatermark()).toBeNull();
+    expect(memoryStore.getBotDispatch("dsp_mc_1")?.hubReportedAt).toBeNull();
+    expect(memoryStore.getBotDispatch("dsp_mc_4")?.hubReportedAt).not.toBeNull();
+
+    // Next run retries only dsp_mc_1 (all others already acked/conflicted) and advances watermark
+    mode = "ok";
+    const run2 = await reporter.backfillHistoricalDispatches({ onlyNonRecipe: true });
+    expect(run2).toMatchObject({ status: "ok", batchesSent: 1, markedReported: 1 });
+    expect(reporter.getBackfillWatermark()).toBe("2026-11-01T00:00:01.000Z|dsp_mc_1");
+
+    reporter.dispose();
+    memoryStore.close();
+    usageLedger.close();
+  });
 });

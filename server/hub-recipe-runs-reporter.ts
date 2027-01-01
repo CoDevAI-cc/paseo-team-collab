@@ -1136,11 +1136,16 @@ export class HubRecipeRunsReporter {
       itemById.set(item.dispatchId, item);
     }
 
+    const seenResultIds = new Set<string>();
     for (const itemResult of body.results) {
+      if (seenResultIds.has(itemResult.dispatchId)) {
+        continue;
+      }
       const sentFingerprint = batch.fingerprints.get(itemResult.dispatchId);
       if (!sentFingerprint) {
         continue;
       }
+      seenResultIds.add(itemResult.dispatchId);
       const sampledUpdatedAt = batch.updatedAtByDispatchId.get(itemResult.dispatchId) ?? null;
       if (
         itemResult.status === "inserted" ||
@@ -1639,6 +1644,7 @@ export class HubRecipeRunsReporter {
       const attemptIso = new Date(startNowMs).toISOString();
       let scanCursor = parseBackfillResumeCursor(initialResumeCursor);
       const scanLimit = this.queryLimit;
+      let allSettledSoFar = true;
 
       for (;;) {
         if (!dryRun && this.disposed) {
@@ -1810,7 +1816,6 @@ export class HubRecipeRunsReporter {
               const allRecipeOnlyOrPure =
                 onlyNonRecipe ||
                 packed.batches.every((b) => b.batchKind === packed.batches[0]!.batchKind);
-              let chunkAllSettled = true;
               for (const batch of packed.batches) {
                 if (batchesSent >= maxBatches) {
                   return {
@@ -1993,8 +1998,8 @@ export class HubRecipeRunsReporter {
                 }
 
                 if (applied.unsettledCount > 0) {
-                  chunkAllSettled = false;
-                } else if (allRecipeOnlyOrPure && chunkAllSettled) {
+                  allSettledSoFar = false;
+                } else if (allRecipeOnlyOrPure && allSettledSoFar) {
                   let batchMaxCursor: string | null = null;
                   for (const item of batch.items) {
                     const c = cursorByDispatchId.get(item.dispatchId);
@@ -2013,7 +2018,7 @@ export class HubRecipeRunsReporter {
                 }
               }
 
-              if (!allRecipeOnlyOrPure && chunkAllSettled) {
+              if (!allRecipeOnlyOrPure && allSettledSoFar) {
                 const chunkEndCursor = formatBackfillResumeCursor(
                   nextScanCursor.createdAt,
                   nextScanCursor.dispatchId,
