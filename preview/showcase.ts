@@ -10078,6 +10078,7 @@ function buildShowcaseBotTopologyCommandCenterV3(
     },
   ];
 
+  const showcaseGlobalRunning = workspaceSpecs.reduce((sum, item) => sum + item.runningCount, 0);
   const workspaceGroups: BotGraphTopologyPayload["workspaceGroups"] = workspaceSpecs.map((ws) => {
     const activeAgents = Array.from({ length: ws.agentCount }, (_, idx) => {
       const agId = `ag-${ws.id}-${idx + 1}`;
@@ -10091,6 +10092,7 @@ function buildShowcaseBotTopologyCommandCenterV3(
       } else if (idx < ws.runningCount) {
         runtimeStatus = "running";
       }
+      const startedAt = runtimeStatus === "running" ? pastIso(4 + idx * 11) : null;
       return {
         nodeKey: `agent:${agId}`,
         agentId: agId,
@@ -10102,6 +10104,14 @@ function buildShowcaseBotTopologyCommandCenterV3(
         pendingPermissions: [],
         relatedTaskIds: [],
         lastActivityAt: pastIso(5 + idx * 7),
+        provider: idx % 2 === 0 ? "antigravity" : "codex",
+        model: idx % 2 === 0 ? "gemini-helium" : "gpt-5.4",
+        thinkingOptionId: runtimeStatus === "running" ? "high" : "medium",
+        ...(startedAt ? { startedAt } : {}),
+        callerBotId: ws.ownerBotId === "acme-ops" ? "acme-cto" : "acme-coo",
+        requester: ws.ownerBotId === "acme-ops" ? "CTO" : "COO",
+        sourceThreadId: `thr-${ws.id}-src`,
+        originServerId: ws.id === "ws-cc-05" ? "build-node-01" : "mac-studio-01",
       };
     });
     const archivedAgents = Array.from({ length: ws.archivedCount }, (_, idx) => {
@@ -10119,6 +10129,49 @@ function buildShowcaseBotTopologyCommandCenterV3(
         lastActivityAt: pastIso(600 + idx * 60),
       };
     });
+    const runningAgentsCount = activeAgents.filter((a) => a.runtimeStatus === "running").length;
+    const isLongTitleWs = ws.id === "ws-cc-05";
+    let hostId = "mac-studio-01";
+    let hostStatus: "online" | "offline" | "error" = "online";
+    if (ws.id === "ws-cc-06" || ws.id === "ws-cc-10") {
+      hostId = "build-node-02";
+      hostStatus = "offline";
+    } else if (ws.id === "ws-cc-08") {
+      hostId = "build-node-01";
+      hostStatus = "error";
+    } else if (ws.id === "ws-cc-05") {
+      hostId = "build-node-01";
+      hostStatus = "online";
+    }
+    let relatedPrUrl: string | undefined;
+    let prState: "open" | "draft" | "merged" | undefined;
+    let isDirty: boolean | undefined;
+    if (ws.id === "ws-cc-05") {
+      relatedPrUrl = "https://github.com/acme-corp/platform-hub/pull/412";
+      prState = "open";
+      isDirty = true;
+    } else if (ws.id === "ws-cc-02") {
+      relatedPrUrl = "https://github.com/acme-corp/atlas-shell/pull/189";
+      prState = "draft";
+      isDirty = true;
+    } else if (ws.id === "ws-cc-03") {
+      relatedPrUrl = "https://github.com/acme-corp/checkout-web/pull/97";
+      prState = "merged";
+      isDirty = false;
+    } else if (ws.id === "ws-cc-07") {
+      isDirty = false;
+    }
+    let activeTaskTitle: string | undefined;
+    if (isLongTitleWs) {
+      activeTaskTitle =
+        "Align multi-host blueprint sync retries, rate-limit backoff headers, and read-only topology workspace metadata cards";
+    } else if (ws.id === "ws-cc-02") {
+      activeTaskTitle = "Review task panel keyboard shortcuts";
+    } else if (ws.id === "ws-cc-01") {
+      activeTaskTitle = "Polish compact workspace row spacing";
+    } else if (ws.id === "ws-cc-04") {
+      activeTaskTitle = "Verify coupon stacking edge cases";
+    }
     return {
       nodeKey: `ws:${ws.id}`,
       workspaceId: ws.id,
@@ -10136,6 +10189,31 @@ function buildShowcaseBotTopologyCommandCenterV3(
         agentCount: ws.agentCount,
         blockedCount: ws.id === "ws-cc-05" ? 1 : 0,
       },
+      hostId,
+      hostStatus,
+      callerBotId: ws.ownerBotId === "acme-ops" ? "acme-cto" : "acme-coo",
+      requester: ws.ownerBotId === "acme-ops" ? "CTO" : "COO",
+      sourceThreadId: `thr-${ws.id}-src`,
+      originServerId: hostId,
+      ...(activeTaskTitle ? { activeTaskTitle } : {}),
+      ...(runningAgentsCount > 0
+        ? { activeTurnStartedAt: pastIso(ws.id === "ws-cc-05" ? 27 : 9) }
+        : {}),
+      provider: ws.id === "ws-cc-05" ? "antigravity" : "codex",
+      model: ws.id === "ws-cc-05" ? "gemini-helium" : "gpt-5.4",
+      thinkingOptionId: ws.id === "ws-cc-05" ? "high" : "medium",
+      ...(ws.agentCount > 0
+        ? {
+            concurrency: {
+              running: runningAgentsCount,
+              total: ws.agentCount,
+              globalRunning: showcaseGlobalRunning,
+            },
+          }
+        : {}),
+      ...(relatedPrUrl ? { relatedPrUrl } : {}),
+      ...(prState ? { prState } : {}),
+      ...(typeof isDirty === "boolean" ? { isDirty } : {}),
     };
   });
 
