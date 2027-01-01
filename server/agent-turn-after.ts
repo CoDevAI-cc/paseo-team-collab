@@ -32,7 +32,10 @@ import type { BotRuntime } from "./bot-runtime.js";
 import type { BotScheduler } from "./bot-scheduler.js";
 import type { BotStore } from "./bot-store.js";
 import type { BotTaskService } from "./bot-task-service.js";
-import type { recordObservedTurnToolCalls as RecordObservedTurnToolCallsFn } from "./dispatch-guards.js";
+import {
+  verifyReadonlyWorkingTree,
+  type recordObservedTurnToolCalls as RecordObservedTurnToolCallsFn,
+} from "./dispatch-guards.js";
 import type { GitConfigurator } from "./git-configurator.js";
 import type { ModelRouter } from "./model-router.js";
 import type { NamingManager } from "./naming-manager.js";
@@ -680,6 +683,16 @@ async function settleManagedBotTurnAfter(params: {
   void deps.botScheduler.evaluatePostTurnBudget(managedBot.id).catch(() => {});
 }
 
+function prependReadonlyViolationSummary(
+  violationSummary: string | null | undefined,
+  baseSummary: string | null | undefined,
+): string | null | undefined {
+  if (!violationSummary) {
+    return baseSummary;
+  }
+  return baseSummary ? `${violationSummary}\n${baseSummary}` : violationSummary;
+}
+
 async function settleHumanOrDispatchedTurnAfter(params: {
   agent: NonNullable<AgentTurnAfterPayload["agent"]>;
   turnId: string | null | undefined;
@@ -692,6 +705,7 @@ async function settleHumanOrDispatchedTurnAfter(params: {
   timing: AgentTurnAfterTiming;
   relayedAfterTurn: boolean;
   hardBreakerAbortReason?: string | null;
+  readonlyViolationSummary?: string | null;
   contextPaseo: PluginHookContext["paseo"];
   servicePaseo: PluginHookContext["paseo"];
   deps: AgentTurnAfterDeps;
@@ -708,6 +722,7 @@ async function settleHumanOrDispatchedTurnAfter(params: {
     timing,
     relayedAfterTurn,
     hardBreakerAbortReason,
+    readonlyViolationSummary,
     contextPaseo,
     servicePaseo,
     deps,
@@ -863,6 +878,11 @@ async function settleHumanOrDispatchedTurnAfter(params: {
   }
 
   if (!relayedAfterTurn) {
+    const baseResultSummary = hardBreakerAbortReason ?? resolveResultText(artifacts);
+    const settledResultSummary = prependReadonlyViolationSummary(
+      readonlyViolationSummary,
+      baseResultSummary,
+    );
     await deps.botRuntime.handleDispatchedAgentTurnAfter({
       agentId: agent.id,
       workspaceId: ownership.effectiveWorkspaceId ?? null,
@@ -872,7 +892,7 @@ async function settleHumanOrDispatchedTurnAfter(params: {
       asksUserSource: "heuristic",
       attentionReason: snapshot.attentionReason,
       pendingPermissions: snapshot.pendingPermissions,
-      resultSummary: hardBreakerAbortReason ?? resolveResultText(artifacts),
+      resultSummary: settledResultSummary,
       errorMessage: outcomeErrorMessage,
       prUrl: artifacts.prUrl,
       changedFiles: artifacts.changedFiles?.files ?? [],
@@ -915,6 +935,7 @@ async function settleLinkedTaskAndEscalation(params: {
   relayedAfterTurn: boolean;
   userInterrupted: boolean;
   hardBreakerAbortReason?: string | null;
+  readonlyViolationSummary?: string | null;
   servicePaseo: PluginHookContext["paseo"];
   deps: AgentTurnAfterDeps;
 }): Promise<void> {
@@ -930,6 +951,7 @@ async function settleLinkedTaskAndEscalation(params: {
     relayedAfterTurn,
     userInterrupted,
     hardBreakerAbortReason,
+    readonlyViolationSummary,
     servicePaseo,
     deps,
   } = params;
@@ -953,6 +975,11 @@ async function settleLinkedTaskAndEscalation(params: {
   }
 
   try {
+    const baseResultSummary = hardBreakerAbortReason ?? resolveResultText(artifacts);
+    const settledResultSummary = prependReadonlyViolationSummary(
+      readonlyViolationSummary,
+      baseResultSummary,
+    );
     await deps.routingEscalation.handleOuterTaskTurnOutcome({
       agentId: agent.id,
       workspaceId: ownership.effectiveWorkspaceId ?? null,
@@ -960,7 +987,7 @@ async function settleLinkedTaskAndEscalation(params: {
       outcomeKind,
       stopKind: classification.stopKind,
       errorMessage: outcomeErrorMessage,
-      resultSummary: hardBreakerAbortReason ?? resolveResultText(artifacts),
+      resultSummary: settledResultSummary,
       metadata: snapshot.snapMetadata ?? agent.metadata,
       provider: effectiveRoutingProvider,
       relayedAfterTurn,
@@ -1104,7 +1131,8 @@ export async function handleAgentTurnAfter(
         : undefined,
     );
     const effectiveTurnRoutingMeta =
-      parseAgentRoutingMetadata(snapshot.snapMetadata ?? agent.metadata) ??
+      parseAgentRoutingMetadata(snapshot.snapMetadata) ??
+      parseAgentRoutingMetadata(agent.metadata) ??
       deps.modelRouter.getActiveRouting(agent.id);
     let hardBreakerAbortReason: string | null = null;
     const registryRouting = deps.modelRouter.getActiveRouting(agent.id);
@@ -1120,6 +1148,22 @@ export async function handleAgentTurnAfter(
       effectiveReadonly = true;
     } else if (metaReadonly === false || registryReadonly === false) {
       effectiveReadonly = false;
+    }
+    let readonlyViolationSummary: string | null = null;
+    const readonlyBaseline =
+      effectiveTurnRoutingMeta?.readonlyBaseline ?? registryRouting?.readonlyBaseline ?? null;
+    if (effectiveReadonly === true && readonlyBaseline) {
+      const readonlyCheck = await verifyReadonlyWorkingTree({
+        agentId: agent.id,
+        workspaceId: ownership.effectiveWorkspaceId ?? null,
+        cwd: ownership.effectiveCwd || agent.cwd || null,
+        baseline: readonlyBaseline,
+        source: "turn_after",
+        usageLedger: deps.usageLedger,
+      });
+      if (readonlyCheck.violated && readonlyCheck.summaryLine) {
+        readonlyViolationSummary = readonlyCheck.summaryLine;
+      }
     }
     if (
       effectiveTurnRoutingMeta?.maxToolCalls !== undefined ||
@@ -1244,7 +1288,10 @@ export async function handleAgentTurnAfter(
         currentUsage: snapshot.currentUsage,
         outcome: outcomeKind,
         promptPreview: artifacts.promptPreview,
-        resultSummary: artifacts.resultSummary,
+        resultSummary: prependReadonlyViolationSummary(
+          readonlyViolationSummary,
+          artifacts.resultSummary,
+        ),
         changedFiles: artifacts.changedFiles,
         toolCallCount: artifacts.toolCallCount,
         prUrl: artifacts.prUrl,
@@ -1289,6 +1336,7 @@ export async function handleAgentTurnAfter(
         timing,
         relayedAfterTurn,
         hardBreakerAbortReason,
+        readonlyViolationSummary,
         contextPaseo: context.paseo,
         servicePaseo,
         deps,
@@ -1307,6 +1355,7 @@ export async function handleAgentTurnAfter(
       relayedAfterTurn,
       userInterrupted,
       hardBreakerAbortReason,
+      readonlyViolationSummary,
       servicePaseo,
       deps,
     });

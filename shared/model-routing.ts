@@ -713,6 +713,16 @@ export const RepoTeamCollabConfigSchema = z.object({
 });
 export type RepoTeamCollabConfig = z.infer<typeof RepoTeamCollabConfigSchema>;
 
+export const ReadonlyBaselineSchema = z.object({
+  workingTreeDigest: z.string().trim().min(1).max(128),
+  sourceHeadSha: z.string().trim().min(1).max(128).optional(),
+  sourceBranch: z.string().trim().max(256).nullable().optional(),
+  isDirty: z.boolean().optional(),
+  dirtyFileCount: z.number().int().nonnegative().optional(),
+  capturedAt: z.string().trim().min(1).max(64),
+});
+export type ReadonlyBaseline = z.infer<typeof ReadonlyBaselineSchema>;
+
 export const AgentRoutingMetadataSchema = z.object({
   presetId: z.string().trim().min(1).max(64),
   tier: RoutingTierSchema,
@@ -722,6 +732,7 @@ export const AgentRoutingMetadataSchema = z.object({
   thinkingOptionId: z.string().trim().min(1).max(64).optional(),
   modeId: z.string().trim().min(1).max(64).optional(),
   readonly: z.boolean(),
+  readonlyBaseline: ReadonlyBaselineSchema.optional(),
   leaf: z.boolean(),
   lazyToolConfig: z.string().trim().min(1).max(128).optional(),
   heterogeneous: z.boolean(),

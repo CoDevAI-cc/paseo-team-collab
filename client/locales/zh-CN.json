@@ -676,7 +676,8 @@
     "actionBotRoutingEscalationBlocked": "升档被拦截",
     "actionBotRoutingAdvisorFailed": "诊断失败",
     "actionBotDispatchLeafBlocked": "叶节点拦截",
-    "actionBotDispatchReadonlyBlocked": "只读拦截"
+    "actionBotDispatchReadonlyBlocked": "只读拦截",
+    "actionBotDispatchReadonlyViolation": "只读违例"
   },
   "sidebarView": {
     "title": "团队协作",

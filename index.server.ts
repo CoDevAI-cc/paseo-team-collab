@@ -27,9 +27,11 @@ import {
   applyDispatchOpenBeforeGuard,
   beginDispatchToolCallTurn,
   clearDispatchToolCallBudget,
+  clearReadonlyViolationDedup,
   evaluateReadonlyDispatchPermissionGuard,
   extractObservedToolCallCountFromSnapshot,
   recordObservedTurnToolCalls,
+  verifyReadonlyWorkingTree,
 } from "./server/dispatch-guards.js";
 import { createDispatchSettlementGuard } from "./server/dispatch-settlement-guard.js";
 import { GitConfigurator } from "./server/git-configurator.js";
@@ -123,6 +125,7 @@ import {
   parseWorkspaceSoundOverrideMetadata,
   resolveEffectiveAgentTitle,
   TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY,
+  TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY,
   TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY,
   TEAM_COLLAB_MODE_GUARD_META_KEY,
   TEAM_COLLAB_OWNER_META_KEY,
@@ -270,6 +273,7 @@ import {
   extractTurnArtifacts,
   hasTurnIdInTimeline,
   readTimelineEntries,
+  redactSecrets,
 } from "./shared/turn-classifier.js";
 
 const TIMELINE_TURN_FALLBACK_LIMITS = [20, 50] as const;
@@ -5229,6 +5233,32 @@ export default function contribute(
   const removeAgentCloseAfter = server.addHook("agent.close.after", async ({ agent }, ctx) => {
     capturePaseo(ctx?.paseo);
     if (!agent) return;
+    // Read readonly baseline and verify working tree BEFORE clearing any runtime/routing state.
+    const metaRouting = parseAgentRoutingMetadata(agent.metadata);
+    const registryRouting = modelRouter.getActiveRouting(agent.id);
+    const isReadonlyClose =
+      metaRouting?.readonly === true ||
+      registryRouting?.readonly === true ||
+      (agent as { labels?: Readonly<Record<string, string>> }).labels?.[
+        TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY
+      ] === "true";
+    const readonlyBaseline =
+      metaRouting?.readonlyBaseline ?? registryRouting?.readonlyBaseline ?? null;
+    if (isReadonlyClose && readonlyBaseline) {
+      await verifyReadonlyWorkingTree({
+        agentId: agent.id,
+        workspaceId: agent.workspaceId ?? null,
+        cwd: agent.cwd ?? null,
+        baseline: readonlyBaseline,
+        source: "close_after",
+        usageLedger,
+      }).catch((err) => {
+        console.warn(
+          `[TeamCollab] Readonly close_after dirty check failed for agent '${agent.id}':`,
+          redactSecrets(err instanceof Error ? err.message : String(err)),
+        );
+      });
+    }
     clearAgentTurnTiming(agent.id);
     clearPendingPermissionsForAgent(agent.id);
     hostSnapshotService.invalidateAgents();
@@ -5280,6 +5310,7 @@ export default function contribute(
       const relayInFlight = routingFailover.isRelayInFlight(buildChildRelayKey(agent.id));
       routingFailover.forgetAgent(agent.id);
       clearDispatchToolCallBudget(agent.id);
+      clearReadonlyViolationDedup(agent.id);
       modelRouter.forgetActiveRouting(agent.id);
       botRuntime.handleManagedAgentArchived(agent.id, archivedAt);
       const servicePaseo = resolveServicePaseo(ctx?.paseo);
