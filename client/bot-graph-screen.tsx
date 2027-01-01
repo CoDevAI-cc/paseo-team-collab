@@ -46,7 +46,11 @@ import {
   filterLiveWorkspaces,
   isSilentIdleBot,
 } from "./bot-graph-live-model.js";
-import { BotGraphLiveView, type MobileLivePane } from "./bot-graph-live-view.js";
+import {
+  BotGraphLiveView,
+  type LiveFilterTag,
+  type MobileLivePane,
+} from "./bot-graph-live-view.js";
 import {
   BotHistoryTabView,
   BotTriggersTabView,
@@ -90,6 +94,7 @@ const COMPACT_TOGGLE_CHIP_HIT_SLOP = { top: 9, bottom: 9, left: 4, right: 4 } as
 export const BOT_GRAPH_REFRESH_DEBOUNCE_MS = 400;
 export const BOT_GRAPH_FALLBACK_POLL_MS = 20_000;
 export const BOT_GRAPH_FALLBACK_POLL_JITTER_MS = 2_000;
+export const BOT_GRAPH_AUTO_REFRESH_INTERVAL_MS = 30_000;
 
 const ALL_TRUNCATION_KEYS: readonly BotGraphTruncationKey[] = [
   "tasks",
@@ -386,6 +391,9 @@ export function BotGraphScreen({
   const [flow, setFlow] = useState<BotGraphTaskFlowPayload | null>(null);
   const [includeHidden, setIncludeHidden] = useState(false);
   const [showIdleBots, setShowIdleBots] = useState(false);
+  const [anomaliesOnly, setAnomaliesOnly] = useState(false);
+  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
   const [showFilterPopover, setShowFilterPopover] = useState(false);
   const [showTruncatedPopover, setShowTruncatedPopover] = useState(false);
   const [loadingTopo, setLoadingTopo] = useState(false);
@@ -536,6 +544,7 @@ export function BotGraphScreen({
     setArchivedTopology(null);
     setErrorMsg(null);
     setTabErrorMsg(null);
+    setLastUpdatedAt(null);
     setLoadingTab(false);
     setShowTruncatedPopover(false);
     setShowFilterPopover(false);
@@ -738,6 +747,7 @@ export function BotGraphScreen({
           tabCacheRef.current.set(cacheKey, payload);
         }
         setTopology(payload);
+        setLastUpdatedAt(Date.now());
         if (
           !userTouchedRootsRef.current &&
           selectedRootTaskIdsRef.current.length === 0 &&
@@ -1112,6 +1122,24 @@ export function BotGraphScreen({
       }
     };
   }, [hasTopologyApi, identityKey, refreshActiveTab]);
+
+  useEffect(() => {
+    if (!autoRefreshEnabled || !hasTopologyApi) {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (!mountedRef.current || !hasTopologyApi || isWebDocumentHidden()) {
+        return;
+      }
+      if (inFlightRefreshCountRef.current > 0) {
+        return;
+      }
+      refreshActiveTab();
+    }, BOT_GRAPH_AUTO_REFRESH_INTERVAL_MS);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [autoRefreshEnabled, hasTopologyApi, identityKey, refreshActiveTab]);
 
   const handleToggleRootTask = useCallback(
     (rootTaskId: string) => {
@@ -1935,6 +1963,38 @@ export function BotGraphScreen({
   const handleToggle30dOverlay = useCallback(() => {
     updateSidebarPreferences({ botGraphShowHistory30d: !show30dOverlay });
   }, [show30dOverlay]);
+
+  const handleClearAllFilters = useCallback(() => {
+    setIncludeHidden(false);
+    setShowIdleBots(false);
+    updateSidebarPreferences({ botGraphShowHistory30d: false });
+  }, []);
+
+  const activeFilterTags = useMemo<LiveFilterTag[]>(() => {
+    const tags: LiveFilterTag[] = [];
+    if (includeHidden) {
+      tags.push({
+        key: "includeHidden",
+        label: t("botGraph.liveFilterTagHidden"),
+        onRemove: () => setIncludeHidden(false),
+      });
+    }
+    if (show30dOverlay) {
+      tags.push({
+        key: "show30dOverlay",
+        label: t("botGraph.liveFilterTagHistory30d"),
+        onRemove: () => updateSidebarPreferences({ botGraphShowHistory30d: false }),
+      });
+    }
+    if (showIdleBots) {
+      tags.push({
+        key: "showIdleBots",
+        label: t("botGraph.liveFilterTagIdleBots"),
+        onRemove: () => setShowIdleBots(false),
+      });
+    }
+    return tags;
+  }, [includeHidden, show30dOverlay, showIdleBots, t]);
 
   const renderFilterPopoverButton = (compact: boolean, showBrowserAction = false) => (
     <View style={styles.filterAnchorWrap}>
@@ -3665,6 +3725,13 @@ export function BotGraphScreen({
                       }
                       show30dOverlay={show30dOverlay}
                       showIdleBots={showIdleBots}
+                      anomaliesOnly={anomaliesOnly}
+                      onToggleAnomaliesOnly={() => setAnomaliesOnly((prev) => !prev)}
+                      autoRefreshEnabled={autoRefreshEnabled}
+                      onToggleAutoRefresh={() => setAutoRefreshEnabled((prev) => !prev)}
+                      lastUpdatedAt={lastUpdatedAt}
+                      activeFilterTags={activeFilterTags}
+                      onClearAllFilters={handleClearAllFilters}
                       hideRightRail={Boolean(resolvedSelection) && containerWidth < 1720}
                       isActive
                       mobileCompact={isMobileCompact}

@@ -161,6 +161,16 @@ export function withColorAlpha(color: string, alpha: number): string {
   return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${clamped})`;
 }
 
+export function blendOpaqueColor(base: string, tint: string, alpha: number): string {
+  const baseRgb = parseColorRgb(base);
+  const tintRgb = parseColorRgb(tint);
+  if (!baseRgb || !tintRgb) return base;
+  const clamped = Math.min(1, Math.max(0, alpha));
+  const mix = (idx: 0 | 1 | 2) =>
+    Math.min(255, Math.max(0, Math.round(baseRgb[idx] * (1 - clamped) + tintRgb[idx] * clamped)));
+  return rgbToHex([mix(0), mix(1), mix(2)]);
+}
+
 /** Host-scoped project heading appearance (shared across devices), with lookups and setters. */
 export function useAppearance() {
   const state = useSettings(appearanceSettings);
