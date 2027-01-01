@@ -444,6 +444,8 @@ export function BotGraphLiveView({
   } | null>(null);
   const stageOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const pendingScrollRef = useRef<{ x: number; y: number } | null>(null);
+  const [scrollCommitSeq, setScrollCommitSeq] = useState(0);
+  const prevHostIdRef = useRef<string | undefined>(topology.hostId);
   const canvasStageRef = useRef<View | null>(null);
   const autoRefreshBtnRef = useRef<View | null>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
@@ -489,10 +491,14 @@ export function BotGraphLiveView({
         viewportWidth: metrics.viewportWidth,
         viewportHeight: metrics.viewportHeight,
       });
+      if (res.zoom === prevZoom && res.pan.x === prevPan.x && res.pan.y === prevPan.y) {
+        return;
+      }
       canvasZoomRef.current = res.zoom;
       canvasPanRef.current = res.pan;
       scrollOffsetRef.current = res.scroll;
       pendingScrollRef.current = res.scroll;
+      setScrollCommitSeq((n) => n + 1);
       setCanvasZoom(res.zoom);
       setCanvasPan(res.pan);
       setScrollOffset(res.scroll);
@@ -510,6 +516,7 @@ export function BotGraphLiveView({
     canvasPanRef.current = { x: 0, y: 0 };
     scrollOffsetRef.current = { x: 0, y: 0 };
     pendingScrollRef.current = { x: 0, y: 0 };
+    setScrollCommitSeq((n) => n + 1);
     setCanvasZoom(1);
     setCanvasPan({ x: 0, y: 0 });
     setScrollOffset({ x: 0, y: 0 });
@@ -571,14 +578,25 @@ export function BotGraphLiveView({
   }, [isActive]);
 
   useEffect(() => {
+    const isHostChange = prevHostIdRef.current !== topology.hostId;
+    prevHostIdRef.current = topology.hostId;
     panDragRef.current = null;
     setShowTriggerSummaryDetail(false);
     setHoveredEdgeKey(null);
     setFocusedEdgeKey(null);
+    if (
+      !isHostChange &&
+      canvasZoomRef.current === 1 &&
+      canvasPanRef.current.x === 0 &&
+      canvasPanRef.current.y === 0
+    ) {
+      return;
+    }
     canvasZoomRef.current = 1;
     canvasPanRef.current = { x: 0, y: 0 };
     scrollOffsetRef.current = { x: 0, y: 0 };
     pendingScrollRef.current = { x: 0, y: 0 };
+    setScrollCommitSeq((n) => n + 1);
     setCanvasZoom(1);
     setCanvasPan({ x: 0, y: 0 });
     setScrollOffset({ x: 0, y: 0 });
@@ -949,7 +967,14 @@ export function BotGraphLiveView({
     pendingScrollRef.current = null;
     scrollHRef.current?.scrollTo?.({ x: pending.x, animated: false });
     scrollVRef.current?.scrollTo?.({ y: pending.y, animated: false });
-  }, [canvasZoom, canvasPan.x, canvasPan.y, canvasSpacerSize.width, canvasSpacerSize.height]);
+  }, [
+    scrollCommitSeq,
+    canvasZoom,
+    canvasPan.x,
+    canvasPan.y,
+    canvasSpacerSize.width,
+    canvasSpacerSize.height,
+  ]);
 
   const memberByKey = useMemo(
     () => new Map<string, BotGraphTopologyMemberNode>(topology.members.map((m) => [m.nodeKey, m])),

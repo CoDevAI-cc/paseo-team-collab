@@ -46,9 +46,18 @@ function makeWorkspaceAgentCancelIdempotencyKey(workspaceId: string, agentId: st
 const CANCEL_OUTCOME_UNKNOWN_MESSAGE_RE =
   /while cancelling|timed?\s*out|timeout|disconnected|disconnect|econnreset|socket hang up|connection closed|network|fetch failed|abort/i;
 
+const HOST_OFFLINE_IN_FLIGHT_RE = /while cancelling/i;
+
 export function isCancelOutcomeUnknownError(message: string | null | undefined): boolean {
   if (!message) return false;
   return CANCEL_OUTCOME_UNKNOWN_MESSAGE_RE.test(message);
+}
+
+function isHostOfflineOutcomeUnknown(message: string | null | undefined): boolean {
+  if (!message) return false;
+  // Strip quoted host IDs so a serverId like "network-dev1" never triggers unknown-outcome copy.
+  const stripped = message.replace(/'[^']*'|"[^"]*"/g, "");
+  return HOST_OFFLINE_IN_FLIGHT_RE.test(stripped);
 }
 
 export function getAgentCancelDisabledReasonLabelKey(
@@ -242,7 +251,7 @@ export function WorkspaceAgentCancelModal({
       if (res.code === "host_offline") {
         setErrorMessage(
           t(
-            isCancelOutcomeUnknownError(res.message)
+            isHostOfflineOutcomeUnknown(res.message)
               ? "botGraph.wsAgentCancelErrUnknownOutcome"
               : "botGraph.wsAgentCancelErrHostOffline",
           ),
@@ -267,11 +276,16 @@ export function WorkspaceAgentCancelModal({
       } else if (res.code === "cancel_unsupported") {
         setErrorMessage(t("botGraph.wsAgentCancelErrUnsupported"));
       } else if (res.code === "cancel_failed") {
-        setErrorMessage(
-          res.message
-            ? t("botGraph.wsAgentCancelErrGeneric", { message: res.message })
-            : t("botGraph.wsAgentCancelErrFailed"),
-        );
+        if (isCancelOutcomeUnknownError(res.message)) {
+          setErrorMessage(t("botGraph.wsAgentCancelErrUnknownOutcome"));
+          onRefreshRequested();
+        } else {
+          setErrorMessage(
+            res.message
+              ? t("botGraph.wsAgentCancelErrGeneric", { message: res.message })
+              : t("botGraph.wsAgentCancelErrFailed"),
+          );
+        }
       } else {
         setErrorMessage(
           t("botGraph.wsAgentCancelErrGeneric", {

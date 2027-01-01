@@ -1572,29 +1572,35 @@ export function formatCronHumanReadable(
   }
   const [min, hour, dom, mon, dow] = parts;
 
-  // Every N minutes: */N * * * *
+  // Every N minutes: */N * * * * (N in 1..59, digits only)
   if (min!.startsWith("*/") && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
-    const step = Number(min!.slice(2));
-    if (Number.isInteger(step) && step > 0) {
-      return isZh ? `每 ${step} 分钟` : `Every ${step} min`;
+    const stepRaw = min!.slice(2);
+    if (/^\d+$/.test(stepRaw)) {
+      const step = Number(stepRaw);
+      if (step >= 1 && step <= 59) {
+        return isZh ? `每 ${step} 分钟` : `Every ${step} min`;
+      }
     }
   }
   // Hourly: 0 * * * *
   if (min === "0" && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
     return isZh ? "每小时" : "Hourly";
   }
-  // Every N hours: 0 */N * * (*|1-5|0,6|6,0|6-7)
+  // Every N hours: 0 */N * * (*|1-5|0,6|6,0|6-7) (N in 1..23, digits only)
   if (min === "0" && hour!.startsWith("*/") && dom === "*" && mon === "*") {
-    const step = Number(hour!.slice(2));
-    if (Number.isInteger(step) && step > 0) {
-      if (dow === "*") {
-        return isZh ? `每 ${step} 小时` : `Every ${step} hr`;
-      }
-      if (dow === "1-5") {
-        return isZh ? `工作日每 ${step} 小时` : `Weekdays every ${step} hr`;
-      }
-      if (dow === "0,6" || dow === "6,0" || dow === "6-7") {
-        return isZh ? `周末每 ${step} 小时` : `Weekends every ${step} hr`;
+    const stepRaw = hour!.slice(2);
+    if (/^\d+$/.test(stepRaw)) {
+      const step = Number(stepRaw);
+      if (step >= 1 && step <= 23) {
+        if (dow === "*") {
+          return isZh ? `每 ${step} 小时` : `Every ${step} hr`;
+        }
+        if (dow === "1-5") {
+          return isZh ? `工作日每 ${step} 小时` : `Weekdays every ${step} hr`;
+        }
+        if (dow === "0,6" || dow === "6,0" || dow === "6-7") {
+          return isZh ? `周末每 ${step} 小时` : `Weekends every ${step} hr`;
+        }
       }
     }
   }

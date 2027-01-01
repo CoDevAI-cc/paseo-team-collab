@@ -3657,7 +3657,7 @@
     "wsAgentCancelOkToast": "已中断 {{name}} 的当前回合",
     "wsAgentCancelReplayedToast": "该中断请求已处理过，未重复执行",
     "wsAgentCancelErrHostOffline": "目标主机离线或不可达，未执行中断，请恢复连接后重试",
-    "wsAgentCancelErrUnknownOutcome": "连接中断或超时，未能确认中断结果，请刷新状态核验",
+    "wsAgentCancelErrUnknownOutcome": "连接中断或超时，未能确认中断结果，请刷新查看状态",
     "wsAgentCancelErrPermission": "无权中断该工作区的代理回合",
     "wsAgentCancelErrInternalBot": "受管团队助手暂不支持在此中断",
     "wsAgentCancelErrTurnConflict": "代理已进入新回合，请刷新后重试",

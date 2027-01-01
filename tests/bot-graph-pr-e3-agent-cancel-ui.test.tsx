@@ -769,7 +769,13 @@ describe("PR-E3 workspace agent cancel UI", () => {
   });
 
   it("uses neutral unknown-outcome copy on in-flight cancel timeout/disconnect while preserving explicit pre-cancel host_offline copy", async () => {
-    let mode: "offline" | "timeout_res" | "timeout_throw" = "offline";
+    let mode:
+      | "offline"
+      | "offline_network_hostname"
+      | "timeout_res"
+      | "cancel_failed_timeout"
+      | "cancel_failed_plain"
+      | "timeout_throw" = "offline";
     const onRefresh = vi.fn();
     registerTeamCollabHost({
       hostId: "mac-studio-01",
@@ -781,6 +787,36 @@ describe("PR-E3 workspace agent cancel UI", () => {
         if (mode === "timeout_throw") {
           throw new Error("Request timed out after 10000ms");
         }
+        if (mode === "cancel_failed_timeout") {
+          return {
+            ok: false,
+            workspaceId: "ws-unk",
+            agentId: "ag-unk",
+            serverId: "mac-studio-01",
+            cancelledTurnId: "",
+            replayed: false,
+            code: "cancel_failed",
+            message: "request timed out",
+          };
+        }
+        if (mode === "cancel_failed_plain") {
+          return {
+            ok: false,
+            workspaceId: "ws-unk",
+            agentId: "ag-unk",
+            serverId: "mac-studio-01",
+            cancelledTurnId: "",
+            replayed: false,
+            code: "cancel_failed",
+            message: "permission revoked mid-call",
+          };
+        }
+        let message = "Target host 'remote-1' is offline (offline).";
+        if (mode === "offline_network_hostname") {
+          message = "Target host 'network-dev1' is offline (offline).";
+        } else if (mode === "timeout_res") {
+          message = "Target host timed out or disconnected while cancelling turn.";
+        }
         return {
           ok: false,
           workspaceId: "ws-unk",
@@ -789,10 +825,7 @@ describe("PR-E3 workspace agent cancel UI", () => {
           cancelledTurnId: "",
           replayed: false,
           code: "host_offline",
-          message:
-            mode === "timeout_res"
-              ? "Target host timed out or disconnected while cancelling turn."
-              : "Target host 'remote-1' is offline (offline).",
+          message,
         };
       },
     });
@@ -845,14 +878,47 @@ describe("PR-E3 workspace agent cancel UI", () => {
       "目标主机离线或不可达，未执行中断，请恢复连接后重试",
     );
 
-    // 2. Server-side 10s cancel timeout/disconnect shows neutral unknown-outcome copy
+    // 1b. Pre-cancel offline whose serverId contains "network" still shows explicit host_offline copy
+    mode = "offline_network_hostname";
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.onPress();
+    });
+    expect(collectText(findByTestId(tree.root, "ws-agent-cancel-error-banner"))).toContain(
+      "目标主机离线或不可达，未执行中断，请恢复连接后重试",
+    );
+
+    // 2. Server-side 10s cancel timeout/disconnect ("while cancelling") shows neutral copy and refreshes
     mode = "timeout_res";
+    const refreshBeforeWhileCancelling = onRefresh.mock.calls.length;
     await act(async () => {
       findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.onPress();
     });
     const zhTimeoutText = collectText(findByTestId(tree.root, "ws-agent-cancel-error-banner"));
-    expect(zhTimeoutText).toContain("连接中断或超时，未能确认中断结果，请刷新状态核验");
+    expect(zhTimeoutText).toContain("连接中断或超时，未能确认中断结果，请刷新查看状态");
     expect(zhTimeoutText).not.toContain("未执行中断");
+    expect(onRefresh.mock.calls.length).toBe(refreshBeforeWhileCancelling + 1);
+
+    // 2b. cancel_failed carrying timeout text shows neutral unknown-outcome copy and refreshes
+    mode = "cancel_failed_timeout";
+    const refreshBeforeCancelFailedTimeout = onRefresh.mock.calls.length;
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.onPress();
+    });
+    expect(collectText(findByTestId(tree.root, "ws-agent-cancel-error-banner"))).toContain(
+      "连接中断或超时，未能确认中断结果，请刷新查看状态",
+    );
+    expect(onRefresh.mock.calls.length).toBe(refreshBeforeCancelFailedTimeout + 1);
+
+    // 2c. Non-timeout cancel_failed keeps generic error message without triggering refresh
+    mode = "cancel_failed_plain";
+    const refreshBeforePlainFail = onRefresh.mock.calls.length;
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.onPress();
+    });
+    expect(collectText(findByTestId(tree.root, "ws-agent-cancel-error-banner"))).toContain(
+      "permission revoked mid-call",
+    );
+    expect(onRefresh.mock.calls.length).toBe(refreshBeforePlainFail);
 
     // 3. Thrown RPC timeout in EN shows neutral English copy and triggers refresh
     localeBox.current = "en";
@@ -881,7 +947,7 @@ describe("PR-E3 workspace agent cancel UI", () => {
     });
     const enTimeoutText = collectText(findByTestId(tree.root, "ws-agent-cancel-error-banner"));
     expect(enTimeoutText).toContain(
-      "Connection interrupted or timed out. Could not confirm whether the turn was interrupted; refresh to verify.",
+      "Connection lost or timed out. Could not confirm whether the turn was interrupted; refresh to verify.",
     );
     expect(enTimeoutText).not.toContain("Nothing was interrupted");
     expect(onRefresh.mock.calls.length).toBe(refreshBeforeThrow + 1);

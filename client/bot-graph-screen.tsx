@@ -2418,7 +2418,7 @@ export function BotGraphScreen({
           <View style={[styles.summaryDot, { backgroundColor: alertAccentColor }]} />
           <Text style={[styles.p0LabelText, { color: alertAccentColor }]}>{alertSummaryText}</Text>
         </View>
-        <View style={styles.p0ScrollFlex}>
+        <View style={[styles.p0ScrollFlex, isNarrowDesktopP0 && styles.p0ScrollFlexNarrow]}>
           <View style={styles.p0ChipsWrapRow}>{chips}</View>
         </View>
         {hasBlockedOrReply ? (
@@ -4421,6 +4421,9 @@ const styles = StyleSheet.create({
   p0ScrollFlex: {
     flex: 1,
     minWidth: 0,
+  },
+  p0ScrollFlexNarrow: {
+    minWidth: 240,
   },
   p0StripCompact: {
     flexDirection: "column",

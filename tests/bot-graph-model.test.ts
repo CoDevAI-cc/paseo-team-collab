@@ -1755,6 +1755,11 @@ describe("shared/bot-graph-model", () => {
     expect(formatCronHumanReadable("every 1440m", "en")).toBe("Every 24 hr");
     expect(formatCronHumanReadable("0 8 1 * *", "en")).toBe("0 8 1 * *");
     expect(formatCronHumanReadable("0 9-17/2 * * 1,3,5", "zh")).toBe("0 9-17/2 * * 1,3,5");
+    expect(formatCronHumanReadable("0 */0x2 * * *", "zh")).toBe("0 */0x2 * * *");
+    expect(formatCronHumanReadable("0 */99 * * *", "en")).toBe("0 */99 * * *");
+    expect(formatCronHumanReadable("*/60 * * * *", "zh")).toBe("*/60 * * * *");
+    expect(formatCronHumanReadable("*/0 * * * *", "en")).toBe("*/0 * * * *");
+    expect(formatCronHumanReadable("0 */0 * * *", "zh")).toBe("0 */0 * * *");
     expect(formatCronHumanReadable(null, "zh")).toBeNull();
 
     // C3: fallback counts visible topology.bots with needs_input or needsReplyThreadCount > 0 even if member summary differs

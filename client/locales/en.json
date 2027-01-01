@@ -3657,7 +3657,7 @@
     "wsAgentCancelOkToast": "Interrupted current turn for {{name}}",
     "wsAgentCancelReplayedToast": "Interrupt already handled; not repeated",
     "wsAgentCancelErrHostOffline": "Target host is offline or unreachable. Nothing was interrupted; reconnect and try again.",
-    "wsAgentCancelErrUnknownOutcome": "Connection interrupted or timed out. Could not confirm whether the turn was interrupted; refresh to verify.",
+    "wsAgentCancelErrUnknownOutcome": "Connection lost or timed out. Could not confirm whether the turn was interrupted; refresh to verify.",
     "wsAgentCancelErrPermission": "You do not have permission to interrupt this agent's turn",
     "wsAgentCancelErrInternalBot": "Managed Team Bots cannot be interrupted here",
     "wsAgentCancelErrTurnConflict": "The agent started a new turn. Refresh and try again.",
