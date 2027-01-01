@@ -4616,17 +4616,20 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
         await flush();
       });
 
-      // Needs-reply pill reflects explicit bot + thread counters
-      expect(findByTestIdUnique(tree.root, "bot-graph-needs-reply-summary")).toBeDefined();
+      // Merged status pill reflects explicit running/waiting/agents counters
+      const mergedPill = findByTestIdUnique(tree.root, "bot-graph-running-summary");
+      expect(mergedPill).toBeDefined();
       expect(
         tCalls.some(
           (c) =>
-            (c.key === "botGraph.needsReplySummary" ||
-              c.key === "botGraph.needsReplySummaryOneBot") &&
-            c.params?.bots === 2 &&
-            c.params?.threads === 5,
+            c.key === "botGraph.runningSummaryPartWaiting" &&
+            typeof c.params?.waiting === "number" &&
+            c.params.waiting >= 5,
         ),
       ).toBe(true);
+      const initialWaiting =
+        ([...tCalls].reverse().find((c) => c.key === "botGraph.runningSummaryPartWaiting")?.params
+          ?.waiting as number | undefined) ?? 0;
 
       // Truncated pill opens popover listing tasks & triggerRuns
       const truncPill = findByTestIdUnique(tree.root, "bot-graph-truncated-pill");
@@ -4697,8 +4700,14 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
         });
         await flush();
       });
-      expect(tCalls.some((c) => c.params?.bots === 4 && c.params?.threads === 7)).toBe(true);
-      // Now resolve stale calls[1] with 1/1 -> UI must ignore stale response and keep 4/7
+      expect(
+        tCalls.some(
+          (c) =>
+            c.key === "botGraph.runningSummaryPartWaiting" &&
+            c.params?.waiting === initialWaiting + 2,
+        ),
+      ).toBe(true);
+      // Now resolve stale calls[1] with 1/1 -> UI must ignore stale response and keep updated waiting count
       tCalls.length = 0;
       await act(async () => {
         calls[1]!.resolve({
@@ -4708,8 +4717,14 @@ describe("BotGraphScreen, Topology, Task Flow DAG & Detail Drawer UI", () => {
         });
         await flush();
       });
-      expect(tCalls.some((c) => c.params?.bots === 1 && c.params?.threads === 1)).toBe(false);
-      expect(findByTestIdUnique(tree.root, "bot-graph-needs-reply-summary")).toBeDefined();
+      expect(
+        tCalls.some(
+          (c) =>
+            c.key === "botGraph.runningSummaryPartWaiting" &&
+            c.params?.waiting === initialWaiting - 4,
+        ),
+      ).toBe(false);
+      expect(findByTestIdUnique(tree.root, "bot-graph-running-summary")).toBeDefined();
 
       // A3: background refresh while aggregated edge drawer is open recomputes edge count & items from fresh sources
       await act(async () => {

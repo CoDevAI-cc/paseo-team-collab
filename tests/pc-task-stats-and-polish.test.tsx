@@ -144,14 +144,14 @@ describe("PR-P2 & Phase 1 slim: PC task stats copy, runtime-vs-queue clarity, an
     const enBg = enMessages.botGraph as Record<string, string>;
 
     expect(zhBg.liveStatusRunning).toBe("运行中");
-    expect(zhBg.liveStatusIdle).toBe("空闲");
+    expect(zhBg.liveStatusIdle).toBe("待命");
     expect(zhBg.liveOutSummaryActiveTasksOne).toBe("{{count}} 项待办");
     expect(zhBg.liveOutSummaryActiveTasks).toBe("{{count}} 项待办");
     expect(zhBg.liveP1NoteActiveOne).toContain("运行中");
     expect(zhBg.liveWsPanelSubRunning).toContain("运行中");
 
     expect(enBg.liveStatusRunning).toBe("Running");
-    expect(enBg.liveStatusIdle).toBe("Idle");
+    expect(enBg.liveStatusIdle).toBe("Standby");
     expect(enBg.liveOutSummaryActiveTasksOne).toBe("{{count}} open task");
     expect(enBg.liveOutSummaryActiveTasks).toBe("{{count}} open tasks");
 
@@ -210,7 +210,7 @@ describe("PR-P2 & Phase 1 slim: PC task stats copy, runtime-vs-queue clarity, an
     });
     expect(
       collectText(findByTestId(zhTree.root, `bot-badge-status-${targetBot.botId}`)).join(""),
-    ).toBe("空闲");
+    ).toBe("待命");
     expect(
       collectText(findByTestId(zhTree.root, `bot-badge-out-${targetBot.botId}`)).join(""),
     ).toBe("3 项待办");
@@ -240,7 +240,7 @@ describe("PR-P2 & Phase 1 slim: PC task stats copy, runtime-vs-queue clarity, an
     });
     expect(
       collectText(findByTestId(enTree.root, `bot-badge-status-${targetBot.botId}`)).join(""),
-    ).toBe("Idle");
+    ).toBe("Standby");
     expect(
       collectText(findByTestId(enTree.root, `bot-badge-out-${targetBot.botId}`)).join(""),
     ).toBe("3 open tasks");
@@ -535,11 +535,14 @@ describe("PR-P2 & Phase 1 slim: PC task stats copy, runtime-vs-queue clarity, an
     expect(
       deskCollapsed.root.findAll((n) => n.props?.testID === "graph-node-bot:hidden-bot-guard"),
     ).toHaveLength(0);
-    const footerCollapsed = findByTestId(deskCollapsed.root, "bot-live-footer-idle-bots");
-    expect(footerCollapsed.props.accessibilityState).toEqual({ expanded: false });
+    expect(
+      deskCollapsed.root.findAll((n) => n.props?.testID === "bot-live-footer-idle-bots"),
+    ).toHaveLength(0);
+    const toggleCollapsed = findByTestId(deskCollapsed.root, "bot-live-idle-bots-toggle");
+    expect(toggleCollapsed.props.accessibilityState).toEqual({ selected: false });
     await act(async () => deskCollapsed.unmount());
 
-    // Desktop expanded -> hidden STILL excluded, footer pill flips to 收起空闲助手
+    // Desktop expanded -> hidden STILL excluded, top-right toggle flips to 收起闲置
     let deskExpanded!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       deskExpanded = TestRenderer.create(
@@ -564,9 +567,12 @@ describe("PR-P2 & Phase 1 slim: PC task stats copy, runtime-vs-queue clarity, an
     expect(
       deskExpanded.root.findAll((n) => n.props?.testID === "graph-node-bot:hidden-bot-guard"),
     ).toHaveLength(0);
-    const footerExpanded = findByTestId(deskExpanded.root, "bot-live-footer-idle-bots");
-    expect(footerExpanded.props.accessibilityState).toEqual({ expanded: true });
-    expect(collectText(footerExpanded).join("")).toContain("收起空闲助手");
+    expect(
+      deskExpanded.root.findAll((n) => n.props?.testID === "bot-live-footer-idle-bots"),
+    ).toHaveLength(0);
+    const toggleExpanded = findByTestId(deskExpanded.root, "bot-live-idle-bots-toggle");
+    expect(toggleExpanded.props.accessibilityState).toEqual({ selected: true });
+    expect(collectText(toggleExpanded).join("")).toContain("收起闲置");
     await act(async () => deskExpanded.unmount());
 
     // Mobile -> hidden excluded on indicator list & empty filter shows mobileTaskFilterEmpty

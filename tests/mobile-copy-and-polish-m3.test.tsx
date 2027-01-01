@@ -163,11 +163,13 @@ describe("PR-M3 mobile copy hygiene and polish", () => {
     expect(zhBg.includeHiddenToggle).toBe("显示停用");
     expect(zhBg.hideHiddenToggle).toBe("隐藏停用");
 
-    // Disambiguate live Agent runtime state (空闲/Idle) from task queue count (待办/open task)
-    expect(zhBg.liveStatusIdle).toBe("空闲");
+    // Disambiguate live Agent runtime state (待命/Standby) from task queue count (待办/open task)
+    expect(zhBg.liveStatusIdle).toBe("待命");
+    expect(zhBg.runtimeStatusIdle).toBe("待命");
     expect(zhBg.liveOutSummaryActiveTasksOne).toBe("{{count}} 项待办");
     expect(zhBg.liveOutSummaryActiveTasks).toBe("{{count}} 项待办");
-    expect(enBg.liveStatusIdle).toBe("Idle");
+    expect(enBg.liveStatusIdle).toBe("Standby");
+    expect(enBg.runtimeStatusIdle).toBe("Standby");
     expect(enBg.liveOutSummaryActiveTasksOne).toBe("{{count}} open task");
     expect(enBg.liveOutSummaryActiveTasks).toBe("{{count}} open tasks");
 

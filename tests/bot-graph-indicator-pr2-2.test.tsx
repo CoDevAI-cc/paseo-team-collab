@@ -857,7 +857,7 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
     expect(zhBotGraph.locateAction).toBe("定位指示图");
     expect(zhBotGraph.viewTaskFlowAction).toBe("查看任务链路");
     expect(zhBotGraph.liveOutgoingSection).toBe("派活与关联摘要");
-    expect(zhBotGraph.liveOverlay30d).toBe("叠加 30 天累计");
+    expect(zhBotGraph.liveOverlay30d).toBe("30 天历史");
     expect(zhBotGraph.liveColWorkspaces).toBe("待验收/活跃工作区 ({{count}})");
     expect(zhBotGraph.liveRunsStopped).toContain("已停稳");
     expect(zhBotGraph.liveP1NoteStoppedMismatch).toContain("已停稳");
@@ -915,8 +915,13 @@ describe("PR 2-2 Flow Graph (Indicator View)", () => {
       await flush();
     });
     const threadsSection = findByTestIdUnique(drawerTree.root, "bot-graph-drawer-bot-threads");
+    const threadsCountBadge = findByTestIdUnique(
+      drawerTree.root,
+      "bot-graph-drawer-bot-threads-count",
+    );
+    expect(collectTextContent(threadsCountBadge).join("").trim()).toBe("0");
     const threadsText = collectTextContent(threadsSection).join(" ");
-    expect(threadsText).toContain('"count":0');
+    expect(threadsText).toContain("botGraph.botThreadsSectionLabel");
     expect(threadsText).toContain("botGraph.botThreadsEmptyHint");
     expect(
       drawerTree.root.findAll((n) => n.props?.testID === "bot-graph-drawer-bot-threads-truncated"),
