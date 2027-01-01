@@ -767,4 +767,190 @@ describe("PR-E3 workspace agent cancel UI", () => {
       expect.objectContaining({ agentId: okAgent.agentId }),
     );
   });
+
+  it("uses neutral unknown-outcome copy on in-flight cancel timeout/disconnect while preserving explicit pre-cancel host_offline copy", async () => {
+    let mode:
+      | "offline"
+      | "offline_network_hostname"
+      | "timeout_res"
+      | "cancel_failed_timeout"
+      | "cancel_failed_plain"
+      | "timeout_throw" = "offline";
+    const onRefresh = vi.fn();
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      cancelWorkspaceAgent: async () => {
+        if (mode === "timeout_throw") {
+          throw new Error("Request timed out after 10000ms");
+        }
+        if (mode === "cancel_failed_timeout") {
+          return {
+            ok: false,
+            workspaceId: "ws-unk",
+            agentId: "ag-unk",
+            serverId: "mac-studio-01",
+            cancelledTurnId: "",
+            replayed: false,
+            code: "cancel_failed",
+            message: "request timed out",
+          };
+        }
+        if (mode === "cancel_failed_plain") {
+          return {
+            ok: false,
+            workspaceId: "ws-unk",
+            agentId: "ag-unk",
+            serverId: "mac-studio-01",
+            cancelledTurnId: "",
+            replayed: false,
+            code: "cancel_failed",
+            message: "permission revoked mid-call",
+          };
+        }
+        let message = "Target host 'remote-1' is offline (offline).";
+        if (mode === "offline_network_hostname") {
+          message = "Target host 'network-dev1' is offline (offline).";
+        } else if (mode === "timeout_res") {
+          message = "Target host timed out or disconnected while cancelling turn.";
+        }
+        return {
+          ok: false,
+          workspaceId: "ws-unk",
+          agentId: "ag-unk",
+          serverId: "mac-studio-01",
+          cancelledTurnId: "",
+          replayed: false,
+          code: "host_offline",
+          message,
+        };
+      },
+    });
+
+    const topo = buildShowcaseBotTopology("mac-studio-01", {
+      density: "cc_v3",
+      mode: "live",
+    });
+    const baseWs = topo.workspaceGroups.find((w) => w.isDirty === false)!;
+    const targetAg = {
+      ...baseWs.activeAgents[0]!,
+      agentId: "ag-unk",
+      runtimeStatus: "running" as const,
+      activeTurnId: "turn-unk-copy",
+      canCancel: true,
+      cancelDisabledReason: null,
+    };
+    const ws = { ...baseWs, nodeKey: "ws:ws-unk", workspaceId: "ws-unk", activeAgents: [targetAg] };
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "workspace", workspace: ws }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topo}
+          flow={null}
+          wideDesktop
+          theme={DARK_THEME}
+          layout={{ width: 1440, height: 900, platform: "web" } as never}
+          onClose={vi.fn()}
+          onOpenTaskFlow={vi.fn()}
+          onLocateInTopology={vi.fn()}
+          onPermissionCompleted={onRefresh}
+        />,
+      );
+    });
+
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-btn-ag-unk").props.onPress();
+    });
+
+    // 1. Explicit pre-cancel offline keeps "未执行中断"
+    mode = "offline";
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.onPress();
+    });
+    expect(collectText(findByTestId(tree.root, "ws-agent-cancel-error-banner"))).toContain(
+      "目标主机离线或不可达，未执行中断，请恢复连接后重试",
+    );
+
+    // 1b. Pre-cancel offline whose serverId contains "network" still shows explicit host_offline copy
+    mode = "offline_network_hostname";
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.onPress();
+    });
+    expect(collectText(findByTestId(tree.root, "ws-agent-cancel-error-banner"))).toContain(
+      "目标主机离线或不可达，未执行中断，请恢复连接后重试",
+    );
+
+    // 2. Server-side 10s cancel timeout/disconnect ("while cancelling") shows neutral copy and refreshes
+    mode = "timeout_res";
+    const refreshBeforeWhileCancelling = onRefresh.mock.calls.length;
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.onPress();
+    });
+    const zhTimeoutText = collectText(findByTestId(tree.root, "ws-agent-cancel-error-banner"));
+    expect(zhTimeoutText).toContain("连接中断或超时，未能确认中断结果，请刷新查看状态");
+    expect(zhTimeoutText).not.toContain("未执行中断");
+    expect(onRefresh.mock.calls.length).toBe(refreshBeforeWhileCancelling + 1);
+
+    // 2b. cancel_failed carrying timeout text shows neutral unknown-outcome copy and refreshes
+    mode = "cancel_failed_timeout";
+    const refreshBeforeCancelFailedTimeout = onRefresh.mock.calls.length;
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.onPress();
+    });
+    expect(collectText(findByTestId(tree.root, "ws-agent-cancel-error-banner"))).toContain(
+      "连接中断或超时，未能确认中断结果，请刷新查看状态",
+    );
+    expect(onRefresh.mock.calls.length).toBe(refreshBeforeCancelFailedTimeout + 1);
+
+    // 2c. Non-timeout cancel_failed keeps generic error message without triggering refresh
+    mode = "cancel_failed_plain";
+    const refreshBeforePlainFail = onRefresh.mock.calls.length;
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.onPress();
+    });
+    expect(collectText(findByTestId(tree.root, "ws-agent-cancel-error-banner"))).toContain(
+      "permission revoked mid-call",
+    );
+    expect(onRefresh.mock.calls.length).toBe(refreshBeforePlainFail);
+
+    // 3. Thrown RPC timeout in EN shows neutral English copy and triggers refresh
+    localeBox.current = "en";
+    await act(async () => {
+      tree.update(
+        <BotGraphDetailDrawer
+          selection={{ kind: "workspace", workspace: { ...ws } }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topo}
+          flow={null}
+          wideDesktop
+          theme={DARK_THEME}
+          layout={{ width: 1440, height: 900, platform: "web" } as never}
+          onClose={vi.fn()}
+          onOpenTaskFlow={vi.fn()}
+          onLocateInTopology={vi.fn()}
+          onPermissionCompleted={onRefresh}
+        />,
+      );
+    });
+    mode = "timeout_throw";
+    const refreshBeforeThrow = onRefresh.mock.calls.length;
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.onPress();
+    });
+    const enTimeoutText = collectText(findByTestId(tree.root, "ws-agent-cancel-error-banner"));
+    expect(enTimeoutText).toContain(
+      "Connection lost or timed out. Could not confirm whether the turn was interrupted; refresh to verify.",
+    );
+    expect(enTimeoutText).not.toContain("Nothing was interrupted");
+    expect(onRefresh.mock.calls.length).toBe(refreshBeforeThrow + 1);
+    localeBox.current = "zh-CN";
+  });
 });

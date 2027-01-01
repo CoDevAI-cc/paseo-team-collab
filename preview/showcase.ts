@@ -9749,6 +9749,12 @@ function buildShowcaseBotTopologyCommandCenterV3(
           nextRunAt: futureIso(90),
           scheduleSummary: "0 9 * * 1-5",
         },
+        {
+          id: "sch_cc_coo_monthly_audit",
+          label: "Monthly budget reconciliation",
+          nextRunAt: futureIso(2880),
+          scheduleSummary: "0 8 1 * *",
+        },
       ],
       outgoingSummary: { label: "2 delegated", workspaceCount: 2, agentCount: 6, blockedCount: 0 },
       canEdit: true,

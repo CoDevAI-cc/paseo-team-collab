@@ -1550,47 +1550,84 @@ export function formatCronHumanReadable(
 ): string | null {
   const raw = schedule?.trim();
   if (!raw) return null;
+  const isZh = locale === "zh";
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+
+  // Simple interval label: "every 30m", "every 1440m"
+  const everyMinMatch = /^every\s+(\d+)m$/i.exec(raw);
+  if (everyMinMatch) {
+    const totalMin = Number(everyMinMatch[1]);
+    if (Number.isInteger(totalMin) && totalMin > 0) {
+      if (totalMin >= 60 && totalMin % 60 === 0) {
+        const hours = totalMin / 60;
+        return isZh ? `每 ${hours} 小时` : `Every ${hours} hr`;
+      }
+      return isZh ? `每 ${totalMin} 分钟` : `Every ${totalMin} min`;
+    }
+  }
+
   const parts = raw.split(/\s+/);
   if (parts.length !== 5) {
     return raw;
   }
   const [min, hour, dom, mon, dow] = parts;
-  const isZh = locale === "zh";
-  const pad2 = (n: number) => String(n).padStart(2, "0");
 
-  // Every N minutes: */N * * * *
+  // Every N minutes: */N * * * * (N in 1..59, digits only)
   if (min!.startsWith("*/") && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
-    const step = Number(min!.slice(2));
-    if (Number.isInteger(step) && step > 0) {
-      return isZh ? `每 ${step} 分钟` : `Every ${step} min`;
+    const stepRaw = min!.slice(2);
+    if (/^\d+$/.test(stepRaw)) {
+      const step = Number(stepRaw);
+      if (step >= 1 && step <= 59) {
+        return isZh ? `每 ${step} 分钟` : `Every ${step} min`;
+      }
     }
   }
-  // Every N hours: 0 */N * * *
-  if (min === "0" && hour!.startsWith("*/") && dom === "*" && mon === "*" && dow === "*") {
-    const step = Number(hour!.slice(2));
-    if (Number.isInteger(step) && step > 0) {
-      return isZh ? `每 ${step} 小时` : `Every ${step} hr`;
+  // Hourly: 0 * * * *
+  if (min === "0" && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
+    return isZh ? "每小时" : "Hourly";
+  }
+  // Every N hours: 0 */N * * (*|1-5|0,6|6,0|6-7) (N in 1..23, digits only)
+  if (min === "0" && hour!.startsWith("*/") && dom === "*" && mon === "*") {
+    const stepRaw = hour!.slice(2);
+    if (/^\d+$/.test(stepRaw)) {
+      const step = Number(stepRaw);
+      if (step >= 1 && step <= 23) {
+        if (dow === "*") {
+          return isZh ? `每 ${step} 小时` : `Every ${step} hr`;
+        }
+        if (dow === "1-5") {
+          return isZh ? `工作日每 ${step} 小时` : `Weekdays every ${step} hr`;
+        }
+        if (dow === "0,6" || dow === "6,0" || dow === "6-7") {
+          return isZh ? `周末每 ${step} 小时` : `Weekends every ${step} hr`;
+        }
+      }
     }
   }
-  if (/^\d+$/.test(min!) && /^\d+$/.test(hour!) && dom === "*" && mon === "*") {
-    const h = Number(hour);
+  if (/^\d+$/.test(min!) && dom === "*" && mon === "*") {
     const m = Number(min);
-    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
-      const hhmm = `${pad2(h)}:${pad2(m)}`;
-      if (dow === "*") {
-        return isZh ? `每天 ${hhmm}` : `Daily ${hhmm}`;
-      }
-      if (dow === "1-5") {
-        return isZh ? `工作日 ${hhmm}` : `Weekdays ${hhmm}`;
-      }
-      if (dow === "0,6" || dow === "6,0" || dow === "6-7") {
-        return isZh ? `周末 ${hhmm}` : `Weekends ${hhmm}`;
-      }
-      const singleDay = /^[0-7]$/.test(dow!) ? Number(dow) % 7 : -1;
-      if (singleDay >= 0) {
-        const zhDays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-        const enDays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        return isZh ? `每${zhDays[singleDay]} ${hhmm}` : `${enDays[singleDay]} ${hhmm}`;
+    if (m >= 0 && m <= 59) {
+      // Single hour or comma-separated hours (e.g. "9", "13,22")
+      const hourTokens = /^\d+(,\d+)*$/.test(hour!) ? hour!.split(",").map(Number) : null;
+      if (hourTokens && hourTokens.every((h) => Number.isInteger(h) && h >= 0 && h <= 23)) {
+        const times = hourTokens.map((h) => `${pad2(h)}:${pad2(m)}`).join(isZh ? "、" : ", ");
+        if (dow === "*") {
+          return isZh ? `每天 ${times}` : `Daily ${times}`;
+        }
+        if (dow === "1-5") {
+          return isZh ? `工作日 ${times}` : `Weekdays ${times}`;
+        }
+        if (dow === "0,6" || dow === "6,0" || dow === "6-7") {
+          return isZh ? `周末 ${times}` : `Weekends ${times}`;
+        }
+        if (hourTokens.length === 1) {
+          const singleDay = /^[0-7]$/.test(dow!) ? Number(dow) % 7 : -1;
+          if (singleDay >= 0) {
+            const zhDays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+            const enDays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            return isZh ? `每${zhDays[singleDay]} ${times}` : `${enDays[singleDay]} ${times}`;
+          }
+        }
       }
     }
   }

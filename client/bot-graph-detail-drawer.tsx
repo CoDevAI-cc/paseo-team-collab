@@ -2376,7 +2376,22 @@ export function BotGraphDetailDrawer({
               const cleanScheduleLabel =
                 sanitizeLiveText(sch.label) || t("botGraph.triggerScheduleKind");
               const cleanScheduleSummary = sanitizeLiveText(sch.scheduleSummary);
+              const humanScheduleSummary = cleanScheduleSummary
+                ? formatCronHumanReadable(cleanScheduleSummary, cronLocale)
+                : null;
+              const hasReadableCron = Boolean(
+                humanScheduleSummary && humanScheduleSummary !== cleanScheduleSummary,
+              );
               const isEnabled = resolveEffectiveEnabled(sch.id, true);
+              const statusBadgeBg = isEnabled
+                ? blendOpaqueColor(theme.colors.surface0, theme.colors.statusSuccess, 0.14)
+                : theme.colors.surface2;
+              const statusBadgeBorder = isEnabled
+                ? blendOpaqueColor(theme.colors.surface0, theme.colors.statusSuccess, 0.45)
+                : theme.colors.border;
+              const statusBadgeFg = isEnabled
+                ? ensureContrastColor(theme.colors.statusSuccess, statusBadgeBg, 4.5)
+                : ensureContrastColor(theme.colors.foregroundMuted, statusBadgeBg, 4.5);
               const anyToggleBusyForBot = toggleBusyBotKey === botKey;
               const toggleBusy = toggleBusyScheduleKey === `toggle:${botKey}:${sch.id}`;
               const canToggleThis =
@@ -2394,32 +2409,121 @@ export function BotGraphDetailDrawer({
                   ]}
                 >
                   <View style={styles.rowBetween}>
-                    <Text
-                      numberOfLines={1}
+                    <View
                       style={{
-                        fontSize: 12,
-                        fontWeight: "600",
-                        color: theme.colors.foreground,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
                         flex: 1,
+                        minWidth: 0,
                       }}
                     >
-                      {cleanScheduleLabel}
-                    </Text>
-                    <Text
+                      <View
+                        style={[
+                          styles.statusDot,
+                          {
+                            backgroundColor: isEnabled
+                              ? theme.colors.statusSuccess
+                              : theme.colors.foregroundMuted,
+                            flexShrink: 0,
+                          },
+                        ]}
+                      />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 12,
+                          fontWeight: "600",
+                          color: theme.colors.foreground,
+                          flex: 1,
+                          minWidth: 0,
+                        }}
+                      >
+                        {cleanScheduleLabel}
+                      </Text>
+                    </View>
+                    <View
+                      testID={`bot-graph-schedule-status-${sch.id}`}
                       style={{
-                        fontSize: 11,
-                        fontWeight: "600",
-                        color: isEnabled ? theme.colors.accent : theme.colors.foregroundMuted,
-                        fontVariant: ["tabular-nums"],
+                        backgroundColor: statusBadgeBg,
+                        borderColor: statusBadgeBorder,
+                        borderWidth: 1,
+                        borderRadius: 999,
+                        paddingHorizontal: 8,
+                        paddingVertical: 2,
+                        flexShrink: 0,
                       }}
                     >
-                      {isEnabled ? whenText : t("botGraph.drawerSchedulesPausedBadge")}
-                    </Text>
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "600",
+                          color: statusBadgeFg,
+                        }}
+                      >
+                        {t(
+                          isEnabled
+                            ? "botGraph.drawerSchedulesEnabledBadge"
+                            : "botGraph.drawerSchedulesPausedBadge",
+                        )}
+                      </Text>
+                    </View>
                   </View>
-                  {cleanScheduleSummary ? (
-                    <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                      {cleanScheduleSummary}
-                    </Text>
+                  {cleanScheduleSummary || (isEnabled && whenText) ? (
+                    <View
+                      ref={(node) => setWebElementTitle(node, cleanScheduleSummary || undefined)}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        columnGap: 6,
+                        rowGap: 2,
+                      }}
+                    >
+                      {humanScheduleSummary ? (
+                        <Text
+                          testID={`bot-graph-schedule-cron-${sch.id}`}
+                          style={{
+                            fontSize: 11,
+                            color: theme.colors.foregroundMuted,
+                            fontVariant: ["tabular-nums"],
+                          }}
+                        >
+                          {humanScheduleSummary}
+                        </Text>
+                      ) : null}
+                      {hasReadableCron ? (
+                        <Text
+                          testID={`bot-graph-schedule-raw-cron-${sch.id}`}
+                          style={{
+                            fontSize: 10,
+                            color: theme.colors.foregroundMuted,
+                            fontVariant: ["tabular-nums"],
+                            opacity: 0.8,
+                          }}
+                        >
+                          {cleanScheduleSummary}
+                        </Text>
+                      ) : null}
+                      {isEnabled && whenText ? (
+                        <Text
+                          testID={`bot-graph-schedule-next-${sch.id}`}
+                          style={{
+                            fontSize: 10,
+                            fontWeight: "500",
+                            color: ensureContrastColor(
+                              theme.colors.accent,
+                              theme.colors.surface0,
+                              4.5,
+                            ),
+                            fontVariant: ["tabular-nums"],
+                          }}
+                        >
+                          {humanScheduleSummary ? `· ${whenText}` : whenText}
+                        </Text>
+                      ) : null}
+                    </View>
                   ) : null}
                   <View style={styles.actionRow}>
                     <Pressable

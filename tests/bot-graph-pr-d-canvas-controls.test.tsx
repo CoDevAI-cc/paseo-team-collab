@@ -1829,4 +1829,276 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
       }
     }
   });
+
+  it("keeps centered stage centered on 130% zoom with stageOffset, clamps scroll bounds, and resets scroll offsets on zoom reset", () => {
+    // Stage fits at rest: layoutWidth=872 inside viewportWidth=1000 => stageOffsetX=64.
+    const centeredAt130 = computeZoomAroundPoint({
+      prevZoom: 1,
+      nextZoom: 1.3,
+      prevPan: { x: 0, y: 0 },
+      anchorX: 500 - 64,
+      anchorY: 300 - 40,
+      scrollLeft: 0,
+      scrollTop: 0,
+      stageOffsetX: 64,
+      stageOffsetY: 40,
+      layoutWidth: 872,
+      layoutHeight: 520,
+      viewportWidth: 1000,
+      viewportHeight: 600,
+    });
+    const expectedScrollX = Math.round(436 * 1.3 - 500);
+    expect(centeredAt130.scroll.x).toBe(expectedScrollX);
+    expect(centeredAt130.pan.x).toBe(0);
+    // Left and right overflow should match within 1px instead of snapping toward right edge.
+    const scaledW = Math.round(872 * 1.3);
+    const leftOverflow = centeredAt130.scroll.x;
+    const rightOverflow = scaledW - 1000 - centeredAt130.scroll.x;
+    expect(Math.abs(leftOverflow - rightOverflow)).toBeLessThanOrEqual(1);
+
+    // Zooming near right edge must never return scroll past max scrollable range.
+    const rightEdge = computeZoomAroundPoint({
+      prevZoom: 1,
+      nextZoom: 1.3,
+      prevPan: { x: 0, y: 0 },
+      anchorX: 1200,
+      anchorY: 500,
+      scrollLeft: 0,
+      scrollTop: 0,
+      layoutWidth: 872,
+      layoutHeight: 520,
+      viewportWidth: 1000,
+      viewportHeight: 600,
+    });
+    expect(rightEdge.scroll.x).toBeLessThanOrEqual(
+      Math.max(0, Math.round(872 * 1.3 + rightEdge.pan.x - 1000)),
+    );
+
+    // Reset clears both scroll views back to (0, 0), and zoom-in commits scrollTo post-layout.
+    const topo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const scrollHCalls: Array<{ x?: number; animated?: boolean }> = [];
+    const scrollVCalls: Array<{ y?: number; animated?: boolean }> = [];
+    let tree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      tree = TestRenderer.create(
+        <BotGraphLiveView
+          topology={topo}
+          show30dOverlay={false}
+          showIdleBots={false}
+          selectedKey={null}
+          containerWidth={1440}
+          theme={DARK_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+        {
+          createNodeMock: (el) => {
+            if (el.type === "MockScrollView") {
+              if ((el.props as { horizontal?: boolean })?.horizontal) {
+                return {
+                  scrollTo: (opts: { x?: number; animated?: boolean }) => scrollHCalls.push(opts),
+                };
+              }
+              return {
+                scrollTo: (opts: { y?: number; animated?: boolean }) => scrollVCalls.push(opts),
+              };
+            }
+            return null;
+          },
+        },
+      );
+    });
+    act(() => {
+      findByTestId(tree.root, "bot-live-canvas-viewport").props.onLayout?.({
+        nativeEvent: { layout: { width: 1000, height: 600 } },
+      });
+    });
+    act(() => {
+      findByTestId(tree.root, "bot-live-zoom-in-btn").props.onPress?.();
+    });
+    act(() => {
+      findByTestId(tree.root, "bot-live-zoom-in-btn").props.onPress?.();
+    });
+    expect(collectText(findByTestId(tree.root, "bot-live-zoom-label")).join("")).toBe("130%");
+    expect(scrollHCalls.length).toBeGreaterThanOrEqual(1);
+    const lastZoomScrollX = scrollHCalls.at(-1)?.x ?? -1;
+    expect(lastZoomScrollX).toBeGreaterThanOrEqual(0);
+
+    scrollHCalls.length = 0;
+    scrollVCalls.length = 0;
+    act(() => {
+      findByTestId(tree.root, "bot-live-zoom-reset-btn").props.onPress?.();
+    });
+    expect(collectText(findByTestId(tree.root, "bot-live-zoom-label")).join("")).toBe("100%");
+    expect(scrollHCalls.at(-1)).toEqual({ x: 0, animated: false });
+    expect(scrollVCalls.at(-1)).toEqual({ y: 0, animated: false });
+    act(() => {
+      tree.unmount();
+    });
+  });
+
+  it("never leaks pendingScrollRef across mount, boundary zoom clicks, reset at 100%, or subsequent pan/refresh", () => {
+    setPlatformOs("web");
+    const domListeners = new Map<string, (ev: unknown) => void>();
+    const fakeViewportNode = {
+      style: {} as Record<string, string>,
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        domListeners.set(type, fn);
+      },
+      removeEventListener(type: string) {
+        domListeners.delete(type);
+      },
+    };
+    const scrollHCalls: Array<{ x?: number; animated?: boolean }> = [];
+    const scrollVCalls: Array<{ y?: number; animated?: boolean }> = [];
+    const topo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      tree = TestRenderer.create(
+        <BotGraphLiveView
+          topology={topo}
+          show30dOverlay={false}
+          showIdleBots={false}
+          selectedKey={null}
+          containerWidth={1440}
+          theme={DARK_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+        {
+          createNodeMock: (el) => {
+            const props = el.props as { testID?: string; horizontal?: boolean };
+            if (props?.testID === "bot-live-canvas-viewport") {
+              return fakeViewportNode;
+            }
+            if (el.type === "MockScrollView") {
+              if (props?.horizontal) {
+                return {
+                  scrollTo: (opts: { x?: number; animated?: boolean }) => scrollHCalls.push(opts),
+                };
+              }
+              return {
+                scrollTo: (opts: { y?: number; animated?: boolean }) => scrollVCalls.push(opts),
+              };
+            }
+            return null;
+          },
+        },
+      );
+    });
+
+    // 1. Fresh mount at default state (zoom=1, pan=0) must NOT emit any scrollTo(0, 0).
+    expect(scrollHCalls).toHaveLength(0);
+    expect(scrollVCalls).toHaveLength(0);
+
+    // 2. Simulate manual scroll, then drag-pan and a same-host topology refresh (no snap back).
+    const scrollViews = tree.root.findAll((n) => String(n.type) === "MockScrollView");
+    const hScroll = scrollViews.find((n) => (n.props as { horizontal?: boolean }).horizontal)!;
+    const vScroll = scrollViews.find(
+      (n) =>
+        !(n.props as { horizontal?: boolean }).horizontal &&
+        typeof n.props?.onScroll === "function",
+    )!;
+    act(() => {
+      hScroll.props.onScroll?.({ nativeEvent: { contentOffset: { x: 120, y: 0 } } });
+      vScroll.props.onScroll?.({ nativeEvent: { contentOffset: { x: 0, y: 80 } } });
+    });
+    act(() => {
+      domListeners.get("pointerdown")?.({
+        button: 0,
+        pointerId: 1,
+        clientX: 100,
+        clientY: 100,
+        target: { tagName: "DIV" },
+      });
+      domListeners.get("pointermove")?.({ pointerId: 1, clientX: 140, clientY: 120 });
+      domListeners.get("pointerup")?.({});
+    });
+    act(() => {
+      tree.update(
+        <BotGraphLiveView
+          topology={{ ...topo, generatedAt: "2027-01-01T00:00:30.000Z" }}
+          show30dOverlay={false}
+          showIdleBots={false}
+          selectedKey={null}
+          containerWidth={1440}
+          theme={DARK_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
+    });
+    expect(scrollHCalls).toHaveLength(0);
+    expect(scrollVCalls).toHaveLength(0);
+
+    // 3. Reset at 100% consumes pendingScrollRef immediately via scrollCommitSeq; subsequent drag does not bounce back.
+    act(() => {
+      findByTestId(tree.root, "bot-live-zoom-reset-btn").props.onPress?.();
+    });
+    expect(scrollHCalls.at(-1)).toEqual({ x: 0, animated: false });
+    expect(scrollVCalls.at(-1)).toEqual({ y: 0, animated: false });
+    scrollHCalls.length = 0;
+    scrollVCalls.length = 0;
+
+    act(() => {
+      hScroll.props.onScroll?.({ nativeEvent: { contentOffset: { x: 90, y: 0 } } });
+      domListeners.get("pointerdown")?.({
+        button: 0,
+        pointerId: 2,
+        clientX: 100,
+        clientY: 100,
+        target: { tagName: "DIV" },
+      });
+      domListeners.get("pointermove")?.({ pointerId: 2, clientX: 130, clientY: 115 });
+      domListeners.get("pointerup")?.({});
+    });
+    expect(scrollHCalls).toHaveLength(0);
+    expect(scrollVCalls).toHaveLength(0);
+
+    // 4. Clicking zoom-out past min boundary (no-op) must not queue a stale scrollTo.
+    act(() => {
+      for (let i = 0; i < 12; i += 1) {
+        findByTestId(tree.root, "bot-live-zoom-out-btn").props.onPress?.();
+      }
+    });
+    expect(collectText(findByTestId(tree.root, "bot-live-zoom-label")).join("")).toBe("50%");
+    scrollHCalls.length = 0;
+    scrollVCalls.length = 0;
+    act(() => {
+      findByTestId(tree.root, "bot-live-zoom-out-btn").props.onPress?.();
+    });
+    act(() => {
+      domListeners.get("pointerdown")?.({
+        button: 0,
+        pointerId: 3,
+        clientX: 100,
+        clientY: 100,
+        target: { tagName: "DIV" },
+      });
+      domListeners.get("pointermove")?.({ pointerId: 3, clientX: 150, clientY: 130 });
+      domListeners.get("pointerup")?.({});
+    });
+    expect(scrollHCalls).toHaveLength(0);
+    expect(scrollVCalls).toHaveLength(0);
+
+    act(() => {
+      tree.unmount();
+    });
+  });
 });

@@ -179,6 +179,8 @@ export function computeZoomAroundPoint(params: {
   anchorY: number;
   scrollLeft?: number;
   scrollTop?: number;
+  stageOffsetX?: number;
+  stageOffsetY?: number;
   layoutWidth: number;
   layoutHeight: number;
   viewportWidth: number;
@@ -188,6 +190,12 @@ export function computeZoomAroundPoint(params: {
   const nextZoom = clampCanvasZoom(params.nextZoom);
   const curScrollX = Math.max(0, toFiniteNumber(params.scrollLeft, 0));
   const curScrollY = Math.max(0, toFiniteNumber(params.scrollTop, 0));
+  const safeStageOffsetX = Math.max(0, toFiniteNumber(params.stageOffsetX, 0));
+  const safeStageOffsetY = Math.max(0, toFiniteNumber(params.stageOffsetY, 0));
+  const safeLayoutW = Math.max(0, toFiniteNumber(params.layoutWidth, 0));
+  const safeLayoutH = Math.max(0, toFiniteNumber(params.layoutHeight, 0));
+  const safeVpW = Math.max(0, toFiniteNumber(params.viewportWidth, 0));
+  const safeVpH = Math.max(0, toFiniteNumber(params.viewportHeight, 0));
   const safePrevPanX = Math.max(0, toFiniteNumber(params.prevPan?.x, 0));
   const safePrevPanY = Math.max(0, toFiniteNumber(params.prevPan?.y, 0));
   const safeAnchorX = toFiniteNumber(params.anchorX, curScrollX);
@@ -198,17 +206,17 @@ export function computeZoomAroundPoint(params: {
       pan: clampCanvasPan({
         x: safePrevPanX,
         y: safePrevPanY,
-        layoutWidth: params.layoutWidth,
-        layoutHeight: params.layoutHeight,
+        layoutWidth: safeLayoutW,
+        layoutHeight: safeLayoutH,
         zoom: prevZoom,
-        viewportWidth: params.viewportWidth,
-        viewportHeight: params.viewportHeight,
+        viewportWidth: safeVpW,
+        viewportHeight: safeVpH,
       }),
       scroll: { x: Math.round(curScrollX), y: Math.round(curScrollY) },
     };
   }
-  const vpAnchorX = safeAnchorX - curScrollX;
-  const vpAnchorY = safeAnchorY - curScrollY;
+  const vpAnchorX = safeAnchorX - curScrollX + safeStageOffsetX;
+  const vpAnchorY = safeAnchorY - curScrollY + safeStageOffsetY;
   const worldX = (safeAnchorX - safePrevPanX) / prevZoom;
   const worldY = (safeAnchorY - safePrevPanY) / prevZoom;
   const desiredContentX = worldX * nextZoom - vpAnchorX;
@@ -233,18 +241,28 @@ export function computeZoomAroundPoint(params: {
     nextPanY = Math.round(-desiredContentY);
   }
 
+  const nextPan = clampCanvasPan({
+    x: nextPanX,
+    y: nextPanY,
+    layoutWidth: safeLayoutW,
+    layoutHeight: safeLayoutH,
+    zoom: nextZoom,
+    viewportWidth: safeVpW,
+    viewportHeight: safeVpH,
+  });
+  const maxScrollX =
+    safeVpW > 0 ? Math.max(0, Math.round(safeLayoutW * nextZoom + nextPan.x - safeVpW)) : null;
+  const maxScrollY =
+    safeVpH > 0 ? Math.max(0, Math.round(safeLayoutH * nextZoom + nextPan.y - safeVpH)) : null;
+  const clampedScrollX =
+    maxScrollX !== null ? Math.min(maxScrollX, Math.max(0, nextScrollX)) : Math.max(0, nextScrollX);
+  const clampedScrollY =
+    maxScrollY !== null ? Math.min(maxScrollY, Math.max(0, nextScrollY)) : Math.max(0, nextScrollY);
+
   return {
     zoom: nextZoom,
-    pan: clampCanvasPan({
-      x: nextPanX,
-      y: nextPanY,
-      layoutWidth: params.layoutWidth,
-      layoutHeight: params.layoutHeight,
-      zoom: nextZoom,
-      viewportWidth: params.viewportWidth,
-      viewportHeight: params.viewportHeight,
-    }),
-    scroll: { x: Math.max(0, nextScrollX), y: Math.max(0, nextScrollY) },
+    pan: nextPan,
+    scroll: { x: clampedScrollX, y: clampedScrollY },
   };
 }
 
