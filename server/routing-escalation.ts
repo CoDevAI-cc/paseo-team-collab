@@ -849,11 +849,12 @@ export class RoutingEscalationService {
       const targetPresetId = isPresetTarget ? rawTarget! : (existingRouting?.presetId ?? null);
       const targetPreset = isPresetTarget ? hostSettings.presets[rawTarget!] : null;
       const explicitTarget = isPresetTarget ? null : rawTarget;
-      const targetTier: RoutingTier = isPresetTarget
-        ? (targetPreset?.tier ?? nextTier)
-        : explicitTarget
-          ? (lookupCatalogTier(explicitTarget, hostSettings.catalog) ?? nextTier)
-          : nextTier;
+      let targetTier: RoutingTier = nextTier;
+      if (isPresetTarget) {
+        targetTier = targetPreset?.tier ?? nextTier;
+      } else if (explicitTarget) {
+        targetTier = lookupCatalogTier(explicitTarget, hostSettings.catalog) ?? nextTier;
+      }
 
       const routeRes = await this.modelRouter.resolve({
         bot,
