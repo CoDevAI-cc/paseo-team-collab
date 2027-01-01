@@ -1131,6 +1131,56 @@ describe("PR-3: dual-layer concurrency accounting, 4-stage routing pipeline, and
     expect(guardRes.outcome).toBe("block");
     expect(guardRes.reason).toBe("readonly_requires_readonly_mode");
 
+    // allowInteractiveOverride / guardAction="off" / writePolicy="confirm" are NOT falsely blocked
+    const overrideAllowRes = evaluateUnattendedChildModeGuard({
+      writePolicy: "safe-auto",
+      guardAction: "coerce",
+      requestedModeId: "default",
+      allowInteractiveOverride: true,
+      readonly: true,
+      capabilities: {
+        defaultModeId: "default",
+        modes: [
+          { id: "default", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+      },
+    });
+    expect(overrideAllowRes).toMatchObject({
+      outcome: "pass",
+      reason: "allow_interactive_override",
+    });
+
+    const offGuardRes = evaluateUnattendedChildModeGuard({
+      writePolicy: "safe-auto",
+      guardAction: "off",
+      requestedModeId: "default",
+      readonly: true,
+      capabilities: {
+        defaultModeId: "default",
+        modes: [
+          { id: "default", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+      },
+    });
+    expect(offGuardRes).toMatchObject({ outcome: "pass", reason: "guard_off" });
+
+    const confirmRes = evaluateUnattendedChildModeGuard({
+      writePolicy: "confirm",
+      guardAction: "coerce",
+      requestedModeId: "default",
+      readonly: true,
+      capabilities: {
+        defaultModeId: "default",
+        modes: [
+          { id: "default", isUnattended: false },
+          { id: "full-access", isUnattended: true },
+        ],
+      },
+    });
+    expect(confirmRes.outcome).toBe("warn");
+
     // Bypass A (Stage 1): mixed-mode provider without native readonly mode is rejected as readonly_unsupported
     const mixedSettings = cloneDefaultHostModelRoutingSettings();
     mixedSettings.catalog = {

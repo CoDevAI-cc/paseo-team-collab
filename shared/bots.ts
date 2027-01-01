@@ -4821,24 +4821,6 @@ export function evaluateUnattendedChildModeGuard(params: {
         };
       }
     }
-    // Never coerce a read-only dispatch into a writable unattended mode (auto / full-access / auto-review).
-    const wouldCheckMode =
-      checkId ??
-      (Array.isArray(modes) && modes.length > 0
-        ? (modes.find((m) => m.id.trim().toLowerCase() === "default")?.id ?? modes[0]?.id)
-        : null);
-    if (
-      wouldCheckMode &&
-      isModeInteractive(wouldCheckMode, params.capabilities) &&
-      params.guardAction === "coerce"
-    ) {
-      return {
-        outcome: "block",
-        reason: "readonly_requires_readonly_mode",
-        requestedModeId,
-        candidates: [],
-      };
-    }
   }
   if (params.allowInteractiveOverride) {
     return {
@@ -4920,6 +4902,15 @@ export function evaluateUnattendedChildModeGuard(params: {
       reason,
       requestedModeId,
       candidates,
+    };
+  }
+  if (params.readonly && candidates.length > 0) {
+    // Never coerce a read-only dispatch into a writable unattended mode (auto / full-access / auto-review).
+    return {
+      outcome: "block",
+      reason: "readonly_requires_readonly_mode",
+      requestedModeId,
+      candidates: [],
     };
   }
   if (candidates.length > 0) {

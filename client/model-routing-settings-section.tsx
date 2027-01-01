@@ -312,6 +312,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
   const { t } = useTeamCollabTranslation();
   const windowDims = useWindowDimensions();
   const isCompact = layout.compact || (windowDims.width > 0 && windowDims.width < 640);
+  const fieldColStyle = isCompact ? styles.fieldGroupStack : styles.fieldGroupCol;
   const accentFg = pickReadableForeground(theme.colors.accent, theme.colors.accentForeground);
   const mono = monoFontFamily(layout.platform);
   const controlsDisabled = !hostEditable || hostSaving;
@@ -1759,7 +1760,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                         layout.compact || isCompact ? styles.stackedFields : styles.gridTwoCols
                       }
                     >
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldTier")}
                         </Text>
@@ -1777,7 +1778,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                         />
                       </View>
 
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.loadBalanceLabel")}
                         </Text>
@@ -1801,7 +1802,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                         layout.compact || isCompact ? styles.stackedFields : styles.gridTwoCols
                       }
                     >
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldPrimary")}
                         </Text>
@@ -1874,7 +1875,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                         ) : null}
                       </View>
 
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldThinking")}
                         </Text>
@@ -2102,7 +2103,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                         layout.compact || isCompact ? styles.stackedFields : styles.gridTwoCols
                       }
                     >
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldEscalationTarget")}
                         </Text>
@@ -2129,7 +2130,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                           {t("modelRouting.fieldEscalationTargetHint")}
                         </Text>
                       </View>
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldStepDown")}
                         </Text>
@@ -2166,7 +2167,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                         layout.compact || isCompact ? styles.stackedFields : styles.gridThreeCols
                       }
                     >
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldLazyToolConfig")}
                         </Text>
@@ -2190,7 +2191,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                           ]}
                         />
                       </View>
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldFirstByteTimeout")}
                         </Text>
@@ -2220,7 +2221,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                           ]}
                         />
                       </View>
-                      <View style={styles.fieldGroupCol}>
+                      <View style={fieldColStyle}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                           {t("modelRouting.fieldMaxToolCalls")}
                         </Text>
@@ -2823,7 +2824,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
               <View
                 style={layout.compact || isCompact ? styles.stackedFields : styles.gridThreeCols}
               >
-                <View style={styles.fieldGroupCol}>
+                <View style={fieldColStyle}>
                   <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                     {t("modelRouting.cbFailureThresholdLabel")}
                   </Text>
@@ -2849,7 +2850,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                     ]}
                   />
                 </View>
-                <View style={styles.fieldGroupCol}>
+                <View style={fieldColStyle}>
                   <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                     {t("modelRouting.cbCooldownSecLabel")}
                   </Text>
@@ -2875,7 +2876,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                     ]}
                   />
                 </View>
-                <View style={styles.fieldGroupCol}>
+                <View style={fieldColStyle}>
                   <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                     {t("modelRouting.cbQuotaMaxCooldownSecLabel")}
                   </Text>
@@ -2904,7 +2905,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
               </View>
 
               <View style={layout.compact || isCompact ? styles.stackedFields : styles.gridTwoCols}>
-                <View style={styles.fieldGroupCol}>
+                <View style={fieldColStyle}>
                   <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                     {t("modelRouting.escMaxAutoStepsLabel")}
                   </Text>
@@ -2930,7 +2931,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                     ]}
                   />
                 </View>
-                <View style={styles.fieldGroupCol}>
+                <View style={fieldColStyle}>
                   <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
                     {t("modelRouting.escFailureStreakLabel")}
                   </Text>
@@ -3184,6 +3185,12 @@ const styles = StyleSheet.create({
   fieldGroupCol: {
     flex: 1,
     minWidth: 0,
+    gap: 4,
+  },
+  fieldGroupStack: {
+    width: "100%",
+    minWidth: 0,
+    flexShrink: 0,
     gap: 4,
   },
   fieldLabel: {
