@@ -10092,6 +10092,18 @@ function buildShowcaseBotTopologyCommandCenterV3(
 
   const showcaseGlobalRunning = workspaceSpecs.reduce((sum, item) => sum + item.runningCount, 0);
   const workspaceGroups: BotGraphTopologyPayload["workspaceGroups"] = workspaceSpecs.map((ws) => {
+    let hostId = "mac-studio-01";
+    let hostStatus: "online" | "offline" | "error" = "online";
+    if (ws.id === "ws-cc-06" || ws.id === "ws-cc-10") {
+      hostId = "build-node-02";
+      hostStatus = "offline";
+    } else if (ws.id === "ws-cc-08") {
+      hostId = "build-node-01";
+      hostStatus = "error";
+    } else if (ws.id === "ws-cc-05") {
+      hostId = "build-node-01";
+      hostStatus = "online";
+    }
     const activeAgents = Array.from({ length: ws.agentCount }, (_, idx) => {
       const agId = `ag-${ws.id}-${idx + 1}`;
       let runtimeStatus: "running" | "failed" | "waiting_permission" | "idle" = "idle";
@@ -10105,6 +10117,26 @@ function buildShowcaseBotTopologyCommandCenterV3(
         runtimeStatus = "running";
       }
       const startedAt = runtimeStatus === "running" ? pastIso(4 + idx * 11) : null;
+      const isInternalBot = ws.id === "ws-cc-04" && idx === 0;
+      const isPermissionDenied = ws.id === "ws-cc-07" && idx === 0;
+      const isRunning = runtimeStatus === "running";
+      const activeTurnId = isRunning ? `turn-${ws.id}-${idx + 1}` : null;
+      let cancelDisabledReason:
+        | "not_running"
+        | "host_offline"
+        | "permission_denied"
+        | "internal_bot_protected"
+        | "missing_turn_id"
+        | null = null;
+      if (isInternalBot) {
+        cancelDisabledReason = "internal_bot_protected";
+      } else if (!isRunning) {
+        cancelDisabledReason = "not_running";
+      } else if (hostStatus === "offline" || hostStatus === "error") {
+        cancelDisabledReason = "host_offline";
+      } else if (isPermissionDenied) {
+        cancelDisabledReason = "permission_denied";
+      }
       return {
         nodeKey: `agent:${agId}`,
         agentId: agId,
@@ -10118,8 +10150,13 @@ function buildShowcaseBotTopologyCommandCenterV3(
         lastActivityAt: pastIso(5 + idx * 7),
         provider: idx % 2 === 0 ? "antigravity" : "codex",
         model: idx % 2 === 0 ? "gemini-helium" : "gpt-5.4",
-        thinkingOptionId: runtimeStatus === "running" ? "high" : "medium",
+        thinkingOptionId: isRunning ? "high" : "medium",
         ...(startedAt ? { startedAt } : {}),
+        ...(activeTurnId ? { activeTurnId } : {}),
+        canCancel: cancelDisabledReason === null,
+        cancelDisabledReason,
+        isInternalBot,
+        serverId: hostId,
         callerBotId: ws.ownerBotId === "acme-ops" ? "acme-cto" : "acme-coo",
         requester: ws.ownerBotId === "acme-ops" ? "CTO" : "COO",
         sourceThreadId: `thr-${ws.id}-src`,
@@ -10143,18 +10180,6 @@ function buildShowcaseBotTopologyCommandCenterV3(
     });
     const runningAgentsCount = activeAgents.filter((a) => a.runtimeStatus === "running").length;
     const isLongTitleWs = ws.id === "ws-cc-05";
-    let hostId = "mac-studio-01";
-    let hostStatus: "online" | "offline" | "error" = "online";
-    if (ws.id === "ws-cc-06" || ws.id === "ws-cc-10") {
-      hostId = "build-node-02";
-      hostStatus = "offline";
-    } else if (ws.id === "ws-cc-08") {
-      hostId = "build-node-01";
-      hostStatus = "error";
-    } else if (ws.id === "ws-cc-05") {
-      hostId = "build-node-01";
-      hostStatus = "online";
-    }
     let relatedPrUrl: string | undefined;
     let prState: "open" | "draft" | "merged" | undefined;
     let isDirty: boolean | undefined;

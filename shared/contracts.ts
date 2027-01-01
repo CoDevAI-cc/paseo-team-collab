@@ -1384,6 +1384,7 @@ export const AuditCategorySchema = z.enum([
   "handoff",
   "budget_alert",
   "decision_proxy",
+  "agent",
 ]);
 export type AuditCategory = z.infer<typeof AuditCategorySchema>;
 

@@ -39,6 +39,7 @@ import {
   BotGraphDetailDrawer,
   type BotGraphSelection,
 } from "./bot-graph-detail-drawer.js";
+import type { WorkspaceAgentCancelTarget } from "./workspace-agent-cancel-modal.js";
 import type { BotGraphEdgeFilterState } from "./bot-graph-drawer-threads-section.js";
 import {
   computeLiveRunningAgentCount,
@@ -372,6 +373,9 @@ export function BotGraphScreen({
   const [drawerWidth, setDrawerWidth] = useState<number>(BOT_GRAPH_DRAWER_DEFAULT_WIDTH);
   const tabRequestIdRef = useRef(0);
   const [drawerConfirmModalOpen, setDrawerConfirmModalOpen] = useState(false);
+  const [pendingCancelTarget, setPendingCancelTarget] = useState<WorkspaceAgentCancelTarget | null>(
+    null,
+  );
   const [pendingBlockedRetries, setPendingBlockedRetries] = useState<
     Record<string, PendingBlockedRetryEntry>
   >({});
@@ -3760,6 +3764,11 @@ export function BotGraphScreen({
                         setEdgeFilter(null);
                         setSelection({ kind: "bot_blocked", bot });
                       }}
+                      onRequestCancelAgent={(workspace, agent) => {
+                        setEdgeFilter(null);
+                        setSelection({ kind: "workspace", workspace });
+                        setPendingCancelTarget({ workspace, agent });
+                      }}
                       onOpenBlockedForRoot={(choice) => {
                         const blockedSubtask = (topology.tasks ?? []).find(
                           (tk) => tk.rootTaskId === choice.rootTaskId && tk.status === "blocked",
@@ -3940,6 +3949,8 @@ export function BotGraphScreen({
           }}
           onConfirmModalOpenChange={setDrawerConfirmModalOpen}
           onToast={showCommandCenterToast}
+          pendingCancelTarget={pendingCancelTarget}
+          onConsumePendingCancelTarget={() => setPendingCancelTarget(null)}
         />
       </View>
 

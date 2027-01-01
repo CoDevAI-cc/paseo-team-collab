@@ -3541,6 +3541,8 @@ export class BotGraphService {
           ...(live.model ? { model: live.model } : {}),
           ...(live.thinkingOptionId ? { thinkingOptionId: live.thinkingOptionId } : {}),
           ...(live.activeTurnStartedAt ? { startedAt: live.activeTurnStartedAt } : {}),
+          ...(live.activeTurnId ? { activeTurnId: live.activeTurnId } : {}),
+          ...(typeof live.isInternalBot === "boolean" ? { isInternalBot: live.isInternalBot } : {}),
           ...(originMeta.callerBotId ? { callerBotId: originMeta.callerBotId } : {}),
           ...(originMeta.requester ? { requester: originMeta.requester } : {}),
           ...(originMeta.sourceThreadId ? { sourceThreadId: originMeta.sourceThreadId } : {}),
@@ -3859,8 +3861,64 @@ export class BotGraphService {
               }
             : null;
 
+        const canMemberEditWs = (() => {
+          const actor = params.actorMemberId?.trim() || "";
+          if (!actor || !wsInfo?.ownerId) return false;
+          if (wsInfo.ownerKind === "bot") {
+            const ownerBotId = wsInfo.ownerId.startsWith("bot:")
+              ? wsInfo.ownerId.slice(4)
+              : wsInfo.ownerId;
+            const ownerBot = allBotMap.get(ownerBotId) ?? this.botStore.getBot(ownerBotId);
+            if (ownerBot) {
+              return canMemberEditBot(ownerBot, actor);
+            }
+            // Fallback when owner.id is "system-bot": allow only if all active agents' owning bot is editable by actor.
+            const wsBotIds = Array.from(
+              new Set(
+                wsGroup.activeAgents
+                  .map((a) => a.ownerBotId)
+                  .filter((id): id is string => Boolean(id)),
+              ),
+            );
+            if (wsBotIds.length === 0) return false;
+            return wsBotIds.every((id) => {
+              const b = allBotMap.get(id) ?? this.botStore.getBot(id);
+              return Boolean(b && canMemberEditBot(b, actor));
+            });
+          }
+          return wsInfo.ownerId.trim().toLowerCase() === actor.toLowerCase();
+        })();
+        const projectedActiveAgents = wsGroup.activeAgents.map((ag) => {
+          const isRunning = ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing";
+          let cancelDisabledReason:
+            | "not_running"
+            | "host_offline"
+            | "permission_denied"
+            | "internal_bot_protected"
+            | "missing_turn_id"
+            | null = null;
+          if (ag.isInternalBot === true) {
+            cancelDisabledReason = "internal_bot_protected";
+          } else if (!isRunning) {
+            cancelDisabledReason = "not_running";
+          } else if (hostStatus === "offline" || hostStatus === "error") {
+            cancelDisabledReason = "host_offline";
+          } else if (!canMemberEditWs) {
+            cancelDisabledReason = "permission_denied";
+          } else if (!ag.activeTurnId) {
+            cancelDisabledReason = "missing_turn_id";
+          }
+          return {
+            ...ag,
+            ...(resolvedHostId ? { serverId: resolvedHostId } : {}),
+            canCancel: cancelDisabledReason === null,
+            cancelDisabledReason,
+          };
+        });
+
         return {
           ...wsGroup,
+          activeAgents: projectedActiveAgents,
           outgoingSummary,
           ...(resolvedHostId ? { hostId: resolvedHostId } : {}),
           ...(hostStatus ? { hostStatus } : {}),

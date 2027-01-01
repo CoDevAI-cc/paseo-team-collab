@@ -27,6 +27,7 @@ import {
   teamCollabBotsTaskDecisionsListRpc,
   teamCollabBotsTasksEventsSubscription,
   teamCollabBotsTriggerRunRpc,
+  teamCollabWorkspacesAgentCancelRpc,
   teamCollabHandoffCrossHostUnlockRpc,
   teamCollabModelRoutingPoolInspectRpc,
   teamCollabModelRoutingPreviewRpc,
@@ -192,7 +193,7 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
 
     expect(coreRpcs).toHaveLength(47);
     expect(coreSubs).toHaveLength(1);
-    expect(botRpcs).toHaveLength(76);
+    expect(botRpcs).toHaveLength(77);
     expect(botSubs).toHaveLength(2);
 
     const allContracts = [...coreContracts, ...botContracts];
@@ -211,7 +212,7 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
         );
       }
     }
-    expect(seenNames.size).toBe(126);
+    expect(seenNames.size).toBe(127);
 
     expect(teamCollabModelRoutingPoolInspectRpc.permissions).toEqual(["daemon.read"]);
     expect(teamCollabModelRoutingPreviewRpc.permissions).toEqual(["daemon.read"]);
@@ -219,6 +220,10 @@ describe("Paseo 0.22.1 & 0.22.2 compatibility", () => {
     expect(teamCollabRosterStatusRpc.permissions).toEqual(["daemon.read", "workspace.read"]);
     expect(teamCollabHandoffCrossHostUnlockRpc.permissions).toEqual(["workspace.manage"]);
     expect(teamCollabBotsTriggerRunRpc.permissions).toEqual(["automation.manage", "daemon.manage"]);
+    expect(teamCollabWorkspacesAgentCancelRpc.permissions).toEqual([
+      "workspace.write",
+      "hub.execute",
+    ]);
     expect(teamCollabSoundEventsSubscription.permissions).toEqual(["workspace.read"]);
     expect(teamCollabBotsTasksEventsSubscription.permissions).toEqual(["workspace.read"]);
     expect(teamCollabBotsDelegationFooterStateRpc.permissions).toEqual(["workspace.read"]);

@@ -16,7 +16,11 @@ import { BotStore } from "./server/bot-store.js";
 import { BotTaskService, pickTaskIdFromMetaAndLabels } from "./server/bot-task-service.js";
 import { BotTextOptimizer } from "./server/bot-text-optimizer.js";
 import { CacheWarmthInspector } from "./server/cache-warmth.js";
-import { CommandCenterWritesService } from "./server/command-center-writes.js";
+import {
+  BoundedIdempotencyCache,
+  CommandCenterWritesService,
+} from "./server/command-center-writes.js";
+import { executeWorkspaceAgentCancel } from "./server/workspace-agent-cancel.js";
 import { collectBranchChangedFiles } from "./server/cross-host-git.js";
 import { CrossHostHandoffCoordinator } from "./server/cross-host-handoff.js";
 import {
@@ -202,6 +206,7 @@ import {
   teamCollabBotsScheduleRerunRpc,
   teamCollabBotsScheduleToggleRpc,
   teamCollabBotsTopologyRpc,
+  teamCollabWorkspacesAgentCancelRpc,
   teamCollabBotsTriggerRunRpc,
   teamCollabBotsUpdateRpc,
   teamCollabBotsWebhookTestRpc,
@@ -3643,6 +3648,23 @@ export default function contribute(
     botTaskService.invalidateTaskCountsCache();
     invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;
+  });
+  const workspaceAgentCancelIdempotencyCache = new BoundedIdempotencyCache();
+  server.handle(teamCollabWorkspacesAgentCancelRpc, async (input, ctx) => {
+    await initialSettingsReady;
+    // Security redline: use request-scoped ctx.paseo ONLY — never fall back to background server.paseo.
+    const requestPaseo = ctx?.paseo ?? null;
+    return executeWorkspaceAgentCancel(input, requestPaseo, {
+      botStore,
+      usageLedger,
+      getSelfHostId: () => cachedHostId,
+      idempotencyCache: workspaceAgentCancelIdempotencyCache,
+      onCancelSuccess: () => {
+        botGraphService.invalidateTopologyCache();
+        botTaskService.invalidateTaskCountsCache();
+        invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
+      },
+    });
   });
   server.handle(teamCollabBotsGuardrailResetRpc, async (input, { paseo }) => {
     capturePaseo(paseo);

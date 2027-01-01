@@ -130,6 +130,8 @@ import type {
   TeamCollabBotsScheduleRerunOutput,
   TeamCollabBotsScheduleToggleInput,
   TeamCollabBotsScheduleToggleOutput,
+  TeamCollabWorkspacesAgentCancelInput,
+  TeamCollabWorkspacesAgentCancelOutput,
   TeamCollabBotsTriggerRunInput,
   TeamCollabBotsTriggerRunOutput,
   TeamCollabBotsDecisionConfirmInput,
@@ -440,6 +442,9 @@ export interface TeamCollabHostEntry {
   rerunBotSchedule?(
     input: TeamCollabBotsScheduleRerunInput,
   ): Promise<TeamCollabBotsScheduleRerunOutput>;
+  cancelWorkspaceAgent?(
+    input: TeamCollabWorkspacesAgentCancelInput,
+  ): Promise<TeamCollabWorkspacesAgentCancelOutput>;
   resetBotGuardrail?(
     input: TeamCollabBotsGuardrailResetInput,
   ): Promise<TeamCollabBotsGuardrailResetOutput>;
@@ -742,6 +747,9 @@ export interface RegisterTeamCollabHostInput {
   rerunBotSchedule?(
     input: TeamCollabBotsScheduleRerunInput,
   ): Promise<TeamCollabBotsScheduleRerunOutput>;
+  cancelWorkspaceAgent?(
+    input: TeamCollabWorkspacesAgentCancelInput,
+  ): Promise<TeamCollabWorkspacesAgentCancelOutput>;
   resetBotGuardrail?(
     input: TeamCollabBotsGuardrailResetInput,
   ): Promise<TeamCollabBotsGuardrailResetOutput>;
@@ -1252,6 +1260,7 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.triggerBotRun ? { triggerBotRun: entry.triggerBotRun } : {}),
     ...(entry.toggleBotSchedule ? { toggleBotSchedule: entry.toggleBotSchedule } : {}),
     ...(entry.rerunBotSchedule ? { rerunBotSchedule: entry.rerunBotSchedule } : {}),
+    ...(entry.cancelWorkspaceAgent ? { cancelWorkspaceAgent: entry.cancelWorkspaceAgent } : {}),
     ...(entry.resetBotGuardrail ? { resetBotGuardrail: entry.resetBotGuardrail } : {}),
     ...(entry.testBotWebhook ? { testBotWebhook: entry.testBotWebhook } : {}),
     ...(entry.updateBotThread ? { updateBotThread: entry.updateBotThread } : {}),
@@ -1828,6 +1837,9 @@ export function registerTeamCollabHost(
     ...(input.triggerBotRun ? { triggerBotRun: (i) => input.triggerBotRun!(i) } : {}),
     ...(input.toggleBotSchedule ? { toggleBotSchedule: (i) => input.toggleBotSchedule!(i) } : {}),
     ...(input.rerunBotSchedule ? { rerunBotSchedule: (i) => input.rerunBotSchedule!(i) } : {}),
+    ...(input.cancelWorkspaceAgent
+      ? { cancelWorkspaceAgent: (i) => input.cancelWorkspaceAgent!(i) }
+      : {}),
     ...(input.resetBotGuardrail ? { resetBotGuardrail: (i) => input.resetBotGuardrail!(i) } : {}),
     ...(input.testBotWebhook ? { testBotWebhook: (i) => input.testBotWebhook!(i) } : {}),
     ...(input.updateBotThread ? { updateBotThread: (i) => input.updateBotThread!(i) } : {}),

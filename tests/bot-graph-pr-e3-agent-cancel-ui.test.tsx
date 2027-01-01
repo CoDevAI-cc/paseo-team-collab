@@ -1,0 +1,423 @@
+import React, { act } from "react";
+import TestRenderer, { type ReactTestInstance } from "react-test-renderer";
+import type { PluginTheme } from "@getpaseo/plugin";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
+import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
+import enMessages from "../client/locales/en.json";
+import zhCN from "../client/locales/zh-CN.json";
+import { buildShowcaseBotTopology } from "../preview/showcase.js";
+import type {
+  TeamCollabWorkspacesAgentCancelInput,
+  TeamCollabWorkspacesAgentCancelOutput,
+} from "../shared/contracts.js";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const localeBox = vi.hoisted(() => ({ current: "zh-CN" as "en" | "zh-CN" }));
+
+function lookupLocale(
+  dict: Record<string, unknown>,
+  key: string,
+  params?: Record<string, string | number>,
+): string {
+  const parts = key.split(".");
+  let cursor: unknown = dict;
+  for (const part of parts) {
+    if (cursor && typeof cursor === "object" && part in (cursor as Record<string, unknown>)) {
+      cursor = (cursor as Record<string, unknown>)[part];
+    } else {
+      return key;
+    }
+  }
+  let text = typeof cursor === "string" ? cursor : key;
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      text = text.replaceAll(`{{${k}}}`, String(v));
+    }
+  }
+  return text;
+}
+
+vi.mock("@getpaseo/plugin/client", () => ({
+  openExternalUrl: vi.fn(async () => {}),
+  useHosts: () => [{ serverId: "mac-studio-01", label: "Acme Studio", status: "online" }],
+  useSettings: () => ({
+    status: "ready",
+    values: { webBaseUrl: "https://paseo.example.com" },
+    revision: "1",
+  }),
+  useTranslation: () => {
+    const dict = localeBox.current === "zh-CN" ? zhCN : enMessages;
+    return {
+      locale: localeBox.current,
+      t: (key: string, params?: Record<string, string | number>) =>
+        lookupLocale(dict as Record<string, unknown>, key, params),
+    };
+  },
+  defineTranslations: <T,>(cfg: T) => cfg,
+}));
+
+vi.mock("@getpaseo/plugin/client/ui", async () => {
+  const ReactMod = await import("react");
+  const RnMod = await import("react-native");
+  return {
+    Icon: ({ name }: { name?: string }) =>
+      ReactMod.createElement(RnMod.View, { testID: `icon-${name ?? "svg"}` }),
+    Loading: () => ReactMod.createElement(RnMod.View, { testID: "loading" }),
+    ScrollView: ({ children, ...rest }: Record<string, unknown> & { children?: React.ReactNode }) =>
+      ReactMod.createElement("MockScrollView", rest, children),
+    TextInput: (props: Record<string, unknown>) => ReactMod.createElement("MockTextInput", props),
+    Modal: Object.assign(
+      ({ children, open }: { open?: boolean; children?: React.ReactNode }) =>
+        open ? ReactMod.createElement(RnMod.View, { testID: "mock-modal" }, children) : null,
+      {
+        Content: ({ children, ...rest }: { children?: React.ReactNode }) =>
+          ReactMod.createElement(RnMod.View, rest, children),
+      },
+    ),
+    copyText: () => {},
+    useToast: () => ({ show: vi.fn() }),
+  };
+});
+
+const DARK_THEME: PluginTheme = {
+  colors: {
+    surface0: "#0e1116",
+    surface1: "#151a22",
+    surface2: "#1d2430",
+    border: "#2a3342",
+    foreground: "#f1f5f9",
+    foregroundMuted: "#94a3b8",
+    accent: "#58a6ff",
+    accentForeground: "#0b1220",
+    statusSuccess: "#34d399",
+    statusWarning: "#fbbf24",
+    statusDanger: "#f87171",
+  },
+} as PluginTheme;
+
+function collectText(node: ReactTestInstance): string {
+  return node
+    .findAll((n) => typeof n.type === "string" || n.children.length === 0)
+    .flatMap((n) => n.children)
+    .filter((c): c is string => typeof c === "string")
+    .join(" ");
+}
+
+function findByTestId(root: ReactTestInstance, testID: string): ReactTestInstance {
+  const match = root.findAll((n) => n.props?.testID === testID)[0];
+  if (!match) throw new Error(`Missing testID: ${testID}`);
+  return match;
+}
+
+describe("PR-E3 workspace agent cancel UI", () => {
+  beforeEach(() => {
+    localeBox.current = "zh-CN";
+    resetTeamCollabHostRegistry();
+  });
+
+  afterEach(() => {
+    resetTeamCollabHostRegistry();
+  });
+
+  it("opens normal confirmation modal, accepts reason, sends expectedTurnId + idempotencyKey, and refreshes on success", async () => {
+    const calls: TeamCollabWorkspacesAgentCancelInput[] = [];
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      cancelWorkspaceAgent: async (input) => {
+        calls.push(input);
+        return {
+          ok: true,
+          workspaceId: input.workspaceId,
+          agentId: input.agentId,
+          serverId: input.serverId ?? "mac-studio-01",
+          cancelledTurnId: input.expectedTurnId,
+          replayed: false,
+          code: "ok",
+        } satisfies TeamCollabWorkspacesAgentCancelOutput;
+      },
+    });
+
+    const topo = buildShowcaseBotTopology("mac-studio-01", {
+      density: "cc_v3",
+      mode: "live",
+    });
+    const baseCleanWs = topo.workspaceGroups.find((w) => w.isDirty === false)!;
+    const runningAg = {
+      ...baseCleanWs.activeAgents[0]!,
+      runtimeStatus: "running" as const,
+      activeTurnId: "turn-clean-1",
+      canCancel: true,
+      cancelDisabledReason: null,
+      serverId: "mac-studio-01",
+    };
+    const cleanWs = {
+      ...baseCleanWs,
+      activeAgents: [runningAg],
+    };
+    const onRefresh = vi.fn();
+    const onToast = vi.fn();
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "workspace", workspace: cleanWs }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topo}
+          flow={null}
+          wideDesktop
+          theme={DARK_THEME}
+          layout={{ width: 1440, height: 900, platform: "web" } as never}
+          onClose={vi.fn()}
+          onOpenTaskFlow={vi.fn()}
+          onLocateInTopology={vi.fn()}
+          onPermissionCompleted={onRefresh}
+          onToast={onToast}
+        />,
+      );
+    });
+
+    const btn = findByTestId(tree.root, `ws-agent-cancel-btn-${runningAg.agentId}`);
+    expect(btn.props.disabled).toBe(false);
+
+    await act(async () => {
+      btn.props.onPress();
+    });
+
+    const modalText = collectText(findByTestId(tree.root, "ws-agent-cancel-modal-body"));
+    expect(modalText).toContain("仅中断当前回合，保留代理与会话历史");
+
+    const reasonInput = findByTestId(tree.root, "ws-agent-cancel-reason-input");
+    await act(async () => {
+      reasonInput.props.onChangeText("测试中断原因");
+    });
+
+    const confirmBtn = findByTestId(tree.root, "ws-agent-cancel-confirm-btn");
+    await act(async () => {
+      confirmBtn.props.onPress();
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      workspaceId: cleanWs.workspaceId,
+      agentId: runningAg.agentId,
+      actorMemberId: "alice",
+      expectedTurnId: runningAg.activeTurnId,
+      confirmDirty: false,
+      reason: "测试中断原因",
+    });
+    expect(calls[0]!.idempotencyKey.length).toBeGreaterThan(5);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(onToast).toHaveBeenCalledWith(expect.objectContaining({ tone: "ok" }));
+  });
+
+  it("handles dirty_confirmation_required (and unknown dirty) with fresh idempotencyKey and explicit ack", async () => {
+    const calls: TeamCollabWorkspacesAgentCancelInput[] = [];
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      cancelWorkspaceAgent: async (input) => {
+        calls.push(input);
+        if (!input.confirmDirty) {
+          return {
+            ok: false,
+            workspaceId: input.workspaceId,
+            agentId: input.agentId,
+            serverId: "mac-studio-01",
+            cancelledTurnId: "",
+            replayed: false,
+            code: "dirty_confirmation_required",
+            isDirty: null,
+            dirtyUnknown: true,
+            dirtyFileCount: null,
+            dirtyFiles: [],
+            dirtyReason: "probe_timeout_or_unavailable",
+          };
+        }
+        return {
+          ok: true,
+          workspaceId: input.workspaceId,
+          agentId: input.agentId,
+          serverId: "mac-studio-01",
+          cancelledTurnId: input.expectedTurnId,
+          replayed: false,
+          code: "ok",
+        };
+      },
+    });
+
+    const topo = buildShowcaseBotTopology("mac-studio-01", {
+      density: "cc_v3",
+      mode: "live",
+    });
+    const unknownWs = {
+      ...topo.workspaceGroups.find((w) => w.workspaceId === "ws-cc-01")!,
+      isDirty: undefined,
+    };
+    const runningAg = unknownWs.activeAgents[0]!;
+    const readyAg = {
+      ...runningAg,
+      runtimeStatus: "running" as const,
+      canCancel: true,
+      cancelDisabledReason: null,
+      activeTurnId: "turn-unk-1",
+    };
+    const ws = { ...unknownWs, activeAgents: [readyAg] };
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "workspace", workspace: ws }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topo}
+          flow={null}
+          wideDesktop
+          theme={DARK_THEME}
+          layout={{ width: 1440, height: 900, platform: "web" } as never}
+          onClose={vi.fn()}
+          onOpenTaskFlow={vi.fn()}
+          onLocateInTopology={vi.fn()}
+          onPermissionCompleted={vi.fn()}
+        />,
+      );
+    });
+
+    await act(async () => {
+      findByTestId(tree.root, `ws-agent-cancel-btn-${readyAg.agentId}`).props.onPress();
+    });
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.onPress();
+    });
+
+    // Server returned dirty_unknown warning — confirm button must be disabled until ack toggled
+    expect(findByTestId(tree.root, "ws-agent-cancel-dirty-unknown-banner")).toBeTruthy();
+    expect(findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.disabled).toBe(true);
+
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-dirty-ack-toggle").props.onPress();
+    });
+    expect(findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.disabled).toBe(false);
+
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.onPress();
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.confirmDirty).toBe(false);
+    expect(calls[1]!.confirmDirty).toBe(true);
+    expect(calls[1]!.idempotencyKey).not.toBe(calls[0]!.idempotencyKey);
+  });
+
+  it("disables cancel button for host_offline, permission_denied, and internal_bot_protected, and surfaces turn_conflict error", async () => {
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      cancelWorkspaceAgent: async () => ({
+        ok: false,
+        workspaceId: "ws-conflict",
+        agentId: "ag-conflict",
+        serverId: "mac-studio-01",
+        cancelledTurnId: "",
+        replayed: false,
+        code: "turn_conflict",
+        currentTurnId: "turn-new",
+      }),
+    });
+
+    const topo = buildShowcaseBotTopology("mac-studio-01", {
+      density: "cc_v3",
+      mode: "live",
+    });
+    const baseWs = topo.workspaceGroups[0]!;
+    const baseAg = baseWs.activeAgents[0]!;
+    const mixedWs = {
+      ...baseWs,
+      isDirty: false,
+      activeAgents: [
+        {
+          ...baseAg,
+          agentId: "ag-offline",
+          runtimeStatus: "running" as const,
+          activeTurnId: "t1",
+          canCancel: false,
+          cancelDisabledReason: "host_offline" as const,
+        },
+        {
+          ...baseAg,
+          agentId: "ag-perm",
+          runtimeStatus: "running" as const,
+          activeTurnId: "t2",
+          canCancel: false,
+          cancelDisabledReason: "permission_denied" as const,
+        },
+        {
+          ...baseAg,
+          agentId: "ag-internal",
+          runtimeStatus: "running" as const,
+          activeTurnId: "t3",
+          canCancel: false,
+          cancelDisabledReason: "internal_bot_protected" as const,
+        },
+        {
+          ...baseAg,
+          agentId: "ag-conflict",
+          runtimeStatus: "running" as const,
+          activeTurnId: "t-old",
+          canCancel: true,
+          cancelDisabledReason: null,
+        },
+      ],
+    };
+
+    const onRefresh = vi.fn();
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "workspace", workspace: mixedWs }}
+          hostId="mac-studio-01"
+          actorMemberId="alice"
+          topology={topo}
+          flow={null}
+          wideDesktop
+          theme={DARK_THEME}
+          layout={{ width: 1440, height: 900, platform: "web" } as never}
+          onClose={vi.fn()}
+          onOpenTaskFlow={vi.fn()}
+          onLocateInTopology={vi.fn()}
+          onPermissionCompleted={onRefresh}
+        />,
+      );
+    });
+
+    expect(findByTestId(tree.root, "ws-agent-cancel-btn-ag-offline").props.disabled).toBe(true);
+    expect(findByTestId(tree.root, "ws-agent-cancel-btn-ag-perm").props.disabled).toBe(true);
+    expect(findByTestId(tree.root, "ws-agent-cancel-btn-ag-internal").props.disabled).toBe(true);
+
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-btn-ag-conflict").props.onPress();
+    });
+    await act(async () => {
+      findByTestId(tree.root, "ws-agent-cancel-confirm-btn").props.onPress();
+    });
+
+    const errBanner = collectText(findByTestId(tree.root, "ws-agent-cancel-error-banner"));
+    expect(errBanner).toContain("代理已进入新回合，请刷新后重试");
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+});

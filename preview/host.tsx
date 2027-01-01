@@ -2035,6 +2035,77 @@ export function initShowcaseHostRegistry(): void {
           replayed: false,
         };
       },
+      cancelWorkspaceAgent: async (input) => {
+        if (input.workspaceId === "ws-cc-06" || input.workspaceId === "ws-cc-10") {
+          return {
+            ok: false,
+            workspaceId: input.workspaceId,
+            agentId: input.agentId,
+            serverId: input.serverId ?? "build-node-02",
+            cancelledTurnId: "",
+            replayed: false,
+            code: "host_offline" as const,
+            message: "Target host is offline (offline).",
+          };
+        }
+        if (
+          (input.workspaceId === "ws-cc-02" || input.workspaceId === "ws-cc-05") &&
+          !input.confirmDirty
+        ) {
+          return {
+            ok: false,
+            workspaceId: input.workspaceId,
+            agentId: input.agentId,
+            serverId: input.serverId ?? "mac-studio-01",
+            cancelledTurnId: "",
+            replayed: false,
+            code: "dirty_confirmation_required" as const,
+            message: "Workspace has uncommitted changes. Explicit confirmation is required.",
+            isDirty: true,
+            dirtyUnknown: false,
+            dirtyFileCount: 3,
+            dirtyFiles: ["src/checkout/retry.ts", "src/checkout/state.ts", "tests/retry.test.ts"],
+            dirtyReason: null,
+            currentTurnId: input.expectedTurnId,
+          };
+        }
+        if (input.workspaceId === "ws-cc-01" && !input.confirmDirty) {
+          return {
+            ok: false,
+            workspaceId: input.workspaceId,
+            agentId: input.agentId,
+            serverId: input.serverId ?? "mac-studio-01",
+            cancelledTurnId: "",
+            replayed: false,
+            code: "dirty_confirmation_required" as const,
+            message:
+              "Unable to verify working tree cleanliness. Explicit confirmation is required.",
+            isDirty: null,
+            dirtyUnknown: true,
+            dirtyFileCount: null,
+            dirtyFiles: [],
+            dirtyReason: "probe_timeout_or_unavailable",
+            currentTurnId: input.expectedTurnId,
+          };
+        }
+        return {
+          ok: true,
+          workspaceId: input.workspaceId,
+          agentId: input.agentId,
+          serverId: input.serverId ?? hostId,
+          cancelledTurnId: input.expectedTurnId,
+          replayed: false,
+          code: "ok" as const,
+          message: null,
+          isDirty: input.workspaceId === "ws-cc-02" || input.workspaceId === "ws-cc-05",
+          dirtyUnknown: input.workspaceId === "ws-cc-01",
+          dirtyFileCount:
+            input.workspaceId === "ws-cc-02" || input.workspaceId === "ws-cc-05" ? 3 : 0,
+          dirtyFiles: [],
+          dirtyReason: null,
+          currentTurnId: input.expectedTurnId,
+        };
+      },
       resetBotGuardrail: async (input) => {
         const brain = buildShowcaseBotBrain(input.botId);
         return {

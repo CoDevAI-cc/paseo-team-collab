@@ -6,6 +6,7 @@ import {
   sanitizeRelatedPrUrl,
   type BotGraphOrgArchetype,
   type BotGraphRootTaskChoice,
+  type BotGraphTopologyAgentSummary,
   type BotGraphTopologyBotNode,
   type BotGraphTopologyEdge,
   type BotGraphTopologyMemberNode,
@@ -66,6 +67,7 @@ import {
   type LiveGraphEdgePath,
 } from "./bot-graph-live-model.js";
 import { formatWorkspaceLabel } from "./bot-topology-view.js";
+import { getAgentCancelDisabledReasonLabelKey } from "./workspace-agent-cancel-modal.js";
 import {
   translateCount,
   useTeamCollabTranslation,
@@ -115,6 +117,10 @@ export interface BotGraphLiveViewProps {
   onOpenBotSchedules(bot: BotGraphTopologyBotNode): void;
   onOpenBotWorkspaces?(bot: BotGraphTopologyBotNode): void;
   onOpenBotBlockedTasks?(bot: BotGraphTopologyBotNode): void;
+  onRequestCancelAgent?(
+    workspace: BotGraphTopologyWorkspaceGroup,
+    agent: BotGraphTopologyAgentSummary,
+  ): void;
   onOpenBlockedForRoot?(choice: BotGraphRootTaskChoice): void;
   onOpenRootTask(rootTaskId: string): void;
   onJumpToTriggers(): void;
@@ -360,6 +366,7 @@ export function BotGraphLiveView({
   onOpenBotSchedules,
   onOpenBotWorkspaces,
   onOpenBotBlockedTasks,
+  onRequestCancelAgent,
   onOpenBlockedForRoot,
   onOpenRootTask,
   onJumpToTriggers,
@@ -1339,49 +1346,133 @@ export function BotGraphLiveView({
       });
     }
 
+    const primaryRunningAgent =
+      wg.activeAgents.find(
+        (ag) =>
+          (ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing") &&
+          ag.canCancel === true,
+      ) ??
+      wg.activeAgents.find(
+        (ag) => ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing",
+      ) ??
+      null;
+    const cancelDisabledReasonKey =
+      primaryRunningAgent && primaryRunningAgent.canCancel !== true
+        ? getAgentCancelDisabledReasonLabelKey(primaryRunningAgent.cancelDisabledReason)
+        : null;
+    const canTriggerCancel = Boolean(
+      onRequestCancelAgent &&
+      primaryRunningAgent &&
+      primaryRunningAgent.canCancel === true &&
+      primaryRunningAgent.activeTurnId,
+    );
+    const showCardCancelAction = Boolean(onRequestCancelAgent && primaryRunningAgent);
+    const cardCancelBg = blendOpaqueColor(theme.colors.surface0, theme.colors.statusWarning, 0.12);
+    const cardCancelFg = ensureContrastColor(theme.colors.statusWarning, cardCancelBg, 4.5);
+
     return (
-      <Pressable
+      <View
         key={wg.nodeKey}
-        testID={`bot-live-ws-card-${wg.workspaceId ?? wg.nodeKey}`}
-        accessibilityRole="button"
-        onPress={() => onSelect({ kind: "workspace", workspace: wg })}
-        style={({ pressed }) => [
+        style={[
           styles.itemCard,
           { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-          pressed && { backgroundColor: theme.colors.surface2 },
         ]}
       >
-        <View style={styles.itemTop}>
-          <Text
-            numberOfLines={1}
-            style={[styles.itemTitle, styles.wsMonoTitle, { color: theme.colors.foreground }]}
-          >
-            {fullLabel}
-          </Text>
-          <View
-            style={[
-              styles.stagePill,
-              { backgroundColor: statusBg, borderColor: withColorAlpha(statusColor, 0.3) },
-            ]}
-          >
-            <Text style={[styles.stagePillText, { color: statusColor }]}>{statusText}</Text>
+        <Pressable
+          testID={`bot-live-ws-card-${wg.workspaceId ?? wg.nodeKey}`}
+          accessibilityRole="button"
+          onPress={() => onSelect({ kind: "workspace", workspace: wg })}
+          style={({ pressed }) => [pressed && { opacity: 0.8 }]}
+        >
+          <View style={styles.itemTop}>
+            <Text
+              numberOfLines={1}
+              style={[styles.itemTitle, styles.wsMonoTitle, { color: theme.colors.foreground }]}
+            >
+              {fullLabel}
+            </Text>
+            <View
+              style={[
+                styles.stagePill,
+                { backgroundColor: statusBg, borderColor: withColorAlpha(statusColor, 0.3) },
+              ]}
+            >
+              <Text style={[styles.stagePillText, { color: statusColor }]}>{statusText}</Text>
+            </View>
           </View>
-        </View>
-        <View style={styles.itemMetaRow}>
-          <Text
-            numberOfLines={1}
-            style={[styles.itemMetaText, { color: theme.colors.foregroundMuted }]}
-          >
-            {ownerName ? t("botGraph.liveWsOwnerPrefix", { owner: ownerName }) : "—"}
-          </Text>
-          <Text
-            numberOfLines={1}
-            style={[styles.itemMetaText, styles.tabular, { color: theme.colors.foregroundMuted }]}
-          >
-            {agentSummary}
-          </Text>
-        </View>
-      </Pressable>
+          <View style={styles.itemMetaRow}>
+            <Text
+              numberOfLines={1}
+              style={[styles.itemMetaText, { color: theme.colors.foregroundMuted }]}
+            >
+              {ownerName ? t("botGraph.liveWsOwnerPrefix", { owner: ownerName }) : "—"}
+            </Text>
+            <Text
+              numberOfLines={1}
+              style={[styles.itemMetaText, styles.tabular, { color: theme.colors.foregroundMuted }]}
+            >
+              {agentSummary}
+            </Text>
+          </View>
+        </Pressable>
+        {showCardCancelAction && primaryRunningAgent ? (
+          <View style={{ flexDirection: "row", justifyContent: "flex-end", marginTop: 6 }}>
+            <Pressable
+              testID={`bot-live-ws-cancel-${wg.workspaceId ?? wg.nodeKey}`}
+              accessibilityRole="button"
+              accessibilityLabel={
+                !canTriggerCancel && cancelDisabledReasonKey
+                  ? `${t("botGraph.wsAgentCancelAction")}: ${t(cancelDisabledReasonKey)}`
+                  : t("botGraph.wsAgentCancelAction")
+              }
+              accessibilityState={{ disabled: !canTriggerCancel }}
+              disabled={!canTriggerCancel}
+              ref={(node) => {
+                if (Platform.OS === "web") {
+                  setWebElementTitle(
+                    node,
+                    !canTriggerCancel && cancelDisabledReasonKey
+                      ? t(cancelDisabledReasonKey)
+                      : undefined,
+                  );
+                }
+              }}
+              onPress={() => onRequestCancelAgent?.(wg, primaryRunningAgent)}
+              style={[
+                {
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  borderWidth: 1,
+                  borderRadius: 6,
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderColor: canTriggerCancel
+                    ? withColorAlpha(theme.colors.statusWarning, 0.45)
+                    : theme.colors.border,
+                  backgroundColor: canTriggerCancel ? cardCancelBg : theme.colors.surface1,
+                  opacity: canTriggerCancel ? 1 : 0.5,
+                },
+              ]}
+            >
+              <Icon
+                name="Square"
+                size={10}
+                color={canTriggerCancel ? cardCancelFg : theme.colors.foregroundMuted}
+              />
+              <Text
+                style={{
+                  fontSize: 10,
+                  fontWeight: canTriggerCancel ? "500" : "400",
+                  color: canTriggerCancel ? cardCancelFg : theme.colors.foregroundMuted,
+                }}
+              >
+                {t("botGraph.wsAgentCancelAction")}
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
     );
   };
 

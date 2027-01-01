@@ -316,6 +316,17 @@ export const BotGraphWorkspaceConcurrencySchema = z.object({
 });
 export type BotGraphWorkspaceConcurrency = z.infer<typeof BotGraphWorkspaceConcurrencySchema>;
 
+export const BotGraphAgentCancelDisabledReasonSchema = z.enum([
+  "not_running",
+  "host_offline",
+  "permission_denied",
+  "internal_bot_protected",
+  "missing_turn_id",
+]);
+export type BotGraphAgentCancelDisabledReason = z.infer<
+  typeof BotGraphAgentCancelDisabledReasonSchema
+>;
+
 export const BotGraphTopologyAgentSummarySchema = z.object({
   nodeKey: z.string().min(1),
   agentId: z.string().min(1),
@@ -331,6 +342,11 @@ export const BotGraphTopologyAgentSummarySchema = z.object({
   model: z.string().nullable().optional(),
   thinkingOptionId: z.string().nullable().optional(),
   startedAt: z.string().nullable().optional(),
+  activeTurnId: z.string().nullable().optional(),
+  canCancel: z.boolean().optional(),
+  cancelDisabledReason: BotGraphAgentCancelDisabledReasonSchema.nullable().optional(),
+  isInternalBot: z.boolean().optional(),
+  serverId: z.string().nullable().optional(),
   callerBotId: z.string().nullable().optional(),
   requester: z.string().nullable().optional(),
   sourceThreadId: z.string().nullable().optional(),
