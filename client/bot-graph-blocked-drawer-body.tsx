@@ -6,17 +6,74 @@ import type {
   BotGraphTopologyBotNode,
   BotGraphTopologyPayload,
   BotGraphTopologyTaskNode,
+  CommandCenterErrorCode,
 } from "../shared/contracts.js";
 import { ensureContrastColor, pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
-import {
-  createCommandCenterIdempotencyKey,
-  extractCommandCenterErrorCode,
-  resolveCommandCenterErrorMessageKey,
-} from "./bot-command-center-theme.js";
 import { getBotTaskStatusLabelKey } from "./bot-task-timeline-card.js";
 import { getTeamCollabHostEntry, openHostBotWorkbench } from "./host-registry.js";
 import { useTeamCollabTranslation } from "./messages.js";
+
+const KNOWN_ERROR_CODE_KEYS: Readonly<
+  Record<
+    CommandCenterErrorCode,
+    | "botGraph.errConflictStaleVersion"
+    | "botGraph.errConflictAlreadySettled"
+    | "botGraph.errConflictIdempotencyMismatch"
+    | "botGraph.errPermissionDenied"
+    | "botGraph.errInvalidTargetBot"
+    | "botGraph.errInvalidIconKey"
+    | "botGraph.errNotFound"
+  >
+> = Object.freeze({
+  CONFLICT_STALE_VERSION: "botGraph.errConflictStaleVersion",
+  CONFLICT_ALREADY_SETTLED: "botGraph.errConflictAlreadySettled",
+  CONFLICT_IDEMPOTENCY_MISMATCH: "botGraph.errConflictIdempotencyMismatch",
+  PERMISSION_DENIED: "botGraph.errPermissionDenied",
+  INVALID_TARGET_BOT: "botGraph.errInvalidTargetBot",
+  INVALID_ICON_KEY: "botGraph.errInvalidIconKey",
+  NOT_FOUND: "botGraph.errNotFound",
+});
+
+function extractCommandCenterErrorCode(err: unknown): CommandCenterErrorCode | null {
+  if (err && typeof err === "object") {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string" && Object.hasOwn(KNOWN_ERROR_CODE_KEYS, code)) {
+      return code as CommandCenterErrorCode;
+    }
+    const cause = (err as { cause?: unknown }).cause;
+    if (cause && typeof cause === "object") {
+      const causeCode = (cause as { code?: unknown }).code;
+      if (typeof causeCode === "string" && Object.hasOwn(KNOWN_ERROR_CODE_KEYS, causeCode)) {
+        return causeCode as CommandCenterErrorCode;
+      }
+    }
+  }
+  const message = err instanceof Error ? err.message : String(err ?? "");
+  const codes = Object.keys(KNOWN_ERROR_CODE_KEYS) as CommandCenterErrorCode[];
+  return codes.find((code) => message.includes(code)) ?? null;
+}
+
+function resolveCommandCenterErrorMessageKey(err: unknown): string | null {
+  const code = extractCommandCenterErrorCode(err);
+  return code ? KNOWN_ERROR_CODE_KEYS[code] : null;
+}
+
+let blockedIdempotencyCounter = 0;
+function createCommandCenterIdempotencyKey(prefix: string): string {
+  blockedIdempotencyCounter += 1;
+  const cryptoApi = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (cryptoApi && typeof cryptoApi.randomUUID === "function") {
+    try {
+      return `${prefix}_${cryptoApi.randomUUID()}`.slice(0, 128);
+    } catch {
+      // Fallback to monotonic key below
+    }
+  }
+  const ts = Date.now().toString(36);
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${ts}_${blockedIdempotencyCounter}_${rand}`.slice(0, 128);
+}
 
 export interface PendingBlockedRetryEntry {
   readonly hostId: string;
