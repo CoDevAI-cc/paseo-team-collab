@@ -3597,7 +3597,7 @@
     "liveWsElapsedLabel": "Running {{duration}}",
     "liveWsModelLabel": "Model",
     "liveWsConcurrency": "{{running}}/{{total}} active",
-    "liveWsConcurrencyGlobal": "{{running}}/{{total}} active · {{global}} total",
+    "liveWsConcurrencyGlobal": "{{running}}/{{total}} active · {{global}} overall",
     "liveWsHostOnline": "Online",
     "liveWsHostOffline": "Offline",
     "liveWsHostError": "Host error",

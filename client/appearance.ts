@@ -97,6 +97,12 @@ export function computeContrastRatio(colorA: string, colorB: string): number | n
   return contrastRatioFromRgb(rgbA, rgbB);
 }
 
+export function isLightSurface(color: string | null | undefined): boolean {
+  const rgb = parseColorRgb(color);
+  if (!rgb) return false;
+  return relativeLuminance(rgb) >= 0.5;
+}
+
 function rgbToHex(rgb: RgbTuple): string {
   const toHex = (c: number) =>
     Math.min(255, Math.max(0, Math.round(c)))

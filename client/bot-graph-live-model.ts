@@ -116,6 +116,10 @@ export function getWorkspacePrStateLabelKey(
   return "botGraph.liveWsPrClosed";
 }
 
+function toFiniteNumber(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
 export function clampCanvasPan(params: {
   x: number;
   y: number;
@@ -126,16 +130,22 @@ export function clampCanvasPan(params: {
   viewportHeight: number;
 }): { x: number; y: number } {
   const safeZoom = clampCanvasZoom(params.zoom);
-  const scaledW = Math.max(0, params.layoutWidth * safeZoom);
-  const scaledH = Math.max(0, params.layoutHeight * safeZoom);
-  const vpW = params.viewportWidth > 0 ? params.viewportWidth : scaledW;
-  const vpH = params.viewportHeight > 0 ? params.viewportHeight : scaledH;
-  const minX = -Math.round(Math.max(120, scaledW * 0.6));
+  const safeLayoutW = Math.max(0, toFiniteNumber(params.layoutWidth, 0));
+  const safeLayoutH = Math.max(0, toFiniteNumber(params.layoutHeight, 0));
+  const scaledW = Math.max(0, safeLayoutW * safeZoom);
+  const scaledH = Math.max(0, safeLayoutH * safeZoom);
+  const rawVpW = toFiniteNumber(params.viewportWidth, 0);
+  const rawVpH = toFiniteNumber(params.viewportHeight, 0);
+  const vpW = rawVpW > 0 ? rawVpW : scaledW;
+  const vpH = rawVpH > 0 ? rawVpH : scaledH;
+  // Lower bound stays >= 0 so zooming/panning never pushes column headers or left nodes
+  // past the scrollable top/left origin where the user cannot scroll back.
+  const minX = 0;
   const maxX = Math.round(Math.max(120, vpW * 0.6));
-  const minY = -Math.round(Math.max(120, scaledH * 0.6));
+  const minY = 0;
   const maxY = Math.round(Math.max(120, vpH * 0.6));
-  const safeX = Number.isFinite(params.x) ? params.x : 0;
-  const safeY = Number.isFinite(params.y) ? params.y : 0;
+  const safeX = toFiniteNumber(params.x, 0);
+  const safeY = toFiniteNumber(params.y, 0);
   return {
     x: Math.round(Math.min(maxX, Math.max(minX, safeX))),
     y: Math.round(Math.min(maxY, Math.max(minY, safeY))),
@@ -149,10 +159,12 @@ export function computeCanvasSpacerSize(params: {
   pan: { x: number; y: number };
 }): { width: number; height: number } {
   const safeZoom = clampCanvasZoom(params.zoom);
-  const baseW = Math.max(0, Math.round(params.layoutWidth * safeZoom));
-  const baseH = Math.max(0, Math.round(params.layoutHeight * safeZoom));
-  const extraX = Math.max(0, Math.round(params.pan.x));
-  const extraY = Math.max(0, Math.round(params.pan.y));
+  const safeLayoutW = Math.max(0, toFiniteNumber(params.layoutWidth, 0));
+  const safeLayoutH = Math.max(0, toFiniteNumber(params.layoutHeight, 0));
+  const baseW = Math.max(0, Math.round(safeLayoutW * safeZoom));
+  const baseH = Math.max(0, Math.round(safeLayoutH * safeZoom));
+  const extraX = Math.max(0, Math.round(toFiniteNumber(params.pan?.x, 0)));
+  const extraY = Math.max(0, Math.round(toFiniteNumber(params.pan?.y, 0)));
   return {
     width: baseW + extraX,
     height: baseH + extraY,
@@ -165,42 +177,74 @@ export function computeZoomAroundPoint(params: {
   prevPan: { x: number; y: number };
   anchorX: number;
   anchorY: number;
+  scrollLeft?: number;
+  scrollTop?: number;
   layoutWidth: number;
   layoutHeight: number;
   viewportWidth: number;
   viewportHeight: number;
-}): { zoom: number; pan: { x: number; y: number } } {
+}): { zoom: number; pan: { x: number; y: number }; scroll: { x: number; y: number } } {
   const prevZoom = clampCanvasZoom(params.prevZoom);
   const nextZoom = clampCanvasZoom(params.nextZoom);
+  const curScrollX = Math.max(0, toFiniteNumber(params.scrollLeft, 0));
+  const curScrollY = Math.max(0, toFiniteNumber(params.scrollTop, 0));
+  const safePrevPanX = Math.max(0, toFiniteNumber(params.prevPan?.x, 0));
+  const safePrevPanY = Math.max(0, toFiniteNumber(params.prevPan?.y, 0));
+  const safeAnchorX = toFiniteNumber(params.anchorX, curScrollX);
+  const safeAnchorY = toFiniteNumber(params.anchorY, curScrollY);
   if (Math.abs(nextZoom - prevZoom) < 0.0001) {
     return {
       zoom: prevZoom,
       pan: clampCanvasPan({
-        x: params.prevPan.x,
-        y: params.prevPan.y,
+        x: safePrevPanX,
+        y: safePrevPanY,
         layoutWidth: params.layoutWidth,
         layoutHeight: params.layoutHeight,
         zoom: prevZoom,
         viewportWidth: params.viewportWidth,
         viewportHeight: params.viewportHeight,
       }),
+      scroll: { x: Math.round(curScrollX), y: Math.round(curScrollY) },
     };
   }
-  const worldX = (params.anchorX - params.prevPan.x) / prevZoom;
-  const worldY = (params.anchorY - params.prevPan.y) / prevZoom;
-  const rawPanX = params.anchorX - worldX * nextZoom;
-  const rawPanY = params.anchorY - worldY * nextZoom;
+  const vpAnchorX = safeAnchorX - curScrollX;
+  const vpAnchorY = safeAnchorY - curScrollY;
+  const worldX = (safeAnchorX - safePrevPanX) / prevZoom;
+  const worldY = (safeAnchorY - safePrevPanY) / prevZoom;
+  const desiredContentX = worldX * nextZoom - vpAnchorX;
+  const desiredContentY = worldY * nextZoom - vpAnchorY;
+
+  let nextScrollX = 0;
+  let nextPanX = 0;
+  if (desiredContentX >= 0) {
+    nextScrollX = Math.round(desiredContentX);
+    nextPanX = 0;
+  } else {
+    nextScrollX = 0;
+    nextPanX = Math.round(-desiredContentX);
+  }
+  let nextScrollY = 0;
+  let nextPanY = 0;
+  if (desiredContentY >= 0) {
+    nextScrollY = Math.round(desiredContentY);
+    nextPanY = 0;
+  } else {
+    nextScrollY = 0;
+    nextPanY = Math.round(-desiredContentY);
+  }
+
   return {
     zoom: nextZoom,
     pan: clampCanvasPan({
-      x: rawPanX,
-      y: rawPanY,
+      x: nextPanX,
+      y: nextPanY,
       layoutWidth: params.layoutWidth,
       layoutHeight: params.layoutHeight,
       zoom: nextZoom,
       viewportWidth: params.viewportWidth,
       viewportHeight: params.viewportHeight,
     }),
+    scroll: { x: Math.max(0, nextScrollX), y: Math.max(0, nextScrollY) },
   };
 }
 
@@ -217,27 +261,47 @@ export function computeEdgePreviewPosition(params: {
   viewportHeight: number;
   scrollLeft: number;
   scrollTop: number;
+  stageOffsetX?: number;
+  stageOffsetY?: number;
   canvasZoom: number;
   canvasPan: { x: number; y: number };
   previewHeight: number;
   nodeRects: readonly LiveGraphNodeRect[];
   margin?: number;
 }): EdgePreviewPlacement {
-  const margin = params.margin ?? 8;
-  const vpW = Math.max(240, params.viewportWidth);
-  const vpH = Math.max(180, params.viewportHeight);
+  const margin = Math.max(0, toFiniteNumber(params.margin, 8));
+  const vpW = Math.max(240, toFiniteNumber(params.viewportWidth, 240));
+  const vpH = Math.max(180, toFiniteNumber(params.viewportHeight, 180));
+  const safeZoom = clampCanvasZoom(params.canvasZoom);
+  const safePanX = toFiniteNumber(params.canvasPan?.x, 0);
+  const safePanY = toFiniteNumber(params.canvasPan?.y, 0);
+  const safeScrollX = Math.max(0, toFiniteNumber(params.scrollLeft, 0));
+  const safeScrollY = Math.max(0, toFiniteNumber(params.scrollTop, 0));
+  const safeOffsetX = toFiniteNumber(params.stageOffsetX, 0);
+  const safeOffsetY = toFiniteNumber(params.stageOffsetY, 0);
+  const safeMidX = toFiniteNumber(params.edgeMidX, 0);
+  const safeMidY = toFiniteNumber(params.edgeMidY, 0);
   const previewWidth = vpW < 1060 ? Math.min(220, vpW - margin * 2) : 244;
-  const previewHeight = Math.max(48, params.previewHeight);
-  const anchorX = params.edgeMidX * params.canvasZoom + params.canvasPan.x - params.scrollLeft;
-  const anchorY = params.edgeMidY * params.canvasZoom + params.canvasPan.y - params.scrollTop;
+  const previewHeight = Math.max(48, toFiniteNumber(params.previewHeight, 64));
+  const anchorX = safeMidX * safeZoom + safePanX + safeOffsetX - safeScrollX;
+  const anchorY = safeMidY * safeZoom + safePanY + safeOffsetY - safeScrollY;
 
   const badgePadY = LIVE_NODE_PORT_BADGE_OVERHANG_Y + 4;
   const vpNodes = params.nodeRects.map((r) => ({
-    left: r.x * params.canvasZoom + params.canvasPan.x - params.scrollLeft - 4,
-    right: (r.x + r.width) * params.canvasZoom + params.canvasPan.x - params.scrollLeft + 4,
-    top: r.y * params.canvasZoom + params.canvasPan.y - params.scrollTop - badgePadY,
+    left: toFiniteNumber(r.x, 0) * safeZoom + safePanX + safeOffsetX - safeScrollX - 4,
+    right:
+      (toFiniteNumber(r.x, 0) + Math.max(0, toFiniteNumber(r.width, 0))) * safeZoom +
+      safePanX +
+      safeOffsetX -
+      safeScrollX +
+      4,
+    top: toFiniteNumber(r.y, 0) * safeZoom + safePanY + safeOffsetY - safeScrollY - badgePadY,
     bottom:
-      (r.y + r.height) * params.canvasZoom + params.canvasPan.y - params.scrollTop + badgePadY,
+      (toFiniteNumber(r.y, 0) + Math.max(0, toFiniteNumber(r.height, 0))) * safeZoom +
+      safePanY +
+      safeOffsetY -
+      safeScrollY +
+      badgePadY,
   }));
 
   const clampX = (raw: number) =>
@@ -1760,7 +1824,7 @@ export function computeLiveGraphLayout(params: {
 
   const ownerH = 68;
   const botH = 84;
-  const wsH = 96;
+  const wsH = 116;
   const gapY = archetype === "hybrid" ? 44 : 36;
   const hybridGroupGap = 40;
   // Reserve headroom inside each hybrid band: 6px pad + 18px label + 20px gap + 12px top port badge overhang = 56px.

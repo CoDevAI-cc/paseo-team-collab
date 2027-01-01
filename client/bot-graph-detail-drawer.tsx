@@ -588,6 +588,8 @@ export function BotGraphDetailDrawer({
     else if (wg.hostStatus === "error") hostColor = theme.colors.statusDanger;
     else if (wg.hostStatus === "connecting") hostColor = theme.colors.statusWarning;
 
+    const normalizedHostId = wg.hostId?.trim().toLowerCase() || "";
+    const normalizedOriginId = wg.originServerId?.trim().toLowerCase() || "";
     const originParts: string[] = [];
     if (dispatcherLabel) {
       originParts.push(t("botGraph.liveWsDispatcherPrefix", { caller: dispatcherLabel }));
@@ -595,7 +597,7 @@ export function BotGraphDetailDrawer({
     if (wg.sourceThreadId) {
       originParts.push(t("botGraph.liveWsSourceThreadPrefix", { id: wg.sourceThreadId }));
     }
-    if (wg.originServerId) {
+    if (wg.originServerId && normalizedOriginId !== normalizedHostId) {
       originParts.push(t("botGraph.liveWsOriginHostPrefix", { host: wg.originServerId }));
     }
 
@@ -674,7 +676,7 @@ export function BotGraphDetailDrawer({
                   accessibilityLabel={t("botGraph.liveWsOpenPrA11y")}
                   hitSlop={4}
                   onPress={() => {
-                    void openExternalUrl(safePrUrl);
+                    void openExternalUrl(safePrUrl).catch(() => {});
                   }}
                   style={{ flexDirection: "row", alignItems: "center", gap: 3 }}
                 >
@@ -1974,7 +1976,11 @@ export function BotGraphDetailDrawer({
       (tr) => tr.status === "warning" || isTriggerFailureStatus(tr.lastRunStatus),
     );
 
-    const runningAgentCount = (topology?.workspaceGroups ?? []).reduce((sum, wg) => {
+    const relatedWorkspacesForTab = (topology?.workspaceGroups ?? []).filter(
+      (wg) =>
+        wg.ownerId === `bot:${b.botId}` || wg.activeAgents.some((ag) => ag.ownerBotId === b.botId),
+    );
+    const runningAgentCount = relatedWorkspacesForTab.reduce((sum, wg) => {
       const count = wg.activeAgents.filter(
         (ag) =>
           (ag.ownerBotId === b.botId || wg.ownerId === `bot:${b.botId}`) &&
@@ -2014,8 +2020,8 @@ export function BotGraphDetailDrawer({
       {
         key: "workspaces",
         label: t("botGraph.drawerTabWorkspaces"),
-        badge: runningAgentCount,
-        dotColor: null,
+        badge: relatedWorkspacesForTab.length,
+        dotColor: runningAgentCount > 0 ? theme.colors.statusSuccess : null,
       },
       {
         key: "stats",

@@ -16,6 +16,7 @@ import {
 import {
   blendOpaqueColor,
   ensureContrastColor,
+  isLightSurface,
   pickReadableForeground,
   withColorAlpha,
 } from "./appearance.js";
@@ -425,6 +426,13 @@ export function BotGraphLiveView({
     viewportHeight: number;
   }>({ layoutWidth: 872, layoutHeight: 420, viewportWidth: 0, viewportHeight: 0 });
   const stageViewportRef = useRef<View | null>(null);
+  const scrollHRef = useRef<{
+    scrollTo?: (opts: { x?: number; animated?: boolean }) => void;
+  } | null>(null);
+  const scrollVRef = useRef<{
+    scrollTo?: (opts: { y?: number; animated?: boolean }) => void;
+  } | null>(null);
+  const stageOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const canvasStageRef = useRef<View | null>(null);
   const autoRefreshBtnRef = useRef<View | null>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
@@ -455,6 +463,8 @@ export function BotGraphLiveView({
         prevPan,
         anchorX: anchorX ?? defaultAnchorX,
         anchorY: anchorY ?? defaultAnchorY,
+        scrollLeft: scroll.x,
+        scrollTop: scroll.y,
         layoutWidth: metrics.layoutWidth,
         layoutHeight: metrics.layoutHeight,
         viewportWidth: metrics.viewportWidth,
@@ -464,6 +474,14 @@ export function BotGraphLiveView({
       canvasPanRef.current = res.pan;
       setCanvasZoom(res.zoom);
       setCanvasPan(res.pan);
+      if (scrollHRef.current?.scrollTo) {
+        scrollHRef.current.scrollTo({ x: res.scroll.x, animated: false });
+      }
+      if (scrollVRef.current?.scrollTo) {
+        scrollVRef.current.scrollTo({ y: res.scroll.y, animated: false });
+      }
+      scrollOffsetRef.current = res.scroll;
+      setScrollOffset(res.scroll);
     },
     [],
   );
@@ -603,8 +621,8 @@ export function BotGraphLiveView({
         typeof ev.clientY === "number"
       ) {
         const rect = getRect.call(node);
-        anchorX = ev.clientX - rect.left + scrollOffsetRef.current.x;
-        anchorY = ev.clientY - rect.top + scrollOffsetRef.current.y;
+        anchorX = ev.clientX - rect.left - stageOffsetRef.current.x + scrollOffsetRef.current.x;
+        anchorY = ev.clientY - rect.top - stageOffsetRef.current.y + scrollOffsetRef.current.y;
       }
       applyZoomAnchored(canvasZoomRef.current + delta, anchorX, anchorY);
     };
@@ -881,10 +899,22 @@ export function BotGraphLiveView({
     zoom: canvasZoom,
     pan: canvasPan,
   });
+  const isViewportAtRest = canvasZoom === 1 && canvasPan.x === 0 && canvasPan.y === 0;
   const stageFitsHorizontally =
     viewportSize.width > 0 ? canvasSpacerSize.width <= viewportSize.width : true;
   const stageFitsVertically =
     viewportSize.height > 0 ? canvasSpacerSize.height <= viewportSize.height : true;
+  const isCanvasCenteredH = isViewportAtRest && stageFitsHorizontally;
+  const isCanvasCenteredV = isViewportAtRest && stageFitsVertically;
+  const stageOffsetX =
+    isCanvasCenteredH && viewportSize.width > 0
+      ? Math.max(0, Math.round((viewportSize.width - canvasSpacerSize.width) / 2))
+      : 0;
+  const stageOffsetY =
+    isCanvasCenteredV && viewportSize.height > 0
+      ? Math.max(0, Math.round((viewportSize.height - canvasSpacerSize.height) / 2))
+      : 0;
+  stageOffsetRef.current = { x: stageOffsetX, y: stageOffsetY };
 
   const memberByKey = useMemo(
     () => new Map<string, BotGraphTopologyMemberNode>(topology.members.map((m) => [m.nodeKey, m])),
@@ -937,13 +967,16 @@ export function BotGraphLiveView({
       }),
     [canvasLayout, hoveredNodeKey, activePreviewEdgeKey, selectedNodeKey, selectedEdgeKey],
   );
+  const isLightTheme = isLightSurface(theme.colors.surface0);
   const isAnomalyFilterDimming = anomaliesOnly && anomalyFocus.hasVisibleCanvasAnomaly;
   const nodeOpacity = (nodeKey: string): number => {
     if (chainHighlight.active) {
-      return chainHighlight.highlightedNodeKeys.has(nodeKey) ? 1 : 0.36;
+      if (chainHighlight.highlightedNodeKeys.has(nodeKey)) return 1;
+      return isLightTheme ? 0.56 : 0.36;
     }
     if (isAnomalyFilterDimming) {
-      return anomalyFocus.anomalyNodeKeys.has(nodeKey) ? 1 : 0.24;
+      if (anomalyFocus.anomalyNodeKeys.has(nodeKey)) return 1;
+      return isLightTheme ? 0.44 : 0.24;
     }
     return 1;
   };
@@ -1914,6 +1947,7 @@ export function BotGraphLiveView({
         style={styles.stageScrollWrap}
       >
         <ScrollView
+          ref={scrollHRef as React.Ref<never>}
           horizontal
           showsHorizontalScrollIndicator
           scrollEventThrottle={16}
@@ -1928,10 +1962,11 @@ export function BotGraphLiveView({
           style={[styles.stageScrollH, { backgroundColor: theme.colors.surface0 }]}
           contentContainerStyle={[
             styles.stageScrollHContent,
-            { justifyContent: stageFitsHorizontally ? "center" : "flex-start" },
+            { justifyContent: isCanvasCenteredH ? "center" : "flex-start" },
           ]}
         >
           <ScrollView
+            ref={scrollVRef as React.Ref<never>}
             scrollEventThrottle={16}
             onScroll={(ev) => {
               const nextY = Math.max(0, Math.round(ev.nativeEvent.contentOffset.y));
@@ -1944,7 +1979,7 @@ export function BotGraphLiveView({
             style={[styles.stageScrollV, { backgroundColor: theme.colors.surface0 }]}
             contentContainerStyle={[
               styles.stageScrollVContent,
-              { justifyContent: stageFitsVertically ? "center" : "flex-start" },
+              { justifyContent: isCanvasCenteredV ? "center" : "flex-start" },
             ]}
           >
             <View
@@ -2536,24 +2571,23 @@ export function BotGraphLiveView({
                       : null;
                   const wsPrStateKey = getWorkspacePrStateLabelKey(wg.prState);
                   const wsSafePrUrl = sanitizeRelatedPrUrl(wg.relatedPrUrl);
-                  const wsMetaParts: string[] = [];
+                  const wsModelParts: string[] = [];
                   if (wsElapsed) {
-                    wsMetaParts.push(wsElapsed);
+                    wsModelParts.push(wsElapsed);
                   }
                   if (wsModelLabel) {
-                    wsMetaParts.push(wsModelLabel);
+                    wsModelParts.push(wsModelLabel);
                   }
-                  if (wg.isDirty === true) {
-                    wsMetaParts.push(t("botGraph.liveWsDirtyBadge"));
-                  }
-                  if (wsSafePrUrl || wsPrStateKey) {
-                    wsMetaParts.push(
-                      wsPrStateKey
-                        ? `${t("botGraph.liveWsPrLink")} ${t(wsPrStateKey)}`
-                        : t("botGraph.liveWsPrLink"),
-                    );
-                  }
-                  const wsMetaLine = wsMetaParts.length > 0 ? wsMetaParts.join(" · ") : null;
+                  const wsModelLine = wsModelParts.length > 0 ? wsModelParts.join(" · ") : null;
+                  const wsPrBadgeLabel = (() => {
+                    if (!wsSafePrUrl && !wsPrStateKey) return null;
+                    return wsPrStateKey
+                      ? `${t("botGraph.liveWsPrLink")} ${t(wsPrStateKey)}`
+                      : t("botGraph.liveWsPrLink");
+                  })();
+                  const wsHasStatusRow = Boolean(
+                    wsHostStatusKey || wg.isDirty === true || wsPrBadgeLabel,
+                  );
                   const wsBlockedCount = wg.outgoingSummary?.blockedCount ?? 0;
                   const wsInChain = isNodeInChain(wg.nodeKey);
                   const wsAnomalyLit = isNodeAnomalyHighlighted(wg.nodeKey);
@@ -2634,45 +2668,93 @@ export function BotGraphLiveView({
                             {wsTaskTitle}
                           </Text>
                         ) : null}
-                        {wsMetaLine || wsHostStatusKey ? (
-                          <View style={styles.wsMetaRow}>
+                        {wsModelLine ? (
+                          <Text
+                            testID={`ws-meta-line-${wg.workspaceId ?? wg.nodeKey}`}
+                            numberOfLines={1}
+                            style={[
+                              styles.wsMetaText,
+                              styles.tabular,
+                              { color: theme.colors.foregroundMuted },
+                            ]}
+                          >
+                            {wsModelLine}
+                          </Text>
+                        ) : null}
+                        {wsHasStatusRow ? (
+                          <View
+                            testID={`ws-status-row-${wg.workspaceId ?? wg.nodeKey}`}
+                            style={styles.wsStatusBadgeRow}
+                          >
                             {wsHostStatusKey ? (
-                              <View
-                                testID={`ws-host-status-${wg.workspaceId ?? wg.nodeKey}`}
+                              <View style={styles.wsStatusInline}>
+                                <View
+                                  testID={`ws-host-status-${wg.workspaceId ?? wg.nodeKey}`}
+                                  style={[
+                                    styles.wsHostDot,
+                                    {
+                                      backgroundColor:
+                                        wg.hostStatus === "error"
+                                          ? theme.colors.statusDanger
+                                          : theme.colors.foregroundMuted,
+                                    },
+                                  ]}
+                                />
+                                <Text
+                                  numberOfLines={1}
+                                  style={[
+                                    styles.wsMetaText,
+                                    {
+                                      color:
+                                        wg.hostStatus === "error"
+                                          ? ensureContrastColor(
+                                              theme.colors.statusDanger,
+                                              theme.colors.surface1,
+                                              4.5,
+                                            )
+                                          : theme.colors.foregroundMuted,
+                                    },
+                                  ]}
+                                >
+                                  {t(wsHostStatusKey)}
+                                </Text>
+                              </View>
+                            ) : null}
+                            {wg.isDirty === true ? (
+                              <Text
                                 style={[
-                                  styles.wsHostDot,
+                                  styles.wsMetaText,
                                   {
-                                    backgroundColor:
-                                      wg.hostStatus === "error"
-                                        ? theme.colors.statusDanger
-                                        : theme.colors.foregroundMuted,
+                                    color: ensureContrastColor(
+                                      theme.colors.statusWarning,
+                                      theme.colors.surface1,
+                                      4.5,
+                                    ),
+                                    fontWeight: "600",
                                   },
                                 ]}
-                              />
+                              >
+                                {t("botGraph.liveWsDirtyBadge")}
+                              </Text>
                             ) : null}
-                            <Text
-                              testID={`ws-meta-line-${wg.workspaceId ?? wg.nodeKey}`}
-                              numberOfLines={1}
-                              style={[
-                                styles.wsMetaText,
-                                styles.tabular,
-                                {
-                                  color:
-                                    wg.hostStatus === "error"
-                                      ? ensureContrastColor(
-                                          theme.colors.statusDanger,
-                                          theme.colors.surface1,
-                                          4.5,
-                                        )
-                                      : theme.colors.foregroundMuted,
-                                  flex: 1,
-                                },
-                              ]}
-                            >
-                              {wsHostStatusKey
-                                ? [t(wsHostStatusKey), wsMetaLine].filter(Boolean).join(" · ")
-                                : wsMetaLine}
-                            </Text>
+                            {wsPrBadgeLabel ? (
+                              <Text
+                                testID={`ws-pr-badge-${wg.workspaceId ?? wg.nodeKey}`}
+                                numberOfLines={1}
+                                style={[
+                                  styles.wsMetaText,
+                                  {
+                                    color:
+                                      wg.prState === "merged"
+                                        ? theme.colors.foregroundMuted
+                                        : readableAccentOnSurface1,
+                                    fontWeight: "500",
+                                  },
+                                ]}
+                              >
+                                {wsPrBadgeLabel}
+                              </Text>
+                            ) : null}
                           </View>
                         ) : null}
                       </Pressable>
@@ -2834,6 +2916,8 @@ export function BotGraphLiveView({
                 viewportHeight: vpH,
                 scrollLeft: scrollOffset.x,
                 scrollTop: scrollOffset.y,
+                stageOffsetX,
+                stageOffsetY,
                 canvasZoom,
                 canvasPan,
                 previewHeight: previewEstHeight,
@@ -4238,9 +4322,23 @@ const styles = StyleSheet.create({
     gap: 4,
     minWidth: 0,
   },
+  wsStatusBadgeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+    minWidth: 0,
+  },
+  wsStatusInline: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    flexShrink: 0,
+  },
   wsMetaText: {
     fontSize: 10,
     minWidth: 0,
+    flexShrink: 0,
   },
   wsHostDot: {
     width: 6,
