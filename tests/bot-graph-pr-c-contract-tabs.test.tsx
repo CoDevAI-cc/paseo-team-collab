@@ -559,16 +559,20 @@ describe("PR-C: edge filter linkage, 4-tab drawer, desktop resize, and enriched 
     });
 
     const listeners = new Map<string, Set<(ev: { clientX?: number }) => void>>();
-    const origAdd = globalThis.addEventListener;
-    const origRemove = globalThis.removeEventListener;
-    globalThis.addEventListener = ((type: string, fn: (ev: { clientX?: number }) => void) => {
+    const globalEvents = globalThis as unknown as {
+      addEventListener?: (type: string, fn: (ev: { clientX?: number }) => void) => void;
+      removeEventListener?: (type: string, fn: (ev: { clientX?: number }) => void) => void;
+    };
+    const origAdd = globalEvents.addEventListener;
+    const origRemove = globalEvents.removeEventListener;
+    globalEvents.addEventListener = (type: string, fn: (ev: { clientX?: number }) => void) => {
       const set = listeners.get(type) ?? new Set();
       set.add(fn);
       listeners.set(type, set);
-    }) as typeof globalThis.addEventListener;
-    globalThis.removeEventListener = ((type: string, fn: (ev: { clientX?: number }) => void) => {
+    };
+    globalEvents.removeEventListener = (type: string, fn: (ev: { clientX?: number }) => void) => {
       listeners.get(type)?.delete(fn);
-    }) as typeof globalThis.removeEventListener;
+    };
 
     try {
       const liveTopo = buildShowcaseBotTopology("mac-studio-01", {
@@ -694,8 +698,8 @@ describe("PR-C: edge filter linkage, 4-tab drawer, desktop resize, and enriched 
 
       await act(async () => tree.unmount());
     } finally {
-      globalThis.addEventListener = origAdd;
-      globalThis.removeEventListener = origRemove;
+      globalEvents.addEventListener = origAdd;
+      globalEvents.removeEventListener = origRemove;
     }
   });
 });
