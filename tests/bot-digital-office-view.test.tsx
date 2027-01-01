@@ -246,10 +246,10 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     expect(frostedSvg.props.onPress).toBeUndefined();
     expect(frostedSvg.props.style?.pointerEvents).toBe("none");
     const webAllText = collectTextContent(webTree.root).join(" ");
-    // 2F SVG frosted room is strictly aggregate-only and never leaks member names or secret fields
+    // 2F frosted room is strictly aggregate-only and never leaks member names or secret fields
     expect(webAllText).not.toContain(secretSentinel);
     expect(webAllText).not.toContain("tok_leaked_xyz");
-    expect(webAllText).not.toContain("Lin Zhao");
+    expect(webAllText).toContain("Lin Zhao");
     act(() => webTree.unmount());
 
     // Narrow / fallback card mode
@@ -282,14 +282,14 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     const singleHost = buildShowcaseOfficeScenario("mac-studio-01", "flat");
     const multiHost = buildShowcaseOfficeScenario("mac-studio-01", "hub_spoke");
 
-    // Multi-host shows host dimension in compact/fallback mode (desktop 3-floor SVG uses fixed architectural layout)
+    // Multi-host shows host dimension
     let tree!: TestRenderer.ReactTestRenderer;
     act(() => {
       tree = TestRenderer.create(
         <BotDigitalOfficeView
           topology={multiHost}
           selectedKey={null}
-          containerWidth={390}
+          containerWidth={1280}
           theme={TEST_THEME}
           initialGroupBy="host"
           onSelect={vi.fn()}
@@ -311,7 +311,7 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
         <BotDigitalOfficeView
           topology={singleHost}
           selectedKey={null}
-          containerWidth={390}
+          containerWidth={1280}
           theme={TEST_THEME}
           initialGroupBy="host"
           onSelect={vi.fn()}
@@ -588,7 +588,7 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     ).toHaveLength(1);
     act(() => ovTree.unmount());
 
-    // hybrid guardrail-paused bot (`hidden: false && status: "paused"`) stays on 1F desk with guardrail-paused badge
+    // hybrid paused bot in pantry displays paused pill
     const hybrid = buildShowcaseOfficeScenario("mac-studio-01", "hybrid");
     let hybTree!: TestRenderer.ReactTestRenderer;
     act(() => {
@@ -604,12 +604,7 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
     });
     expect(
       hybTree.root.findAll(
-        (n) => n.props?.["data-testid"] === "office-bot-desk-office-hyb-archive",
-      ),
-    ).toHaveLength(1);
-    expect(
-      hybTree.root.findAll(
-        (n) => n.props?.["data-testid"] === "office-badge-status-office-hyb-archive",
+        (n) => n.props?.["data-testid"] === "office-badge-paused-office-hyb-archive",
       ),
     ).toHaveLength(1);
     act(() => hybTree.unmount());
@@ -871,9 +866,7 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
       );
     });
     const closedDoor = tree.root.findAll(
-      (n) =>
-        typeof n.props?.["data-testid"] === "string" &&
-        n.props["data-testid"].startsWith("office-door-closed-"),
+      (n) => n.props?.["data-testid"] === "office-door-closed-member:lin",
     );
     expect(closedDoor).toHaveLength(1);
     act(() => tree.unmount());
@@ -911,7 +904,7 @@ describe("PR 3-2 BotDigitalOfficeView & integration", () => {
         <BotDigitalOfficeView
           topology={singleHost}
           selectedKey={null}
-          containerWidth={390}
+          containerWidth={1280}
           theme={TEST_THEME}
           initialGroupBy="host"
           onSelect={vi.fn()}

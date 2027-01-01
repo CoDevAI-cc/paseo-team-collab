@@ -430,12 +430,11 @@ describe("PR-B Live Redesign", () => {
         await flush();
       });
 
-      // PR-4 Ecosystem Galaxy default layout renders dual grouping toggle + cluster nebula pills
-      expect(findByTestIdUnique(tree.root, "cc-groupby-toggle")).toBeDefined();
-      expect(
-        tree.root.findAll((n) => String(n.props?.testID ?? "").startsWith("cc-eco-cluster-"))
-          .length,
-      ).toBeGreaterThan(0);
+      // 4-column headers visible
+      expect(findByTestIdUnique(tree.root, "bot-live-col-header-0")).toBeDefined();
+      expect(findByTestIdUnique(tree.root, "bot-live-col-header-1")).toBeDefined();
+      expect(findByTestIdUnique(tree.root, "bot-live-col-header-2")).toBeDefined();
+      expect(findByTestIdUnique(tree.root, "bot-live-col-header-3")).toBeDefined();
 
       // Four-corner badges on OPS
       expect(findByTestIdUnique(tree.root, "bot-badge-in-acme-ops")).toBeDefined();
@@ -552,9 +551,11 @@ describe("PR-B Live Redesign", () => {
       const tasksText = collectTextContent(
         findByTestIdUnique(tree.root, "bot-live-root-tasks-tsk_acme_batch_a2a"),
       ).join(" ");
-      expect(runsText).toContain("taskPanelRootSubCaption");
+      expect(runsText).toContain("liveRunsStopped");
       expect(runsText).toContain("24");
-      expect(tasksText).toContain("80%");
+      expect(tasksText).toContain("liveTasksProgress");
+      expect(tasksText).toContain("12");
+      expect(tasksText).toContain("15");
 
       // Footer hiddenSummary pills: expand idle bots -> CMO & Curator appear
       expect(findByTestIdUnique(tree.root, "bot-live-footer-triggers")).toBeDefined();
@@ -1243,16 +1244,16 @@ describe("PR-B Live Redesign", () => {
       const wsStatusBadgeTokens = collectTextContent(
         findByTestIdUnique(tree.root, "ws-badge-status-ws-acme-funnel"),
       ).join(" ");
-      expect(wsStatusBadgeTokens).toContain("ccBucketSettled");
+      expect(wsStatusBadgeTokens).toContain("liveStatusSettled");
 
-      // Truncated pill uses quiet neutral border from Command Center dual-theme palette
+      // Truncated pill uses quiet neutral border (not bright amber statusWarning)
       const truncStyle = StyleSheet.flatten(
         findByTestIdUnique(tree.root, "bot-graph-truncated-pill").props.style as never,
       ) as { borderColor?: string };
-      expect(truncStyle.borderColor).toBe("#2a3342");
+      expect(truncStyle.borderColor).toBe(TEST_THEME.colors.border);
 
-      // PR-3 replaced split P1 + duplicate workspace panel with full-height task panel
-      expect(findByTestIdUnique(tree.root, "cc-task-panel-list")).toBeDefined();
+      // P1 overflow scroll hint visible for 5 root tasks
+      expect(findByTestIdUnique(tree.root, "bot-live-p1-scroll-hint")).toBeDefined();
 
       // Clicking OPS's blocked badge opens the dedicated blocked drawer with blocked task
       await act(async () => {
