@@ -258,24 +258,125 @@ Legacy persisted presets that omit `loadBalanceMode` continue parsing as `"prior
 
 - **Leaf Anti-Nesting**: Presets default to `leaf: true`, setting `TEAM_COLLAB_DISPATCH_LEAF=1`, stripping nested dispatch tools during `agent.open.before`, and blocking nested `bot_dispatch_agent` calls (`bot.dispatch.leaf_blocked`). `LAZY_TOOL_CONFIG` accepts only safe relative paths without `..`, leading slashes, control chars, or shell metacharacters.
 - **Permission Guard Order & `maxToolCalls` / `maxTurns` Hard Breaker**: `agent.permission.before` runs strictly in order **`AttributionGuard → ReadonlyDispatchGuard → Plan Gate`**. Requests with `kind === "plan"` always pass `ReadonlyDispatchGuard`; write/edit tools and mutating shell commands on `readonly` children are denied and logged redacted as `bot.dispatch.readonly_blocked` before Plan Gate. The default `review` preset defines tiered budgets (`softMaxToolCalls: 35`, `maxToolCalls: 50`, `incrementalSoftMaxToolCalls: 15`, `incrementalMaxToolCalls: 25`, `maxTurns: 40`); pass `reviewMode: "incremental"` on `bot_dispatch_agent` to select the incremental tier. Enforcement combines: (1) a `[Tool Call Budget]` system prompt constraint on creation / `agent.open.before`, (2) `agent.permission.before` blocking using prompted calls + cached `sessionMetrics` (`Tool calls`) + prior-turn counts (and immediate deny after a hard breaker fires), and (3) `agent.turn.after` timeline accumulation with one-time soft warning (`turn_after_soft_limit`) and hard breaker (`turn_after_hard_breaker`) aborting the agent via `stop` / `cancel` (fallback `archive`) and marking the dispatch `aborted` with explicit `NO_APPROVE / budget exceeded` reason. Because `@getpaseo/plugin` does not expose a per-tool `agent.tool.before` hook, auto-approved read-only or `full-access` calls cannot be stopped mid-turn and are caught at the end of the turn.
+- **Post-Execution Working Tree Dirty Guard (Scheme C) & Bypass Closure**: Both local (`executeCreate`, `executeUnroutedCreate`, and `armFirstByteWatch` create failover relay) and remote (`executeRemoteCreate`) create paths enforce `readonly` provider capability checks under `readonlyGuardMode: "strict"` (default), rejecting `prompt_only` providers with `readonly_unsupported` (keeping `codex` out of `review`/`scout` until host native read-only mode lands). For local `readonly: true` dispatches, the executor captures a Git working-tree SHA-256 baseline (`readonlyBaseline` in `metadata["team-collab.routing"]`) via `inspectWorkingTreeDigest` before `agents.create` and refreshes it before follow-up `executeSend` calls without invoking `ModelRouter`. Non-Git, bare, or empty repositories log a warning and skip dirty checks while keeping sandbox/permission guards active. `agent.turn.after` and `agent.close.after` (reading baseline and verifying before cleanup) compare the current digest against `readonlyBaseline`; any new modification emits a redacted `bot.dispatch.readonly_violation` audit event (`policy_guard`, deduplicated per `(agentId, baselineDigest, currentDigest)`, never logging file contents) and prepends `[READONLY_VIOLATION -> NO_APPROVE]` to the turn result summary.
 
 ### 9.6 Routing and Dispatch Audit Events
 
-| Action                           | Category              | Risk   | Trigger                                                                   |
-| :------------------------------- | :-------------------- | :----- | :------------------------------------------------------------------------ |
-| `bot.routing.selected`           | `workspace_lifecycle` | info   | Recorded when a dispatched child resolves its initial routing decision.   |
-| `bot.routing.fallback`           | `policy_guard`        | medium | Fallback candidate, timeout failover, or `heterogeneous_degraded` used.   |
-| `bot.routing.switched`           | `workspace_lifecycle` | info   | Explicit `profile` or `provider` switch on an active session.             |
-| `bot.routing.step_down`          | `workspace_lifecycle` | info   | Automatic step-down after Plan Gate approval (`stepDownOnPlanApprove`).   |
-| `bot.routing.step_down_skipped`  | `workspace_lifecycle` | info   | Step-down skipped (disabled, already at target, or ineligible session).   |
-| `bot.routing.step_down_failed`   | `policy_guard`        | medium | Step-down execution failed without blocking Plan Gate approval.           |
-| `bot.routing.escalated`          | `policy_guard`        | medium | Automatic `advisor` or `takeover` escalation started.                     |
-| `bot.routing.escalation_blocked` | `policy_guard`        | medium | Escalation blocked by `maxAutoStepsPerTask`, bot policy, or budget guard. |
-| `bot.routing.advisor_failed`     | `policy_guard`        | high   | Read-only `advisor` diagnosis session failed to start or finish.          |
-| `bot.dispatch.leaf_blocked`      | `policy_guard`        | high   | Nested dispatch tools stripped or call rejected on a `leaf` child.        |
-| `bot.dispatch.readonly_blocked`  | `policy_guard`        | high   | Write/edit tool or mutating shell command denied on a `readonly` child.   |
+| Action                            | Category              | Risk   | Trigger                                                                              |
+| :-------------------------------- | :-------------------- | :----- | :----------------------------------------------------------------------------------- |
+| `bot.routing.selected`            | `workspace_lifecycle` | info   | Recorded when a dispatched child resolves its initial routing decision.              |
+| `bot.routing.fallback`            | `policy_guard`        | medium | Fallback candidate, timeout failover, or `heterogeneous_degraded` used.              |
+| `bot.routing.switched`            | `workspace_lifecycle` | info   | Explicit `profile` or `provider` switch on an active session.                        |
+| `bot.routing.step_down`           | `workspace_lifecycle` | info   | Automatic step-down after Plan Gate approval (`stepDownOnPlanApprove`).              |
+| `bot.routing.step_down_skipped`   | `workspace_lifecycle` | info   | Step-down skipped (disabled, already at target, or ineligible session).              |
+| `bot.routing.step_down_failed`    | `policy_guard`        | medium | Step-down execution failed without blocking Plan Gate approval.                      |
+| `bot.routing.escalated`           | `policy_guard`        | medium | Automatic `advisor` or `takeover` escalation started.                                |
+| `bot.routing.escalation_blocked`  | `policy_guard`        | medium | Escalation blocked by `maxAutoStepsPerTask`, bot policy, or budget guard.            |
+| `bot.routing.advisor_failed`      | `policy_guard`        | high   | Read-only `advisor` diagnosis session failed to start or finish.                     |
+| `bot.dispatch.leaf_blocked`       | `policy_guard`        | high   | Nested dispatch tools stripped or call rejected on a `leaf` child.                   |
+| `bot.dispatch.readonly_blocked`   | `policy_guard`        | high   | Write/edit tool, mutating shell command, or unsupported `readonly` provider blocked. |
+| `bot.dispatch.readonly_violation` | `policy_guard`        | high   | Working tree digest drifted from `readonlyBaseline` on a `readonly` child session.   |
 
 ![Audit log displaying localized model routing and dispatch guard events alongside raw action IDs](../assets/screenshots/audit-log.png)
+
+### 9.7 L3 Scenarios Template (7 Scenarios / 10 Recipes) and Dry-Run Verification
+
+Concrete model IDs live strictly in operator host settings (`teamCollabSettings.modelRouting.scenarios`), never hardcoded in plugin source. Each entry conforms to `RoutingScenarioRuleSchema` (`id`, `enabled`, `matchRecipes`, `matchTags`, `presetId`, `tier`, `preferredModels`, `requiredCaps`, `readonly`, `heterogeneous`, `thinkingOptionId`):
+
+| Scenario ID         | Matched recipes (`matchRecipes`, 10/10)                           | `tier` / constraints                              | `requiredCaps`         |
+| :------------------ | :---------------------------------------------------------------- | :------------------------------------------------ | :--------------------- |
+| `patrol-scheduled`  | `ops-host-patrol`, `ops-ci-perf-triage`                           | `fast`, `readonly: true`                          | `tools`                |
+| `ui-visual-qa`      | `cto-ui-visual-qa`, `cmo-media-final-review`                      | `standard`, `readonly: true`                      | `vision`, `tools`      |
+| `impl-fullstack`    | `cto-frontend-impl`                                               | `standard`                                        | `coding`, `tools`      |
+| `b2b-content-ops`   | `cmo-b2b-copy`, `cmo-html-ppt`, `cmo-batch-pricing`               | `standard`                                        | `chineseCopy`          |
+| `architecture-plan` | OpenSpec / design tasks (pass explicit `scenario` or `matchTags`) | `plan`                                            | `longContext`, `tools` |
+| `high-risk-review`  | `cto-high-risk-review`                                            | `review`, `readonly: true`, `heterogeneous: true` | `coding`, `tools`      |
+| `deep-debug-peak`   | `cto-bug-triage`                                                  | `standard` (escalates to `plan`/`max`)            | `coding`, `tools`      |
+
+Example `scenarios` snippet for `team-collab.json` (replace placeholder `provider/model` IDs with entries from your host pool; keep `readonly: true` candidates restricted to providers that pass `readonlyGuardMode: "strict"`):
+
+```json
+{
+  "modelRouting": {
+    "readonlyGuardMode": "strict",
+    "scenarios": {
+      "patrol-scheduled": {
+        "id": "patrol-scheduled",
+        "enabled": true,
+        "matchRecipes": ["ops-host-patrol", "ops-ci-perf-triage"],
+        "tier": "fast",
+        "readonly": true,
+        "requiredCaps": ["tools"],
+        "preferredModels": ["provider-a/fast-readonly"]
+      },
+      "ui-visual-qa": {
+        "id": "ui-visual-qa",
+        "enabled": true,
+        "matchRecipes": ["cto-ui-visual-qa", "cmo-media-final-review"],
+        "tier": "standard",
+        "readonly": true,
+        "requiredCaps": ["vision", "tools"],
+        "preferredModels": ["provider-a/vision-readonly"]
+      },
+      "impl-fullstack": {
+        "id": "impl-fullstack",
+        "enabled": true,
+        "matchRecipes": ["cto-frontend-impl"],
+        "tier": "standard",
+        "requiredCaps": ["coding", "tools"],
+        "preferredModels": ["provider-a/coding-std", "provider-b/coding-std"]
+      },
+      "b2b-content-ops": {
+        "id": "b2b-content-ops",
+        "enabled": true,
+        "matchRecipes": ["cmo-b2b-copy", "cmo-html-ppt", "cmo-batch-pricing"],
+        "tier": "standard",
+        "requiredCaps": ["chineseCopy"],
+        "preferredModels": ["provider-a/copy-std"]
+      },
+      "architecture-plan": {
+        "id": "architecture-plan",
+        "enabled": true,
+        "matchTags": ["architecture", "openspec"],
+        "tier": "plan",
+        "requiredCaps": ["longContext", "tools"],
+        "preferredModels": ["provider-a/plan-pro"]
+      },
+      "high-risk-review": {
+        "id": "high-risk-review",
+        "enabled": true,
+        "matchRecipes": ["cto-high-risk-review"],
+        "presetId": "review",
+        "tier": "review",
+        "readonly": true,
+        "heterogeneous": true,
+        "requiredCaps": ["coding", "tools"],
+        "preferredModels": ["provider-a/review-pro"]
+      },
+      "deep-debug-peak": {
+        "id": "deep-debug-peak",
+        "enabled": true,
+        "matchRecipes": ["cto-bug-triage"],
+        "tier": "standard",
+        "requiredCaps": ["coding", "tools"],
+        "preferredModels": ["provider-a/coding-std", "provider-b/coding-std"]
+      }
+    }
+  }
+}
+```
+
+**Dry-run verification (`team_collab.model_routing.preview.request`)**: Use the Live Routing Preview Bar in **Settings → Plugins → Team Collab & Bots** or invoke the read-only `daemon.read` RPC directly with zero side effects (no slot reservation, circuit update, or audit write). Supported input fields: `presetId` (required), optional `draftSettings`, `scenario`, `recipeId`, `tags`, `risk`, `triggerSource`, `producerProvider`, `producerFamily`, `requiredCaps`, and `botId`. The response returns `ok`, `loadBalanceMode`, `trace` (per-candidate filter stage and reason such as `readonly_unsupported`), plus `decision`/`summary` on success or `failureReason`/`failureMessage` on failure.
+
+```json
+{
+  "presetId": "review",
+  "recipeId": "cto-high-risk-review@v1",
+  "risk": "high",
+  "triggerSource": "dispatch",
+  "producerProvider": "provider-b/coding-std"
+}
+```
 
 ## 10. Where Data Is Stored
 

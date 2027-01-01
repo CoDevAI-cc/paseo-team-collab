@@ -130,3 +130,27 @@ When `readonly === true`, `ModelRouter` SHALL resolve each provider's read-only 
 
 - **WHEN** `RoutingEscalationService` escalates a task with `escalationTarget: "peak"` or `escalationTarget: "prov-a/heavy"` where `catalog["prov-a/heavy"]` defines `tiers: ["max", "plan"]` without a legacy `tier` field
 - **THEN** `"peak"` resolves via `hostSettings.presets.peak` (`tier: "max"`) instead of being passed as `explicitProvider: "peak"`, and `"prov-a/heavy"` resolves its tier as `"max"` via `resolveCatalogEntryTiers()`
+
+### Requirement: Post-Execution Working Tree Dirty Guard (Scheme C) and Bypass Closure
+
+All read-only create paths (`executeCreate`, `executeUnroutedCreate`, `armFirstByteWatch` relay, and `executeRemoteCreate`) SHALL enforce `readonlyGuardMode` (default `"strict"`). Local `readonly: true` dispatches SHALL capture `readonlyBaseline` into `metadata["team-collab.routing"]` via `inspectWorkingTreeDigest` (skipping non-Git/bare/empty repos with `warn`), refresh on `executeSend`, and emit `bot.dispatch.readonly_violation` plus `[READONLY_VIOLATION -> NO_APPROVE]` on digest drift.
+
+#### Scenario: Local readonly create, relay, and send capture or refresh baseline without blocking non-Git dirs
+
+- **WHEN** `DispatchExecutor` runs `executeCreate`, `armFirstByteWatch` relay create, or `executeSend` for a `readonly: true` session in a valid Git repo vs a non-Git, bare, or empty repo
+- **THEN** valid Git repos persist `readonlyBaseline` (`workingTreeDigest`, `sourceHeadSha`, `sourceBranch`, `isDirty`, `dirtyFileCount`, `capturedAt`) in `metadata["team-collab.routing"]` (without storing file contents or calling `ModelRouter` on `executeSend`), while non-Git/bare/empty repos log a warning, skip dirty checks, and succeed
+
+#### Scenario: Turn settlement reports readonly violation on new dirty changes and stays silent when clean
+
+- **WHEN** `handleAgentTurnAfter` runs for a `readonly: true` session with `readonlyBaseline` whose working tree digest changed vs stayed unchanged
+- **THEN** changed digests emit exactly one `bot.dispatch.readonly_violation` audit event (`policy_guard`, redacted, no file plaintext) and inject `[READONLY_VIOLATION -> NO_APPROVE]` into the result summary, while unchanged digests emit no violation event and keep the summary untouched
+
+#### Scenario: Close hook verifies working tree before cleanup and deduplicates with turn-after
+
+- **WHEN** `agent.close.after` fires for a `readonly: true` session with `readonlyBaseline` and dirty changes (either before or after `agent.turn.after`)
+- **THEN** the hook reads `readonlyBaseline` and inspects the working tree BEFORE clearing runtime/routing state, emitting `bot.dispatch.readonly_violation` at most once for the same `(agentId, baselineDigest, currentDigest)` pair
+
+#### Scenario: Remote and unrouted create paths cannot bypass strict readonly capability guard
+
+- **WHEN** `executeRemoteCreate` or `executeUnroutedCreate` runs with `readonly: true` under `readonlyGuardMode: "strict"` and a `prompt_only` provider
+- **THEN** both paths reject creation with `errorCode: "readonly_unsupported"` and record a `policy_guard` `bot.dispatch.readonly_blocked` audit event; when the provider exposes a native read-only mode, both preserve it instead of coercing to an unattended writable mode
