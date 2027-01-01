@@ -8,6 +8,9 @@ export const HUB_TOPOLOGY_MAX_BOTS = 100 as const;
 export const HUB_TOPOLOGY_MAX_EDGES = 500 as const;
 export const HUB_TOPOLOGY_MAX_DISPLAY_NAME_LENGTH = 48 as const;
 export const HUB_TOPOLOGY_MAX_PASEO_URL_LENGTH = 200 as const;
+export const HUB_TOPOLOGY_MAX_COUNT = 10_000_000 as const;
+
+export const NonNegativeIntSchema = z.number().int().min(0).max(HUB_TOPOLOGY_MAX_COUNT);
 
 export const HUB_TOPOLOGY_SCOPES = ["personal", "team", "mixed"] as const;
 export const HubTopologyScopeSchema = z.enum(HUB_TOPOLOGY_SCOPES);
@@ -65,10 +68,18 @@ function hasDotPathSegment(pathname: string): boolean {
   return pathname.split("/").some((segment) => segment === "." || segment === "..");
 }
 
-function extractRawPath(trimmedUrl: string): string {
-  const schemeIdx = trimmedUrl.indexOf("://");
+function extractRawAuthority(url: string): string {
+  const schemeIdx = url.indexOf("://");
   if (schemeIdx === -1) return "";
-  const afterScheme = trimmedUrl.slice(schemeIdx + 3);
+  const afterScheme = url.slice(schemeIdx + 3);
+  const endIdx = afterScheme.search(/[/?#]/);
+  return endIdx === -1 ? afterScheme : afterScheme.slice(0, endIdx);
+}
+
+function extractRawPath(url: string): string {
+  const schemeIdx = url.indexOf("://");
+  if (schemeIdx === -1) return "";
+  const afterScheme = url.slice(schemeIdx + 3);
   const pathStart = afterScheme.indexOf("/");
   return pathStart === -1 ? "" : afterScheme.slice(pathStart);
 }
@@ -86,27 +97,27 @@ export type TopologyPaseoUrlValidationResult =
 
 /**
  * Validates the optional Paseo node URL reported to Hub:
- * - Empty/whitespace input is valid and normalized to "".
+ * - Empty string / null / undefined input is valid and normalized to "".
+ * - Rejects raw whitespace (including leading/trailing), backslashes, and control chars.
  * - Allows only http:// and https:// with non-empty hostname.
- * - Rejects userinfo (user:pass@), query strings (?), hash fragments (#), control chars, and dot traversal.
+ * - Rejects userinfo (user:pass@ or bare @), query strings (?), hash fragments (#), and dot traversal.
  * - Enforces max length of 200 characters after normalization.
  */
 export function validateTopologyPaseoUrl(
   raw: string | null | undefined,
 ): TopologyPaseoUrlValidationResult {
-  const trimmed = typeof raw === "string" ? raw.trim() : "";
-  if (!trimmed) {
+  if (typeof raw !== "string" || raw.length === 0) {
     return { ok: true, value: "" };
   }
-  if (hasUnsafeUrlChars(trimmed)) {
+  if (hasUnsafeUrlChars(raw)) {
     return { ok: false, error: "invalid_url" };
   }
-  if (trimmed.includes("?") || trimmed.includes("#")) {
+  if (raw.includes("?") || raw.includes("#")) {
     return { ok: false, error: "query_or_hash" };
   }
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(raw);
   } catch {
     return { ok: false, error: "invalid_url" };
   }
@@ -116,13 +127,14 @@ export function validateTopologyPaseoUrl(
   if (!parsed.hostname) {
     return { ok: false, error: "invalid_url" };
   }
-  if (parsed.username.length > 0 || parsed.password.length > 0) {
+  const rawAuthority = extractRawAuthority(raw);
+  if (rawAuthority.includes("@") || parsed.username.length > 0 || parsed.password.length > 0) {
     return { ok: false, error: "embedded_credentials" };
   }
   if (parsed.search.length > 0 || parsed.hash.length > 0) {
     return { ok: false, error: "query_or_hash" };
   }
-  const rawPath = extractRawPath(trimmed);
+  const rawPath = extractRawPath(raw);
   const cleanPath = parsed.pathname.replace(/\/+$/, "");
   if (
     rawPath.startsWith("//") ||
@@ -154,11 +166,11 @@ export function normalizeTopologyPaseoUrl(raw: string | null | undefined): strin
 export const HubTopologyBotIdSchema = z.string().regex(HUB_TOPOLOGY_BOT_ID_PATTERN);
 
 export const HubTopologyTaskStatsSchema = z.strictObject({
-  total: z.number().int().nonnegative(),
-  inProgress: z.number().int().nonnegative(),
-  pendingConfirm: z.number().int().nonnegative(),
-  blocked: z.number().int().nonnegative(),
-  done: z.number().int().nonnegative(),
+  total: NonNegativeIntSchema,
+  inProgress: NonNegativeIntSchema,
+  pendingConfirm: NonNegativeIntSchema,
+  blocked: NonNegativeIntSchema,
+  done: NonNegativeIntSchema,
 });
 export type HubTopologyTaskStats = z.infer<typeof HubTopologyTaskStatsSchema>;
 
@@ -168,14 +180,15 @@ export const HubTopologyBotNodeSchema = z.strictObject({
     .string()
     .min(1)
     .max(HUB_TOPOLOGY_MAX_DISPLAY_NAME_LENGTH)
+    .refine((val) => val.trim().length > 0, "displayName must not be blank")
     .refine((val) => !/[\r\n]/.test(val), "displayName must not contain newlines"),
   role: HubTopologyRoleSchema,
   status: HubTopologyStatusSchema,
   isPrimary: z.boolean().optional(),
   taskStats: HubTopologyTaskStatsSchema,
-  blockedCount: z.number().int().nonnegative(),
-  activeAgentCount: z.number().int().nonnegative(),
-  workspaceCount: z.number().int().nonnegative(),
+  blockedCount: NonNegativeIntSchema,
+  activeAgentCount: NonNegativeIntSchema,
+  workspaceCount: NonNegativeIntSchema,
   lastActiveAt: z.iso.datetime({ offset: true }).nullable(),
 });
 export type HubTopologyBotNode = z.infer<typeof HubTopologyBotNodeSchema>;
@@ -184,16 +197,16 @@ export const HubTopologyEdgeSchema = z.strictObject({
   sourceBotId: HubTopologyBotIdSchema,
   targetBotId: HubTopologyBotIdSchema,
   kind: HubTopologyEdgeKindSchema,
-  count30d: z.number().int().nonnegative(),
-  activeCount: z.number().int().nonnegative(),
+  count30d: NonNegativeIntSchema,
+  activeCount: NonNegativeIntSchema,
 });
 export type HubTopologyEdge = z.infer<typeof HubTopologyEdgeSchema>;
 
 export const HubTopologyWorkspacesSummarySchema = z.strictObject({
-  total: z.number().int().nonnegative(),
-  active: z.number().int().nonnegative(),
-  runningAgents: z.number().int().nonnegative(),
-  idle: z.number().int().nonnegative(),
+  total: NonNegativeIntSchema,
+  active: NonNegativeIntSchema,
+  runningAgents: NonNegativeIntSchema,
+  idle: NonNegativeIntSchema,
 });
 export type HubTopologyWorkspacesSummary = z.infer<typeof HubTopologyWorkspacesSummarySchema>;
 
@@ -206,7 +219,7 @@ export const HubTopologySnapshotPayloadSchema = z.strictObject({
     .string()
     .max(HUB_TOPOLOGY_MAX_PASEO_URL_LENGTH)
     .refine(
-      (val) => val.length > 0 && isValidTopologyPaseoUrl(val),
+      (val) => val.length > 0 && val === val.trim() && isValidTopologyPaseoUrl(val),
       "Invalid safe http(s) paseoUrl",
     )
     .optional(),

@@ -7,8 +7,11 @@ import {
   type BotGraphTopologyPayload,
 } from "../shared/contracts.js";
 import {
+  HUB_TOPOLOGY_MAX_COUNT,
   HUB_TOPOLOGY_SNAPSHOT_PATH,
+  HubTopologyBotNodeSchema,
   HubTopologySnapshotPayloadSchema,
+  NonNegativeIntSchema,
   validateTopologyPaseoUrl,
 } from "../shared/hub-topology-schema.js";
 import type { HubCredentials } from "../server/hub-credentials.js";
@@ -719,5 +722,451 @@ describe("hub-topology-reporter", () => {
     });
     expect(parsedEnabled.topologySyncEnabled).toBe(true);
     expect(parsedEnabled.topologySyncPaseoUrl).toBe("https://paseo.example.com");
+  });
+
+  it("maps thread: and task: node keys to botIds without leaking threadId or taskId", () => {
+    const payload = buildSanitizedTopologySnapshot({
+      topology: {
+        bots: [
+          { nodeKey: "bot:cto", botId: "CTO", name: "CTO", scope: "team", status: "running" },
+          { nodeKey: "bot:eng-1", botId: "eng-1", name: "Eng", scope: "team", status: "idle" },
+          { nodeKey: "bot:ops", botId: "ops", name: "Ops", scope: "team", status: "idle" },
+        ],
+        threads: [
+          { nodeKey: "thread:thr_cto_main", threadId: "thr_cto_main", botId: "bot:CTO" },
+          { nodeKey: "thread:thr_cto_alt", threadId: "thr_cto_alt", botId: "cto" },
+          { nodeKey: "thread:thr_eng_main", threadId: "thr_eng_main", botId: "eng-1" },
+          { nodeKey: "thread:thr_ops_main", threadId: "thr_ops_main", botId: "ops" },
+        ],
+        tasks: [
+          {
+            nodeKey: "task:tsk_cto_1",
+            taskId: "tsk_cto_1",
+            ownerBotId: "CTO",
+            status: "in_progress",
+            driftState: "none",
+          },
+          {
+            nodeKey: "task:tsk_eng_1",
+            taskId: "tsk_eng_1",
+            ownerBotId: "bot:eng-1",
+            status: "done",
+            driftState: "none",
+          },
+          {
+            nodeKey: "task:tsk_ops_1",
+            taskId: "tsk_ops_1",
+            ownerBotId: "ops",
+            status: "blocked",
+            driftState: "none",
+          },
+        ],
+        edges: [
+          {
+            edgeKey: "e1",
+            kind: "delegation",
+            layer: "active",
+            fromNodeKey: "thread:thr_cto_main",
+            toNodeKey: "thread:thr_eng_main",
+            count: 2,
+          },
+          {
+            edgeKey: "e2",
+            kind: "handoff",
+            layer: "active",
+            fromNodeKey: "thread:thr_eng_main",
+            toNodeKey: "bot:ops",
+            count: 1,
+          },
+          {
+            edgeKey: "e3",
+            kind: "cross_bot_task",
+            layer: "active",
+            fromNodeKey: "task:tsk_cto_1",
+            toNodeKey: "task:tsk_eng_1",
+            count: 3,
+          },
+          {
+            edgeKey: "e4",
+            kind: "task_event",
+            layer: "history_30d",
+            fromNodeKey: "task:tsk_ops_1",
+            toNodeKey: "thread:thr_cto_main",
+            count: 4,
+          },
+          // Same-bot thread->thread and thread->task self-loops must be dropped
+          {
+            edgeKey: "e_self_1",
+            kind: "delegation",
+            layer: "active",
+            fromNodeKey: "thread:thr_cto_main",
+            toNodeKey: "thread:thr_cto_alt",
+            count: 9,
+          },
+          {
+            edgeKey: "e_self_2",
+            kind: "cross_bot_task",
+            layer: "active",
+            fromNodeKey: "thread:thr_cto_main",
+            toNodeKey: "task:tsk_cto_1",
+            count: 9,
+          },
+          // Unknown thread/task IDs must be dropped
+          {
+            edgeKey: "e_unknown",
+            kind: "delegation",
+            layer: "active",
+            fromNodeKey: "thread:thr_missing",
+            toNodeKey: "task:tsk_missing",
+            count: 9,
+          },
+        ],
+        workspaceGroups: [],
+      },
+      nowIso: "2027-01-01T01:05:00.000Z",
+    });
+
+    const serialized = JSON.stringify(payload);
+    for (const secretId of [
+      "thr_cto_main",
+      "thr_cto_alt",
+      "thr_eng_main",
+      "thr_ops_main",
+      "thr_missing",
+      "tsk_cto_1",
+      "tsk_eng_1",
+      "tsk_ops_1",
+      "tsk_missing",
+    ]) {
+      expect(serialized).not.toContain(secretId);
+    }
+
+    expect(payload.edges).toEqual([
+      {
+        sourceBotId: "cto",
+        targetBotId: "eng-1",
+        kind: "delegation",
+        count30d: 2,
+        activeCount: 2,
+      },
+      {
+        sourceBotId: "cto",
+        targetBotId: "eng-1",
+        kind: "dispatch",
+        count30d: 3,
+        activeCount: 3,
+      },
+      {
+        sourceBotId: "eng-1",
+        targetBotId: "ops",
+        kind: "handoff",
+        count30d: 1,
+        activeCount: 1,
+      },
+      {
+        sourceBotId: "ops",
+        targetBotId: "cto",
+        kind: "notify",
+        count30d: 4,
+        activeCount: 0,
+      },
+    ]);
+  });
+
+  it("enforces PR-2A schema bounds for counts, blank displayName, bare @ URLs, and whitespace URLs", () => {
+    expect(NonNegativeIntSchema.safeParse(0).success).toBe(true);
+    expect(NonNegativeIntSchema.safeParse(HUB_TOPOLOGY_MAX_COUNT).success).toBe(true);
+    expect(NonNegativeIntSchema.safeParse(HUB_TOPOLOGY_MAX_COUNT + 1).success).toBe(false);
+    expect(NonNegativeIntSchema.safeParse(-1).success).toBe(false);
+
+    expect(
+      HubTopologyBotNodeSchema.safeParse({
+        botId: "cto",
+        displayName: "   ",
+        role: "cto",
+        status: "idle",
+        taskStats: { total: 0, inProgress: 0, pendingConfirm: 0, blocked: 0, done: 0 },
+        blockedCount: 0,
+        activeAgentCount: 0,
+        workspaceCount: 0,
+        lastActiveAt: null,
+      }).success,
+    ).toBe(false);
+
+    for (const badUrl of [
+      "https://@paseo.example.com",
+      " https://paseo.example.com",
+      "https://paseo.example.com ",
+      "https://paseo.example.com/a b",
+      "\thttps://paseo.example.com",
+    ]) {
+      expect(validateTopologyPaseoUrl(badUrl).ok).toBe(false);
+      expect(
+        HubTopologySnapshotPayloadSchema.safeParse({
+          schemaVersion: 1,
+          reportedAt: "2027-01-01T01:05:00.000Z",
+          scope: "team",
+          paseoUrl: badUrl,
+          bots: [],
+          edges: [],
+          workspaces: { total: 0, active: 0, runningAgents: 0, idle: 0 },
+        }).success,
+      ).toBe(false);
+    }
+
+    const clamped = buildSanitizedTopologySnapshot({
+      topology: {
+        bots: [
+          {
+            nodeKey: "bot:cto",
+            botId: "cto",
+            name: "CTO",
+            status: "running",
+            activeTaskCount: HUB_TOPOLOGY_MAX_COUNT + 500,
+            pendingConfirmTaskCount: 5,
+            waitingPermissionCount: HUB_TOPOLOGY_MAX_COUNT + 10,
+            blockedByCalleeCount: 20,
+            outgoingSummary: {
+              agentCount: HUB_TOPOLOGY_MAX_COUNT + 99,
+              workspaceCount: HUB_TOPOLOGY_MAX_COUNT + 1,
+              blockedCount: HUB_TOPOLOGY_MAX_COUNT + 2,
+            },
+          },
+          { nodeKey: "bot:coo", botId: "coo", name: "COO", status: "idle" },
+        ],
+        edges: [
+          {
+            kind: "delegation",
+            layer: "active",
+            fromNodeKey: "bot:cto",
+            toNodeKey: "bot:coo",
+            count: HUB_TOPOLOGY_MAX_COUNT - 2,
+          },
+          {
+            kind: "delegation",
+            layer: "history_30d",
+            fromNodeKey: "bot:cto",
+            toNodeKey: "bot:coo",
+            count: 100,
+          },
+        ],
+        workspaceGroups: [],
+      },
+      nowIso: "2027-01-01T01:05:00.000Z",
+    });
+
+    const cto = clamped.bots[0]!;
+    expect(cto.taskStats.blocked).toBe(HUB_TOPOLOGY_MAX_COUNT);
+    expect(cto.taskStats.total).toBe(HUB_TOPOLOGY_MAX_COUNT);
+    expect(cto.blockedCount).toBe(HUB_TOPOLOGY_MAX_COUNT);
+    expect(cto.activeAgentCount).toBe(HUB_TOPOLOGY_MAX_COUNT);
+    expect(cto.workspaceCount).toBe(HUB_TOPOLOGY_MAX_COUNT);
+    expect(clamped.edges[0]?.count30d).toBe(HUB_TOPOLOGY_MAX_COUNT);
+    expect(clamped.edges[0]?.activeCount).toBe(HUB_TOPOLOGY_MAX_COUNT - 2);
+  });
+
+  it("truncates long Emoji and CJK+Emoji displayNames by UTF-16 code units without breaking surrogates", () => {
+    const emojiName = "🤖".repeat(30); // 60 UTF-16 code units
+    const mixedName = "研发助手".repeat(11) + "🤖🤖🤖"; // 44 + 6 = 50 UTF-16 code units
+    const boundaryName = "a".repeat(47) + "🤖"; // 47 + 2 = 49 UTF-16 code units
+
+    const payload = buildSanitizedTopologySnapshot({
+      topology: {
+        bots: [
+          { botId: "b-emoji", name: emojiName, status: "idle" },
+          { botId: "b-mixed", name: mixedName, status: "idle" },
+          { botId: "b-boundary", name: boundaryName, status: "idle" },
+        ],
+        edges: [],
+        workspaceGroups: [],
+      },
+      nowIso: "2027-01-01T01:05:00.000Z",
+    });
+
+    const bEmoji = payload.bots.find((b) => b.botId === "b-emoji")!;
+    expect(bEmoji.displayName).toBe("🤖".repeat(24));
+    expect(bEmoji.displayName.length).toBe(48);
+
+    const bMixed = payload.bots.find((b) => b.botId === "b-mixed")!;
+    expect(bMixed.displayName).toBe("研发助手".repeat(11) + "🤖🤖");
+    expect(bMixed.displayName.length).toBe(48);
+
+    const bBoundary = payload.bots.find((b) => b.botId === "b-boundary")!;
+    expect(bBoundary.displayName).toBe("a".repeat(47));
+    expect(bBoundary.displayName.length).toBe(47);
+
+    // Ensure no lone surrogate in any displayName
+    for (const bot of payload.bots) {
+      expect(bot.displayName).not.toMatch(
+        /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
+      );
+    }
+  });
+
+  it("redacts sensitive paths/credentials and strips C1 and BiDi control chars in displayName", () => {
+    const sensitiveNames = [
+      "/Users/alice/workspace",
+      "/home/bob/.config",
+      "/etc/passwd",
+      "Read MEMORY.md now",
+      "Profile USER.md leak",
+      "cdah_env_secret123",
+      "sk-proj-abc123456789",
+      "sk-\u200eproj-abc123456789",
+      "Bearer eyJhbGciOiJIUzI1NiJ9",
+      "ghp_1234567890abcdef",
+    ];
+    const bots = sensitiveNames.map((name, i) => ({
+      botId: `safe-bot-${i}`,
+      name,
+      status: "idle",
+    }));
+    bots.push({
+      botId: "bidi-bot",
+      name: "Ops\u0085\u009b\u200e\u200f\u202a\u202e\u2066\u2069Team",
+      status: "idle",
+    });
+
+    const payload = buildSanitizedTopologySnapshot({
+      topology: { bots, edges: [], workspaceGroups: [] },
+      nowIso: "2027-01-01T01:05:00.000Z",
+    });
+
+    for (let i = 0; i < sensitiveNames.length; i += 1) {
+      expect(payload.bots[i]?.displayName).toBe(`safe-bot-${i}`);
+    }
+    expect(payload.bots[sensitiveNames.length]?.displayName).toBe("OpsTeam");
+  });
+
+  it("deduplicates bots[] after botId normalization", () => {
+    const payload = buildSanitizedTopologySnapshot({
+      topology: {
+        bots: [
+          { botId: "CTO", name: "Primary CTO", scope: "team", status: "running" },
+          { botId: "bot:cto", name: "Duplicate CTO", scope: "personal", status: "error" },
+          { botId: " cto ", name: "Third CTO", scope: "personal", status: "offline" },
+          { botId: "ops", name: "Ops", scope: "team", status: "idle" },
+        ],
+        edges: [],
+        workspaceGroups: [],
+      },
+      nowIso: "2027-01-01T01:05:00.000Z",
+    });
+
+    expect(payload.bots).toHaveLength(2);
+    expect(payload.bots.map((b) => b.botId)).toEqual(["cto", "ops"]);
+    expect(payload.bots[0]?.displayName).toBe("Primary CTO");
+    expect(payload.bots[0]?.status).toBe("running");
+    expect(payload.scope).toBe("team");
+  });
+
+  it("computes mutually exclusive taskStats buckets (including done) and ignores null workspaceId groups", () => {
+    const payload = buildSanitizedTopologySnapshot({
+      topology: {
+        bots: [
+          {
+            botId: "cto",
+            name: "CTO",
+            status: "running",
+            // Summary fields should be overridden by mutually exclusive task buckets when tasks exist.
+            activeTaskCount: 99,
+            pendingConfirmTaskCount: 10,
+            driftAlertTaskCount: 5,
+            waitingPermissionCount: 1,
+            blockedByCalleeCount: 0,
+          },
+          {
+            botId: "coo",
+            name: "COO",
+            status: "idle",
+            // No task entries for coo -> falls back to summary fields.
+            activeTaskCount: 3,
+            pendingConfirmTaskCount: 1,
+            driftAlertTaskCount: 0,
+          },
+        ],
+        tasks: [
+          { taskId: "t1", ownerBotId: "cto", status: "done", driftState: "needs_review" }, // done wins
+          { taskId: "t2", ownerBotId: "cto", status: "cancelled", driftState: "none" }, // excluded
+          { taskId: "t3", ownerBotId: "cto", status: "blocked", driftState: "none" }, // blocked
+          { taskId: "t4", ownerBotId: "cto", status: "in_progress", driftState: "needs_review" }, // blocked
+          { taskId: "t5", ownerBotId: "cto", status: "waiting", driftState: "none" }, // pendingConfirm
+          { taskId: "t6", ownerBotId: "cto", status: "in_progress", driftState: "pending_confirm" }, // pendingConfirm
+          { taskId: "t7", ownerBotId: "cto", status: "in_progress", driftState: "none" }, // inProgress
+          // Duplicate taskId must not double count
+          { taskId: "t7", ownerBotId: "cto", status: "in_progress", driftState: "none" },
+        ],
+        edges: [],
+        workspaceGroups: [
+          {
+            workspaceId: "ws_1",
+            activeAgents: [{ agentId: "a1", runtimeStatus: "running" }],
+          },
+          {
+            workspaceId: "ws_2",
+            activeAgents: [],
+          },
+          // Must be excluded from totals, active, runningAgents, and idle
+          {
+            workspaceId: null,
+            activeAgents: [{ agentId: "a_unbound", runtimeStatus: "running" }],
+          },
+          {
+            workspaceId: "",
+            activeAgents: [{ agentId: "a_empty", runtimeStatus: "initializing" }],
+          },
+          null,
+          "invalid-entry",
+        ],
+      },
+      nowIso: "2027-01-01T01:05:00.000Z",
+    });
+
+    const cto = payload.bots.find((b) => b.botId === "cto")!;
+    expect(cto.taskStats).toEqual({
+      total: 6,
+      inProgress: 1,
+      pendingConfirm: 2,
+      blocked: 2,
+      done: 1,
+    });
+    expect(cto.blockedCount).toBe(2);
+
+    const coo = payload.bots.find((b) => b.botId === "coo")!;
+    expect(coo.taskStats).toEqual({
+      total: 3,
+      inProgress: 2,
+      pendingConfirm: 1,
+      blocked: 0,
+      done: 0,
+    });
+
+    expect(payload.workspaces).toEqual({
+      total: 2,
+      active: 1,
+      runningAgents: 1,
+      idle: 1,
+    });
+  });
+
+  it("returns disposed without backoff or warn log when getTopology throws after dispose()", async () => {
+    let rejectTopology!: (err: unknown) => void;
+    const warn = vi.fn();
+    const reporter = createTopologyReporter({
+      getSettings: () => ({ topologySyncEnabled: true }),
+      getTopology: () =>
+        new Promise<BotGraphTopologyPayload | null>((_resolve, reject) => {
+          rejectTopology = reject;
+        }),
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      logger: { warn },
+    });
+
+    const pendingRun = reporter.runOnce(10_000);
+    reporter.dispose();
+    rejectTopology(new DOMException("aborted", "AbortError"));
+
+    expect(await pendingRun).toEqual({ status: "disposed" });
+    expect(warn).not.toHaveBeenCalled();
   });
 });

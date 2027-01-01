@@ -3,6 +3,7 @@ import type { BotGraphTopologyPayload } from "../shared/contracts.js";
 import {
   HUB_TOPOLOGY_BOT_ID_PATTERN,
   HUB_TOPOLOGY_MAX_BOTS,
+  HUB_TOPOLOGY_MAX_COUNT,
   HUB_TOPOLOGY_MAX_DISPLAY_NAME_LENGTH,
   HUB_TOPOLOGY_MAX_EDGES,
   HUB_TOPOLOGY_SNAPSHOT_PATH,
@@ -34,12 +35,72 @@ const MAX_AUTH_BACKOFF_MS = 30 * 60_000;
 const SAFE_CODE_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 const MAX_ROLE_HINT_CHARS = 120;
 
-function toNonNegInt(raw: unknown): number {
-  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+const SENSITIVE_DISPLAY_NAME_PATTERNS: readonly RegExp[] = [
+  /\/Users\//i,
+  /\/home\//i,
+  /\/etc\//i,
+  /\/root\//i,
+  /~\/\.(?:ssh|paseo)\b/i,
+  /\bMEMORY\.md\b/i,
+  /\bUSER\.md\b/i,
+  /\bprofiles\//i,
+  /(?:^|[\s/\\])\.(?:env)(?:$|[.\s/\\])/i,
+  /\bsecrets\.json\b/i,
+  /\bbots\.sqlite\b/i,
+  /\busage\.sqlite\b/i,
+  /cdah_(?:env|enroll|pat)_/i,
+  /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{6,}/,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]+/,
+  /\bglpat[-_][A-Za-z0-9_-]+/,
+  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
+  /\bBearer\s+/i,
+  /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----/,
+];
+
+function clampCount(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
     return 0;
   }
-  const floored = Math.floor(raw);
-  return floored > 0 ? floored : 0;
+  const floored = Math.floor(value);
+  return floored > HUB_TOPOLOGY_MAX_COUNT ? HUB_TOPOLOGY_MAX_COUNT : floored;
+}
+
+function toNonNegInt(raw: unknown): number {
+  if (typeof raw !== "number") {
+    return 0;
+  }
+  return clampCount(raw);
+}
+
+function isBidiControlCode(code: number): boolean {
+  return (
+    code === 0x200e ||
+    code === 0x200f ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069)
+  );
+}
+
+function containsSensitiveFragment(text: string): boolean {
+  for (const pattern of SENSITIVE_DISPLAY_NAME_PATTERNS) {
+    if (pattern.test(text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function classifyTaskBucket(
+  rawTask: Record<string, unknown>,
+): "done" | "cancelled" | "blocked" | "pendingConfirm" | "inProgress" {
+  // Aligns with classifyCommandCenterTaskBucket in server/bot-graph-service.ts.
+  const status = typeof rawTask.status === "string" ? rawTask.status : "";
+  const driftState = typeof rawTask.driftState === "string" ? rawTask.driftState : "";
+  if (status === "done") return "done";
+  if (status === "cancelled") return "cancelled";
+  if (status === "blocked" || driftState === "needs_review") return "blocked";
+  if (status === "waiting" || driftState === "pending_confirm") return "pendingConfirm";
+  return "inProgress";
 }
 
 function sanitizeSafeLogCode(raw: string | undefined, secretCredential?: string): string {
@@ -75,15 +136,22 @@ function sanitizeDisplayName(rawName: unknown, fallbackBotId: string): string {
     const code = source.charCodeAt(i);
     if (code === 0x0d || code === 0x0a || code === 0x09) {
       cleaned += " ";
-    } else if (code <= 0x1f || code === 0x7f) {
+    } else if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || isBidiControlCode(code)) {
       continue;
     } else {
       cleaned += source[i]!;
     }
   }
   const stripped = cleaned.replace(/\s+/g, " ").trim();
-  const base = stripped || fallbackBotId;
-  const truncated = Array.from(base).slice(0, HUB_TOPOLOGY_MAX_DISPLAY_NAME_LENGTH).join("").trim();
+  const safeBase = stripped && !containsSensitiveFragment(stripped) ? stripped : fallbackBotId;
+  let truncated = "";
+  for (const cp of Array.from(safeBase)) {
+    if (truncated.length + cp.length > HUB_TOPOLOGY_MAX_DISPLAY_NAME_LENGTH) {
+      break;
+    }
+    truncated += cp;
+  }
+  truncated = truncated.trim();
   if (truncated.length > 0) {
     return truncated;
   }
@@ -185,11 +253,25 @@ function mapEdgeKind(rawKind: unknown): HubTopologyEdgeKind | null {
   }
 }
 
-function extractBotIdFromNodeKey(rawNodeKey: unknown): string | null {
+function extractBotIdFromNodeKey(
+  rawNodeKey: unknown,
+  threadToBot: ReadonlyMap<string, string>,
+  taskToBot: ReadonlyMap<string, string>,
+): string | null {
   if (typeof rawNodeKey !== "string") return null;
   const trimmed = rawNodeKey.trim();
-  if (!trimmed.startsWith("bot:")) return null;
-  return sanitizeBotId(trimmed.slice(4));
+  if (trimmed.startsWith("bot:")) {
+    return sanitizeBotId(trimmed.slice(4));
+  }
+  if (trimmed.startsWith("thread:")) {
+    const threadId = trimmed.slice(7).trim();
+    return threadId ? (threadToBot.get(threadId) ?? null) : null;
+  }
+  if (trimmed.startsWith("task:")) {
+    const taskId = trimmed.slice(5).trim();
+    return taskId ? (taskToBot.get(taskId) ?? null) : null;
+  }
+  return null;
 }
 
 function extractLatestThreadActivityIso(rawBot: Record<string, unknown>): string | null {
@@ -252,7 +334,46 @@ export function buildSanitizedTopologySnapshot(
     ) ??
     new Date().toISOString();
 
+  // Build read-only thread/task -> botId lookup maps and mutually exclusive task stats.
+  // threadId and taskId are strictly internal index keys and are never emitted.
+  const threadToBot = new Map<string, string>();
+  const rawThreads = Array.isArray(rawTopology.threads) ? rawTopology.threads : [];
+  for (const entry of rawThreads) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const rawThread = entry as Record<string, unknown>;
+    const threadId = typeof rawThread.threadId === "string" ? rawThread.threadId.trim() : "";
+    const botId = sanitizeBotId(rawThread.botId);
+    if (!threadId || !botId || threadToBot.has(threadId)) continue;
+    threadToBot.set(threadId, botId);
+  }
+
+  const taskToBot = new Map<string, string>();
+  const taskStatsByBot = new Map<
+    string,
+    { inProgress: number; pendingConfirm: number; blocked: number; done: number }
+  >();
+  const rawTasks = Array.isArray(rawTopology.tasks) ? rawTopology.tasks : [];
+  for (const entry of rawTasks) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const rawTask = entry as Record<string, unknown>;
+    const taskId = typeof rawTask.taskId === "string" ? rawTask.taskId.trim() : "";
+    const ownerBotId = sanitizeBotId(rawTask.ownerBotId);
+    if (!taskId || !ownerBotId || taskToBot.has(taskId)) continue;
+    taskToBot.set(taskId, ownerBotId);
+
+    let stats = taskStatsByBot.get(ownerBotId);
+    if (!stats) {
+      stats = { inProgress: 0, pendingConfirm: 0, blocked: 0, done: 0 };
+      taskStatsByBot.set(ownerBotId, stats);
+    }
+    const bucket = classifyTaskBucket(rawTask);
+    if (bucket !== "cancelled") {
+      stats[bucket] = clampCount(stats[bucket] + 1);
+    }
+  }
+
   const seenScopes = new Set<"personal" | "team">();
+  const seenBotIds = new Set<string>();
   const bots: HubTopologyBotNode[] = [];
   const rawBots = Array.isArray(rawTopology.bots) ? rawTopology.bots : [];
 
@@ -262,7 +383,8 @@ export function buildSanitizedTopologySnapshot(
     const rawBot = entry as Record<string, unknown>;
 
     const botId = sanitizeBotId(rawBot.botId);
-    if (!botId) continue;
+    if (!botId || seenBotIds.has(botId)) continue;
+    seenBotIds.add(botId);
 
     if (rawBot.scope === "personal" || rawBot.scope === "team") {
       seenScopes.add(rawBot.scope);
@@ -283,19 +405,33 @@ export function buildSanitizedTopologySnapshot(
         ? (rawBot.outgoingSummary as Record<string, unknown>)
         : null;
 
-    const pendingConfirm = toNonNegInt(rawBot.pendingConfirmTaskCount);
-    const blockedTasks =
-      outgoing && typeof outgoing.blockedCount === "number"
-        ? toNonNegInt(outgoing.blockedCount)
-        : toNonNegInt(rawBot.driftAlertTaskCount);
-    const activeTotal = toNonNegInt(rawBot.activeTaskCount);
-    const inProgress = Math.max(0, activeTotal - pendingConfirm - blockedTasks);
-    const done = 0;
-    const total = inProgress + pendingConfirm + blockedTasks + done;
+    const bucketedStats = taskStatsByBot.get(botId);
+    let inProgress: number;
+    let pendingConfirm: number;
+    let blockedTasks: number;
+    let done: number;
+    if (bucketedStats) {
+      inProgress = clampCount(bucketedStats.inProgress);
+      pendingConfirm = clampCount(bucketedStats.pendingConfirm);
+      blockedTasks = clampCount(bucketedStats.blocked);
+      done = clampCount(bucketedStats.done);
+    } else {
+      pendingConfirm = toNonNegInt(rawBot.pendingConfirmTaskCount);
+      blockedTasks =
+        outgoing && typeof outgoing.blockedCount === "number"
+          ? toNonNegInt(outgoing.blockedCount)
+          : toNonNegInt(rawBot.driftAlertTaskCount);
+      const activeTotal = toNonNegInt(rawBot.activeTaskCount);
+      inProgress = clampCount(Math.max(0, activeTotal - pendingConfirm - blockedTasks));
+      done = 0;
+    }
+    const total = clampCount(inProgress + pendingConfirm + blockedTasks + done);
 
-    const blockedCount = Math.max(
-      blockedTasks,
-      toNonNegInt(rawBot.waitingPermissionCount) + toNonNegInt(rawBot.blockedByCalleeCount),
+    const blockedCount = clampCount(
+      Math.max(
+        blockedTasks,
+        toNonNegInt(rawBot.waitingPermissionCount) + toNonNegInt(rawBot.blockedByCalleeCount),
+      ),
     );
     const activeAgentCount = outgoing ? toNonNegInt(outgoing.agentCount) : 0;
     const workspaceCount = outgoing ? toNonNegInt(outgoing.workspaceCount) : 0;
@@ -330,8 +466,8 @@ export function buildSanitizedTopologySnapshot(
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
     const rawEdge = entry as Record<string, unknown>;
 
-    const sourceBotId = extractBotIdFromNodeKey(rawEdge.fromNodeKey);
-    const targetBotId = extractBotIdFromNodeKey(rawEdge.toNodeKey);
+    const sourceBotId = extractBotIdFromNodeKey(rawEdge.fromNodeKey, threadToBot, taskToBot);
+    const targetBotId = extractBotIdFromNodeKey(rawEdge.toNodeKey, threadToBot, taskToBot);
     if (!sourceBotId || !targetBotId || sourceBotId === targetBotId) continue;
 
     const kind = mapEdgeKind(rawEdge.kind);
@@ -353,9 +489,9 @@ export function buildSanitizedTopologySnapshot(
       };
       edgeBuckets.set(key, bucket);
     }
-    bucket.count30d += count;
+    bucket.count30d = clampCount(bucket.count30d + count);
     if (!isHistory) {
-      bucket.activeCount += count;
+      bucket.activeCount = clampCount(bucket.activeCount + count);
     }
   }
 
@@ -370,11 +506,16 @@ export function buildSanitizedTopologySnapshot(
   const rawWorkspaces = Array.isArray(rawTopology.workspaceGroups)
     ? rawTopology.workspaceGroups
     : [];
+  let wsTotal = 0;
   let wsActive = 0;
   let runningAgents = 0;
   for (const entry of rawWorkspaces) {
     if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
     const ws = entry as Record<string, unknown>;
+    if (typeof ws.workspaceId !== "string" || ws.workspaceId.trim().length === 0) {
+      continue;
+    }
+    wsTotal += 1;
     const activeAgents = Array.isArray(ws.activeAgents) ? ws.activeAgents : [];
     if (activeAgents.length > 0) {
       wsActive += 1;
@@ -389,11 +530,13 @@ export function buildSanitizedTopologySnapshot(
       }
     }
   }
+  const safeWsTotal = clampCount(wsTotal);
+  const safeWsActive = clampCount(wsActive);
   const workspaces: HubTopologyWorkspacesSummary = {
-    total: rawWorkspaces.length,
-    active: wsActive,
-    runningAgents,
-    idle: Math.max(0, rawWorkspaces.length - wsActive),
+    total: safeWsTotal,
+    active: safeWsActive,
+    runningAgents: clampCount(runningAgents),
+    idle: clampCount(Math.max(0, safeWsTotal - safeWsActive)),
   };
 
   const safeEnvId =
@@ -624,6 +767,9 @@ export function createTopologyReporter(options: CreateTopologyReporterOptions): 
           nowIso: new Date(nowMs).toISOString(),
         });
       } catch {
+        if (disposed) {
+          return { status: "disposed" };
+        }
         const backoffMs = computeBackoffMs("transient");
         nextAttemptAtMs = nowMs + backoffMs;
         logger.warn(`[TeamCollab] Hub topology snapshot build failed backoffMs=${backoffMs}`);
