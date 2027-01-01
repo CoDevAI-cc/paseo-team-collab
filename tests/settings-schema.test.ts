@@ -257,7 +257,6 @@ describe("persisted settings schemas & evolution guards", () => {
       hostAdminMemberIds: [],
       teamMetadata: {},
       prActivityWatchEnabled: false,
-      topologySyncEnabled: false,
       topologySyncPaseoUrl: "",
     });
 

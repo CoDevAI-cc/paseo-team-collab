@@ -822,6 +822,20 @@ export interface TopologyReporterSettings {
   topologySyncPaseoUrl?: string;
 }
 
+export function resolveEffectiveTopologySyncEnabled(params: {
+  configured: boolean | undefined;
+  hasCredentials: boolean;
+  hasAttachedHubBinding: boolean;
+}): boolean {
+  if (params.configured === false) {
+    return false;
+  }
+  if (params.configured === true) {
+    return true;
+  }
+  return params.hasCredentials && params.hasAttachedHubBinding;
+}
+
 export interface TopologyReporterLogger {
   info?: (message: string) => void;
   warn: (message: string) => void;
@@ -834,7 +848,12 @@ export type TopologyReportRunResult =
   | { status: "backoff"; nextAttemptAtMs: number }
   | {
       status: "skipped";
-      reason: "disabled" | "no_credentials" | "invalid_credentials" | "unresolved_actor";
+      reason:
+        | "disabled"
+        | "no_credentials"
+        | "invalid_credentials"
+        | "no_binding"
+        | "unresolved_actor";
       actorReason?: TopologyActorResolutionReason;
     }
   | { status: "ok"; httpStatus: number }
@@ -857,6 +876,7 @@ export type TopologyReportRunResult =
 
 export interface CreateTopologyReporterOptions {
   getSettings: () => TopologyReporterSettings;
+  hasAttachedHubBinding?: (hub: HubCredentials) => boolean | Promise<boolean>;
   getRoster?: () => readonly TopologyRosterMember[] | Promise<readonly TopologyRosterMember[]>;
   getTopology: (
     signal: AbortSignal,
@@ -880,6 +900,7 @@ export interface TopologyReporter {
 export function createTopologyReporter(options: CreateTopologyReporterOptions): TopologyReporter {
   const {
     getSettings,
+    hasAttachedHubBinding,
     getRoster,
     getTopology,
     loadCredentials = loadHubCredentials,
@@ -922,7 +943,7 @@ export function createTopologyReporter(options: CreateTopologyReporterOptions): 
       return { status: "disposed" };
     }
     const settings = getSettings();
-    if (settings.topologySyncEnabled !== true) {
+    if (settings.topologySyncEnabled === false) {
       return { status: "skipped", reason: "disabled" };
     }
     if (inFlight) {
@@ -946,6 +967,29 @@ export function createTopologyReporter(options: CreateTopologyReporterOptions): 
     activeAbort = controller;
 
     try {
+      if (settings.topologySyncEnabled === undefined) {
+        let attached = false;
+        if (hasAttachedHubBinding) {
+          try {
+            attached = Boolean(await hasAttachedHubBinding(credResult.hub));
+          } catch {
+            attached = false;
+          }
+        }
+        if (disposed) {
+          return { status: "disposed" };
+        }
+        if (
+          !resolveEffectiveTopologySyncEnabled({
+            configured: settings.topologySyncEnabled,
+            hasCredentials: true,
+            hasAttachedHubBinding: attached,
+          })
+        ) {
+          return { status: "skipped", reason: "no_binding" };
+        }
+      }
+
       let actorMemberId: string | null = null;
       if (getRoster) {
         let roster: readonly TopologyRosterMember[];

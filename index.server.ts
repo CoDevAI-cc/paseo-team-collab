@@ -58,6 +58,7 @@ import {
 import { discoverHostSshKeys, type HostDiscoveryOptions } from "./server/host-discovery.js";
 import { loadHubCredentials } from "./server/hub-credentials.js";
 import { HubLeaseBroker, maskLeaseIdForLog } from "./server/hub-lease-broker.js";
+import { doesHubMatchBinding } from "./server/hub-baseline-client.js";
 import { HubRecipeRunsReporter } from "./server/hub-recipe-runs-reporter.js";
 import { createTopologyReporter } from "./server/hub-topology-reporter.js";
 import { LabelColorsReader } from "./server/label-colors.js";
@@ -2847,6 +2848,12 @@ export default function contribute(
       topologySyncEnabled: cachedSettings.topologySyncEnabled,
       topologySyncPaseoUrl: cachedSettings.topologySyncPaseoUrl,
     }),
+    hasAttachedHubBinding: (hub) =>
+      botStore
+        .listBots()
+        .some(
+          (bot) => bot.hubBinding?.state === "attached" && doesHubMatchBinding(hub, bot.hubBinding),
+        ),
     getRoster: async () => {
       await Promise.allSettled([initialSettingsReady, initialBotsSettingsReady]);
       return secretStore.getEffectiveRoster(cachedSettings.members);

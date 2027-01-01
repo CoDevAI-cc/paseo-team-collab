@@ -711,14 +711,19 @@ describe("hub-topology-reporter", () => {
     });
   });
 
-  it("keeps settings schema at v1 with topologySyncEnabled defaulting to false", () => {
+  it("keeps settings schema at v1 with topologySyncEnabled unset by default (tri-state) and invalid failing closed to false", () => {
     expect(teamCollabSettings.version).toBe(1);
-    expect(DEFAULT_TEAM_COLLAB_SETTINGS.topologySyncEnabled).toBe(false);
+    expect(DEFAULT_TEAM_COLLAB_SETTINGS.topologySyncEnabled).toBeUndefined();
     expect(DEFAULT_TEAM_COLLAB_SETTINGS.topologySyncPaseoUrl).toBe("");
 
     const parsedEmpty = TeamCollabSettingsSchema.parse({});
-    expect(parsedEmpty.topologySyncEnabled).toBe(false);
+    expect(parsedEmpty.topologySyncEnabled).toBeUndefined();
     expect(parsedEmpty.topologySyncPaseoUrl).toBe("");
+
+    const parsedExplicitFalse = TeamCollabSettingsSchema.parse({
+      topologySyncEnabled: false,
+    });
+    expect(parsedExplicitFalse.topologySyncEnabled).toBe(false);
 
     const parsedInvalid = TeamCollabSettingsSchema.parse({
       topologySyncEnabled: "yes",
@@ -1676,5 +1681,122 @@ describe("hub-topology-reporter", () => {
       memoryStore.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("Phase 1: resolves default topologySyncEnabled for Hub-attached nodes while honoring explicit false/true and standalone states", async () => {
+    const emptyTopology = async () =>
+      ({
+        hostId: "h1",
+        generatedAt: "2027-01-01T00:00:00Z",
+        bots: [],
+        edges: [],
+        workspaceGroups: [],
+      }) as unknown as BotGraphTopologyPayload;
+
+    // 1. Attached + credentials + unset -> enabled (true)
+    const postAttachedUnset = vi.fn(async () => ({ kind: "ok" as const, status: 200 }));
+    const reporterAttachedUnset = createTopologyReporter({
+      getSettings: () => ({}),
+      hasAttachedHubBinding: () => true,
+      getTopology: emptyTopology,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      postSnapshot: postAttachedUnset,
+      logger: { warn: vi.fn() },
+    });
+    expect(await reporterAttachedUnset.runOnce(1_000)).toEqual({ status: "ok", httpStatus: 200 });
+    expect(postAttachedUnset).toHaveBeenCalledTimes(1);
+
+    // 2. Attached + credentials + explicit false -> disabled (manual off always wins)
+    const postAttachedFalse = vi.fn(async () => ({ kind: "ok" as const, status: 200 }));
+    const loadCredFalse = vi.fn(() => ({ ok: true as const, hub: TEST_HUB }));
+    const bindingCheckFalse = vi.fn(() => true);
+    const reporterAttachedFalse = createTopologyReporter({
+      getSettings: () => ({ topologySyncEnabled: false }),
+      hasAttachedHubBinding: bindingCheckFalse,
+      getTopology: emptyTopology,
+      loadCredentials: loadCredFalse,
+      postSnapshot: postAttachedFalse,
+      logger: { warn: vi.fn() },
+    });
+    expect(await reporterAttachedFalse.runOnce(1_000)).toEqual({
+      status: "skipped",
+      reason: "disabled",
+    });
+    expect(postAttachedFalse).not.toHaveBeenCalled();
+    expect(loadCredFalse).not.toHaveBeenCalled();
+    expect(bindingCheckFalse).not.toHaveBeenCalled();
+
+    // 3. Explicit true -> enabled even without bot_hub_attach binding
+    const postExplicitTrue = vi.fn(async () => ({ kind: "ok" as const, status: 200 }));
+    const reporterExplicitTrue = createTopologyReporter({
+      getSettings: () => ({ topologySyncEnabled: true }),
+      hasAttachedHubBinding: () => false,
+      getTopology: emptyTopology,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      postSnapshot: postExplicitTrue,
+      logger: { warn: vi.fn() },
+    });
+    expect(await reporterExplicitTrue.runOnce(1_000)).toEqual({ status: "ok", httpStatus: 200 });
+    expect(postExplicitTrue).toHaveBeenCalledTimes(1);
+
+    // 4. Unbound / standalone / no_credentials / detached -> skipped (false)
+    const postUnbound = vi.fn(async () => ({ kind: "ok" as const, status: 200 }));
+    const reporterNoCred = createTopologyReporter({
+      getSettings: () => ({}),
+      hasAttachedHubBinding: () => true,
+      getTopology: emptyTopology,
+      loadCredentials: () => ({ ok: false, reason: "file_missing" }),
+      postSnapshot: postUnbound,
+      logger: { warn: vi.fn() },
+    });
+    expect(await reporterNoCred.runOnce(1_000)).toEqual({
+      status: "skipped",
+      reason: "no_credentials",
+    });
+
+    const reporterNoBinding = createTopologyReporter({
+      getSettings: () => ({}),
+      hasAttachedHubBinding: () => false,
+      getTopology: emptyTopology,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      postSnapshot: postUnbound,
+      logger: { warn: vi.fn() },
+    });
+    expect(await reporterNoBinding.runOnce(1_000)).toEqual({
+      status: "skipped",
+      reason: "no_binding",
+    });
+
+    const reporterNoCallback = createTopologyReporter({
+      getSettings: () => ({}),
+      getTopology: emptyTopology,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      postSnapshot: postUnbound,
+      logger: { warn: vi.fn() },
+    });
+    expect(await reporterNoCallback.runOnce(1_000)).toEqual({
+      status: "skipped",
+      reason: "no_binding",
+    });
+    expect(postUnbound).not.toHaveBeenCalled();
+
+    // 5. Async hasAttachedHubBinding respects inFlight lock
+    let releaseBinding!: (v: boolean) => void;
+    const reporterAsyncRace = createTopologyReporter({
+      getSettings: () => ({}),
+      hasAttachedHubBinding: () =>
+        new Promise<boolean>((resolve) => {
+          releaseBinding = resolve;
+        }),
+      getTopology: emptyTopology,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      postSnapshot: async () => ({ kind: "ok" as const, status: 200 }),
+      logger: { warn: vi.fn() },
+    });
+    const first = reporterAsyncRace.runOnce(1_000);
+    await Promise.resolve();
+    expect(await reporterAsyncRace.runOnce(1_001)).toEqual({ status: "in_flight" });
+    releaseBinding(true);
+    expect(await first).toEqual({ status: "ok", httpStatus: 200 });
   });
 });
