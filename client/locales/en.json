@@ -3338,7 +3338,7 @@
     "drawerResizeHandleA11y": "Resize detail drawer width",
     "drawerSchedulesEmpty": "No schedules for this assistant",
     "drawerSchedulesFooterLink": "Manage triggers & schedules",
-    "drawerSchedulesRuns30dOne": "1 run in 30d",
+    "drawerSchedulesRuns30dOne": "{{count}} run in 30d",
     "drawerSchedulesRuns30d": "{{count}} runs in 30d",
     "drawerSchedulesLastRun": "Last {{time}} · {{status}}",
     "drawerSchedulesFailedHint": "Recent issue",
