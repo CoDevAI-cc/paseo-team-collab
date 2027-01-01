@@ -289,6 +289,10 @@ export const BotGraphTopologyTriggerNodeSchema = z.object({
   status: BotGraphTopologyTriggerStatusSchema.optional(),
   lastRunAt: z.string().nullable().optional(),
   lastRunStatus: z.string().nullable().optional(),
+  lastRunId: z.string().min(1).nullable().optional(),
+  lastRunSource: z.string().min(1).nullable().optional(),
+  isSchedule: z.boolean().optional(),
+  cooldownUntil: z.string().min(1).nullable().optional(),
   runs: z.number().int().nonnegative().optional(),
 });
 export type BotGraphTopologyTriggerNode = z.infer<typeof BotGraphTopologyTriggerNodeSchema>;
@@ -590,6 +594,8 @@ export const BotGraphTopologyBotNodeSchema = z.object({
   roleLabel: z.string().nullable().optional(),
   upcomingSchedules: z.array(BotGraphUpcomingScheduleSchema).optional(),
   outgoingSummary: BotGraphOutgoingSummarySchema.optional(),
+  canEdit: z.boolean().optional(),
+  updatedAt: z.string().min(1).nullable().optional(),
 });
 export type BotGraphTopologyBotNode = z.infer<typeof BotGraphTopologyBotNodeSchema>;
 

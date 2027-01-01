@@ -3902,6 +3902,7 @@ export function BotGraphScreen({
           fallbackTriggerRunSummary={
             topology?.triggerRunSummary ?? triggersTopology?.triggerRunSummary ?? null
           }
+          fallbackTriggers={triggersTopology?.triggers ?? null}
           theme={theme}
           layout={layout}
           navigation={navigation}

@@ -12,9 +12,11 @@ import {
   isLegacyDefaultLearningPrompt,
   isProjectAllowedByGuardrails,
   isWithinQuietHours,
+  makeScheduleRerunCooldownKey,
   matchesSimpleCron,
   matchesSimpleCronParts,
   refreshLegacyLearningSchedule,
+  SCHEDULE_RERUN_COOLDOWN_MS,
   type BotDefinition,
   type BotEventKind,
   type BotEventSubscription,
@@ -24,6 +26,10 @@ import {
   type BotTriggerRunDelivery,
   type BotTriggerRunRecord,
   type SimpleCronDateParts,
+  type TeamCollabBotsScheduleRerunInput,
+  type TeamCollabBotsScheduleRerunOutput,
+  type TeamCollabBotsScheduleToggleInput,
+  type TeamCollabBotsScheduleToggleOutput,
   type TeamCollabBotsTriggerRunInput,
 } from "../shared/contracts.js";
 
@@ -43,8 +49,38 @@ import type {
   PrActivityWatchWakeupOutcome,
   PrActivityWatchWakeupParams,
 } from "./bot-task-service.js";
+import { BoundedIdempotencyCache, CommandCenterError } from "./command-center-writes.js";
 import type { RoutingFailoverManager } from "./routing-failover.js";
 import type { UsageLedger } from "./usage-ledger.js";
+
+export type ScheduleActionErrorCode =
+  | "SCHEDULE_RERUN_COOLDOWN"
+  | "NON_SCHEDULE_TRIGGER"
+  | "TRIGGER_NOT_FAILED";
+
+export class ScheduleActionError extends Error {
+  readonly code: ScheduleActionErrorCode;
+  readonly cooldownUntil: string | null;
+
+  constructor(code: ScheduleActionErrorCode, message: string, cooldownUntil?: string | null) {
+    super(`${code}: ${message}`);
+    this.name = "ScheduleActionError";
+    this.code = code;
+    this.cooldownUntil = cooldownUntil ?? null;
+  }
+}
+
+function isTriggerRunFailureStatus(status: string | null | undefined): boolean {
+  if (!status) return false;
+  const norm = status.trim().toLowerCase();
+  return (
+    norm === "failed" ||
+    norm === "error" ||
+    norm === "blocked_budget" ||
+    norm === "blocked_rate_limit" ||
+    norm === "blocked_paused"
+  );
+}
 
 type PaseoApi = PluginHookContext["paseo"];
 
@@ -231,6 +267,8 @@ export class BotScheduler {
 
   private readonly lastCronMinuteByTrigger = new Map<string, string>();
   private readonly inFlightTriggerKeys = new Set<string>();
+  private readonly inFlightScheduleReruns = new Set<string>();
+  private readonly rerunIdempotencyCache = new BoundedIdempotencyCache();
   private readonly bufferedEvents: Array<{ event: BotPluginEventInput; enqueuedAtMs: number }> = [];
   private timer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
@@ -1428,6 +1466,10 @@ export class BotScheduler {
     input: TeamCollabBotsTriggerRunInput,
     paseo: PaseoApi | null,
     nowMs: number = Date.now(),
+    options?: {
+      source?: "manual" | "schedule";
+      cooldownKey?: string | null;
+    },
   ): Promise<{ ok: boolean; run: BotTriggerRunRecord }> {
     const bot = this.botStore.getBot(input.botId);
     if (!bot) {
@@ -1436,6 +1478,9 @@ export class BotScheduler {
     if (!canMemberEditBot(bot, input.actorMemberId)) {
       throw new Error(`Permission denied: member cannot trigger run on bot '${bot.id}'`);
     }
+
+    const runSource: "manual" | "schedule" = options?.source ?? "manual";
+    const runCooldownKey = options?.cooldownKey?.trim() || null;
 
     const rawSchedule = input.scheduleId
       ? (bot.schedules.find((s) => s.id === input.scheduleId) ?? null)
@@ -1468,13 +1513,16 @@ export class BotScheduler {
       const rec: BotTriggerRunRecord = {
         runId: makeRunId(),
         botId: bot.id,
-        source: "manual",
+        source: runSource,
         triggerId,
         status: "blocked_paused",
         summary: guardrail.pauseReason ?? "Paused by guardrail",
         createdAt: nowIso,
       };
-      this.memoryStore.recordTriggerRun(rec);
+      this.memoryStore.recordTriggerRun(
+        rec,
+        runCooldownKey ? { cooldownKey: runCooldownKey } : undefined,
+      );
       return { ok: false, run: rec };
     }
 
@@ -1484,13 +1532,16 @@ export class BotScheduler {
       const rec: BotTriggerRunRecord = {
         runId: makeRunId(),
         botId: bot.id,
-        source: "manual",
+        source: runSource,
         triggerId,
         status: "blocked_budget",
         summary: reason,
         createdAt: nowIso,
       };
-      this.memoryStore.recordTriggerRun(rec);
+      this.memoryStore.recordTriggerRun(
+        rec,
+        runCooldownKey ? { cooldownKey: runCooldownKey } : undefined,
+      );
       return { ok: false, run: rec };
     }
 
@@ -1525,12 +1576,12 @@ export class BotScheduler {
         effectiveTitle ?? "manual",
         "failed",
         errMsg,
-        "manual",
+        runSource,
       );
       const failedRec: BotTriggerRunRecord = {
         runId,
         botId: bot.id,
-        source: "manual",
+        source: runSource,
         triggerId,
         status: "failed",
         summary: failedSummary,
@@ -1545,6 +1596,7 @@ export class BotScheduler {
         fallbackReason: null,
         settlementStatus: "failed",
         settledAt: nowIso,
+        ...(runCooldownKey ? { cooldownKey: runCooldownKey } : {}),
       });
       if (expectsDedicated) {
         await this.notifyDedicatedThreadFailure({
@@ -1556,15 +1608,20 @@ export class BotScheduler {
       }
       throw err;
     }
+    let runSummary = `Manually ran prompt (${rawPrompt.slice(0, 80)})`;
+    if (schedule) {
+      runSummary =
+        runSource === "schedule"
+          ? `Reran schedule '${schedule.name}'`
+          : `Manually ran schedule '${schedule.name}'`;
+    }
     const rec: BotTriggerRunRecord = {
       runId,
       botId: bot.id,
-      source: "manual",
+      source: runSource,
       triggerId,
       status: "queued",
-      summary: schedule
-        ? `Manually ran schedule '${schedule.name}'`
-        : `Manually ran prompt (${rawPrompt.slice(0, 80)})`,
+      summary: runSummary,
       delivery: target.delivery,
       threadId: target.thread.threadId,
       createdAt: nowIso,
@@ -1577,6 +1634,7 @@ export class BotScheduler {
       fallbackReason: null,
       settlementStatus: "queued",
       settledAt: null,
+      ...(runCooldownKey ? { cooldownKey: runCooldownKey } : {}),
     });
     this.botRuntime.registerActiveRunTarget(target.thread.threadId, target.thread.agentId);
     try {
@@ -1606,7 +1664,7 @@ export class BotScheduler {
           schedule?.name ?? "manual",
           "failed",
           errMsg,
-          "manual",
+          runSource,
         ),
         settledAt: nowIso,
         threadId: target.thread.threadId,
@@ -1618,6 +1676,265 @@ export class BotScheduler {
       this.botRuntime.refreshActiveRunTarget(target.thread.threadId, target.thread.agentId, nowMs);
       throw err;
     }
+  }
+
+  /**
+   * Single-field synchronous toggle for a bot schedule's `enabled` flag.
+   * Uses `BotStore.patchBot` with strict `expectedUpdatedAt` optimistic locking and
+   * never interrupts already running instances.
+   */
+  toggleSchedule(
+    input: TeamCollabBotsScheduleToggleInput,
+    nowMs: number = Date.now(),
+  ): TeamCollabBotsScheduleToggleOutput {
+    const existing = this.botStore.getBot(input.botId);
+    if (!existing) {
+      throw new CommandCenterError("NOT_FOUND", `Bot '${input.botId}' not found`);
+    }
+    if (!canMemberEditBot(existing, input.actorMemberId)) {
+      throw new CommandCenterError(
+        "PERMISSION_DENIED",
+        `Member cannot toggle schedules on bot '${existing.id}'`,
+      );
+    }
+
+    let previousEnabled = false;
+    let scheduleName = input.scheduleId;
+    const updated = this.botStore.patchBot(input.botId, (current) => {
+      if (!canMemberEditBot(current, input.actorMemberId)) {
+        throw new CommandCenterError(
+          "PERMISSION_DENIED",
+          `Member cannot toggle schedules on bot '${current.id}'`,
+        );
+      }
+      if (current.updatedAt !== input.expectedUpdatedAt) {
+        throw new CommandCenterError(
+          "CONFLICT_STALE_VERSION",
+          `Bot '${current.id}' was modified concurrently (expected ${input.expectedUpdatedAt}, actual ${current.updatedAt})`,
+        );
+      }
+      const targetIdx = current.schedules.findIndex((s) => s.id === input.scheduleId);
+      if (targetIdx === -1) {
+        throw new CommandCenterError(
+          "NOT_FOUND",
+          `Schedule '${input.scheduleId}' not found on bot '${current.id}'`,
+        );
+      }
+      const target = current.schedules[targetIdx]!;
+      previousEnabled = target.enabled;
+      scheduleName = target.name;
+      const nextSchedules = current.schedules.map((sch, idx) =>
+        idx === targetIdx ? { ...sch, enabled: input.enabled } : sch,
+      );
+      const currentMs = Date.parse(current.updatedAt);
+      const nextUpdatedAtMs = Number.isFinite(currentMs) ? Math.max(nowMs, currentMs + 1) : nowMs;
+      return {
+        ...current,
+        schedules: nextSchedules,
+        updatedAt: new Date(nextUpdatedAtMs).toISOString(),
+      };
+    });
+
+    if (!updated) {
+      throw new CommandCenterError("NOT_FOUND", `Bot '${input.botId}' not found`);
+    }
+
+    try {
+      this.usageLedger?.recordAuditEvent({
+        timestamp: updated.updatedAt,
+        category: "policy_change",
+        action: "bot.schedule_toggle",
+        riskLevel: "info",
+        actorSource: "plugin_rpc",
+        actorId: input.actorMemberId,
+        workspaceId: `bot:${updated.id}`,
+        summary: `Member @${input.actorMemberId} ${input.enabled ? "enabled" : "paused"} schedule '${scheduleName}' (${input.scheduleId}) on bot '${updated.id}' (prev=${previousEnabled}, next=${input.enabled}; in_flight_not_interrupted)`,
+      });
+    } catch {
+      // Ignore audit persistence failure
+    }
+
+    return {
+      ok: true,
+      botId: updated.id,
+      scheduleId: input.scheduleId,
+      enabled: input.enabled,
+      updatedAt: updated.updatedAt,
+      note: "in_flight_not_interrupted",
+    };
+  }
+
+  /**
+   * Re-runs a failed schedule trigger run only, enforcing fail-closed auth before
+   * idempotency cache lookup, 30s cooldown via `bot_trigger_runs.cooldown_key`,
+   * and an in-flight guard against concurrent different-key requests.
+   */
+  async rerunFailedSchedule(
+    input: TeamCollabBotsScheduleRerunInput,
+    paseo: PaseoApi | null,
+    nowMs: number = Date.now(),
+  ): Promise<TeamCollabBotsScheduleRerunOutput> {
+    const bot = this.botStore.getBot(input.botId);
+    if (!bot) {
+      throw new CommandCenterError("NOT_FOUND", `Bot '${input.botId}' not found`);
+    }
+    // Check edit permission before consulting idempotency cache so unauthorized callers
+    // cannot replay or probe another member's cached rerun result.
+    if (!canMemberEditBot(bot, input.actorMemberId)) {
+      throw new CommandCenterError(
+        "PERMISSION_DENIED",
+        `Member cannot rerun schedules on bot '${bot.id}'`,
+      );
+    }
+
+    return this.rerunIdempotencyCache.run<TeamCollabBotsScheduleRerunOutput>({
+      actorMemberId: input.actorMemberId,
+      rpcName: "team_collab.bots.schedule.rerun",
+      idempotencyKey: input.idempotencyKey,
+      payload: {
+        botId: input.botId,
+        triggerRunId: input.triggerRunId,
+      },
+      execute: async () => {
+        const currentBot = this.botStore.getBot(input.botId);
+        if (!currentBot) {
+          throw new CommandCenterError("NOT_FOUND", `Bot '${input.botId}' not found`);
+        }
+        if (!canMemberEditBot(currentBot, input.actorMemberId)) {
+          throw new CommandCenterError(
+            "PERMISSION_DENIED",
+            `Member cannot rerun schedules on bot '${currentBot.id}'`,
+          );
+        }
+
+        const triggerRun = this.memoryStore.getTriggerRunTracking(input.triggerRunId);
+        if (!triggerRun || triggerRun.botId !== currentBot.id) {
+          throw new CommandCenterError(
+            "NOT_FOUND",
+            `Trigger run '${input.triggerRunId}' not found on bot '${currentBot.id}'`,
+          );
+        }
+
+        const triggerId = triggerRun.triggerId?.trim() || "";
+        const schedule =
+          triggerRun.source === "schedule" && triggerId
+            ? (currentBot.schedules.find((s) => s.id === triggerId) ?? null)
+            : null;
+        if (!schedule) {
+          throw new ScheduleActionError(
+            "NON_SCHEDULE_TRIGGER",
+            `Trigger run '${input.triggerRunId}' is not a valid schedule trigger on bot '${currentBot.id}'`,
+          );
+        }
+
+        if (!isTriggerRunFailureStatus(triggerRun.status)) {
+          throw new ScheduleActionError(
+            "TRIGGER_NOT_FAILED",
+            `Trigger run '${input.triggerRunId}' has non-failure status '${triggerRun.status}'`,
+          );
+        }
+
+        const cooldownKey = makeScheduleRerunCooldownKey(schedule.id);
+        const lockKey = `${currentBot.id}\0${schedule.id}`;
+        if (this.inFlightScheduleReruns.has(lockKey)) {
+          const pendingUntil = new Date(nowMs + SCHEDULE_RERUN_COOLDOWN_MS).toISOString();
+          throw new ScheduleActionError(
+            "SCHEDULE_RERUN_COOLDOWN",
+            `Schedule '${schedule.id}' rerun already in flight; retry after ${pendingUntil}`,
+            pendingUntil,
+          );
+        }
+
+        const lastAttemptIso = this.memoryStore.getLatestTriggerRunCreatedAtForCooldown(
+          currentBot.id,
+          schedule.id,
+          cooldownKey,
+        );
+        if (lastAttemptIso) {
+          const lastAttemptMs = Date.parse(lastAttemptIso);
+          if (
+            Number.isFinite(lastAttemptMs) &&
+            nowMs - lastAttemptMs < SCHEDULE_RERUN_COOLDOWN_MS
+          ) {
+            const cooldownUntil = new Date(
+              lastAttemptMs + SCHEDULE_RERUN_COOLDOWN_MS,
+            ).toISOString();
+            const remainingSec = Math.max(
+              1,
+              Math.ceil((lastAttemptMs + SCHEDULE_RERUN_COOLDOWN_MS - nowMs) / 1000),
+            );
+            throw new ScheduleActionError(
+              "SCHEDULE_RERUN_COOLDOWN",
+              `Schedule '${schedule.id}' is cooling down (${remainingSec}s remaining until ${cooldownUntil})`,
+              cooldownUntil,
+            );
+          }
+        }
+
+        this.inFlightScheduleReruns.add(lockKey);
+        const nowIso = new Date(nowMs).toISOString();
+        const cooldownUntil = new Date(nowMs + SCHEDULE_RERUN_COOLDOWN_MS).toISOString();
+        try {
+          const res = await this.triggerManualRun(
+            {
+              botId: currentBot.id,
+              actorMemberId: input.actorMemberId,
+              scheduleId: schedule.id,
+            },
+            paseo,
+            nowMs,
+            {
+              source: "schedule",
+              cooldownKey,
+            },
+          );
+
+          try {
+            this.usageLedger?.recordAuditEvent({
+              timestamp: nowIso,
+              category: "policy_change",
+              action: "bot.schedule_rerun",
+              riskLevel: "medium",
+              actorSource: "plugin_rpc",
+              actorId: input.actorMemberId,
+              workspaceId: `bot:${currentBot.id}`,
+              summary: `Member @${input.actorMemberId} reran failed schedule '${schedule.name}' (${schedule.id}) from run '${input.triggerRunId}' -> '${res.run.runId}' (status=${res.run.status})`,
+            });
+          } catch {
+            // Ignore audit persistence failure
+          }
+
+          return {
+            ok: res.ok,
+            botId: currentBot.id,
+            scheduleId: schedule.id,
+            sourceTriggerRunId: input.triggerRunId,
+            run: res.run,
+            cooldownUntil,
+            replayed: false,
+          };
+        } catch (err) {
+          try {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            this.usageLedger?.recordAuditEvent({
+              timestamp: nowIso,
+              category: "policy_change",
+              action: "bot.schedule_rerun",
+              riskLevel: "medium",
+              actorSource: "plugin_rpc",
+              actorId: input.actorMemberId,
+              workspaceId: `bot:${currentBot.id}`,
+              summary: `Member @${input.actorMemberId} failed to rerun schedule '${schedule.name}' (${schedule.id}) from run '${input.triggerRunId}': ${errMsg}`,
+            });
+          } catch {
+            // Ignore audit persistence failure
+          }
+          throw err;
+        } finally {
+          this.inFlightScheduleReruns.delete(lockKey);
+        }
+      },
+    });
   }
 
   async resetGuardrailPause(
@@ -1690,6 +2007,7 @@ export class BotScheduler {
     }
     this.lastCronMinuteByTrigger.clear();
     this.inFlightTriggerKeys.clear();
+    this.inFlightScheduleReruns.clear();
     this.bufferedEvents.length = 0;
   }
 }

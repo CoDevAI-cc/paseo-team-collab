@@ -126,6 +126,10 @@ import type {
   TeamCollabBotsThreadsBatchArchiveOutput,
   TeamCollabBotsThreadUpdateInput,
   TeamCollabBotsThreadUpdateOutput,
+  TeamCollabBotsScheduleRerunInput,
+  TeamCollabBotsScheduleRerunOutput,
+  TeamCollabBotsScheduleToggleInput,
+  TeamCollabBotsScheduleToggleOutput,
   TeamCollabBotsTriggerRunInput,
   TeamCollabBotsTriggerRunOutput,
   TeamCollabBotsDecisionConfirmInput,
@@ -430,6 +434,12 @@ export interface TeamCollabHostEntry {
   ): Promise<TeamCollabBotsKnowledgeMoveOutput>;
   foldBotMemory?(input: TeamCollabBotsMemoryFoldInput): Promise<TeamCollabBotsMemoryFoldOutput>;
   triggerBotRun?(input: TeamCollabBotsTriggerRunInput): Promise<TeamCollabBotsTriggerRunOutput>;
+  toggleBotSchedule?(
+    input: TeamCollabBotsScheduleToggleInput,
+  ): Promise<TeamCollabBotsScheduleToggleOutput>;
+  rerunBotSchedule?(
+    input: TeamCollabBotsScheduleRerunInput,
+  ): Promise<TeamCollabBotsScheduleRerunOutput>;
   resetBotGuardrail?(
     input: TeamCollabBotsGuardrailResetInput,
   ): Promise<TeamCollabBotsGuardrailResetOutput>;
@@ -726,6 +736,12 @@ export interface RegisterTeamCollabHostInput {
   ): Promise<TeamCollabBotsKnowledgeMoveOutput>;
   foldBotMemory?(input: TeamCollabBotsMemoryFoldInput): Promise<TeamCollabBotsMemoryFoldOutput>;
   triggerBotRun?(input: TeamCollabBotsTriggerRunInput): Promise<TeamCollabBotsTriggerRunOutput>;
+  toggleBotSchedule?(
+    input: TeamCollabBotsScheduleToggleInput,
+  ): Promise<TeamCollabBotsScheduleToggleOutput>;
+  rerunBotSchedule?(
+    input: TeamCollabBotsScheduleRerunInput,
+  ): Promise<TeamCollabBotsScheduleRerunOutput>;
   resetBotGuardrail?(
     input: TeamCollabBotsGuardrailResetInput,
   ): Promise<TeamCollabBotsGuardrailResetOutput>;
@@ -1234,6 +1250,8 @@ function freezeHostEntry(entry: TeamCollabHostEntry): TeamCollabHostEntry {
     ...(entry.moveBotKnowledge ? { moveBotKnowledge: entry.moveBotKnowledge } : {}),
     ...(entry.foldBotMemory ? { foldBotMemory: entry.foldBotMemory } : {}),
     ...(entry.triggerBotRun ? { triggerBotRun: entry.triggerBotRun } : {}),
+    ...(entry.toggleBotSchedule ? { toggleBotSchedule: entry.toggleBotSchedule } : {}),
+    ...(entry.rerunBotSchedule ? { rerunBotSchedule: entry.rerunBotSchedule } : {}),
     ...(entry.resetBotGuardrail ? { resetBotGuardrail: entry.resetBotGuardrail } : {}),
     ...(entry.testBotWebhook ? { testBotWebhook: entry.testBotWebhook } : {}),
     ...(entry.updateBotThread ? { updateBotThread: entry.updateBotThread } : {}),
@@ -1808,6 +1826,8 @@ export function registerTeamCollabHost(
     ...(input.moveBotKnowledge ? { moveBotKnowledge: (i) => input.moveBotKnowledge!(i) } : {}),
     ...(input.foldBotMemory ? { foldBotMemory: (i) => input.foldBotMemory!(i) } : {}),
     ...(input.triggerBotRun ? { triggerBotRun: (i) => input.triggerBotRun!(i) } : {}),
+    ...(input.toggleBotSchedule ? { toggleBotSchedule: (i) => input.toggleBotSchedule!(i) } : {}),
+    ...(input.rerunBotSchedule ? { rerunBotSchedule: (i) => input.rerunBotSchedule!(i) } : {}),
     ...(input.resetBotGuardrail ? { resetBotGuardrail: (i) => input.resetBotGuardrail!(i) } : {}),
     ...(input.testBotWebhook ? { testBotWebhook: (i) => input.testBotWebhook!(i) } : {}),
     ...(input.updateBotThread ? { updateBotThread: (i) => input.updateBotThread!(i) } : {}),

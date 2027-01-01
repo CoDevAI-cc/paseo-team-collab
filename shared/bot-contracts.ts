@@ -2231,3 +2231,63 @@ export type TeamCollabBotsDirectDelegateInput = z.infer<
 export type TeamCollabBotsDirectDelegateOutput = z.infer<
   typeof teamCollabBotsDirectDelegateRpc.output
 >;
+
+export const SCHEDULE_RERUN_COOLDOWN_MS = 30_000 as const;
+
+export function makeScheduleRerunCooldownKey(scheduleId: string): string {
+  return `schedule_rerun:${scheduleId.trim()}`;
+}
+
+export const teamCollabBotsScheduleToggleRpc = definePermittedRpc({
+  name: "team_collab.bots.schedule.toggle",
+  permissions: ["automation.manage", "daemon.manage"],
+  input: z
+    .object({
+      botId: BotIdSchema,
+      actorMemberId: TeamMemberIdSchema,
+      scheduleId: BotIdSchema,
+      enabled: z.boolean(),
+      expectedUpdatedAt: z.string().trim().min(1).max(64),
+    })
+    .strict(),
+  output: z.object({
+    ok: z.boolean(),
+    botId: BotIdSchema,
+    scheduleId: BotIdSchema,
+    enabled: z.boolean(),
+    updatedAt: z.string(),
+    note: z.literal("in_flight_not_interrupted").default("in_flight_not_interrupted"),
+  }),
+});
+export type TeamCollabBotsScheduleToggleInput = z.infer<
+  typeof teamCollabBotsScheduleToggleRpc.input
+>;
+export type TeamCollabBotsScheduleToggleOutput = z.infer<
+  typeof teamCollabBotsScheduleToggleRpc.output
+>;
+
+export const teamCollabBotsScheduleRerunRpc = definePermittedRpc({
+  name: "team_collab.bots.schedule.rerun",
+  permissions: ["automation.manage", "daemon.manage"],
+  input: z
+    .object({
+      botId: BotIdSchema,
+      actorMemberId: TeamMemberIdSchema,
+      triggerRunId: z.string().trim().min(1).max(128),
+      idempotencyKey: z.string().trim().min(1).max(128),
+    })
+    .strict(),
+  output: z.object({
+    ok: z.boolean(),
+    botId: BotIdSchema,
+    scheduleId: BotIdSchema,
+    sourceTriggerRunId: z.string(),
+    run: BotTriggerRunRecordSchema,
+    cooldownUntil: z.string(),
+    replayed: z.boolean().default(false),
+  }),
+});
+export type TeamCollabBotsScheduleRerunInput = z.infer<typeof teamCollabBotsScheduleRerunRpc.input>;
+export type TeamCollabBotsScheduleRerunOutput = z.infer<
+  typeof teamCollabBotsScheduleRerunRpc.output
+>;

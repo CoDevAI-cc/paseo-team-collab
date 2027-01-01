@@ -199,6 +199,8 @@ import {
   teamCollabBotsTaskFlowRpc,
   teamCollabBotsTaskUpdateRpc,
   teamCollabBotsThreadReplyAndDispatchRpc,
+  teamCollabBotsScheduleRerunRpc,
+  teamCollabBotsScheduleToggleRpc,
   teamCollabBotsTopologyRpc,
   teamCollabBotsTriggerRunRpc,
   teamCollabBotsUpdateRpc,
@@ -3619,6 +3621,25 @@ export default function contribute(
     await initialSettingsReady;
     await resolveHostIdentity(servicePaseo);
     const res = await botScheduler.triggerManualRun(input, servicePaseo);
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
+    return res;
+  });
+  server.handle(teamCollabBotsScheduleToggleRpc, async (input) => {
+    await initialSettingsReady;
+    const res = botScheduler.toggleSchedule(input);
+    botGraphService.invalidateTopologyCache();
+    botTaskService.invalidateTaskCountsCache();
+    invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
+    return res;
+  });
+  server.handle(teamCollabBotsScheduleRerunRpc, async (input, { paseo }) => {
+    capturePaseo(paseo);
+    const servicePaseo = resolveServicePaseo(paseo);
+    await initialSettingsReady;
+    await resolveHostIdentity(servicePaseo);
+    const res = await botScheduler.rerunFailedSchedule(input, servicePaseo);
+    botGraphService.invalidateTopologyCache();
     botTaskService.invalidateTaskCountsCache();
     invalidateRpcReadCache(PROFILE_AND_SNAPSHOT_CACHE_BUCKETS);
     return res;

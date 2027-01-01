@@ -1997,6 +1997,34 @@ export function initShowcaseHostRegistry(): void {
           createdAt: new Date().toISOString(),
         },
       }),
+      toggleBotSchedule: async (input) => ({
+        ok: true,
+        botId: input.botId,
+        scheduleId: input.scheduleId,
+        enabled: input.enabled,
+        updatedAt: new Date().toISOString(),
+        note: "in_flight_not_interrupted" as const,
+      }),
+      rerunBotSchedule: async (input) => {
+        const now = Date.now();
+        return {
+          ok: true,
+          botId: input.botId,
+          scheduleId: "sch_cc_ops_canary_alert",
+          sourceTriggerRunId: input.triggerRunId,
+          run: {
+            runId: `run_preview_rerun_${now.toString(36)}`,
+            botId: input.botId,
+            source: "schedule",
+            triggerId: "sch_cc_ops_canary_alert",
+            status: "queued",
+            summary: "Preview schedule rerun queued",
+            createdAt: new Date(now).toISOString(),
+          },
+          cooldownUntil: new Date(now + 30_000).toISOString(),
+          replayed: false,
+        };
+      },
       resetBotGuardrail: async (input) => {
         const brain = buildShowcaseBotBrain(input.botId);
         return {
