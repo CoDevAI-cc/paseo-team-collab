@@ -974,12 +974,11 @@ export function BotGraphScreen({
     includeHidden,
   );
   useEffect(() => {
-    if (
-      viewMode !== "topology" ||
-      !topology ||
-      topology.triggerRunSummary ||
-      (topology.hiddenSummary?.omittedTriggers ?? 0) <= 0
-    ) {
+    if (viewMode !== "topology" || !topology || topology.triggerRunSummary) {
+      return;
+    }
+    if ((topology.hiddenSummary?.omittedTriggers ?? 0) <= 0) {
+      setTriggersTopology(null);
       return;
     }
     const key = `${currentTriggersBackfillKey}\0${topology.generatedAt}`;
@@ -1015,8 +1014,8 @@ export function BotGraphScreen({
       });
       return;
     }
-    // Clear stale triggersTopology on refresh so Live footer never retains outdated triggerRunSummary
-    setTriggersTopology(null);
+    // Keep existing triggersTopology visible on same-identity refresh until the backfill
+    // replaces it atomically so drawer schedule cards and countdowns do not flicker away.
     tabSeqByModeRef.current.triggers += 1;
     void loadTopology({ force: true });
     if (viewMode === "topology" && show30dOverlay) {

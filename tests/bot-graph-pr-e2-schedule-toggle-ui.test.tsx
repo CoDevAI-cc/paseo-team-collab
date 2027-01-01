@@ -127,9 +127,16 @@ describe("PR-E2 drawer 定时 Tab UI & showcase coverage", () => {
     expect(
       opsTriggers.some((tr) => tr.isSchedule && tr.enabled && tr.lastRunStatus === "completed"),
     ).toBe(true);
-    expect(topo.triggers.some((tr) => tr.isSchedule && !tr.enabled && tr.status === "paused")).toBe(
-      true,
-    );
+    expect(
+      topo.triggers.some(
+        (tr) =>
+          tr.botId === "acme-cto" &&
+          tr.triggerId === "sch_cc_cto_nightly_smoke" &&
+          tr.isSchedule &&
+          !tr.enabled &&
+          tr.status === "paused",
+      ),
+    ).toBe(true);
     expect(
       opsTriggers.some(
         (tr) =>
@@ -222,7 +229,7 @@ describe("PR-E2 drawer 定时 Tab UI & showcase coverage", () => {
     });
 
     const fullText = collectText(renderer.root);
-    expect(fullText).toContain("仅停后续触发，不中断在跑实例");
+    expect(fullText).toContain("暂停仅停止后续触发，不影响运行中的实例");
     // No delete schedule button anywhere
     expect(
       renderer.root.findAll((n) => String(n.props?.testID ?? "").includes("delete-schedule")),
@@ -285,7 +292,7 @@ describe("PR-E2 drawer 定时 Tab UI & showcase coverage", () => {
     await act(async () => {
       secondToggle.props.onPress();
     });
-    expect(collectText(renderer.root)).toContain("配置已被其他人修改，请刷新后重试");
+    expect(collectText(renderer.root)).toContain("配置已在别处更新，请刷新后重试");
     expect(findByTestId(renderer.root, "bot-graph-schedules-refresh-btn-acme-ops")).toBeTruthy();
 
     await act(async () => {
@@ -293,7 +300,258 @@ describe("PR-E2 drawer 定时 Tab UI & showcase coverage", () => {
     });
   });
 
-  it("disables schedule controls and shows read-only hint when canEdit is false", async () => {
+  it("handles res.ok === false guardrail block with warn toast and error banner instead of success toast", async () => {
+    const onToast = vi.fn();
+    const onPermissionCompleted = vi.fn();
+    const rerunBotSchedule = vi.fn(async (input) => ({
+      ok: false,
+      botId: input.botId,
+      scheduleId: "sch_cc_ops_canary_alert",
+      sourceTriggerRunId: input.triggerRunId,
+      run: {
+        runId: "run_blocked_1",
+        botId: input.botId,
+        source: "schedule" as const,
+        triggerId: "sch_cc_ops_canary_alert",
+        status: "blocked_paused" as const,
+        summary: "Daily budget exceeded",
+        createdAt: new Date().toISOString(),
+      },
+      cooldownUntil: new Date(Date.now() + 30_000).toISOString(),
+      replayed: false,
+    }));
+
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      toggleBotSchedule: vi.fn(),
+      rerunBotSchedule,
+    });
+
+    const topo = buildShowcaseBotTopology("mac-studio-01", {
+      density: "cc_v3",
+      mode: "triggers",
+    });
+    const opsBot = topo.bots.find((b) => b.botId === "acme-ops")!;
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotGraphDetailDrawer, {
+          selection: { kind: "bot_schedules", bot: opsBot },
+          hostId: "mac-studio-01",
+          actorMemberId: "acme-owner",
+          topology: topo,
+          flow: null,
+          wideDesktop: true,
+          theme: DARK_THEME,
+          layout: { width: 1280, height: 800, isMobile: false } as never,
+          onClose: () => {},
+          onOpenTaskFlow: () => {},
+          onLocateInTopology: () => {},
+          onPermissionCompleted,
+          onToast,
+        }),
+      );
+    });
+
+    await act(async () => {
+      findByTestId(
+        renderer.root,
+        "bot-graph-schedule-rerun-sch_cc_ops_canary_alert",
+      ).props.onPress();
+    });
+    await act(async () => {
+      findByTestId(
+        renderer.root,
+        "bot-graph-schedule-rerun-confirm-sch_cc_ops_canary_alert",
+      ).props.onPress();
+    });
+
+    expect(onToast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tone: "warn",
+        message: expect.stringContaining("Daily budget exceeded"),
+      }),
+    );
+    expect(onToast).not.toHaveBeenCalledWith(expect.objectContaining({ tone: "ok" }));
+    expect(collectText(renderer.root)).toContain("Daily budget exceeded");
+    expect(onPermissionCompleted).toHaveBeenCalledTimes(1);
+    const blockedRerunBtn = findByTestId(
+      renderer.root,
+      "bot-graph-schedule-rerun-sch_cc_ops_canary_alert",
+    );
+    expect(blockedRerunBtn.props.disabled).toBe(true);
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("disables all toggle buttons on the same bot while one toggle is in flight", async () => {
+    let resolveToggle!: (v: unknown) => void;
+    const toggleBotSchedule = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveToggle = resolve;
+        }),
+    );
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      toggleBotSchedule: toggleBotSchedule as never,
+      rerunBotSchedule: vi.fn(),
+    });
+    const topo = buildShowcaseBotTopology("mac-studio-01", {
+      density: "cc_v3",
+      mode: "triggers",
+    });
+    const opsBot = topo.bots.find((b) => b.botId === "acme-ops")!;
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotGraphDetailDrawer, {
+          selection: { kind: "bot_schedules", bot: opsBot },
+          hostId: "mac-studio-01",
+          actorMemberId: "acme-owner",
+          topology: topo,
+          flow: null,
+          wideDesktop: true,
+          theme: DARK_THEME,
+          layout: { width: 1280, height: 800, isMobile: false } as never,
+          onClose: () => {},
+          onOpenTaskFlow: () => {},
+          onLocateInTopology: () => {},
+          onPermissionCompleted: () => {},
+        }),
+      );
+    });
+
+    await act(async () => {
+      findByTestId(renderer.root, "bot-graph-schedule-toggle-sch_cc_ops_guard").props.onPress();
+    });
+
+    const allToggleButtons = renderer.root.findAll(
+      (n) =>
+        n.props?.accessibilityRole === "button" &&
+        String(n.props?.testID ?? "").startsWith("bot-graph-schedule-toggle-"),
+    );
+    expect(allToggleButtons.length).toBeGreaterThan(1);
+    for (const btn of allToggleButtons) {
+      expect(btn.props.disabled === true || btn.props.accessibilityState?.disabled === true).toBe(
+        true,
+      );
+    }
+
+    await act(async () => {
+      resolveToggle({
+        ok: true,
+        botId: "acme-ops",
+        scheduleId: "sch_cc_ops_guard",
+        enabled: false,
+        updatedAt: "2027-01-01T02:00:00.000Z",
+        note: "in_flight_not_interrupted",
+      });
+    });
+
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("renders fallbackTriggers in live mode and decrements cooldown countdown to zero with timer cleanup", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2027-01-01T00:00:00.000Z"));
+    const clearSpy = vi.spyOn(globalThis, "clearInterval");
+
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: async () => ({ ok: true }) as never,
+      fetchSnapshot: async () => ({}) as never,
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      toggleBotSchedule: vi.fn(),
+      rerunBotSchedule: vi.fn(),
+    });
+
+    const triggersTopo = buildShowcaseBotTopology("mac-studio-01", {
+      density: "cc_v3",
+      mode: "triggers",
+    });
+    const liveTopo = {
+      ...triggersTopo,
+      mode: "live" as const,
+      triggers: [],
+    };
+    const opsBot = liveTopo.bots.find((b) => b.botId === "acme-ops")!;
+    const fallbackTriggers = triggersTopo.triggers.map((tr) =>
+      tr.triggerId === "sch_cc_ops_release_freeze"
+        ? { ...tr, cooldownUntil: "2027-01-01T00:00:03.000Z" }
+        : tr,
+    );
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(
+        React.createElement(BotGraphDetailDrawer, {
+          selection: { kind: "bot_schedules", bot: opsBot },
+          hostId: "mac-studio-01",
+          actorMemberId: "acme-owner",
+          topology: liveTopo,
+          fallbackTriggers,
+          flow: null,
+          wideDesktop: true,
+          theme: DARK_THEME,
+          layout: { width: 1280, height: 800, isMobile: false } as never,
+          onClose: () => {},
+          onOpenTaskFlow: () => {},
+          onLocateInTopology: () => {},
+          onPermissionCompleted: () => {},
+        }),
+      );
+    });
+
+    const btnInitial = findByTestId(
+      renderer.root,
+      "bot-graph-schedule-rerun-sch_cc_ops_release_freeze",
+    );
+    expect(btnInitial.props.disabled).toBe(true);
+    expect(collectText(btnInitial)).toContain("重跑 (3s)");
+
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(
+      collectText(
+        findByTestId(renderer.root, "bot-graph-schedule-rerun-sch_cc_ops_release_freeze"),
+      ),
+    ).toContain("重跑 (2s)");
+
+    await act(async () => {
+      vi.advanceTimersByTime(2500);
+    });
+    const btnDone = findByTestId(
+      renderer.root,
+      "bot-graph-schedule-rerun-sch_cc_ops_release_freeze",
+    );
+    expect(btnDone.props.disabled).toBe(false);
+    expect(collectText(btnDone)).toBe("重跑");
+
+    await act(async () => {
+      renderer.unmount();
+    });
+    expect(clearSpy).toHaveBeenCalled();
+    clearSpy.mockRestore();
+  });
+
+  it("disables schedule controls and rerun on failed schedule when canEdit is false", async () => {
     registerTeamCollabHost({
       hostId: "mac-studio-01",
       assignWorkspace: async () => ({ ok: true }) as never,
@@ -307,14 +565,13 @@ describe("PR-E2 drawer 定时 Tab UI & showcase coverage", () => {
       density: "cc_v3",
       mode: "triggers",
     });
-    const curatorBot = topo.bots.find((b) => b.botId === "acme-curator")!;
-    expect(curatorBot.canEdit).toBe(false);
+    const opsReadOnly = { ...topo.bots.find((b) => b.botId === "acme-ops")!, canEdit: false };
 
     let renderer!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       renderer = TestRenderer.create(
         React.createElement(BotGraphDetailDrawer, {
-          selection: { kind: "bot_schedules", bot: curatorBot },
+          selection: { kind: "bot_schedules", bot: opsReadOnly },
           hostId: "mac-studio-01",
           actorMemberId: "viewer",
           topology: topo,
@@ -330,9 +587,7 @@ describe("PR-E2 drawer 定时 Tab UI & showcase coverage", () => {
       );
     });
 
-    expect(
-      findByTestId(renderer.root, "bot-graph-schedules-readonly-hint-acme-curator"),
-    ).toBeTruthy();
+    expect(findByTestId(renderer.root, "bot-graph-schedules-readonly-hint-acme-ops")).toBeTruthy();
     expect(collectText(renderer.root)).toContain("只读权限，无法启停或重跑定时任务");
     const toggleButtons = renderer.root.findAll(
       (n) =>
@@ -341,6 +596,17 @@ describe("PR-E2 drawer 定时 Tab UI & showcase coverage", () => {
     );
     expect(toggleButtons.length).toBeGreaterThan(0);
     for (const btn of toggleButtons) {
+      expect(btn.props.disabled === true || btn.props.accessibilityState?.disabled === true).toBe(
+        true,
+      );
+    }
+    const rerunButtons = renderer.root.findAll(
+      (n) =>
+        n.props?.accessibilityRole === "button" &&
+        String(n.props?.testID ?? "").startsWith("bot-graph-schedule-rerun-"),
+    );
+    expect(rerunButtons.length).toBeGreaterThan(0);
+    for (const btn of rerunButtons) {
       expect(btn.props.disabled === true || btn.props.accessibilityState?.disabled === true).toBe(
         true,
       );

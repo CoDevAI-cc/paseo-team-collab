@@ -2007,16 +2007,26 @@ export function initShowcaseHostRegistry(): void {
       }),
       rerunBotSchedule: async (input) => {
         const now = Date.now();
+        const ccTopo = buildShowcaseBotTopology(hostId, {
+          density: "cc_v3",
+          mode: "triggers",
+        });
+        const matchedTrigger = ccTopo.triggers.find(
+          (tr) => tr.botId === input.botId && tr.lastRunId === input.triggerRunId,
+        );
+        const derivedScheduleId =
+          matchedTrigger?.triggerId ??
+          `sch_preview_${input.triggerRunId.replace(/[^a-z0-9._-]/gi, "_").slice(0, 32)}`;
         return {
           ok: true,
           botId: input.botId,
-          scheduleId: "sch_cc_ops_canary_alert",
+          scheduleId: derivedScheduleId,
           sourceTriggerRunId: input.triggerRunId,
           run: {
             runId: `run_preview_rerun_${now.toString(36)}`,
             botId: input.botId,
             source: "schedule",
-            triggerId: "sch_cc_ops_canary_alert",
+            triggerId: derivedScheduleId,
             status: "queued",
             summary: "Preview schedule rerun queued",
             createdAt: new Date(now).toISOString(),

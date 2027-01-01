@@ -1678,6 +1678,29 @@ export class BotScheduler {
     }
   }
 
+  private recordSchedulePermissionDeniedAudit(params: {
+    action: "bot.schedule_toggle" | "bot.schedule_rerun";
+    actorMemberId: string;
+    botId: string;
+    targetLabel: string;
+    nowMs: number;
+  }): void {
+    try {
+      this.usageLedger?.recordAuditEvent({
+        timestamp: new Date(params.nowMs).toISOString(),
+        category: "policy_change",
+        action: params.action,
+        riskLevel: "medium",
+        actorSource: "plugin_rpc",
+        actorId: params.actorMemberId,
+        workspaceId: `bot:${params.botId}`,
+        summary: `PERMISSION_DENIED: member @${params.actorMemberId} attempted ${params.action} on '${params.targetLabel}' (bot '${params.botId}')`,
+      });
+    } catch {
+      // Ignore audit persistence failure
+    }
+  }
+
   /**
    * Single-field synchronous toggle for a bot schedule's `enabled` flag.
    * Uses `BotStore.patchBot` with strict `expectedUpdatedAt` optimistic locking and
@@ -1692,6 +1715,13 @@ export class BotScheduler {
       throw new CommandCenterError("NOT_FOUND", `Bot '${input.botId}' not found`);
     }
     if (!canMemberEditBot(existing, input.actorMemberId)) {
+      this.recordSchedulePermissionDeniedAudit({
+        action: "bot.schedule_toggle",
+        actorMemberId: input.actorMemberId,
+        botId: existing.id,
+        targetLabel: input.scheduleId,
+        nowMs,
+      });
       throw new CommandCenterError(
         "PERMISSION_DENIED",
         `Member cannot toggle schedules on bot '${existing.id}'`,
@@ -1702,6 +1732,13 @@ export class BotScheduler {
     let scheduleName = input.scheduleId;
     const updated = this.botStore.patchBot(input.botId, (current) => {
       if (!canMemberEditBot(current, input.actorMemberId)) {
+        this.recordSchedulePermissionDeniedAudit({
+          action: "bot.schedule_toggle",
+          actorMemberId: input.actorMemberId,
+          botId: current.id,
+          targetLabel: input.scheduleId,
+          nowMs,
+        });
         throw new CommandCenterError(
           "PERMISSION_DENIED",
           `Member cannot toggle schedules on bot '${current.id}'`,
@@ -1781,6 +1818,13 @@ export class BotScheduler {
     // Check edit permission before consulting idempotency cache so unauthorized callers
     // cannot replay or probe another member's cached rerun result.
     if (!canMemberEditBot(bot, input.actorMemberId)) {
+      this.recordSchedulePermissionDeniedAudit({
+        action: "bot.schedule_rerun",
+        actorMemberId: input.actorMemberId,
+        botId: bot.id,
+        targetLabel: input.triggerRunId,
+        nowMs,
+      });
       throw new CommandCenterError(
         "PERMISSION_DENIED",
         `Member cannot rerun schedules on bot '${bot.id}'`,
@@ -1801,6 +1845,13 @@ export class BotScheduler {
           throw new CommandCenterError("NOT_FOUND", `Bot '${input.botId}' not found`);
         }
         if (!canMemberEditBot(currentBot, input.actorMemberId)) {
+          this.recordSchedulePermissionDeniedAudit({
+            action: "bot.schedule_rerun",
+            actorMemberId: input.actorMemberId,
+            botId: currentBot.id,
+            targetLabel: input.triggerRunId,
+            nowMs,
+          });
           throw new CommandCenterError(
             "PERMISSION_DENIED",
             `Member cannot rerun schedules on bot '${currentBot.id}'`,

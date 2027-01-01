@@ -2453,10 +2453,10 @@ export class BotGraphService {
       // count distinct viewer-visible omitted triggers without scanning 30d run details.
       const omittedTriggerKeys = new Set<string>();
       for (const bot of visibleBots) {
+        // Include paused schedules in live omitted count so pausing the last schedule
+        // still backfills mode="triggers" and keeps the re-enable control visible in the drawer.
         for (const sch of bot.schedules) {
-          if (sch.enabled) {
-            omittedTriggerKeys.add(`trig:schedule:${bot.id}:${sch.id}`);
-          }
+          omittedTriggerKeys.add(`trig:schedule:${bot.id}:${sch.id}`);
         }
         for (const sub of bot.eventSubscriptions) {
           if (sub.enabled) {

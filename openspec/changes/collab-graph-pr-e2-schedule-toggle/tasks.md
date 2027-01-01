@@ -11,4 +11,4 @@
 - [x] Update `preview/showcase.ts` with realistic schedule states (enabled, paused, failed rerunnable, 30s cooldown, non-schedule failed, `!canEdit`).
 - [x] Add unit and UI tests for auth fail-closed, optimistic lock conflict, concurrent toggles, non-schedule rerun rejection, 30s cooldown, idempotency, audit logging, and drawer UI copy/states.
 - [x] Run targeted tests, full verification gate chain, `openspec validate`, and `npm run preview:verify`.
-- [ ] Create atomic Conventional Commit (do not push, open PR, merge, or reload plugin).
+- [x] Address Round 2 review, visual QA, and CMO copy findings in an atomic follow-up commit.

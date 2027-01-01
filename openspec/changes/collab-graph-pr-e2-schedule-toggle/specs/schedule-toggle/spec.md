@@ -12,7 +12,7 @@ The daemon SHALL expose `team_collab.bots.schedule.toggle` via `definePermittedR
 #### Scenario: Unauthorized member is rejected fail-closed
 
 - **WHEN** a member without `canMemberEditBot` permission calls `team_collab.bots.schedule.toggle`
-- **THEN** the RPC throws `PERMISSION_DENIED` without modifying bot state
+- **THEN** the RPC throws `PERMISSION_DENIED`, records a `medium` risk audit event, and does not modify bot state
 
 #### Scenario: Stale optimistic lock version is rejected
 
@@ -47,6 +47,11 @@ The daemon SHALL expose `team_collab.bots.schedule.rerun` via `definePermittedRp
 
 - **WHEN** a caller retries `team_collab.bots.schedule.rerun` with the same `actorMemberId`, `idempotencyKey`, and payload within the TTL window
 - **THEN** the RPC returns the original result with `replayed: true` without creating a second run
+
+#### Scenario: Guardrail-blocked rerun reports explicit failure feedback
+
+- **WHEN** `team_collab.bots.schedule.rerun` returns `{ ok: false, run }` due to guardrail pause or budget exhaustion
+- **THEN** the drawer keeps `cooldownUntil`, refreshes state, renders the blocked reason in the error banner, and emits a warning toast instead of a success toast
 
 ### Requirement: Drawer Schedules Tab Controls and Safety Boundaries
 

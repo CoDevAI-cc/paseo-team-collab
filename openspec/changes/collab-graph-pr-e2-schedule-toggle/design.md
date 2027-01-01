@@ -38,9 +38,10 @@
    - `BotGraphScreen` passes `fallbackTriggers={triggersTopology?.triggers ?? null}` to `BotGraphDetailDrawer` so `live` mode can render full schedule/trigger state once backfilled.
    - Each schedule card shows:
      - Status dot, name, schedule spec, 30d run count, last run time/status.
-     - Explicit pause semantics notice: `仅停后续触发，不中断在跑实例` (`Pause stops future triggers only; running instances continue`).
-     - Toggle button (`暂停` / `启用`) carrying `expectedUpdatedAt: b.updatedAt`. On `CONFLICT_STALE_VERSION`, displays a refresh prompt and triggers `onPermissionCompleted` / refresh callback.
-     - On failed schedule runs (`isSchedule === true`, `lastRunSource === "schedule"`, failure status, `lastRunId` present), shows `重跑` button with an inline confirmation step (preventing accidental click), unique `idempotencyKey` per rerun attempt, and 30s disabled countdown (`重跑 (28s)`) driven by `cooldownUntil`.
+     - Explicit pause semantics notice: `暂停仅停止后续触发，不影响运行中的实例` (`Pausing stops future triggers only; running instances continue`).
+     - Toggle button (`暂停` / `启用`) carrying `expectedUpdatedAt: b.updatedAt`, disabling all schedule toggles on the same bot while any toggle is in flight. On `CONFLICT_STALE_VERSION`, displays a refresh prompt and triggers `onPermissionCompleted` / refresh callback.
+     - On failed schedule runs (`isSchedule === true`, `lastRunSource === "schedule"`, failure status, `lastRunId` present), shows `重跑` button with an inline confirmation step bound to `${itemKey}:${lastRunId}` (preventing accidental click), unique `idempotencyKey` per rerun attempt, and 30s disabled countdown (`重跑 (28s)`) driven by `Math.max(localMs, serverMs)` only while the drawer is open on that bot. When `res.ok === false`, keeps `cooldownUntil`, refreshes state, and shows a warning toast + error banner with `res.run.summary`.
+     - Live mode includes paused schedules in `omittedTriggerKeys` so pausing the last schedule keeps it visible via `triggers` backfill, and same-identity refreshes replace `triggersTopology` without clearing it first.
      - Non-schedule failed triggers render **no** rerun button.
      - `!canEdit` bots disable toggle and rerun buttons and display a concise read-only notice.
      - **No delete schedule button** anywhere in the drawer.

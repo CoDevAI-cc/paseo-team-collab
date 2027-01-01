@@ -530,4 +530,195 @@ describe("PR-E2 schedule.toggle and schedule.rerun backend", () => {
     });
     expect(bobTopo.bots.find((b) => b.botId === "ops-bot")?.canEdit).toBe(false);
   });
+
+  it("writes PERMISSION_DENIED audit events with riskLevel medium on unauthorized toggle and rerun", async () => {
+    memoryStore.recordTriggerRun({
+      runId: "run_sch_auth_audit",
+      botId: "ops-bot",
+      source: "schedule",
+      triggerId: "sch-alpha",
+      status: "failed",
+      summary: "Timed out",
+      createdAt: "2027-01-01T00:05:00.000Z",
+    });
+
+    expect(() =>
+      scheduler.toggleSchedule({
+        botId: "ops-bot",
+        actorMemberId: "bob",
+        scheduleId: "sch-alpha",
+        enabled: false,
+        expectedUpdatedAt: initialUpdatedAt,
+      }),
+    ).toThrow(/PERMISSION_DENIED/);
+
+    await expect(
+      scheduler.rerunFailedSchedule(
+        {
+          botId: "ops-bot",
+          actorMemberId: "bob",
+          triggerRunId: "run_sch_auth_audit",
+          idempotencyKey: "idem_unauth_audit",
+        },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/PERMISSION_DENIED/);
+
+    const audits = usageLedger.queryAuditEvents({ limit: 20 }).events;
+    expect(
+      audits.some(
+        (e) =>
+          e.action === "bot.schedule_toggle" &&
+          e.actorId === "bob" &&
+          e.riskLevel === "medium" &&
+          e.summary.includes("PERMISSION_DENIED"),
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (e) =>
+          e.action === "bot.schedule_rerun" &&
+          e.actorId === "bob" &&
+          e.riskLevel === "medium" &&
+          e.summary.includes("PERMISSION_DENIED"),
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects cross-bot triggerRunId (IDOR) with NOT_FOUND", async () => {
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "other-bot",
+        name: "Other Bot",
+        scope: "team",
+        teamSlug: "ops",
+        ownerMemberId: "bob",
+        maintainerMemberIds: [],
+        updatedAt: initialUpdatedAt,
+        schedules: [
+          {
+            id: "sch-other",
+            name: "Other Check",
+            kind: "interval",
+            intervalMinutes: 30,
+            prompt: "Run other",
+            enabled: true,
+          },
+        ],
+      }),
+    );
+    memoryStore.recordTriggerRun({
+      runId: "run_other_bot_fail",
+      botId: "other-bot",
+      source: "schedule",
+      triggerId: "sch-other",
+      status: "failed",
+      summary: "Other bot failure",
+      createdAt: "2027-01-01T00:05:00.000Z",
+    });
+
+    await expect(
+      scheduler.rerunFailedSchedule(
+        {
+          botId: "ops-bot",
+          actorMemberId: "alice",
+          triggerRunId: "run_other_bot_fail",
+          idempotencyKey: "idem_idor_attempt",
+        },
+        mockPaseo,
+      ),
+    ).rejects.toThrow(/NOT_FOUND/);
+    expect(mockRuntime.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("blocks concurrent different-key in-flight reruns and rejects CONFLICT_IDEMPOTENCY_MISMATCH", async () => {
+    memoryStore.recordTriggerRun({
+      runId: "run_sch_inflight_1",
+      botId: "ops-bot",
+      source: "schedule",
+      triggerId: "sch-alpha",
+      status: "failed",
+      summary: "Failed 1",
+      createdAt: "2027-01-01T00:05:00.000Z",
+    });
+    memoryStore.recordTriggerRun({
+      runId: "run_sch_inflight_2",
+      botId: "ops-bot",
+      source: "schedule",
+      triggerId: "sch-alpha",
+      status: "failed",
+      summary: "Failed 2",
+      createdAt: "2027-01-01T00:06:00.000Z",
+    });
+
+    let releaseFirst!: () => void;
+    mockRuntime.resolveManualRunTargetThread.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFirst = () =>
+            resolve({
+              delivery: "dedicated" as const,
+              thread: { threadId: "thr_sch_1", agentId: "ag_sch_1", title: "Schedule run" },
+            });
+        }),
+    );
+
+    const t0 = Date.parse("2027-01-01T00:10:00.000Z");
+    const firstPromise = scheduler.rerunFailedSchedule(
+      {
+        botId: "ops-bot",
+        actorMemberId: "alice",
+        triggerRunId: "run_sch_inflight_1",
+        idempotencyKey: "idem_inflight_a",
+      },
+      mockPaseo,
+      t0,
+    );
+
+    await expect(
+      scheduler.rerunFailedSchedule(
+        {
+          botId: "ops-bot",
+          actorMemberId: "alice",
+          triggerRunId: "run_sch_inflight_1",
+          idempotencyKey: "idem_inflight_b",
+        },
+        mockPaseo,
+        t0 + 10,
+      ),
+    ).rejects.toThrow(/SCHEDULE_RERUN_COOLDOWN/);
+
+    releaseFirst();
+    const firstRes = await firstPromise;
+    expect(firstRes.ok).toBe(true);
+
+    await expect(
+      scheduler.rerunFailedSchedule(
+        {
+          botId: "ops-bot",
+          actorMemberId: "alice",
+          triggerRunId: "run_sch_inflight_2",
+          idempotencyKey: "idem_inflight_a",
+        },
+        mockPaseo,
+        t0 + 2_000,
+      ),
+    ).rejects.toThrow(/CONFLICT_IDEMPOTENCY_MISMATCH/);
+  });
+
+  it("counts paused schedules in live mode omittedTriggers so the last paused schedule stays accessible", async () => {
+    botStore.patchBot("ops-bot", (current) => ({
+      ...current,
+      schedules: current.schedules.map((s) => ({ ...s, enabled: false })),
+      eventSubscriptions: [],
+      updatedAt: "2027-01-01T00:20:00.000Z",
+    }));
+
+    const liveTopo = await graphService.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      nowMs: Date.parse("2027-01-01T00:21:00.000Z"),
+    });
+    expect(liveTopo.hiddenSummary?.omittedTriggers).toBeGreaterThanOrEqual(2);
+  });
 });

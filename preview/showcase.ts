@@ -9693,6 +9693,8 @@ function buildShowcaseBotTopologyProdDensity(
  * - 16 root tasks + subtasks with persisted `iconKey` values (all 10 icon keys represented)
  * - High-density truncation metadata (`droppedCounts`, `droppedActiveCount: 0`, `triggerRunSummary`, `commandCenterSummary`)
  */
+const CC_V3_INITIAL_COOLDOWN_UNTIL_ISO = new Date(Date.now() + 28_000).toISOString();
+
 function buildShowcaseBotTopologyCommandCenterV3(
   hostId: string,
   options: {
@@ -10954,9 +10956,14 @@ function buildShowcaseBotTopologyCommandCenterV3(
   // 29 total triggers (preserves PR-A scale invariant), with exactly 8 owned by acme-ops including 2 failed/anomaly entries.
   const opsTriggerIndices = new Set([0, 5, 10, 15, 20, 24, 25, 28]);
   const allTriggers: BotGraphTopologyPayload["triggers"] = Array.from({ length: 29 }, (_, idx) => {
-    const owner = opsTriggerIndices.has(idx)
-      ? threadOwnerPool[0]!
-      : threadOwnerPool[((idx % (threadOwnerPool.length - 1)) + 1) % threadOwnerPool.length]!;
+    let owner: (typeof threadOwnerPool)[number];
+    if (idx === 1) {
+      owner = threadOwnerPool[1]!;
+    } else if (opsTriggerIndices.has(idx)) {
+      owner = threadOwnerPool[0]!;
+    } else {
+      owner = threadOwnerPool[((idx % (threadOwnerPool.length - 1)) + 1) % threadOwnerPool.length]!;
+    }
     const num = idx + 1;
     const isEvent = idx % 6 === 5;
     const isAnomaly = idx === 5 || idx === 15 || idx === 20 || idx === 8 || idx === 14;
@@ -11016,7 +11023,7 @@ function buildShowcaseBotTopologyCommandCenterV3(
       lastRunId: `run_cc_${isEvent ? "evt" : "sch"}_${String(num).padStart(2, "0")}`,
       lastRunSource: isEvent ? "event" : "schedule",
       isSchedule: !isEvent,
-      cooldownUntil: isCooldown ? new Date(Date.now() + 28_000).toISOString() : null,
+      cooldownUntil: isCooldown ? CC_V3_INITIAL_COOLDOWN_UNTIL_ISO : null,
     };
   });
 
