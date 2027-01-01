@@ -3969,7 +3969,9 @@
     "fieldPrimary": "主选 provider/model",
     "fieldThinking": "思考档位",
     "fieldEscalationTarget": "升档目标",
+    "fieldEscalationTargetHint": "支持预设名（如 peak）或 provider/model。",
     "fieldStepDown": "Plan 审批后降档预设",
+    "fieldStepDownHint": "仅在 Plan Gate 批准时触发。",
     "fieldLazyToolConfig": "LAZY_TOOL_CONFIG 路径",
     "fieldFirstByteTimeout": "首字节超时（5-600s）",
     "fieldFlags": "执行标志",
@@ -4031,7 +4033,8 @@
     "validationProviderLimit": "供应商 {{provider}} 的并发硬上限须为 1 至 100 的整数。",
     "validationFallbackProvider": "预设 {{preset}} 存在空值或超长的回退 provider（须为 1 至 160 字符）。",
     "validationFallbackThinking": "预设 {{preset}} 的回退 thinking 选项不能超过 64 字符。",
-    "validationSchemaFailed": "模型路由配置未通过 schema 校验。"
+    "validationSchemaFailed": "模型路由配置未通过 schema 校验。",
+    "previewDraftInvalid": "草稿校验失败（{{path}}）：{{message}}"
   },
   "delegationCard": {
     "statusRunning": "运行中",

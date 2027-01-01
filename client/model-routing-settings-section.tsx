@@ -140,8 +140,7 @@ function cloneRoutingSettings(src: HostModelRoutingSettings): HostModelRoutingSe
       catalog[key] = {
         enabled: entry.enabled !== false,
         family: entry.family,
-        ...(entry.tier !== undefined ? { tier: entry.tier } : {}),
-        ...(entry.tiers !== undefined ? { tiers: [...entry.tiers] } : {}),
+        tiers: resolveCatalogEntryTiers(entry),
         caps: { ...entry.caps },
         ...(entry.softConcurrencyLimit !== undefined
           ? { softConcurrencyLimit: entry.softConcurrencyLimit }
@@ -719,11 +718,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
             tiers: nextTiers,
             source: "manual",
           };
-          if (nextTiers.length > 0) {
-            nextEntry.tier = nextTiers[0];
-          } else {
-            delete nextEntry.tier;
-          }
+          delete nextEntry.tier;
           nextCatalog[spec] = nextEntry;
         }
         return {
@@ -960,15 +955,15 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
 
       const family = entry.family.trim() || "unknown";
       const thinkingOptionId = normalizeOptionalString(entry.thinkingOptionId);
+      const excludePresets = [...(entry.excludePresets ?? [])];
       normalizedCatalog[spec] = {
         enabled: entry.enabled !== false,
         family,
-        ...(entry.tier !== undefined ? { tier: entry.tier } : {}),
-        ...(entry.tiers !== undefined ? { tiers: [...entry.tiers] } : {}),
+        tiers: resolveCatalogEntryTiers(entry),
         caps: { ...entry.caps },
         ...(softLimit !== undefined ? { softConcurrencyLimit: softLimit } : {}),
         ...(hardLimit !== undefined ? { hardConcurrencyLimit: hardLimit } : {}),
-        excludePresets: [...(entry.excludePresets ?? [])],
+        excludePresets,
         ...(thinkingOptionId ? { thinkingOptionId } : {}),
         ...(entry.source !== undefined ? { source: entry.source } : {}),
       };
@@ -1137,7 +1132,33 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
       return;
     }
 
-    const ok = await onSaveHostModelRoutingSettings(parsed.data);
+    const serializedCatalog: Record<string, RoutingCatalogEntry> = {};
+    Object.entries(parsed.data.catalog).forEach(([spec, entry]) => {
+      const cleanEntry: Record<string, unknown> = {
+        ...entry,
+        tiers: resolveCatalogEntryTiers(entry),
+      };
+      delete cleanEntry.tier;
+      if (Array.isArray(entry.excludePresets) && entry.excludePresets.length === 0) {
+        delete cleanEntry.excludePresets;
+      }
+      serializedCatalog[spec] = cleanEntry as RoutingCatalogEntry;
+    });
+    const serializedPresets: Record<string, RoutingPreset> = {};
+    Object.entries(parsed.data.presets).forEach(([id, preset]) => {
+      const cleanPreset: Record<string, unknown> = { ...preset };
+      if (Array.isArray(preset.fallbackChain) && preset.fallbackChain.length === 0) {
+        delete cleanPreset.fallbackChain;
+      }
+      serializedPresets[id] = cleanPreset as RoutingPreset;
+    });
+    const savePayload: HostModelRoutingSettings = {
+      ...parsed.data,
+      catalog: serializedCatalog,
+      presets: serializedPresets,
+    };
+
+    const ok = await onSaveHostModelRoutingSettings(savePayload);
     if (ok) {
       prevRemoteObjRef.current = parsed.data;
       prevRemoteJsonRef.current = JSON.stringify(parsed.data);
@@ -2065,7 +2086,7 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                           testID="model-routing-preset-escalation-input"
                           editable={!controlsDisabled}
                           value={activePreset.escalationTarget ?? ""}
-                          placeholder="peak"
+                          placeholder="peak | provider/model"
                           placeholderTextColor={theme.colors.foregroundMuted}
                           onChangeText={(text) =>
                             updateActivePreset((prev) => ({ ...prev, escalationTarget: text }))
@@ -2080,6 +2101,9 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                             },
                           ]}
                         />
+                        <Text style={[styles.hintText, { color: theme.colors.foregroundMuted }]}>
+                          {t("modelRouting.fieldEscalationTargetHint")}
+                        </Text>
                       </View>
                       <View style={styles.fieldGroupCol}>
                         <Text style={[styles.fieldLabel, { color: theme.colors.foregroundMuted }]}>
@@ -2107,6 +2131,9 @@ export const ModelRoutingSettingsSection = memo(function ModelRoutingSettingsSec
                             },
                           ]}
                         />
+                        <Text style={[styles.hintText, { color: theme.colors.foregroundMuted }]}>
+                          {t("modelRouting.fieldStepDownHint")}
+                        </Text>
                       </View>
                     </View>
 
