@@ -859,7 +859,7 @@ describe("PR-B drawer triage helpers & UI governance", () => {
     expect(isThreadSettledDelegationCandidate(thrClean, baseMeta, true)).toBe(false);
     expect(
       isThreadSettledDelegationCandidate(thrClean, { ...baseMeta, lastTurnAsksUser: true }),
-    ).toBe(false);
+    ).toBe(true);
     expect(isThreadSettledDelegationCandidate(thrClean, baseMeta)).toBe(true);
 
     // Extra settled delegation outside drawer slice is counted in settledBatchCount
@@ -1479,5 +1479,141 @@ describe("PR-B drawer triage helpers & UI governance", () => {
     expect(getBotTaskWave).toHaveBeenCalledTimes(14);
     expect(findByTestId(waveTree.root, "bot-graph-drawer-nudge-thread-thr-many-14")).toBeDefined();
     expect(findByTestId(waveTree.root, "bot-graph-drawer-cancel-del-thr-many-14")).toBeDefined();
+  });
+
+  it("covers R2 #1/#2/#3: retries failed wave hydration, cancels slow loadingVersion modal safely, and avoids pre-getBot write flash", async () => {
+    setPlatformOs("web");
+    const { bot, topology, fullThreads } = buildFixture();
+
+    // 1) Pre-getBot pending state hides write buttons (zero flash for read-only members)
+    let resolveBot!: (val: unknown) => void;
+    const pendingBotPromise = new Promise((resolve) => {
+      resolveBot = resolve;
+    });
+
+    let resolveVersionFetch!: (val: unknown) => void;
+    let firstTaskCall = true;
+    const getBotTask = vi.fn(async (input: { taskId: string }) => {
+      if (input.taskId === "tsk-ops-1" && firstTaskCall) {
+        firstTaskCall = false;
+        // Transient rejection during initial wave hydration must NOT permanently mark hydrated
+        throw new Error("transient network error");
+      }
+      return await new Promise((resolve) => {
+        resolveVersionFetch = resolve;
+      });
+    });
+
+    resetTeamCollabHostRegistry();
+    registerTeamCollabHost({
+      hostId: "mac-studio-01",
+      assignWorkspace: vi.fn(async () => ({}) as never),
+      fetchSnapshot: vi.fn(async () => ({}) as never),
+      getBot: vi.fn(() => pendingBotPromise as never),
+      getBotTask: getBotTask as never,
+      updateBotThread: vi.fn(async () => {
+        throw new Error("unexpected");
+      }),
+      batchArchiveBotThreads: vi.fn(async () => {
+        throw new Error("unexpected");
+      }),
+      taskAction: vi.fn(async () => {
+        throw new Error("unexpected");
+      }),
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      latestSnapshot: null,
+    });
+
+    let tree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      tree = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot }}
+          hostId="mac-studio-01"
+          actorMemberId="acme-owner"
+          topology={topology}
+          flow={null}
+          wideDesktop
+          theme={DARK_THEME}
+          layout={{ compact: false, platform: "web" }}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+      await flush();
+    });
+
+    // Before getBot resolves, write controls stay hidden
+    expect(maybeFindByTestId(tree.root, "bot-graph-drawer-batch-archive-btn")).toBeNull();
+    expect(maybeFindByTestId(tree.root, "bot-graph-drawer-pin-thread-thr-action")).toBeNull();
+
+    // Resolve getBot with canEdit=true
+    await act(async () => {
+      resolveBot({
+        found: true,
+        summary: {
+          hostId: "mac-studio-01",
+          status: "needs_input" as const,
+          unreadCount: 0,
+          activeThreadCount: fullThreads.length,
+          canEdit: true,
+          threads: fullThreads,
+          bot: { id: bot.botId, name: bot.name } as never,
+        },
+      });
+      await flush();
+    });
+    expect(findByTestId(tree.root, "bot-graph-drawer-batch-archive-btn")).toBeDefined();
+
+    // Open close_task modal -> since initial wave rejected, it retries getBotTask cleanly
+    await act(async () => {
+      findByTestId(tree.root, "bot-graph-drawer-close-task-thr-action").props.onPress();
+    });
+    expect(findByTestId(tree.root, "bot-graph-threads-confirm-modal")).toBeDefined();
+    expect(getBotTask).toHaveBeenCalledTimes(2);
+
+    // Cancel while loadingVersion is in flight -> slow response MUST NOT reopen modal
+    await act(async () => {
+      findByTestId(tree.root, "bot-graph-threads-confirm-cancel-btn").props.onPress();
+    });
+    expect(maybeFindByTestId(tree.root, "bot-graph-threads-confirm-modal")).toBeNull();
+    await act(async () => {
+      resolveVersionFetch({
+        found: true,
+        canEdit: true,
+        detail: {
+          task: {
+            taskId: "tsk-ops-1",
+            rootTaskId: "tsk-ops-1",
+            title: "Rotate staging token",
+            status: "blocked",
+            ownerBotId: "acme-ops",
+            createdAt: BASE_ISO,
+            updatedAt: BASE_ISO,
+          },
+          events: [],
+          links: [],
+          childTasks: [],
+          deliverables: [],
+          completedItems: [],
+          delegations: [],
+          outboundDelegations: [],
+          decisions: [],
+        },
+      });
+      await flush();
+    });
+    expect(maybeFindByTestId(tree.root, "bot-graph-threads-confirm-modal")).toBeNull();
+
+    // Verify en singular grammar for other=1
+    expect(enMessages.botGraph.botThreadsBatchArchiveOtherNoteOne).toBe(
+      "{{other}} non-delegation archivable thread must be archived individually.",
+    );
+    expect(enMessages.botGraph.botThreadsBatchArchiveOtherNote).toBe(
+      "{{other}} non-delegation archivable threads must be archived individually.",
+    );
   });
 });

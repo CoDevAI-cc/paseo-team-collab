@@ -139,7 +139,7 @@ export function isThreadSettledDelegationCandidate(
   if (meta.kind !== "delegation") return false;
   if (!meta.delegationSettledAt) return false;
   if (hasActiveDelegation) return false;
-  if (thr?.needsReply || meta.lastTurnAsksUser || meta.lastTurnStopKind === "asks_user") {
+  if (thr?.needsReply) {
     return false;
   }
   const effectiveStatus = thr?.runtimeStatus ?? meta.liveStatus ?? null;
@@ -721,9 +721,6 @@ export function BotGraphDrawerThreadsSection({
         return;
       }
       const wave = pendingPairs.slice(offset, offset + WAVE_SIZE);
-      wave.forEach((pair) => {
-        hydratedTaskKeysRef.current.add(`${pair.threadId}:${pair.taskId}`);
-      });
       const results = await Promise.allSettled(
         wave.map((pair) =>
           hostEntry.getBotTask!({ actorMemberId, taskId: pair.taskId }).then((res) => ({
@@ -744,11 +741,15 @@ export function BotGraphDrawerThreadsSection({
       const nextUpdatedAt: Record<string, string> = {};
       const nextCanEdit: Record<string, boolean> = {};
       results.forEach((entry) => {
-        if (entry.status !== "fulfilled" || !entry.value.res.found || !entry.value.res.detail) {
+        if (entry.status !== "fulfilled") {
           return;
         }
         const { pair, res } = entry.value;
-        const detail = res.detail!;
+        hydratedTaskKeysRef.current.add(`${pair.threadId}:${pair.taskId}`);
+        if (!res.found || !res.detail) {
+          return;
+        }
+        const detail = res.detail;
         nextUpdatedAt[pair.taskId] = detail.task.updatedAt;
         if (typeof res.canEdit === "boolean") {
           nextCanEdit[pair.taskId] = res.canEdit;
@@ -894,7 +895,7 @@ export function BotGraphDrawerThreadsSection({
   const truncatedCount = hasLoadedThreads
     ? Math.max(0, threadSectionCount - allBotThreads.length)
     : 0;
-  const canEditBot = botCanEdit !== false;
+  const canEditBot = botCanEdit === true;
   const canBatchArchive =
     canEditBot &&
     metaLoaded &&
@@ -909,6 +910,13 @@ export function BotGraphDrawerThreadsSection({
 
   const isCurrentContext = (epoch: number, key: string): boolean =>
     mountedRef.current && contextEpochRef.current === epoch && contextKeyRef.current === key;
+
+  const closeConfirmModal = () => {
+    if (submittingRef.current) return;
+    confirmTokenRef.current += 1;
+    setConfirmState(null);
+    setConfirmError(null);
+  };
 
   const handleOpenCloseTaskConfirm = (task: BotGraphTopologyTaskNode) => {
     setConfirmError(null);
@@ -1263,32 +1271,35 @@ export function BotGraphDrawerThreadsSection({
       submitLabel = t("botGraph.botThreadsConfirmArchiveSubmit");
     } else if (confirmState.kind === "batch_archive_settled") {
       title = t("botGraph.botThreadsBatchArchiveTitle");
-      const baseBody =
-        confirmState.extraNonDelegationCount > 0
-          ? t(
-              confirmState.count === 1
-                ? "botGraph.botThreadsBatchArchiveBodyExtraOne"
-                : "botGraph.botThreadsBatchArchiveBodyExtra",
-              {
-                count: confirmState.count,
-                other: confirmState.extraNonDelegationCount,
-              },
-            )
-          : t(
-              confirmState.count === 1
-                ? "botGraph.botThreadsBatchArchiveBodyOne"
-                : "botGraph.botThreadsBatchArchiveBody",
-              { count: confirmState.count },
-            );
-      body =
-        confirmState.outsideListCount > 0
-          ? `${baseBody} ${t(
-              confirmState.outsideListCount === 1
-                ? "botGraph.botThreadsBatchArchiveOutsideNoteOne"
-                : "botGraph.botThreadsBatchArchiveOutsideNote",
-              { outside: confirmState.outsideListCount },
-            )}`
-          : baseBody;
+      const parts: string[] = [
+        t(
+          confirmState.count === 1
+            ? "botGraph.botThreadsBatchArchiveBodyOne"
+            : "botGraph.botThreadsBatchArchiveBody",
+          { count: confirmState.count },
+        ),
+      ];
+      if (confirmState.extraNonDelegationCount > 0) {
+        parts.push(
+          t(
+            confirmState.extraNonDelegationCount === 1
+              ? "botGraph.botThreadsBatchArchiveOtherNoteOne"
+              : "botGraph.botThreadsBatchArchiveOtherNote",
+            { other: confirmState.extraNonDelegationCount },
+          ),
+        );
+      }
+      if (confirmState.outsideListCount > 0) {
+        parts.push(
+          t(
+            confirmState.outsideListCount === 1
+              ? "botGraph.botThreadsBatchArchiveOutsideNoteOne"
+              : "botGraph.botThreadsBatchArchiveOutsideNote",
+            { outside: confirmState.outsideListCount },
+          ),
+        );
+      }
+      body = parts.join(" ");
       submitLabel = t("botGraph.botThreadsConfirmArchiveSubmit");
     } else if (confirmState.kind === "close_task") {
       title = t("botGraph.botThreadsCloseTaskConfirmTitle");
@@ -1311,9 +1322,8 @@ export function BotGraphDrawerThreadsSection({
       <Modal
         open={Boolean(confirmState)}
         onOpenChange={(nextOpen) => {
-          if (!nextOpen && !submittingRef.current) {
-            setConfirmState(null);
-            setConfirmError(null);
+          if (!nextOpen) {
+            closeConfirmModal();
           }
         }}
         title={title}
@@ -1356,12 +1366,7 @@ export function BotGraphDrawerThreadsSection({
                 accessibilityRole="button"
                 accessibilityState={{ disabled: confirmSubmitting }}
                 disabled={confirmSubmitting}
-                onPress={() => {
-                  if (!submittingRef.current) {
-                    setConfirmState(null);
-                    setConfirmError(null);
-                  }
-                }}
+                onPress={closeConfirmModal}
                 style={[
                   styles.modalBtn,
                   {
