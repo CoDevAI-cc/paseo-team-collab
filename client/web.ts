@@ -5432,6 +5432,7 @@ export function GraphEdgeSvgOverlay({
             fill: "none",
             stroke: "transparent",
             strokeWidth: 14,
+            "data-graph-interactive": "true",
             style: { pointerEvents: "stroke", cursor: p.onPress ? "pointer" : "default" },
             ...(p.onPress ? { onClick: p.onPress } : {}),
             ...(p.onHoverIn ? { onMouseEnter: p.onHoverIn } : {}),
@@ -5532,6 +5533,9 @@ export function isInteractiveDomElement(target: unknown): boolean {
   if (tag === "BUTTON" || tag === "A" || tag === "SELECT") {
     return true;
   }
+  if (el.getAttribute?.("data-graph-interactive") === "true") {
+    return true;
+  }
   const role = el.getAttribute?.("role")?.toLowerCase();
   if (
     role === "button" ||
@@ -5545,7 +5549,7 @@ export function isInteractiveDomElement(target: unknown): boolean {
   if (typeof el.closest === "function") {
     return Boolean(
       el.closest(
-        'button,a,[role="button"],[role="link"],[role="checkbox"],[role="switch"],[role="tab"]',
+        'button,a,[role="button"],[role="link"],[role="checkbox"],[role="switch"],[role="tab"],[data-graph-interactive="true"]',
       ),
     );
   }

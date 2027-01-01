@@ -164,7 +164,7 @@ export function withColorAlpha(color: string, alpha: number): string {
 export function blendOpaqueColor(base: string, tint: string, alpha: number): string {
   const baseRgb = parseColorRgb(base);
   const tintRgb = parseColorRgb(tint);
-  if (!baseRgb || !tintRgb) return base;
+  if (!baseRgb || !tintRgb) return alpha >= 0.5 ? tint : base;
   const clamped = Math.min(1, Math.max(0, alpha));
   const mix = (idx: 0 | 1 | 2) =>
     Math.min(255, Math.max(0, Math.round(baseRgb[idx] * (1 - clamped) + tintRgb[idx] * clamped)));

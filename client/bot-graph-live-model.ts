@@ -22,8 +22,10 @@ export type LiveEdgeSemantic = "delegate" | "handoff" | "subagent" | "blocked";
 export const LIVE_NODE_PORT_BADGE_HEIGHT = 18;
 export const LIVE_NODE_PORT_BADGE_INSET_X = 6;
 export const LIVE_NODE_PORT_BADGE_OVERHANG_Y = 9;
+export const LIVE_NODE_HIST_BADGE_MAX_WIDTH = 58;
 export const LIVE_EDGE_CAP_MIN_WIDTH = 26;
 export const LIVE_EDGE_CAP_HEIGHT = 20;
+export const LIVE_EDGE_CAP_MIN_GAP_Y = 8;
 export const LIVE_CANVAS_ZOOM_MIN = 0.5;
 export const LIVE_CANVAS_ZOOM_MAX = 2.0;
 export const LIVE_CANVAS_ZOOM_STEP = 0.15;
@@ -44,7 +46,10 @@ export interface LiveAnomalyFocusResult {
   readonly anomalyBotCount: number;
   readonly anomalyWorkspaceCount: number;
   readonly anomalyEdgeCount: number;
+  readonly orphanAnomalyEdgeCount: number;
   readonly anomalyTriggerCount: number;
+  readonly hasVisibleCanvasAnomaly: boolean;
+  readonly anomalyCount: number;
   readonly hasAnyAnomaly: boolean;
 }
 
@@ -62,6 +67,7 @@ export interface LiveEdgePreviewDetail {
   readonly fromLabel: string;
   readonly toLabel: string;
   readonly count: number;
+  readonly totalCount: number;
   readonly semantic: LiveEdgeSemantic;
   readonly isHistory: boolean;
   readonly topItems: readonly LiveEdgePreviewItem[];
@@ -92,6 +98,19 @@ export function computeLivePortBadgeMaxWidth(cardWidth: number, side: "single" |
   }
   // Reserve a 6px horizontal gap between left and right corner badges on the same row.
   return Math.max(32, Math.floor((usable - 6) / 2));
+}
+
+export function computeLiveBottomPortBadgeMaxWidths(
+  cardWidth: number,
+  hasHistoryBadge: boolean,
+): { histMaxWidth: number; outMaxWidth: number } {
+  const usable = Math.max(64, Math.floor(cardWidth - LIVE_NODE_PORT_BADGE_INSET_X * 2));
+  if (!hasHistoryBadge) {
+    return { histMaxWidth: 0, outMaxWidth: usable };
+  }
+  const histMaxWidth = Math.min(LIVE_NODE_HIST_BADGE_MAX_WIDTH, Math.floor(usable * 0.32));
+  const outMaxWidth = Math.max(64, usable - histMaxWidth - 6);
+  return { histMaxWidth, outMaxWidth };
 }
 
 export function computeLiveAnomalyFocus(params: {
@@ -247,6 +266,7 @@ export function computeLiveAnomalyFocus(params: {
   });
 
   const initialAnomalyNodeKeys = new Set(anomalyNodeKeys);
+  let orphanAnomalyEdgeCount = 0;
   layout.edgePaths.forEach((ep) => {
     if (ep.isHistory) return;
     const isBlockedEdge = ep.semantic === "blocked" || ep.severity === "danger";
@@ -256,16 +276,22 @@ export function computeLiveAnomalyFocus(params: {
       initialAnomalyNodeKeys.has(ep.toNodeKey) && ep.toNodeKey.startsWith("ws:");
     if (isBlockedEdge || connectsAnomalyPair || entersAnomalyWs) {
       anomalyEdgeKeys.add(ep.edgeKey);
+      const attachedToKnownNode =
+        initialAnomalyNodeKeys.has(ep.fromNodeKey) || initialAnomalyNodeKeys.has(ep.toNodeKey);
+      if (isBlockedEdge && !attachedToKnownNode) {
+        orphanAnomalyEdgeCount += 1;
+      }
       anomalyNodeKeys.add(ep.fromNodeKey);
       anomalyNodeKeys.add(ep.toNodeKey);
     }
   });
 
-  const hasAnyAnomaly =
-    anomalyBotCount > 0 ||
-    anomalyWorkspaceCount > 0 ||
-    anomalyEdgeKeys.size > 0 ||
-    anomalyTriggerCount > 0;
+  const hasVisibleCanvasAnomaly = anomalyNodeKeys.size > 0 || anomalyEdgeKeys.size > 0;
+  const unattributedTriggerAnomaly =
+    triggerAnomalyBotIds.size === 0 && anomalyTriggerCount > 0 ? 1 : 0;
+  const anomalyCount =
+    anomalyBotCount + anomalyWorkspaceCount + orphanAnomalyEdgeCount + unattributedTriggerAnomaly;
+  const hasAnyAnomaly = hasVisibleCanvasAnomaly || anomalyTriggerCount > 0;
 
   return {
     anomalyNodeKeys,
@@ -274,7 +300,10 @@ export function computeLiveAnomalyFocus(params: {
     anomalyBotCount,
     anomalyWorkspaceCount,
     anomalyEdgeCount: anomalyEdgeKeys.size,
+    orphanAnomalyEdgeCount,
     anomalyTriggerCount,
+    hasVisibleCanvasAnomaly,
+    anomalyCount,
     hasAnyAnomaly,
   };
 }
@@ -323,13 +352,13 @@ export function buildEdgePreviewDetail(params: {
     });
   });
 
-  // 2. Match threads linked to this edgeKey or (origin -> target) pair
+  // 2. Match ALL threads linked to this edgeKey or (origin -> target) pair before sorting & slicing
   const fromBotId = edgePath.fromNodeKey.startsWith("bot:") ? edgePath.fromNodeKey.slice(4) : null;
   const fromMemberId = edgePath.fromNodeKey.startsWith("member:")
     ? edgePath.fromNodeKey.slice(7)
     : null;
   const toBotId = edgePath.toNodeKey.startsWith("bot:") ? edgePath.toNodeKey.slice(4) : null;
-  if (candidates.length < maxItems && toBotId) {
+  if (toBotId) {
     const targetBot = topology.bots.find((b) => b.botId === toBotId);
     const pool = [...(targetBot?.threadSummaries ?? []), ...(targetBot?.extraThreads ?? [])];
     pool.forEach((thr) => {
@@ -347,8 +376,8 @@ export function buildEdgePreviewDetail(params: {
     });
   }
 
-  // 3. Match workspace agents when pointing to a workspace node
-  if (candidates.length < maxItems && edgePath.toNodeKey.startsWith("ws:")) {
+  // 3. Match ALL workspace agents when pointing to a workspace node
+  if (edgePath.toNodeKey.startsWith("ws:")) {
     const ws = topology.workspaceGroups.find((w) => w.nodeKey === edgePath.toNodeKey);
     if (ws) {
       ws.activeAgents.forEach((ag) => {
@@ -365,9 +394,9 @@ export function buildEdgePreviewDetail(params: {
     }
   }
 
-  // 4. Fallback to rootTaskChoices referenced by sourceEdges.rootTaskIds
-  if (candidates.length < maxItems) {
-    const rootIds = new Set(edgePath.sourceEdges.flatMap((se) => se.rootTaskIds));
+  // 4. Include ALL rootTaskChoices referenced by sourceEdges.rootTaskIds
+  const rootIds = new Set(edgePath.sourceEdges.flatMap((se) => se.rootTaskIds));
+  if (rootIds.size > 0) {
     topology.rootTaskChoices.forEach((choice) => {
       if (!rootIds.has(choice.rootTaskId)) return;
       pushCandidate({
@@ -381,8 +410,8 @@ export function buildEdgePreviewDetail(params: {
 
   candidates.sort((a, b) => a.rank - b.rank || a.item.title.localeCompare(b.item.title));
   const topItems = candidates.slice(0, maxItems).map((c) => c.item);
-  const totalKnown = Math.max(edgePath.count, candidates.length);
-  const remainingCount = Math.max(0, totalKnown - topItems.length);
+  const totalCount = Math.max(edgePath.count, candidates.length);
+  const remainingCount = Math.max(0, totalCount - topItems.length);
 
   return {
     edgeKey: edgePath.edgeKey,
@@ -391,6 +420,7 @@ export function buildEdgePreviewDetail(params: {
     fromLabel,
     toLabel,
     count: edgePath.count,
+    totalCount,
     semantic: edgePath.semantic,
     isHistory: edgePath.isHistory,
     topItems,
@@ -1387,7 +1417,7 @@ export function computeLiveGraphLayout(params: {
 
   const ownerW = Math.min(136, Math.max(112, Math.round(totalWidth * 0.14)));
   const wsW = Math.min(220, Math.max(182, Math.round(totalWidth * 0.24)));
-  const botW = Math.min(196, Math.max(168, Math.round(totalWidth * 0.2)));
+  const botW = Math.min(220, Math.max(188, Math.round(totalWidth * 0.22)));
 
   const columns: LiveGraphColumnHeader[] = [];
   let ownerX = padX;
@@ -1397,7 +1427,7 @@ export function computeLiveGraphLayout(params: {
 
   if (columnCount === 4) {
     const remaining = Math.max(84, totalWidth - padX * 2 - ownerW - botW * 2 - wsW);
-    const gap = Math.max(48, Math.round(remaining / 3));
+    const gap = Math.max(64, Math.round(remaining / 3));
     ownerX = padX;
     coordX = ownerX + ownerW + gap;
     execX = coordX + botW + gap;
@@ -1410,7 +1440,7 @@ export function computeLiveGraphLayout(params: {
     );
   } else {
     const remaining = Math.max(84, totalWidth - padX * 2 - ownerW - botW - wsW);
-    const gap = Math.max(48, Math.round(remaining / 2));
+    const gap = Math.max(64, Math.round(remaining / 2));
     ownerX = padX;
     execX = ownerX + ownerW + gap;
     wsX = execX + botW + gap;
@@ -2026,14 +2056,15 @@ export function computeLiveGraphLayout(params: {
       }
     }
   }
-  // Final nudge pass so no edge count capsule overlaps another capsule OR any node/badge halo
-  const capMinDx = 30;
-  const capMinDy = 24;
+  // Final multi-pass relaxation so no edge count capsule overlaps another capsule (min vertical gap >= 8px) OR any node/badge halo
+  const capMinDx = LIVE_EDGE_CAP_MIN_WIDTH + 8;
+  const capMinDy = LIVE_EDGE_CAP_HEIGHT + LIVE_EDGE_CAP_MIN_GAP_Y;
   const capHalfW = LIVE_EDGE_CAP_MIN_WIDTH / 2 + 2;
   const capHalfH = LIVE_EDGE_CAP_HEIGHT / 2 + 2;
-  const nodePadX = 4;
-  const nodePadY = LIVE_NODE_PORT_BADGE_OVERHANG_Y + 4;
-  const pushCapsOffNodes = () => {
+  const nodePadX = 8;
+  const nodePadY = LIVE_NODE_PORT_BADGE_OVERHANG_Y + 6;
+  const pushCapsOffNodes = (): boolean => {
+    let moved = false;
     for (let i = 0; i < resolvedCaps.length; i += 1) {
       const cap = resolvedCaps[i]!;
       for (let rIdx = 0; rIdx < allNodeRects.length; rIdx += 1) {
@@ -2045,33 +2076,44 @@ export function computeLiveGraphLayout(params: {
         if (cap.x > left && cap.x < right && cap.y > top && cap.y < bottom) {
           const distTop = cap.y - top;
           const distBottom = bottom - cap.y;
-          cap.y = distTop <= distBottom ? Math.max(14, top) : bottom;
+          const nextY = distTop <= distBottom ? Math.max(14, top) : bottom;
+          if (Math.abs(nextY - cap.y) > 0.5) {
+            cap.y = nextY;
+            moved = true;
+          }
           maxBottomY = Math.max(maxBottomY, cap.y + 24);
         }
       }
     }
+    return moved;
   };
-  pushCapsOffNodes();
-  for (let i = 0; i < resolvedCaps.length; i += 1) {
-    for (let j = i + 1; j < resolvedCaps.length; j += 1) {
-      const ca = resolvedCaps[i]!;
-      const cb = resolvedCaps[j]!;
-      const dx = cb.x - ca.x;
-      const dy = cb.y - ca.y;
-      if (Math.abs(dx) < capMinDx && Math.abs(dy) < capMinDy) {
-        const pushY = Math.ceil((capMinDy - Math.abs(dy)) / 2) + 2;
-        if (dy >= 0) {
-          ca.y = Math.max(14, ca.y - pushY);
-          cb.y += pushY;
-        } else {
-          ca.y += pushY;
-          cb.y = Math.max(14, cb.y - pushY);
+  for (let pass = 0; pass < 8; pass += 1) {
+    let moved = pushCapsOffNodes();
+    for (let i = 0; i < resolvedCaps.length; i += 1) {
+      for (let j = i + 1; j < resolvedCaps.length; j += 1) {
+        const ca = resolvedCaps[i]!;
+        const cb = resolvedCaps[j]!;
+        const dx = cb.x - ca.x;
+        const dy = cb.y - ca.y;
+        if (Math.abs(dx) < capMinDx && Math.abs(dy) < capMinDy) {
+          const pushY = Math.ceil((capMinDy - Math.abs(dy)) / 2) + 1;
+          if (dy >= 0) {
+            ca.y = Math.max(14, ca.y - pushY);
+            cb.y += pushY;
+          } else {
+            ca.y += pushY;
+            cb.y = Math.max(14, cb.y - pushY);
+          }
+          moved = true;
+          maxBottomY = Math.max(maxBottomY, ca.y + 24, cb.y + 24);
         }
-        maxBottomY = Math.max(maxBottomY, ca.y + 24, cb.y + 24);
       }
     }
+    if (pushCapsOffNodes()) {
+      moved = true;
+    }
+    if (!moved) break;
   }
-  pushCapsOffNodes();
   for (let i = 0; i < edgePaths.length; i += 1) {
     edgePaths[i] = {
       ...edgePaths[i]!,

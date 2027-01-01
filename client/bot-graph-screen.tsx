@@ -1041,35 +1041,40 @@ export function BotGraphScreen({
   }, [viewMode, pendingHighlightTaskId, flow]);
 
   useEffect(() => {
-    const clearFallbackTimer = () => {
+    const clearAutoPollTimer = () => {
       if (fallbackTimerRef.current !== null) {
         clearTimeout(fallbackTimerRef.current);
         fallbackTimerRef.current = null;
       }
     };
-    const scheduleFallbackTimer = () => {
-      clearFallbackTimer();
-      if (!mountedRef.current || !hasTopologyApi || isWebDocumentHidden()) {
+    const scheduleAutoPollTimer = () => {
+      clearAutoPollTimer();
+      // Single gate: periodic polling only runs when the user explicitly turns Auto-refresh ON.
+      if (!autoRefreshEnabled || !mountedRef.current || !hasTopologyApi || isWebDocumentHidden()) {
         return;
       }
-      const jitterMs = Math.floor(Math.random() * (BOT_GRAPH_FALLBACK_POLL_JITTER_MS + 1));
       fallbackTimerRef.current = setTimeout(() => {
         fallbackTimerRef.current = null;
-        if (!mountedRef.current || !hasTopologyApi || isWebDocumentHidden()) {
+        if (
+          !autoRefreshEnabled ||
+          !mountedRef.current ||
+          !hasTopologyApi ||
+          isWebDocumentHidden()
+        ) {
           return;
         }
         if (inFlightRefreshCountRef.current > 0) {
-          scheduleFallbackTimer();
+          scheduleAutoPollTimer();
           return;
         }
         refreshActiveTab();
-      }, BOT_GRAPH_FALLBACK_POLL_MS + jitterMs);
+      }, BOT_GRAPH_AUTO_REFRESH_INTERVAL_MS);
     };
-    clearFallbackTimerRef.current = clearFallbackTimer;
-    resetFallbackTimerRef.current = scheduleFallbackTimer;
+    clearFallbackTimerRef.current = clearAutoPollTimer;
+    resetFallbackTimerRef.current = scheduleAutoPollTimer;
     refreshActiveTabRef.current = refreshActiveTab;
 
-    scheduleFallbackTimer();
+    scheduleAutoPollTimer();
 
     const scheduleRefresh = () => {
       if (!mountedRef.current || !hasTopologyApi || isWebDocumentHidden()) {
@@ -1097,14 +1102,14 @@ export function BotGraphScreen({
           pendingVisibleCatchUpRef.current = false;
           refreshActiveTab();
           if (inFlightRefreshCountRef.current === 0) {
-            scheduleFallbackTimer();
+            scheduleAutoPollTimer();
           }
         } else {
           pendingVisibleCatchUpRef.current = true;
         }
       },
       () => {
-        clearFallbackTimer();
+        clearAutoPollTimer();
         if (refreshTimerRef.current !== null) {
           clearTimeout(refreshTimerRef.current);
           refreshTimerRef.current = null;
@@ -1115,29 +1120,11 @@ export function BotGraphScreen({
       unsubscribeTasks();
       unsubscribeBots();
       unsubscribeVisibility();
-      clearFallbackTimer();
+      clearAutoPollTimer();
       if (refreshTimerRef.current !== null) {
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
       }
-    };
-  }, [hasTopologyApi, identityKey, refreshActiveTab]);
-
-  useEffect(() => {
-    if (!autoRefreshEnabled || !hasTopologyApi) {
-      return;
-    }
-    const timer = setInterval(() => {
-      if (!mountedRef.current || !hasTopologyApi || isWebDocumentHidden()) {
-        return;
-      }
-      if (inFlightRefreshCountRef.current > 0) {
-        return;
-      }
-      refreshActiveTab();
-    }, BOT_GRAPH_AUTO_REFRESH_INTERVAL_MS);
-    return () => {
-      clearInterval(timer);
     };
   }, [autoRefreshEnabled, hasTopologyApi, identityKey, refreshActiveTab]);
 

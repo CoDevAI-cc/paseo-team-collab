@@ -35,8 +35,7 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
 });
 
 import {
-  BOT_GRAPH_FALLBACK_POLL_JITTER_MS,
-  BOT_GRAPH_FALLBACK_POLL_MS,
+  BOT_GRAPH_AUTO_REFRESH_INTERVAL_MS,
   BOT_GRAPH_REFRESH_DEBOUNCE_MS,
   BotGraphScreen,
 } from "../client/bot-graph-screen.js";
@@ -155,10 +154,9 @@ describe("BotGraphScreen auto-refresh lifecycle and draft preservation", () => {
     restorePlatformAndWindow(PLATFORM_WINDOW_SNAPSHOT);
   });
 
-  it("debounces task/bot events at 400ms, pauses fallback polling while hidden, catches up on return to visible, and cleans up on unmount", async () => {
+  it("debounces task/bot events at 400ms, disables periodic polling when auto-refresh is off, polls strictly every 30s when on, catches up on visible, and cleans up on unmount", async () => {
     setPlatformOs("web");
     vi.useFakeTimers();
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
     const mockDoc = installMockDocument();
 
     const baseTopo = buildShowcaseBotTopology("host-a", {
@@ -228,20 +226,23 @@ describe("BotGraphScreen auto-refresh lifecycle and draft preservation", () => {
         actorMemberId: "alice",
       });
 
-      // Fallback timer was reset by event refresh; fires at 20_000ms + jitter (0.5 -> 1_000ms)
-      const expectedFallbackMs =
-        BOT_GRAPH_FALLBACK_POLL_MS + Math.floor(0.5 * (BOT_GRAPH_FALLBACK_POLL_JITTER_MS + 1));
+      // Single gate: with auto-refresh OFF (default), advancing 60s triggers ZERO periodic polls.
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(expectedFallbackMs - 1);
+        await vi.advanceTimersByTimeAsync(60_000);
       });
       expect(getBotTopology).toHaveBeenCalledTimes(2);
+
+      // Enable auto-refresh (30s): advancing 60s fires strictly 2 periodic polls (no 20s+30s overlap).
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(1);
+        findByTestIdUnique(tree.root, "bot-live-auto-refresh-toggle").props.onPress?.();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(BOT_GRAPH_AUTO_REFRESH_INTERVAL_MS * 2);
       });
       await flushMicrotasks();
-      expect(getBotTopology).toHaveBeenCalledTimes(3);
+      expect(getBotTopology).toHaveBeenCalledTimes(4);
 
-      // Hidden tab pauses fallback polling and ignores incoming events
+      // Hidden tab pauses periodic polling and ignores incoming events
       act(() => {
         mockDoc.setVisibility("hidden");
         notifyBotTasksChanged();
@@ -249,15 +250,15 @@ describe("BotGraphScreen auto-refresh lifecycle and draft preservation", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(120_000);
       });
-      expect(getBotTopology).toHaveBeenCalledTimes(3);
+      expect(getBotTopology).toHaveBeenCalledTimes(4);
 
-      // Returning visible triggers immediate catch-up refresh once and restarts fallback timer
+      // Returning visible triggers immediate catch-up refresh once and restarts 30s timer
       act(() => {
         mockDoc.setVisibility("visible");
       });
       await flushMicrotasks();
-      expect(getBotTopology).toHaveBeenCalledTimes(4);
-      expect(getBotTopology.mock.calls[3]?.[0]).toMatchObject({
+      expect(getBotTopology).toHaveBeenCalledTimes(5);
+      expect(getBotTopology.mock.calls[4]?.[0]).toMatchObject({
         viewerHostId: "host-a",
         actorMemberId: "alice",
       });
@@ -270,7 +271,7 @@ describe("BotGraphScreen auto-refresh lifecycle and draft preservation", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(120_000);
       });
-      expect(getBotTopology).toHaveBeenCalledTimes(4);
+      expect(getBotTopology).toHaveBeenCalledTimes(5);
     } finally {
       mockDoc.restore();
       reg.dispose();

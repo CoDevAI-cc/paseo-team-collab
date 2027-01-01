@@ -12,20 +12,27 @@ import {
   LIVE_CANVAS_ZOOM_MIN,
   LIVE_EDGE_CAP_HEIGHT,
   LIVE_EDGE_CAP_MIN_WIDTH,
+  LIVE_NODE_HIST_BADGE_MAX_WIDTH,
   LIVE_NODE_PORT_BADGE_INSET_X,
   LIVE_NODE_PORT_BADGE_OVERHANG_Y,
   buildEdgePreviewDetail,
   clampCanvasZoom,
   computeLiveAnomalyFocus,
+  computeLiveBottomPortBadgeMaxWidths,
   computeLiveGraphLayout,
   computeLivePortBadgeMaxWidth,
   filterLiveWorkspaces,
   formatClockHms,
 } from "../client/bot-graph-live-model.js";
+import { blendOpaqueColor } from "../client/appearance.js";
 import { BotGraphLiveView } from "../client/bot-graph-live-view.js";
 import { BOT_GRAPH_AUTO_REFRESH_INTERVAL_MS, BotGraphScreen } from "../client/bot-graph-screen.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
-import { resetSidebarPreferencesForTests } from "../client/web.js";
+import {
+  GraphEdgeSvgOverlay,
+  isInteractiveDomElement,
+  resetSidebarPreferencesForTests,
+} from "../client/web.js";
 import { buildShowcaseBotTopology } from "../preview/showcase.js";
 import type { BotGraphTopologyPayload } from "../shared/contracts.js";
 import {
@@ -670,7 +677,58 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
       ?.transform as Array<Record<string, number>>;
     expect(panTransform.find((t) => "translateX" in t)?.translateX).toBe(0);
 
-    // Drag on empty canvas pans cleanly and reset clears both zoom and pan
+    // Drag on empty canvas pans cleanly and a SECOND consecutive drag accumulates instead of resetting
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const winListeners = new Map<string, Set<() => void>>();
+    const mockWin = {
+      addEventListener(type: string, fn: () => void) {
+        const set = winListeners.get(type) ?? new Set();
+        set.add(fn);
+        winListeners.set(type, set);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        winListeners.get(type)?.delete(fn);
+      },
+    };
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: mockWin,
+    });
+    act(() => {
+      tree.unmount();
+    });
+    act(() => {
+      tree = TestRenderer.create(
+        <BotGraphLiveView
+          topology={topo}
+          show30dOverlay={false}
+          showIdleBots={false}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={DARK_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+        {
+          createNodeMock: (el) => {
+            const props = el.props as { testID?: string; "data-testid"?: string };
+            if (
+              props?.testID === "bot-live-canvas-viewport" ||
+              props?.["data-testid"] === "bot-live-canvas-viewport"
+            ) {
+              return fakeViewportNode;
+            }
+            return null;
+          },
+        },
+      );
+    });
     act(() => {
       domListeners.get("pointerdown")?.({
         button: 0,
@@ -688,12 +746,256 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
     expect(panTransform.find((t) => "translateY" in t)?.translateY).toBe(30);
 
     act(() => {
+      domListeners.get("pointerdown")?.({
+        button: 0,
+        pointerId: 3,
+        clientX: 200,
+        clientY: 200,
+        target: { tagName: "DIV" },
+      });
+      domListeners.get("pointermove")?.({ pointerId: 3, clientX: 240, clientY: 220 });
+      domListeners.get("pointerup")?.({});
+    });
+    panTransform = StyleSheet.flatten(findByTestId(tree.root, "bot-live-canvas").props.style)
+      ?.transform as Array<Record<string, number>>;
+    expect(panTransform.find((t) => "translateX" in t)?.translateX).toBe(90);
+    expect(panTransform.find((t) => "translateY" in t)?.translateY).toBe(50);
+
+    // MED-1: window blur ends active drag so subsequent pointermove does not pan
+    act(() => {
+      domListeners.get("pointerdown")?.({
+        button: 0,
+        pointerId: 4,
+        clientX: 100,
+        clientY: 100,
+        target: { tagName: "DIV" },
+      });
+      winListeners.get("blur")?.forEach((fn) => fn());
+      domListeners.get("pointermove")?.({ pointerId: 4, clientX: 250, clientY: 250 });
+    });
+    panTransform = StyleSheet.flatten(findByTestId(tree.root, "bot-live-canvas").props.style)
+      ?.transform as Array<Record<string, number>>;
+    expect(panTransform.find((t) => "translateX" in t)?.translateX).toBe(90);
+    expect(panTransform.find((t) => "translateY" in t)?.translateY).toBe(50);
+
+    act(() => {
       findByTestId(tree.root, "bot-live-zoom-reset-btn").props.onPress?.();
     });
     panTransform = StyleSheet.flatten(findByTestId(tree.root, "bot-live-canvas").props.style)
       ?.transform as Array<Record<string, number>>;
     expect(panTransform.find((t) => "translateX" in t)?.translateX).toBe(0);
     expect(panTransform.find((t) => "scale" in t)?.scale).toBe(1);
+    act(() => {
+      tree.unmount();
+    });
+    expect(winListeners.get("blur")?.size ?? 0).toBe(0);
+    expect(winListeners.get("pointerup")?.size ?? 0).toBe(0);
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: prevWin,
+    });
+  });
+
+  it("enforces Round 2 regressions: edge preview arithmetic & full sort, SVG drag guard, spacer/origin, trigger-only non-dimming, 30d badge budget, and cap spacing", () => {
+    // LOW-1: blendOpaqueColor non-hex fallback
+    expect(blendOpaqueColor("var(--surface)", "#ff0000", 0.8)).toBe("#ff0000");
+    expect(blendOpaqueColor("var(--surface)", "#ff0000", 0.2)).toBe("var(--surface)");
+
+    // HIGH-3: GraphEdgeSvgOverlay marks clickable hit path & isInteractiveDomElement blocks pan drag
+    setPlatformOs("web");
+    const svgEl = GraphEdgeSvgOverlay({
+      width: 200,
+      height: 100,
+      paths: [
+        { edgeKey: "e1", d: "M 0 0 L 100 100", stroke: "#fff", strokeWidth: 2, onPress: () => {} },
+      ],
+    });
+    expect(svgEl).not.toBeNull();
+    const hitPath = (
+      svgEl!.props as { children: React.ReactElement<{ "data-graph-interactive"?: string }>[] }
+    ).children[0]!;
+    expect(hitPath.props["data-graph-interactive"]).toBe("true");
+    expect(
+      isInteractiveDomElement({
+        tagName: "path",
+        getAttribute: (attr: string) => (attr === "data-graph-interactive" ? "true" : null),
+      }),
+    ).toBe(true);
+    expect(
+      isInteractiveDomElement({
+        tagName: "g",
+        closest: (sel: string) => (sel.includes('data-graph-interactive="true"') ? {} : null),
+      }),
+    ).toBe(true);
+
+    // P1-1: 30d bottom badge budget allocates compact <=58px to 30d:N and leaves wide room for outText
+    const bottom30d = computeLiveBottomPortBadgeMaxWidths(220, true);
+    expect(bottom30d.histMaxWidth).toBeLessThanOrEqual(LIVE_NODE_HIST_BADGE_MAX_WIDTH);
+    expect(bottom30d.outMaxWidth).toBeGreaterThanOrEqual(140);
+    expect(
+      bottom30d.histMaxWidth + bottom30d.outMaxWidth + LIVE_NODE_PORT_BADGE_INSET_X * 2 + 6,
+    ).toBeLessThanOrEqual(220);
+
+    // P1-3 & P1-4: every edgeCap pair near same x has >= 6px vertical gap, and every preview satisfies items+remaining===totalCount
+    const topo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const visibleWs = filterLiveWorkspaces(topo.workspaceGroups).visible;
+    const layout = computeLiveGraphLayout({
+      topology: topo,
+      visibleBots: topo.bots.filter((b) => b.hidden !== true),
+      visibleWorkspaces: visibleWs,
+      show30dOverlay: true,
+      width: 1200,
+    });
+    for (let i = 0; i < layout.edgePaths.length; i += 1) {
+      for (let j = i + 1; j < layout.edgePaths.length; j += 1) {
+        const a = layout.edgePaths[i]!;
+        const b = layout.edgePaths[j]!;
+        if (Math.abs(a.midX - b.midX) < LIVE_EDGE_CAP_MIN_WIDTH + 8) {
+          const vertGap = Math.abs(a.midY - b.midY) - LIVE_EDGE_CAP_HEIGHT;
+          expect(
+            vertGap,
+            `edgeCaps ${a.edgeKey} vs ${b.edgeKey} gap too tight: ${vertGap}`,
+          ).toBeGreaterThanOrEqual(6);
+        }
+      }
+      const ep = layout.edgePaths[i]!;
+      const detail = buildEdgePreviewDetail({
+        edgePath: ep,
+        topology: topo,
+        fromLabel: ep.fromNodeKey,
+        toLabel: ep.toNodeKey,
+        maxItems: 3,
+      });
+      expect(detail.remainingCount).toBeGreaterThanOrEqual(0);
+      expect(detail.topItems.length + detail.remainingCount).toBe(detail.totalCount);
+    }
+
+    // LOW-2: buildEdgePreviewDetail collects ALL sources before sorting so blocked item after 3 idle items still ranks first
+    const edgeForSort = {
+      ...layout.edgePaths[0]!,
+      fromNodeKey: "bot:acme-coo",
+      toNodeKey: "bot:acme-cto",
+      edgeKey: "bot:acme-coo->bot:acme-cto:a",
+      count: 4,
+      sourceEdges: [
+        {
+          edgeKey: "bot:acme-coo->bot:acme-cto:a",
+          kind: "delegation" as const,
+          layer: "active" as const,
+          fromNodeKey: "bot:acme-coo",
+          toNodeKey: "bot:acme-cto",
+          count: 4,
+          severity: "normal" as const,
+          rootTaskIds: ["tsk_blocked_late"],
+          items: [
+            {
+              kind: "task" as const,
+              id: "i1",
+              title: "Idle item 1",
+              status: "done",
+              rootTaskId: null,
+              createdAt: topo.generatedAt,
+            },
+            {
+              kind: "task" as const,
+              id: "i2",
+              title: "Idle item 2",
+              status: "done",
+              rootTaskId: null,
+              createdAt: topo.generatedAt,
+            },
+            {
+              kind: "task" as const,
+              id: "i3",
+              title: "Idle item 3",
+              status: "done",
+              rootTaskId: null,
+              createdAt: topo.generatedAt,
+            },
+          ],
+        },
+      ],
+    };
+    const sortTopo: BotGraphTopologyPayload = {
+      ...topo,
+      rootTaskChoices: [
+        {
+          ...topo.rootTaskChoices[0]!,
+          rootTaskId: "tsk_blocked_late",
+          title: "Late blocked root task",
+          status: "blocked",
+        },
+      ],
+    };
+    const sortedPreview = buildEdgePreviewDetail({
+      edgePath: edgeForSort,
+      topology: sortTopo,
+      fromLabel: "COO",
+      toLabel: "CTO",
+      maxItems: 3,
+    });
+    expect(sortedPreview.topItems[0]?.title).toBe("Late blocked root task");
+    expect(sortedPreview.topItems[0]?.status).toBe("blocked");
+
+    // MED-3: trigger-only anomaly (summary failed>0, no anomalous canvas nodes) does NOT dim canvas nodes
+    const triggerOnlyTopo: BotGraphTopologyPayload = {
+      ...makeAllNormalTopology(),
+      triggerRunSummary: {
+        total: 10,
+        succeeded: 8,
+        failed: 2,
+        unsettled: 0,
+        fallbackCount: 0,
+        topFallbackReasons: [],
+      },
+    };
+    let tree!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      tree = TestRenderer.create(
+        <BotGraphLiveView
+          topology={triggerOnlyTopo}
+          show30dOverlay={false}
+          showIdleBots={false}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={DARK_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={() => {}}
+          onOpenBotSchedules={() => {}}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
+    });
+    act(() => {
+      findByTestId(tree.root, "bot-live-anomalies-toggle").props.onPress?.();
+    });
+    expect(findByTestId(tree.root, "bot-live-anomaly-empty")).toBeTruthy();
+    expect(collectText(findByTestId(tree.root, "bot-live-anomaly-empty")).join(" ")).toContain("2");
+    const curatorNode = findByTestId(tree.root, "graph-node-bot:acme-curator");
+    expect(StyleSheet.flatten(curatorNode.parent?.props.style)?.opacity).toBe(1);
+
+    // MED-2: spacer scales to canvasLayout * canvasZoom
+    act(() => {
+      findByTestId(tree.root, "bot-live-zoom-in-btn").props.onPress?.();
+    });
+    const spacerStyle = StyleSheet.flatten(
+      findByTestId(tree.root, "bot-live-canvas-spacer").props.style,
+    );
+    expect(spacerStyle?.width).toBeGreaterThan(1000);
+    // LOW-3: preview lives outside bot-live-canvas-spacer
+    act(() => {
+      findByTestId(
+        tree.root,
+        `bot-live-edge-cap-${layout.edgePaths[0]!.edgeKey}`,
+      ).props.onHoverIn?.();
+    });
+    const spacer = findByTestId(tree.root, "bot-live-canvas-spacer");
+    expect(spacer.findAll((n) => n.props?.testID === "bot-live-edge-preview")).toHaveLength(0);
+    expect(findByTestId(tree.root, "bot-live-edge-preview")).toBeTruthy();
     act(() => {
       tree.unmount();
     });
@@ -903,12 +1205,23 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
       // Auto-refresh starts OFF
       const autoBtn = findByTestId(tree.root, "bot-live-auto-refresh-toggle");
       expect(autoBtn.props.accessibilityState?.selected).toBe(false);
-      expect(collectText(autoBtn).join("")).toBe("自动刷新");
+      expect(collectText(autoBtn).join("")).toBe("自动刷新：关");
 
-      // Toggle ON -> 30s active and triggers refresh when interval elapses
-      const callsBefore = getBotTopology.mock.calls.filter(
+      // OFF for 60s triggers ZERO periodic live polls
+      const callsBeforeOff = getBotTopology.mock.calls.filter(
         (c) => (c[0] as { mode?: string } | undefined)?.mode === "live",
       ).length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(
+        getBotTopology.mock.calls.filter(
+          (c) => (c[0] as { mode?: string } | undefined)?.mode === "live",
+        ).length,
+      ).toBe(callsBeforeOff);
+
+      // Toggle ON -> 30s active and fires strictly 2 live refreshes in 60s
+      const callsBefore = callsBeforeOff;
       await act(async () => {
         autoBtn.props.onPress?.();
       });
@@ -916,17 +1229,17 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
         findByTestId(tree.root, "bot-live-auto-refresh-toggle").props.accessibilityState?.selected,
       ).toBe(true);
       expect(collectText(findByTestId(tree.root, "bot-live-auto-refresh-toggle")).join("")).toBe(
-        "自动刷新 30s",
+        "自动刷新：30 秒",
       );
 
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(BOT_GRAPH_AUTO_REFRESH_INTERVAL_MS);
+        await vi.advanceTimersByTimeAsync(BOT_GRAPH_AUTO_REFRESH_INTERVAL_MS * 2);
       });
       await flushMicrotasks();
       const callsAfter = getBotTopology.mock.calls.filter(
         (c) => (c[0] as { mode?: string } | undefined)?.mode === "live",
       ).length;
-      expect(callsAfter).toBeGreaterThan(callsBefore);
+      expect(callsAfter - callsBefore).toBe(2);
 
       // Hidden tab pauses 30s interval
       const callsBeforeHidden = callsAfter;
