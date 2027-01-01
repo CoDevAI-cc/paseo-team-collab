@@ -346,6 +346,14 @@ function buildModeGuardMetaJson(
       botId,
     });
   }
+  if (guardEval.outcome === "pass" && guardEval.reason === "readonly_mode_preserved") {
+    return JSON.stringify({
+      action: "readonly_preserved",
+      modeId: candidateMode ?? guardEval.requestedModeId ?? "default",
+      reason: guardEval.reason,
+      botId,
+    });
+  }
   return null;
 }
 
@@ -1789,7 +1797,11 @@ export class DispatchExecutor {
                 botId: liveBot.id,
                 taskId: session.taskId,
                 allowInteractiveMode: session.routing.allowInteractiveMode,
-                modeGuardMeta: null,
+                modeGuardMeta: buildModeGuardMetaJson(
+                  attemptCtx.adapted.modeGuard,
+                  candidateMode,
+                  liveBot.id,
+                ),
                 routingMeta: decisionWithBaseline,
               });
               return wsRef.agents.create({
@@ -2635,6 +2647,7 @@ export class DispatchExecutor {
       } else {
         delete remoteLabels[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY];
       }
+      const remoteModeGuardMeta = buildModeGuardMetaJson(guardEval, appliedMode, liveBot.id);
       const remoteMetadata: Record<string, string> = {
         [TEAM_COLLAB_DISPATCHED_BY_BOT_META_KEY]: liveBot.id,
         "team-collab.origin-host-id": input.originServerId,
@@ -2644,6 +2657,7 @@ export class DispatchExecutor {
         ...(input.allowInteractiveMode === true
           ? { [TEAM_COLLAB_ALLOW_INTERACTIVE_MODE_KEY]: "true" }
           : {}),
+        ...(remoteModeGuardMeta ? { [TEAM_COLLAB_MODE_GUARD_META_KEY]: remoteModeGuardMeta } : {}),
       };
       const leafSystemPrompt = [
         input.systemPrompt?.trim(),

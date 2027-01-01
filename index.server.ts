@@ -266,6 +266,7 @@ import {
   type WorkspaceOwnerMetadata,
   type WorkspaceSoundOverride,
 } from "./shared/contracts.js";
+import { isReadonlyModeId } from "./shared/bots.js";
 import { extractAgentHarnessSnapshot } from "./shared/flow-board-model.js";
 import {
   buildTriagePermissionSummary,
@@ -4148,6 +4149,28 @@ export default function contribute(
     return false;
   };
 
+  const isReadonlyDispatchRequest = (
+    labels: unknown,
+    metadata: Record<string, unknown> | null | undefined,
+  ): boolean => {
+    if (parseAgentRoutingMetadata(metadata)?.readonly === true) {
+      return true;
+    }
+    if (metadata?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true") {
+      return true;
+    }
+    if (labels && typeof labels === "object") {
+      const rec = labels as Record<string, unknown>;
+      if (
+        rec[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY] === "true" ||
+        rec[`"${TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY}"`] === "true"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const resolveSpawningManagedBot = (
     reqRec: Record<string, unknown>,
     metadata: Record<string, unknown> | null | undefined,
@@ -4295,6 +4318,10 @@ export default function contribute(
           requestedModeId,
           capabilities,
           allowInteractiveOverride: isAllowInteractiveOverride(
+            reqRec.labels,
+            payload.request.metadata as Record<string, unknown> | null | undefined,
+          ),
+          readonly: isReadonlyDispatchRequest(
             reqRec.labels,
             payload.request.metadata as Record<string, unknown> | null | undefined,
           ),
@@ -4533,12 +4560,16 @@ export default function contribute(
       }
       const postRank = getBotModePermissivenessRank(postModeId);
       const hasGuardMeta = Boolean(payload.agent.metadata?.[TEAM_COLLAB_MODE_GUARD_META_KEY]);
+      const isPreservedReadonly =
+        isReadonlyDispatchRequest(rawLabels, payload.agent.metadata) &&
+        Boolean(postModeId && isReadonlyModeId(postModeId));
       if (
         (postSpawningBot.guardrails.unattendedChildModeGuard ?? "coerce") !== "off" &&
         postSpawningBot.guardrails.writePolicy !== "confirm" &&
         (postRank === 0 || postRank === 1) &&
         !hasGuardMeta &&
-        !isAllowInteractiveOverride(rawLabels, payload.agent.metadata)
+        !isAllowInteractiveOverride(rawLabels, payload.agent.metadata) &&
+        !isPreservedReadonly
       ) {
         console.warn(
           `[TeamCollab] Unattended child agent '${payload.agent.id}' spawned by bot '${postSpawningBot.id}' started in interactive mode '${postModeId}' (agent.create.before may have been bypassed).`,
