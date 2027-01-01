@@ -19,6 +19,418 @@ import {
 
 export type LiveEdgeSemantic = "delegate" | "handoff" | "subagent" | "blocked";
 
+export const LIVE_NODE_PORT_BADGE_HEIGHT = 18;
+export const LIVE_NODE_PORT_BADGE_INSET_X = 6;
+export const LIVE_NODE_PORT_BADGE_OVERHANG_Y = 9;
+export const LIVE_NODE_HIST_BADGE_MAX_WIDTH = 58;
+export const LIVE_EDGE_CAP_MIN_WIDTH = 26;
+export const LIVE_EDGE_CAP_HEIGHT = 20;
+export const LIVE_EDGE_CAP_MIN_GAP_Y = 8;
+export const LIVE_CANVAS_ZOOM_MIN = 0.5;
+export const LIVE_CANVAS_ZOOM_MAX = 2.0;
+export const LIVE_CANVAS_ZOOM_STEP = 0.15;
+export const LIVE_ANOMALY_WAITING_THRESHOLD_MS = 48 * 60 * 60 * 1000;
+
+export type LiveAnomalyReason =
+  | "blocked"
+  | "pending_confirm"
+  | "waiting_permission"
+  | "trigger_anomaly"
+  | "waiting_over_48h"
+  | "agent_anomaly";
+
+export interface LiveAnomalyFocusResult {
+  readonly anomalyNodeKeys: ReadonlySet<string>;
+  readonly anomalyEdgeKeys: ReadonlySet<string>;
+  readonly reasonsByNodeKey: ReadonlyMap<string, readonly LiveAnomalyReason[]>;
+  readonly anomalyBotCount: number;
+  readonly anomalyWorkspaceCount: number;
+  readonly anomalyEdgeCount: number;
+  readonly orphanAnomalyEdgeCount: number;
+  readonly anomalyTriggerCount: number;
+  readonly hasVisibleCanvasAnomaly: boolean;
+  readonly anomalyCount: number;
+  readonly hasAnyAnomaly: boolean;
+}
+
+export interface LiveEdgePreviewItem {
+  readonly id: string;
+  readonly title: string;
+  readonly status: string;
+  readonly kind: "item" | "thread" | "agent" | "task";
+}
+
+export interface LiveEdgePreviewDetail {
+  readonly edgeKey: string;
+  readonly fromNodeKey: string;
+  readonly toNodeKey: string;
+  readonly fromLabel: string;
+  readonly toLabel: string;
+  readonly count: number;
+  readonly totalCount: number;
+  readonly semantic: LiveEdgeSemantic;
+  readonly isHistory: boolean;
+  readonly topItems: readonly LiveEdgePreviewItem[];
+  readonly remainingCount: number;
+}
+
+export function clampCanvasZoom(zoom: number): number {
+  if (!Number.isFinite(zoom)) return 1;
+  const clamped = Math.min(LIVE_CANVAS_ZOOM_MAX, Math.max(LIVE_CANVAS_ZOOM_MIN, zoom));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function formatClockHms(value: string | number | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  const ms = typeof value === "number" ? value : Date.parse(value);
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+export function computeLivePortBadgeMaxWidth(cardWidth: number, side: "single" | "paired"): number {
+  const usable = Math.max(40, Math.floor(cardWidth - LIVE_NODE_PORT_BADGE_INSET_X * 2));
+  if (side === "single") {
+    return usable;
+  }
+  // Reserve a 6px horizontal gap between left and right corner badges on the same row.
+  return Math.max(32, Math.floor((usable - 6) / 2));
+}
+
+export function computeLiveBottomPortBadgeMaxWidths(
+  cardWidth: number,
+  hasHistoryBadge: boolean,
+): { histMaxWidth: number; outMaxWidth: number } {
+  const usable = Math.max(64, Math.floor(cardWidth - LIVE_NODE_PORT_BADGE_INSET_X * 2));
+  if (!hasHistoryBadge) {
+    return { histMaxWidth: 0, outMaxWidth: usable };
+  }
+  const histMaxWidth = Math.min(LIVE_NODE_HIST_BADGE_MAX_WIDTH, Math.floor(usable * 0.32));
+  const outMaxWidth = Math.max(64, usable - histMaxWidth - 6);
+  return { histMaxWidth, outMaxWidth };
+}
+
+export function computeLiveAnomalyFocus(params: {
+  topology: BotGraphTopologyPayload;
+  layout: Pick<LiveGraphLayout, "ownerRects" | "botRects" | "workspaceRects" | "edgePaths">;
+  triggerRunSummary?: BotGraphTopologyPayload["triggerRunSummary"];
+  referenceIso?: string;
+}): LiveAnomalyFocusResult {
+  const { topology, layout } = params;
+  const refIso = params.referenceIso ?? topology.generatedAt;
+  const anomalyNodeKeys = new Set<string>();
+  const anomalyEdgeKeys = new Set<string>();
+  const reasonsByNodeKey = new Map<string, LiveAnomalyReason[]>();
+
+  const addReason = (nodeKey: string, reason: LiveAnomalyReason) => {
+    anomalyNodeKeys.add(nodeKey);
+    const list = reasonsByNodeKey.get(nodeKey) ?? [];
+    if (!list.includes(reason)) {
+      list.push(reason);
+      reasonsByNodeKey.set(nodeKey, list);
+    }
+  };
+
+  const blockedTaskOwnerIds = new Set<string>();
+  (topology.tasks ?? []).forEach((task) => {
+    if (task.status === "blocked" || String(task.status) === "failed") {
+      blockedTaskOwnerIds.add(task.ownerBotId);
+    }
+  });
+
+  const blockedRootOwnerIds = new Set<string>();
+  const pendingRootOwnerIds = new Set<string>();
+  topology.rootTaskChoices.forEach((choice) => {
+    if (choice.status === "blocked" || choice.blockedTasks > 0) {
+      blockedRootOwnerIds.add(choice.ownerBotId);
+    }
+    if (
+      choice.status === "pending" ||
+      (choice.pendingConfirmTasks ?? 0) > 0 ||
+      (choice.subtreePendingRollupTasks ?? 0) > 0
+    ) {
+      pendingRootOwnerIds.add(choice.ownerBotId);
+    }
+  });
+
+  const triggerAnomalyBotIds = new Set<string>();
+  let perTriggerAnomalyCount = 0;
+  topology.triggers.forEach((tr) => {
+    if (tr.status === "warning" || tr.lastRunStatus === "failed") {
+      perTriggerAnomalyCount += 1;
+      if (tr.botId) {
+        triggerAnomalyBotIds.add(tr.botId);
+      }
+    }
+  });
+  const effectiveTriggerSummary = params.triggerRunSummary ?? topology.triggerRunSummary;
+  const summaryAnomalyCount = effectiveTriggerSummary
+    ? Math.max(0, effectiveTriggerSummary.failed + effectiveTriggerSummary.fallbackCount)
+    : 0;
+  const anomalyTriggerCount = Math.max(perTriggerAnomalyCount, summaryAnomalyCount);
+
+  const waitingOver48hBotIds = new Set<string>();
+  const checkThreadWaiting = (
+    botId: string,
+    thr: {
+      needsReply?: boolean;
+      runtimeStatus?: string;
+      waitingSince?: string | null;
+      waitingDurationMs?: number | null;
+      lastActivityAt?: string | null;
+    },
+  ) => {
+    const isWaiting =
+      thr.needsReply === true ||
+      thr.runtimeStatus === "needs_input" ||
+      thr.runtimeStatus === "waiting_permission" ||
+      thr.runtimeStatus === "delegation_waiting";
+    if (!isWaiting) return;
+    const ms = resolveThreadWaitingDurationMs(
+      {
+        waitingSince: thr.waitingSince ?? null,
+        waitingDurationMs: thr.waitingDurationMs ?? null,
+      },
+      refIso,
+    );
+    if (ms !== null && ms > LIVE_ANOMALY_WAITING_THRESHOLD_MS) {
+      waitingOver48hBotIds.add(botId);
+    }
+  };
+
+  (topology.threads ?? []).forEach((thr) => checkThreadWaiting(thr.botId, thr));
+  topology.bots.forEach((bot) => {
+    (bot.threadSummaries ?? []).forEach((thr) => checkThreadWaiting(bot.botId, thr));
+    (bot.extraThreads ?? []).forEach((thr) => checkThreadWaiting(bot.botId, thr));
+  });
+
+  const visibleBotKeys = new Set(layout.botRects.map((r) => r.nodeKey));
+  let anomalyBotCount = 0;
+  topology.bots.forEach((bot) => {
+    if (!visibleBotKeys.has(bot.nodeKey)) return;
+    if (
+      bot.status === "error" ||
+      bot.driftAlertTaskCount > 0 ||
+      (bot.outgoingSummary?.blockedCount ?? 0) > 0 ||
+      (bot.blockedByCalleeCount ?? 0) > 0 ||
+      blockedTaskOwnerIds.has(bot.botId) ||
+      blockedRootOwnerIds.has(bot.botId)
+    ) {
+      addReason(bot.nodeKey, "blocked");
+    }
+    if (bot.waitingPermissionCount > 0 || bot.status === "waiting_permission") {
+      addReason(bot.nodeKey, "waiting_permission");
+    }
+    if (
+      (bot.pendingConfirmTaskCount ?? 0) > 0 ||
+      (bot.needsReplyThreadCount ?? 0) > 0 ||
+      bot.status === "needs_input" ||
+      pendingRootOwnerIds.has(bot.botId)
+    ) {
+      addReason(bot.nodeKey, "pending_confirm");
+    }
+    if (triggerAnomalyBotIds.has(bot.botId)) {
+      addReason(bot.nodeKey, "trigger_anomaly");
+    }
+    if (waitingOver48hBotIds.has(bot.botId)) {
+      addReason(bot.nodeKey, "waiting_over_48h");
+    }
+    if (anomalyNodeKeys.has(bot.nodeKey)) {
+      anomalyBotCount += 1;
+    }
+  });
+
+  const visibleWsKeys = new Set(layout.workspaceRects.map((r) => r.nodeKey));
+  let anomalyWorkspaceCount = 0;
+  topology.workspaceGroups.forEach((ws) => {
+    if (!visibleWsKeys.has(ws.nodeKey)) return;
+    if ((ws.outgoingSummary?.blockedCount ?? 0) > 0) {
+      addReason(ws.nodeKey, "blocked");
+    }
+    if (
+      ws.activeAgents.some(
+        (ag) =>
+          ag.pendingPermissions.length > 0 ||
+          ag.runtimeStatus === "waiting_permission" ||
+          ag.runtimeStatus === "failed",
+      )
+    ) {
+      addReason(ws.nodeKey, "agent_anomaly");
+    }
+    if (anomalyNodeKeys.has(ws.nodeKey)) {
+      anomalyWorkspaceCount += 1;
+    }
+  });
+
+  const initialAnomalyNodeKeys = new Set(anomalyNodeKeys);
+  let orphanAnomalyEdgeCount = 0;
+  layout.edgePaths.forEach((ep) => {
+    if (ep.isHistory) return;
+    const isBlockedEdge = ep.semantic === "blocked" || ep.severity === "danger";
+    const connectsAnomalyPair =
+      initialAnomalyNodeKeys.has(ep.fromNodeKey) && initialAnomalyNodeKeys.has(ep.toNodeKey);
+    const entersAnomalyWs =
+      initialAnomalyNodeKeys.has(ep.toNodeKey) && ep.toNodeKey.startsWith("ws:");
+    if (isBlockedEdge || connectsAnomalyPair || entersAnomalyWs) {
+      anomalyEdgeKeys.add(ep.edgeKey);
+      const attachedToKnownNode =
+        initialAnomalyNodeKeys.has(ep.fromNodeKey) || initialAnomalyNodeKeys.has(ep.toNodeKey);
+      if (isBlockedEdge && !attachedToKnownNode) {
+        orphanAnomalyEdgeCount += 1;
+      }
+      anomalyNodeKeys.add(ep.fromNodeKey);
+      anomalyNodeKeys.add(ep.toNodeKey);
+    }
+  });
+
+  const hasVisibleCanvasAnomaly = anomalyNodeKeys.size > 0 || anomalyEdgeKeys.size > 0;
+  const hasUnattributedTriggerAnomaly =
+    triggerAnomalyBotIds.size === 0 ||
+    Array.from(triggerAnomalyBotIds).every((id) => !visibleBotKeys.has(`bot:${id}`));
+  const unattributedTriggerAnomaly =
+    hasUnattributedTriggerAnomaly && anomalyTriggerCount > 0 ? 1 : 0;
+  const anomalyCount =
+    anomalyBotCount + anomalyWorkspaceCount + orphanAnomalyEdgeCount + unattributedTriggerAnomaly;
+  const hasAnyAnomaly = hasVisibleCanvasAnomaly || anomalyTriggerCount > 0;
+
+  return {
+    anomalyNodeKeys,
+    anomalyEdgeKeys,
+    reasonsByNodeKey,
+    anomalyBotCount,
+    anomalyWorkspaceCount,
+    anomalyEdgeCount: anomalyEdgeKeys.size,
+    orphanAnomalyEdgeCount,
+    anomalyTriggerCount,
+    hasVisibleCanvasAnomaly,
+    anomalyCount,
+    hasAnyAnomaly,
+  };
+}
+
+function rankPreviewStatus(status: string): number {
+  const s = status.trim().toLowerCase();
+  if (s === "blocked" || s === "failed" || s === "error") return 0;
+  if (s === "waiting_permission" || s === "needs_input" || s === "pending") return 1;
+  if (s === "delegation_waiting" || s === "waiting") return 2;
+  if (s === "running" || s === "initializing" || s === "in_progress") return 3;
+  return 4;
+}
+
+export function buildEdgePreviewDetail(params: {
+  edgePath: LiveGraphEdgePath;
+  topology: BotGraphTopologyPayload;
+  fromLabel: string;
+  toLabel: string;
+  maxItems?: number;
+}): LiveEdgePreviewDetail {
+  const { edgePath, topology, fromLabel, toLabel } = params;
+  const maxItems = params.maxItems ?? 3;
+  const candidates: Array<{ item: LiveEdgePreviewItem; rank: number }> = [];
+  const seenIds = new Set<string>();
+  const pushCandidate = (item: LiveEdgePreviewItem) => {
+    const key = `${item.kind}:${item.id}`;
+    if (seenIds.has(key)) return;
+    seenIds.add(key);
+    const cleanTitle = sanitizeLiveText(item.title);
+    if (!cleanTitle) return;
+    candidates.push({
+      item: { ...item, title: cleanTitle },
+      rank: rankPreviewStatus(item.status),
+    });
+  };
+
+  // 1. Direct edge items (delegations / tasks / handoffs)
+  edgePath.sourceEdges.forEach((se) => {
+    se.items.forEach((it) => {
+      pushCandidate({
+        id: it.id,
+        title: it.title,
+        status: it.status,
+        kind: "item",
+      });
+    });
+  });
+
+  // 2. Match ALL threads linked to this edgeKey or (origin -> target) pair before sorting & slicing
+  const fromBotId = edgePath.fromNodeKey.startsWith("bot:") ? edgePath.fromNodeKey.slice(4) : null;
+  const fromMemberId = edgePath.fromNodeKey.startsWith("member:")
+    ? edgePath.fromNodeKey.slice(7)
+    : null;
+  const toBotId = edgePath.toNodeKey.startsWith("bot:") ? edgePath.toNodeKey.slice(4) : null;
+  if (toBotId) {
+    const targetBot = topology.bots.find((b) => b.botId === toBotId);
+    const pool = [...(targetBot?.threadSummaries ?? []), ...(targetBot?.extraThreads ?? [])];
+    pool.forEach((thr) => {
+      const exactEdge = thr.edgeKey === edgePath.edgeKey;
+      const matchBot = fromBotId && thr.originBotId === fromBotId;
+      const matchMember = fromMemberId && thr.originMemberId === fromMemberId;
+      if (!exactEdge && !matchBot && !matchMember) return;
+      const effectiveStatus = thr.needsReply ? "needs_input" : thr.runtimeStatus;
+      pushCandidate({
+        id: thr.threadId,
+        title: thr.title,
+        status: effectiveStatus,
+        kind: "thread",
+      });
+    });
+  }
+
+  // 3. Match ALL workspace agents when pointing to a workspace node
+  if (edgePath.toNodeKey.startsWith("ws:")) {
+    const ws = topology.workspaceGroups.find((w) => w.nodeKey === edgePath.toNodeKey);
+    if (ws) {
+      ws.activeAgents.forEach((ag) => {
+        if (fromBotId && ag.ownerBotId && ag.ownerBotId !== fromBotId) return;
+        const effectiveStatus =
+          ag.pendingPermissions.length > 0 ? "waiting_permission" : ag.runtimeStatus;
+        pushCandidate({
+          id: ag.agentId,
+          title: ag.title,
+          status: effectiveStatus,
+          kind: "agent",
+        });
+      });
+    }
+  }
+
+  // 4. Include ALL rootTaskChoices referenced by sourceEdges.rootTaskIds
+  const rootIds = new Set(edgePath.sourceEdges.flatMap((se) => se.rootTaskIds));
+  if (rootIds.size > 0) {
+    topology.rootTaskChoices.forEach((choice) => {
+      if (!rootIds.has(choice.rootTaskId)) return;
+      pushCandidate({
+        id: choice.rootTaskId,
+        title: choice.title,
+        status: choice.status,
+        kind: "task",
+      });
+    });
+  }
+
+  candidates.sort((a, b) => a.rank - b.rank || a.item.title.localeCompare(b.item.title));
+  const topItems = candidates.slice(0, maxItems).map((c) => c.item);
+  const totalCount = Math.max(edgePath.count, candidates.length);
+  const remainingCount = Math.max(0, totalCount - topItems.length);
+
+  return {
+    edgeKey: edgePath.edgeKey,
+    fromNodeKey: edgePath.fromNodeKey,
+    toNodeKey: edgePath.toNodeKey,
+    fromLabel,
+    toLabel,
+    count: edgePath.count,
+    totalCount,
+    semantic: edgePath.semantic,
+    isHistory: edgePath.isHistory,
+    topItems,
+    remainingCount,
+  };
+}
+
 export type LiveBusinessStage =
   | "pending_confirm"
   | "in_progress"
@@ -1002,13 +1414,13 @@ export function computeLiveGraphLayout(params: {
   const hasCoordinator = coordBots.length > 0 && archetype !== "single" && archetype !== "flat";
   const columnCount: 3 | 4 = hasCoordinator ? 4 : 3;
 
-  const padX = 20;
+  const padX = 14;
   const topY = archetype === "hybrid" ? 56 : 44;
   const bottomPad = archetype === "hybrid" ? 40 : 32;
 
-  const ownerW = Math.min(136, Math.max(112, Math.round(totalWidth * 0.14)));
-  const wsW = Math.min(220, Math.max(182, Math.round(totalWidth * 0.24)));
-  const botW = Math.min(196, Math.max(168, Math.round(totalWidth * 0.2)));
+  const ownerW = Math.min(114, Math.max(96, Math.round(totalWidth * 0.115)));
+  const wsW = Math.min(210, Math.max(182, Math.round(totalWidth * 0.2)));
+  const botW = Math.min(218, Math.max(196, Math.round(totalWidth * 0.216)));
 
   const columns: LiveGraphColumnHeader[] = [];
   let ownerX = padX;
@@ -1018,11 +1430,11 @@ export function computeLiveGraphLayout(params: {
 
   if (columnCount === 4) {
     const remaining = Math.max(84, totalWidth - padX * 2 - ownerW - botW * 2 - wsW);
-    const gap = Math.round(remaining / 3);
+    const gap = Math.max(58, Math.floor(remaining / 3));
     ownerX = padX;
     coordX = ownerX + ownerW + gap;
     execX = coordX + botW + gap;
-    wsX = totalWidth - padX - wsW;
+    wsX = execX + botW + gap;
     columns.push(
       { col: 0, role: "owner", x: ownerX, width: ownerW },
       { col: 1, role: "coord", x: coordX, width: botW },
@@ -1031,10 +1443,10 @@ export function computeLiveGraphLayout(params: {
     );
   } else {
     const remaining = Math.max(84, totalWidth - padX * 2 - ownerW - botW - wsW);
-    const gap = Math.round(remaining / 2);
+    const gap = Math.max(58, Math.floor(remaining / 2));
     ownerX = padX;
     execX = ownerX + ownerW + gap;
-    wsX = totalWidth - padX - wsW;
+    wsX = execX + botW + gap;
     columns.push(
       { col: 0, role: "owner", x: ownerX, width: ownerW },
       {
@@ -1054,10 +1466,10 @@ export function computeLiveGraphLayout(params: {
     );
   }
 
-  const ownerH = 66;
-  const botH = 74;
-  const wsH = 76;
-  const gapY = archetype === "hybrid" ? 42 : 28;
+  const ownerH = 68;
+  const botH = 84;
+  const wsH = 88;
+  const gapY = archetype === "hybrid" ? 44 : 36;
   const hybridGroupGap = 40;
   // Reserve headroom inside each hybrid band: 6px pad + 18px label + 20px gap + 12px top port badge overhang = 56px.
   const hybridBandTopPad = 56;
@@ -1395,10 +1807,43 @@ export function computeLiveGraphLayout(params: {
   >();
   let maxTopShift = 0;
   let maxBottomY = stageHeight;
-  let maxRightX = totalWidth;
+  let maxRightX = Math.max(totalWidth, wsX + wsW + padX);
   const maxColIndex: 2 | 3 = hasCoordinator ? 3 : 2;
   const minArcTopY = 36;
-  const minEdgeCapClearance = 22;
+  const minEdgeCapClearance = 30;
+  const badgeHaloY = LIVE_NODE_PORT_BADGE_OVERHANG_Y + 8;
+  const allNodeRects = [...ownerRects, ...botRects, ...workspaceRects];
+
+  const quadHitsAnyRect = (
+    p0x: number,
+    p0y: number,
+    cx: number,
+    cy: number,
+    p2x: number,
+    p2y: number,
+    rects: readonly LiveGraphNodeRect[],
+    padX: number,
+    padY: number,
+  ): boolean => {
+    for (let step = 1; step <= 11; step += 1) {
+      const t = step / 12;
+      const mt = 1 - t;
+      const px = mt * mt * p0x + 2 * mt * t * cx + t * t * p2x;
+      const py = mt * mt * p0y + 2 * mt * t * cy + t * t * p2y;
+      for (let rIdx = 0; rIdx < rects.length; rIdx += 1) {
+        const r = rects[rIdx]!;
+        if (
+          px >= r.x - padX &&
+          px <= r.x + r.width + padX &&
+          py >= r.y - padY &&
+          py <= r.y + r.height + padY
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
 
   bucketMap.forEach((bucket, pairKey) => {
     const fromRect = rectByKey.get(bucket.fromNodeKey)!;
@@ -1413,7 +1858,7 @@ export function computeLiveGraphLayout(params: {
       const startY = fromRect.y + fromRect.height / 2;
       const endX = curveLeft ? toRect.x : toRect.x + toRect.width;
       const endY = toRect.y + toRect.height / 2;
-      const ctrlX = curveLeft ? Math.min(startX, endX) - 46 : Math.max(startX, endX) + 46;
+      const ctrlX = curveLeft ? Math.min(startX, endX) - 52 : Math.max(startX, endX) + 52;
       if (!curveLeft) {
         maxRightX = Math.max(maxRightX, ctrlX + 24);
       }
@@ -1439,43 +1884,56 @@ export function computeLiveGraphLayout(params: {
     }
 
     if (isBypass) {
-      // Curved bypass arc clearing every intermediate column card's corner badges
-      const startX = fromRect.x + Math.round(fromRect.width * 0.52);
+      // Exit and enter strictly from vertical midpoints on card sides so arcs never cross corner badges.
+      const startX = forward ? fromRect.x + fromRect.width : fromRect.x;
+      const startY = fromRect.y + Math.round(fromRect.height * 0.5);
       const endX = forward ? toRect.x : toRect.x + toRect.width;
       const endY = toRect.y + Math.round(toRect.height * 0.5);
 
-      const middleRects = [...ownerRects, ...botRects, ...workspaceRects].filter((r) =>
+      const middleRects = allNodeRects.filter((r) =>
         forward
           ? r.col > fromRect.col && r.col < toRect.col
           : r.col < fromRect.col && r.col > toRect.col,
       );
-      const goAbove =
-        middleRects.length === 0 ||
-        toRect.y + toRect.height / 2 <=
-          middleRects.reduce((s, r) => s + r.y + r.height / 2, 0) / middleRects.length;
+      const avgMidY =
+        middleRects.length > 0
+          ? middleRects.reduce((s, r) => s + r.y + r.height / 2, 0) / middleRects.length
+          : (startY + endY) / 2;
+      const goAbove = middleRects.length === 0 || (startY + endY) / 2 <= avgMidY;
 
-      let startY: number;
+      const ctrlX = startX + (endX - startX) * 0.42;
       let ctrlY: number;
       if (goAbove) {
-        startY = fromRect.y;
-        const minMidY = middleRects.reduce((m, r) => Math.min(m, r.y), toRect.y);
-        ctrlY = Math.min(startY - 64, minMidY - 76, endY - 40);
-        if (ctrlY < minArcTopY) {
-          maxTopShift = Math.max(maxTopShift, minArcTopY - ctrlY);
-        }
+        const minMidY = middleRects.reduce(
+          (m, r) => Math.min(m, r.y),
+          Math.min(fromRect.y, toRect.y),
+        );
+        ctrlY = Math.min(startY - 72, endY - 72, minMidY - 68);
       } else {
-        startY = fromRect.y + fromRect.height;
         const maxMidY = middleRects.reduce(
           (m, r) => Math.max(m, r.y + r.height),
-          toRect.y + toRect.height,
+          Math.max(fromRect.y + fromRect.height, toRect.y + toRect.height),
         );
-        ctrlY = Math.max(startY + 64, maxMidY + 76, endY + 40);
+        ctrlY = Math.max(startY + 72, endY + 72, maxMidY + 68);
       }
-      const ctrlX = startX + (endX - startX) * 0.36;
+
+      // Push control Y outward until the sampled quadratic arc clears every intermediate node & badge halo.
+      for (let iter = 0; iter < 10; iter += 1) {
+        if (
+          !quadHitsAnyRect(startX, startY, ctrlX, ctrlY, endX, endY, middleRects, 6, badgeHaloY)
+        ) {
+          break;
+        }
+        ctrlY += goAbove ? -44 : 44;
+      }
+
+      if (goAbove && ctrlY < minArcTopY) {
+        maxTopShift = Math.max(maxTopShift, minArcTopY - ctrlY);
+      }
       const d = `M ${startX} ${startY} Q ${ctrlX} ${ctrlY}, ${endX} ${endY}`;
       const midX = 0.25 * startX + 0.5 * ctrlX + 0.25 * endX;
       const midY = 0.25 * startY + 0.5 * ctrlY + 0.25 * endY;
-      maxBottomY = Math.max(maxBottomY, startY + 24, ctrlY + 24, endY + 24, midY + 28);
+      maxBottomY = Math.max(maxBottomY, startY + 24, endY + 24, midY + 32);
       edgePaths.push({
         edgeKey: pairKey,
         fromNodeKey: bucket.fromNodeKey,
@@ -1601,27 +2059,63 @@ export function computeLiveGraphLayout(params: {
       }
     }
   }
-  // Final light nudge pass so no two edge count capsules overlap
-  const capMinDx = 28;
-  const capMinDy = 22;
-  for (let i = 0; i < resolvedCaps.length; i += 1) {
-    for (let j = i + 1; j < resolvedCaps.length; j += 1) {
-      const ca = resolvedCaps[i]!;
-      const cb = resolvedCaps[j]!;
-      const dx = cb.x - ca.x;
-      const dy = cb.y - ca.y;
-      if (Math.abs(dx) < capMinDx && Math.abs(dy) < capMinDy) {
-        const pushY = Math.ceil((capMinDy - Math.abs(dy)) / 2) + 2;
-        if (dy >= 0) {
-          ca.y = Math.max(12, ca.y - pushY);
-          cb.y += pushY;
-        } else {
-          ca.y += pushY;
-          cb.y = Math.max(12, cb.y - pushY);
+  // Final multi-pass relaxation so no edge count capsule overlaps another capsule (min vertical gap >= 8px) OR any node/badge halo
+  const capMinDx = LIVE_EDGE_CAP_MIN_WIDTH + 8;
+  const capMinDy = LIVE_EDGE_CAP_HEIGHT + LIVE_EDGE_CAP_MIN_GAP_Y;
+  const capHalfW = LIVE_EDGE_CAP_MIN_WIDTH / 2 + 2;
+  const capHalfH = LIVE_EDGE_CAP_HEIGHT / 2 + 2;
+  const nodePadX = 8;
+  const nodePadY = LIVE_NODE_PORT_BADGE_OVERHANG_Y + 6;
+  const pushCapsOffNodes = (): boolean => {
+    let moved = false;
+    for (let i = 0; i < resolvedCaps.length; i += 1) {
+      const cap = resolvedCaps[i]!;
+      for (let rIdx = 0; rIdx < allNodeRects.length; rIdx += 1) {
+        const r = allNodeRects[rIdx]!;
+        const left = r.x - nodePadX - capHalfW;
+        const right = r.x + r.width + nodePadX + capHalfW;
+        const top = r.y - nodePadY - capHalfH;
+        const bottom = r.y + r.height + nodePadY + capHalfH;
+        if (cap.x > left && cap.x < right && cap.y > top && cap.y < bottom) {
+          const distTop = cap.y - top;
+          const distBottom = bottom - cap.y;
+          const nextY = distTop <= distBottom ? Math.max(14, top) : bottom;
+          if (Math.abs(nextY - cap.y) > 0.5) {
+            cap.y = nextY;
+            moved = true;
+          }
+          maxBottomY = Math.max(maxBottomY, cap.y + 24);
         }
-        maxBottomY = Math.max(maxBottomY, ca.y + 24, cb.y + 24);
       }
     }
+    return moved;
+  };
+  for (let pass = 0; pass < 8; pass += 1) {
+    let moved = pushCapsOffNodes();
+    for (let i = 0; i < resolvedCaps.length; i += 1) {
+      for (let j = i + 1; j < resolvedCaps.length; j += 1) {
+        const ca = resolvedCaps[i]!;
+        const cb = resolvedCaps[j]!;
+        const dx = cb.x - ca.x;
+        const dy = cb.y - ca.y;
+        if (Math.abs(dx) < capMinDx && Math.abs(dy) < capMinDy) {
+          const pushY = Math.ceil((capMinDy - Math.abs(dy)) / 2) + 1;
+          if (dy >= 0) {
+            ca.y = Math.max(14, ca.y - pushY);
+            cb.y += pushY;
+          } else {
+            ca.y += pushY;
+            cb.y = Math.max(14, cb.y - pushY);
+          }
+          moved = true;
+          maxBottomY = Math.max(maxBottomY, ca.y + 24, cb.y + 24);
+        }
+      }
+    }
+    if (pushCapsOffNodes()) {
+      moved = true;
+    }
+    if (!moved) break;
   }
   for (let i = 0; i < edgePaths.length; i += 1) {
     edgePaths[i] = {

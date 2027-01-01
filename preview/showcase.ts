@@ -10697,9 +10697,9 @@ function buildShowcaseBotTopologyCommandCenterV3(
           lifecycleState = "active";
           runtimeStatus = "delegation_waiting";
           title = "Await staging secret rotation confirmation";
-          ageMinutes = 18;
-          waitingSince = pastIso(18);
-          waitingDurationMs = 18 * 60_000;
+          ageMinutes = 54 * 60;
+          waitingSince = pastIso(54 * 60);
+          waitingDurationMs = 54 * 60 * 60_000;
         } else if (idx === 5 || idx === 10) {
           kind = "delegation";
           triggerSource = "delegation";
