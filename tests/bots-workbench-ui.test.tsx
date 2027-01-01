@@ -7063,4 +7063,644 @@ describe("BotWorkbenchScreen & AgentTextAssist UI safety", () => {
       reg.dispose();
     }
   });
+
+  it("prevents silent cross-thread fallback during create, restore, deep-link switching, and coalesces concurrent parallel loads", async () => {
+    setPlatformOs("ios");
+    (globalThis as { window?: unknown }).window = {
+      Image: class MockDomImage {
+        src = "";
+      },
+    };
+    resetSidebarPreferencesForTests();
+
+    const activeThread: BotThreadSummary = {
+      threadId: "thr_active",
+      botId: "conductor-1",
+      agentId: "ag_active",
+      title: "Active Topic",
+      isPrimary: false,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-31T08:00:00.000Z",
+      lastActivityAt: "2026-12-31T08:10:00.000Z",
+    };
+    const archivedThread: BotThreadSummary = {
+      threadId: "thr_archived_1",
+      botId: "conductor-1",
+      agentId: "ag_archived_1",
+      title: "Archived Topic",
+      isPrimary: false,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-31T07:00:00.000Z",
+      lastActivityAt: "2026-12-31T07:10:00.000Z",
+      archivedAt: "2026-12-31T07:20:00.000Z",
+      archivedReason: "user",
+    };
+    const createdThread: BotThreadSummary = {
+      threadId: "thr_created_1",
+      botId: "conductor-1",
+      agentId: "ag_created_1",
+      title: "Fresh Topic",
+      isPrimary: false,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-31T08:47:40.000Z",
+      lastActivityAt: "2026-12-31T08:47:40.000Z",
+    };
+    const deepThread: BotThreadSummary = {
+      threadId: "thr_deep_1",
+      botId: "conductor-1",
+      agentId: "ag_deep_1",
+      title: "Deep Link Topic",
+      isPrimary: false,
+      createdByMemberId: "jerry",
+      createdAt: "2026-12-31T08:50:00.000Z",
+      lastActivityAt: "2026-12-31T08:50:00.000Z",
+    };
+
+    let serverActiveThreads: BotThreadSummary[] = [activeThread];
+    let serverArchivedThreads: BotThreadSummary[] = [archivedThread];
+    let getBotCalls = 0;
+    let readBrainCalls = 0;
+    let deferBrain = false;
+    let deferGetBot = false;
+    const pendingBrainResolvers: Array<() => void> = [];
+    const pendingGetBotResolvers: Array<() => void> = [];
+
+    const makeSummary = (): BotRuntimeSummary => ({
+      ...SAMPLE_BOT_SUMMARY,
+      hostId: "m4",
+      bot: {
+        ...SAMPLE_BOT_SUMMARY.bot,
+        id: "conductor-1",
+        scope: "personal",
+        ownerMemberId: "jerry",
+        primaryAgentId: null,
+      },
+      threads: serverActiveThreads,
+      activeThreadCount: serverActiveThreads.length,
+    });
+
+    const makeBrain = () => ({
+      bot: makeSummary().bot,
+      hostId: "m4",
+      canEdit: true,
+      soulMarkdown: "# Soul",
+      coreMemoryMarkdown: "- Memory",
+      coreMemoryBytes: 8,
+      memoryDocs: [],
+      mcpTemplates: [],
+      configuredSecretKeys: [],
+      threads: serverActiveThreads,
+      archivedThreads: serverArchivedThreads,
+      evolutionProposals: [],
+      skills: [],
+      recentRuns: [],
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      latestSnapshot: {
+        hostId: "m4",
+        members: [
+          {
+            id: "jerry",
+            name: "Jerry",
+            email: "jerry@acme.example",
+            teams: ["core"],
+            enabled: true,
+          },
+        ],
+        policies: {
+          enforceWorktreeOnCreate: true,
+          blockUnclaimedGitCommitPush: true,
+          allowSharedLocalCheckoutCommit: false,
+          retentionDays: 90,
+        },
+        memberToday: [],
+        workspaceUsage: [],
+        workspaceGuards: [],
+      },
+      assignWorkspace: async (workspaceId) => ({
+        workspaceId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => {
+        getBotCalls += 1;
+        if (deferGetBot) {
+          await new Promise<void>((resolve) => {
+            pendingGetBotResolvers.push(resolve);
+          });
+        }
+        return { found: true, summary: makeSummary() };
+      },
+      readBotBrain: async () => {
+        readBrainCalls += 1;
+        if (deferBrain) {
+          await new Promise<void>((resolve) => {
+            pendingBrainResolvers.push(resolve);
+          });
+        }
+        return makeBrain();
+      },
+      createBotThread: async () => {
+        serverActiveThreads = [createdThread, ...serverActiveThreads];
+        return { ok: true, thread: createdThread };
+      },
+      updateBotThread: async (input) => {
+        if (input.archived === false && input.threadId === archivedThread.threadId) {
+          const restored: BotThreadSummary = {
+            ...archivedThread,
+            archivedAt: null,
+            archivedReason: null,
+          };
+          serverArchivedThreads = serverArchivedThreads.filter(
+            (t) => t.threadId !== archivedThread.threadId,
+          );
+          serverActiveThreads = [restored, ...serverActiveThreads];
+          return {
+            ok: true,
+            thread: restored,
+            activeThreads: serverActiveThreads,
+            archivedThreads: serverArchivedThreads,
+          };
+        }
+        throw new Error("unexpected updateBotThread");
+      },
+    });
+
+    const flushAll = async () => {
+      await act(async () => {
+        while (pendingGetBotResolvers.length > 0) {
+          pendingGetBotResolvers.shift()!();
+        }
+        while (pendingBrainResolvers.length > 0) {
+          pendingBrainResolvers.shift()!();
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+    };
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    const renderWorkbench = (threadId?: string) =>
+      React.createElement(BotWorkbenchScreen, {
+        theme: TEST_THEME,
+        host: { id: "m4", label: "m4" },
+        layout: { compact: true, platform: "ios" },
+        params: {
+          hostId: "m4",
+          botId: "conductor-1",
+          actorMemberId: "jerry",
+          ...(threadId ? { threadId } : {}),
+        },
+      });
+
+    const findChatTestIds = () =>
+      renderer.root
+        .findAll(
+          (n) => typeof n.props?.testID === "string" && n.props.testID.startsWith("agent-chat:"),
+        )
+        .map((n) => n.props.testID as string);
+
+    const hasSwitchingPlaceholder = () =>
+      renderer.root.findAll((n) => n.props?.testID === "bot-workbench-switching-thread").length > 0;
+
+    const findAgentChatKey = (agentId: string): string | null => {
+      const node = renderer.root.findAll((n) => n.props?.agentId === agentId)[0] as
+        | { _fiber?: { key?: string | null } }
+        | undefined;
+      return node?._fiber?.key ?? null;
+    };
+
+    try {
+      // Initial mount issues getBot and readBotBrain in parallel
+      deferGetBot = true;
+      deferBrain = true;
+      await act(async () => {
+        renderer = TestRenderer.create(renderWorkbench());
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(getBotCalls).toBe(1);
+      expect(readBrainCalls).toBe(1);
+      expect(pendingGetBotResolvers).toHaveLength(1);
+      expect(pendingBrainResolvers).toHaveLength(1);
+
+      deferGetBot = false;
+      deferBrain = false;
+      await flushAll();
+      expect(findChatTestIds()).toContain("agent-chat:ag_active");
+      expect(findAgentChatKey("ag_active")).toBe("ag_active");
+
+      // 1. Create thread with delayed readBotBrain: optimistic update prevents falling back to ag_active
+      deferBrain = true;
+      const newThreadBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-workbench-compact-new-thread-btn",
+      )[0];
+      expect(newThreadBtn).toBeDefined();
+      await act(async () => {
+        newThreadBtn!.props.onPress();
+      });
+      const createSubmitBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          collectTextContent(n).includes("bots.createThreadAction"),
+      )[0];
+      expect(createSubmitBtn).toBeDefined();
+      await act(async () => {
+        createSubmitBtn!.props.onPress();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(pendingBrainResolvers.length).toBeGreaterThanOrEqual(1);
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_created_1"]);
+      expect(findChatTestIds()).not.toContain("agent-chat:ag_active");
+      expect(findAgentChatKey("ag_created_1")).toBe("ag_created_1");
+      expect(getSidebarPreferences().botWorkbenchUi.lastThreadByBot["m4:conductor-1"]).toBe(
+        "thr_created_1",
+      );
+
+      // Coalesce multiple notifyTeamBotsChanged events into at most 1 follow-up load
+      const callsBeforeStorm = readBrainCalls;
+      await act(async () => {
+        notifyTeamBotsChanged();
+        notifyTeamBotsChanged();
+        notifyTeamBotsChanged();
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      });
+      expect(readBrainCalls).toBe(callsBeforeStorm);
+      deferBrain = false;
+      await flushAll();
+      expect(readBrainCalls).toBe(callsBeforeStorm + 1);
+
+      // 2. Restore archived thread with delayed readBotBrain: optimistic move prevents fallback
+      deferBrain = true;
+      const moreActionsBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-workbench-compact-more-btn",
+      )[0];
+      expect(moreActionsBtn).toBeDefined();
+      await act(async () => {
+        moreActionsBtn!.props.onPress();
+      });
+      const openArchivedBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          collectTextContent(n).includes("bots.archivedThreadsAction"),
+      )[0];
+      expect(openArchivedBtn).toBeDefined();
+      await act(async () => {
+        openArchivedBtn!.props.onPress();
+      });
+      const restoreBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          collectTextContent(n).includes("bots.restoreThreadAction"),
+      )[0];
+      expect(restoreBtn).toBeDefined();
+      await act(async () => {
+        restoreBtn!.props.onPress();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_archived_1"]);
+      expect(findAgentChatKey("ag_archived_1")).toBe("ag_archived_1");
+      expect(getSidebarPreferences().botWorkbenchUi.lastThreadByBot["m4:conductor-1"]).toBe(
+        "thr_archived_1",
+      );
+      deferBrain = false;
+      await flushAll();
+
+      // 3. Deep-link switch to not-yet-loaded thread while readBotBrain is delayed
+      updateSidebarPreferences({
+        botWorkbenchUi: {
+          ...getSidebarPreferences().botWorkbenchUi,
+          lastThreadByBot: { "m4:conductor-1": "thr_created_1" },
+        },
+      });
+      deferBrain = true;
+      serverActiveThreads = [deepThread, ...serverActiveThreads];
+      await act(async () => {
+        renderer.update(renderWorkbench("thr_deep_1"));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(hasSwitchingPlaceholder()).toBe(true);
+      expect(collectTextContent(renderer.root)).toContain("bots.switchingThreadTitle");
+      expect(findChatTestIds()).toEqual([]);
+      expect(renderer.root.findAll((n) => n.type === ("MockTextInput" as never))).toHaveLength(0);
+      expect(getSidebarPreferences().botWorkbenchUi.lastThreadByBot["m4:conductor-1"]).toBe(
+        "thr_created_1",
+      );
+
+      deferBrain = false;
+      await flushAll();
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_deep_1"]);
+      expect(findAgentChatKey("ag_deep_1")).toBe("ag_deep_1");
+      expect(getSidebarPreferences().botWorkbenchUi.lastThreadByBot["m4:conductor-1"]).toBe(
+        "thr_deep_1",
+      );
+
+      // 4. Deep-link switch to nonexistent/deleted thread resolves safely after refresh completes
+      await act(async () => {
+        renderer.update(renderWorkbench("thr_ghost_deleted"));
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      });
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      expect(findChatTestIds()).toHaveLength(1);
+    } finally {
+      deferGetBot = false;
+      deferBrain = false;
+      while (pendingGetBotResolvers.length > 0) {
+        pendingGetBotResolvers.shift()!();
+      }
+      while (pendingBrainResolvers.length > 0) {
+        pendingBrainResolvers.shift()!();
+      }
+      if (renderer) {
+        await act(async () => renderer.unmount());
+      }
+      reg.dispose();
+    }
+  });
+
+  it("settles coalesced in-flight deep-link switches to missing threads and lets explicit create-thread consume pending requestedThreadId", async () => {
+    setPlatformOs("ios");
+    resetSidebarPreferencesForTests();
+    const ts = "2026-12-31T10:00:00.000Z";
+    const bot = { ...SAMPLE_BOT_SUMMARY.bot, id: "race-r1-bot", name: "Race R1 Bot" };
+    const primaryThread: BotThreadSummary = {
+      threadId: "thr_r1_primary",
+      botId: bot.id,
+      agentId: "ag_r1_primary",
+      title: "Primary",
+      isPrimary: true,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+    };
+    const oldDeepThread: BotThreadSummary = {
+      threadId: "thr_r1_old_deep",
+      botId: bot.id,
+      agentId: "ag_r1_old_deep",
+      title: "Old Deep",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: ts,
+      lastActivityAt: ts,
+    };
+    let createdCounter = 0;
+    let serverActiveThreads: BotThreadSummary[] = [primaryThread, oldDeepThread];
+    let deferBrain = false;
+    let returnNotFoundOnce = false;
+    const pendingBrainResolvers: Array<() => void> = [];
+    let getBotCalls = 0;
+    let readBrainCalls = 0;
+
+    const makeSummary = (): BotRuntimeSummary => ({
+      ...SAMPLE_BOT_SUMMARY,
+      bot,
+      threads: serverActiveThreads,
+      activeThreadCount: serverActiveThreads.length,
+    });
+    const makeBrain = () => ({
+      bot,
+      hostId: "m4",
+      canEdit: true,
+      soulMarkdown: "# Soul",
+      coreMemoryMarkdown: "",
+      coreMemoryBytes: 0,
+      memoryDocs: [],
+      mcpTemplates: [],
+      configuredSecretKeys: [],
+      threads: serverActiveThreads,
+      archivedThreads: [],
+      evolutionProposals: [],
+      skills: [],
+      recentRuns: [],
+    });
+
+    const reg = registerTeamCollabHost({
+      hostId: "m4",
+      assignWorkspace: async (wsId) => ({
+        workspaceId: wsId,
+        owner: null,
+        gitConfigured: true,
+        isWorktree: true,
+      }),
+      fetchSnapshot: async () => {
+        throw new Error("unused");
+      },
+      openUsageScreen: () => {},
+      openSettingsScreen: () => {},
+      getBot: async () => {
+        getBotCalls += 1;
+        if (returnNotFoundOnce) {
+          returnNotFoundOnce = false;
+          return { found: false, summary: null };
+        }
+        return { found: true, summary: makeSummary() };
+      },
+      readBotBrain: async () => {
+        readBrainCalls += 1;
+        if (deferBrain) {
+          await new Promise<void>((resolve) => {
+            pendingBrainResolvers.push(resolve);
+          });
+        }
+        return makeBrain();
+      },
+      createBotThread: async () => {
+        createdCounter += 1;
+        const next: BotThreadSummary = {
+          threadId: `thr_r1_created_${createdCounter}`,
+          botId: bot.id,
+          agentId: `ag_r1_created_${createdCounter}`,
+          title: `Created ${createdCounter}`,
+          isPrimary: false,
+          kind: "human",
+          createdByMemberId: "jerry",
+          createdAt: ts,
+          lastActivityAt: ts,
+        };
+        serverActiveThreads = [next, ...serverActiveThreads];
+        return { ok: true, thread: next };
+      },
+    });
+
+    const flushAll = async () => {
+      await act(async () => {
+        for (let i = 0; i < 4; i += 1) {
+          while (pendingBrainResolvers.length > 0) {
+            pendingBrainResolvers.shift()!();
+          }
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      });
+    };
+
+    const collectTextContent = (node: ReactTestInstance): string =>
+      node.children
+        .map((child) => (typeof child === "string" ? child : collectTextContent(child)))
+        .join(" ");
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    const renderWorkbench = (threadId?: string) =>
+      React.createElement(BotWorkbenchScreen, {
+        theme: TEST_THEME,
+        host: { id: "m4", label: "m4" },
+        layout: { compact: true, platform: "ios" },
+        params: {
+          hostId: "m4",
+          botId: bot.id,
+          actorMemberId: "jerry",
+          ...(threadId ? { threadId } : {}),
+        },
+      });
+
+    const findChatTestIds = () =>
+      renderer.root
+        .findAll(
+          (n) => typeof n.props?.testID === "string" && n.props.testID.startsWith("agent-chat:"),
+        )
+        .map((n) => n.props.testID as string);
+
+    const hasSwitchingPlaceholder = () =>
+      renderer.root.findAll((n) => n.props?.testID === "bot-workbench-switching-thread").length > 0;
+
+    const clickCreateThread = async () => {
+      const newThreadBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          n.props?.testID === "bot-workbench-compact-new-thread-btn",
+      )[0];
+      expect(newThreadBtn).toBeDefined();
+      await act(async () => {
+        newThreadBtn!.props.onPress();
+      });
+      const createSubmitBtn = renderer.root.findAll(
+        (n) =>
+          typeof n.props?.onPress === "function" &&
+          collectTextContent(n).includes("bots.createThreadAction"),
+      )[0];
+      expect(createSubmitBtn).toBeDefined();
+      await act(async () => {
+        createSubmitBtn!.props.onPress();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+    };
+
+    try {
+      // Case 1: Initial mount settles, then an in-flight loadData switches to nonexistent requestedThreadId ("thr_ghost") -> coalesced rerun settles placeholder
+      await act(async () => {
+        renderer = TestRenderer.create(renderWorkbench());
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      });
+      expect(readBrainCalls).toBe(1);
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_primary"]);
+
+      // Start an in-flight refresh on an existing thread, then switch mid-flight to a nonexistent deep link
+      deferBrain = true;
+      await act(async () => {
+        renderer.update(renderWorkbench("thr_r1_old_deep"));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(readBrainCalls).toBe(2);
+      await act(async () => {
+        renderer.update(renderWorkbench("thr_ghost"));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(hasSwitchingPlaceholder()).toBe(true);
+      // Release first load (which triggers coalesced second iteration reading live "thr_ghost")
+      deferBrain = false;
+      await flushAll();
+      expect(readBrainCalls).toBe(3);
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_old_deep"]);
+
+      // Also verify coalesced retry clears loadError after a transient not_found iteration
+      returnNotFoundOnce = true;
+      deferBrain = true;
+      await act(async () => {
+        renderer.update(renderWorkbench("thr_r1_old_deep"));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      await act(async () => {
+        notifyTeamBotsChanged();
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      });
+      deferBrain = false;
+      await flushAll();
+      expect(getBotCalls).toBeGreaterThanOrEqual(4);
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_old_deep"]);
+
+      // Case 2a: Explicit create-thread while nonexistent requestedThreadId is unconsumed & readBotBrain is delayed
+      deferBrain = true;
+      await act(async () => {
+        renderer.update(renderWorkbench("thr_unconsumed_ghost"));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(hasSwitchingPlaceholder()).toBe(true);
+      await clickCreateThread();
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_created_1"]);
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      deferBrain = false;
+      await flushAll();
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_created_1"]);
+
+      // Case 2b: Explicit create-thread while EXISTING (not-yet-loaded) requestedThreadId is unconsumed & readBotBrain is delayed
+      const unloadedDeepThread: BotThreadSummary = {
+        threadId: "thr_r1_unloaded_deep",
+        botId: bot.id,
+        agentId: "ag_r1_unloaded_deep",
+        title: "Unloaded Deep",
+        isPrimary: false,
+        kind: "human",
+        createdByMemberId: "jerry",
+        createdAt: ts,
+        lastActivityAt: ts,
+      };
+      serverActiveThreads = [unloadedDeepThread, ...serverActiveThreads];
+      deferBrain = true;
+      await act(async () => {
+        renderer.update(renderWorkbench("thr_r1_unloaded_deep"));
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(hasSwitchingPlaceholder()).toBe(true);
+      await clickCreateThread();
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_created_2"]);
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      deferBrain = false;
+      await flushAll();
+      expect(hasSwitchingPlaceholder()).toBe(false);
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_created_2"]);
+      expect(findChatTestIds()).not.toContain("agent-chat:ag_r1_unloaded_deep");
+      // Follow-up refresh poll must not snap back to the old deep-link thread
+      await act(async () => {
+        notifyTeamBotsChanged();
+        await new Promise((resolve) => setTimeout(resolve, 240));
+      });
+      expect(findChatTestIds()).toEqual(["agent-chat:ag_r1_created_2"]);
+    } finally {
+      deferBrain = false;
+      while (pendingBrainResolvers.length > 0) {
+        pendingBrainResolvers.shift()!();
+      }
+      if (renderer) {
+        await act(async () => renderer.unmount());
+      }
+      reg.dispose();
+    }
+  });
 });

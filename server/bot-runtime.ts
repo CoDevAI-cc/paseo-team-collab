@@ -1893,10 +1893,14 @@ export class BotRuntime {
             mode: "explicit",
             paseo,
           });
-          return this.memoryStore.getThread(archived.threadId) ?? archived;
+          const refreshed = this.memoryStore.getThread(archived.threadId);
+          if (refreshed && refreshed.botId === bot.id && !refreshed.archivedAt) {
+            return refreshed;
+          }
         }
       }
-      if (params.strictThreadId) {
+      const strictThreadId = params.strictThreadId ?? !params.allowArchivedFallback;
+      if (strictThreadId) {
         throw new Error(
           `Target thread '${requestedThreadId}' is archived or unavailable for bot '${bot.id}'; refusing to fall back to primary thread.`,
         );

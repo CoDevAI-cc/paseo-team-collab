@@ -9396,4 +9396,191 @@ describe("BotRuntime reconcileArchivedThreads throttled background mode", () => 
       runtime.dispose();
     }
   });
+
+  it("fails closed on sendMessage when explicit threadId is missing, cross-bot, or soft-archived with reopenSoftArchived=false", async () => {
+    const sentMessages: Array<{ agentId: string; text: string }> = [];
+    const targetBot = makeBotDefinition({
+      id: "strict-bot",
+      name: "Strict Bot",
+      scope: "personal",
+      ownerMemberId: "jerry",
+      primaryAgentId: "ag_strict_primary",
+    });
+    const otherBot = makeBotDefinition({
+      id: "other-bot",
+      name: "Other Bot",
+      scope: "personal",
+      ownerMemberId: "jerry",
+      primaryAgentId: "ag_other_primary",
+    });
+    botStore.upsertBot(targetBot);
+    botStore.upsertBot(otherBot);
+
+    const now = "2026-12-31T08:00:00.000Z";
+    memoryStore.upsertThread({
+      threadId: "thr_strict_primary",
+      botId: targetBot.id,
+      agentId: "ag_strict_primary",
+      title: "Primary",
+      isPrimary: true,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: now,
+      lastActivityAt: now,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_strict_human",
+      botId: targetBot.id,
+      agentId: "ag_strict_human",
+      title: "Latest Human",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: now,
+      lastActivityAt: "2026-12-31T09:00:00.000Z",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_strict_archived",
+      botId: targetBot.id,
+      agentId: "ag_strict_archived",
+      title: "Archived",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: now,
+      lastActivityAt: now,
+      archivedAt: now,
+      archivedReason: "user",
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_strict_rollover",
+      botId: targetBot.id,
+      agentId: "ag_strict_rollover",
+      title: "Rollover Archived",
+      isPrimary: false,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: now,
+      lastActivityAt: now,
+      archivedAt: now,
+      archivedReason: "rollover" as never,
+    });
+    memoryStore.upsertThread({
+      threadId: "thr_other_bot",
+      botId: otherBot.id,
+      agentId: "ag_other_primary",
+      title: "Other Bot Thread",
+      isPrimary: true,
+      kind: "human",
+      createdByMemberId: "jerry",
+      createdAt: now,
+      lastActivityAt: now,
+    });
+
+    const runtime = new BotRuntime({
+      botStore,
+      memoryStore,
+      secretStore,
+      hostSnapshotService: new HostSnapshotService({ ttlMs: 0 }),
+      getHostId: () => "m4",
+      getRosterMembers: () => [
+        { id: "jerry", name: "Jerry", email: "jerry@acme.example", teams: ["core"], enabled: true },
+      ],
+    });
+    const mockPaseo = {
+      agents: {
+        ref: (agentId: string) => ({
+          send: async (text: string) => {
+            sentMessages.push({ agentId, text });
+          },
+          refresh: async () => ({ agent: { archivedAt: null } }),
+        }),
+      },
+    } as unknown as PluginHookContext["paseo"];
+
+    try {
+      await expect(
+        runtime.sendMessage(
+          {
+            botId: targetBot.id,
+            threadId: "thr_does_not_exist",
+            actorMemberId: "jerry",
+            text: "Should fail closed (missing)",
+          },
+          mockPaseo,
+        ),
+      ).rejects.toThrow(/refusing to fall back/i);
+
+      await expect(
+        runtime.sendMessage(
+          {
+            botId: targetBot.id,
+            threadId: "thr_other_bot",
+            actorMemberId: "jerry",
+            text: "Should fail closed (cross-bot)",
+          },
+          mockPaseo,
+        ),
+      ).rejects.toThrow(/refusing to fall back/i);
+
+      await expect(
+        runtime.sendMessage(
+          {
+            botId: targetBot.id,
+            threadId: "thr_strict_archived",
+            actorMemberId: "jerry",
+            text: "Should fail closed (archived, no reopen)",
+            reopenSoftArchived: false,
+          },
+          mockPaseo,
+        ),
+      ).rejects.toThrow(/refusing to fall back/i);
+
+      await expect(
+        runtime.sendMessage(
+          {
+            botId: targetBot.id,
+            threadId: "thr_strict_rollover",
+            actorMemberId: "jerry",
+            text: "Should fail closed (rollover reason not reopenable)",
+            reopenSoftArchived: true,
+          },
+          mockPaseo,
+        ),
+      ).rejects.toThrow(/refusing to fall back/i);
+
+      expect(sentMessages).toEqual([]);
+
+      // Concurrent reopen TOCTOU: another request reopens the thread while reopenThreadIfSoftArchived skips it
+      const origReopen = runtime.reopenThreadIfSoftArchived.bind(runtime);
+      runtime.reopenThreadIfSoftArchived = async () => {
+        memoryStore.setThreadArchived("thr_strict_archived", false);
+        return {
+          reopenedThreadIds: [],
+          reopenedBotIds: [],
+          paseoArchivedThreadIds: [],
+        };
+      };
+      try {
+        const reopenedRes = await runtime.sendMessage(
+          {
+            botId: targetBot.id,
+            threadId: "thr_strict_archived",
+            actorMemberId: "jerry",
+            text: "Should succeed after concurrent reopen",
+            reopenSoftArchived: true,
+          },
+          mockPaseo,
+        );
+        expect(reopenedRes.threadId).toBe("thr_strict_archived");
+        expect(sentMessages).toEqual([
+          { agentId: "ag_strict_archived", text: "Should succeed after concurrent reopen" },
+        ]);
+      } finally {
+        runtime.reopenThreadIfSoftArchived = origReopen;
+      }
+    } finally {
+      runtime.dispose();
+    }
+  });
 });

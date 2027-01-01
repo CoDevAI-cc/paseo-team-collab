@@ -1191,6 +1191,54 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
     );
   }
 
+  const checkLeafBlocked = (
+    toolName: string,
+    liveBot: BotDefinition,
+    context: { agent?: unknown; paseo?: PaseoApi | null },
+    workspaceId?: string | null,
+  ): { text: string; isError: true } | null => {
+    const callerId =
+      (context.agent as { id?: string } | undefined)?.id?.trim() ||
+      (sourceThreadId ? memoryStore?.getThread(sourceThreadId)?.agentId?.trim() : "") ||
+      null;
+    const callerSnap =
+      callerId && context.paseo?.agents?.ref
+        ? (context.paseo.agents.ref(callerId).current?.() ?? null)
+        : null;
+    const callerRec = context.agent as
+      | {
+          env?: Readonly<Record<string, string | undefined>>;
+          metadata?: unknown;
+          labels?: Readonly<Record<string, string | undefined>>;
+        }
+      | undefined;
+    if (
+      isCallerMarkedDispatchLeaf({
+        agentId: callerId,
+        env:
+          callerRec?.env ??
+          (callerSnap as { env?: Readonly<Record<string, string | undefined>> } | null)?.env,
+        metadata: callerRec?.metadata ?? callerSnap?.metadata,
+        labels: callerRec?.labels ?? callerSnap?.labels,
+        modelRouter,
+      })
+    ) {
+      recordBotAudit(usageLedger, liveBot, {
+        category: "policy_guard",
+        action: "bot.dispatch.leaf_blocked",
+        riskLevel: "medium",
+        workspaceId: workspaceId ?? null,
+        agentId: callerId,
+        summary: `Blocked ${toolName} from leaf agent '${callerId ?? "unknown"}'`,
+      });
+      return {
+        text: `Refused: leaf dispatched agents are forbidden from calling ${toolName}.`,
+        isError: true,
+      };
+    }
+    return null;
+  };
+
   if (enabledGroups.has("orchestration")) {
     const listWorkspacesTool = defineAgentTool({
       name: "bot_list_workspaces",
@@ -2603,54 +2651,6 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       },
     });
 
-    const checkLeafBlocked = (
-      toolName: string,
-      liveBot: BotDefinition,
-      context: { agent?: unknown; paseo?: PaseoApi | null },
-      workspaceId?: string | null,
-    ): { text: string; isError: true } | null => {
-      const callerId =
-        (context.agent as { id?: string } | undefined)?.id?.trim() ||
-        (sourceThreadId ? memoryStore?.getThread(sourceThreadId)?.agentId?.trim() : "") ||
-        null;
-      const callerSnap =
-        callerId && context.paseo?.agents?.ref
-          ? (context.paseo.agents.ref(callerId).current?.() ?? null)
-          : null;
-      const callerRec = context.agent as
-        | {
-            env?: Readonly<Record<string, string | undefined>>;
-            metadata?: unknown;
-            labels?: Readonly<Record<string, string | undefined>>;
-          }
-        | undefined;
-      if (
-        isCallerMarkedDispatchLeaf({
-          agentId: callerId,
-          env:
-            callerRec?.env ??
-            (callerSnap as { env?: Readonly<Record<string, string | undefined>> } | null)?.env,
-          metadata: callerRec?.metadata ?? callerSnap?.metadata,
-          labels: callerRec?.labels ?? callerSnap?.labels,
-          modelRouter,
-        })
-      ) {
-        recordBotAudit(usageLedger, liveBot, {
-          category: "policy_guard",
-          action: "bot.dispatch.leaf_blocked",
-          riskLevel: "medium",
-          workspaceId: workspaceId ?? null,
-          agentId: callerId,
-          summary: `Blocked ${toolName} from leaf agent '${callerId ?? "unknown"}'`,
-        });
-        return {
-          text: `Refused: leaf dispatched agents are forbidden from calling ${toolName}.`,
-          isError: true,
-        };
-      }
-      return null;
-    };
-
     const switchModelTierTool = defineAgentTool({
       name: "bot_switch_model_tier",
       title: "Switch Agent Model Tier or Profile",
@@ -2890,6 +2890,21 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       },
     });
 
+    tools.push(
+      listWorkspacesTool,
+      listAgentsTool,
+      dispatchAgentTool,
+      stopAgentTool,
+      handoffWorkspaceTool,
+      handoffAnnotateTool,
+      createWorkspaceTool,
+      assignWorkspaceTool,
+      switchModelTierTool,
+      escalateTaskTool,
+    );
+  }
+
+  if (bot.scope === "personal") {
     const createThreadTool = defineAgentTool({
       name: "bot_create_thread",
       title: "Create Handoff Thread on Current Personal Bot",
@@ -3239,19 +3254,7 @@ export function createBotBuiltinTools(options: BotBuiltinToolsOptions): AgentToo
       },
     });
 
-    tools.push(
-      listWorkspacesTool,
-      listAgentsTool,
-      dispatchAgentTool,
-      stopAgentTool,
-      handoffWorkspaceTool,
-      handoffAnnotateTool,
-      createWorkspaceTool,
-      assignWorkspaceTool,
-      switchModelTierTool,
-      escalateTaskTool,
-      createThreadTool,
-    );
+    tools.push(createThreadTool);
   }
 
   const collectWorkspaceCandidatesById = async (

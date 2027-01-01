@@ -2147,6 +2147,7 @@
     "readOnlyNotice": "只读视图（仅创建者或维护者可修改配置）",
     "teamAttributionHint": "团队共享主会话 · 发言自动附加 @{{id}}",
     "chatFallbackTitle": "Bot 对话（{{agentId}}）",
+    "switchingThreadTitle": "正在切换话题...",
     "openNativeAgentAction": "原生页面打开",
     "composerPlaceholder": "给 {{name}} 发消息...",
     "sendAction": "发送",

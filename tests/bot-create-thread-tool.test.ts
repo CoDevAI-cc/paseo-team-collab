@@ -423,9 +423,30 @@ describe("bot_create_thread MCP tool", () => {
     }
   });
 
-  it("rejects team bots", async () => {
-    const fx = setupFixture({ bot: { scope: "team", teamSlug: "core" } });
+  it("omits registration for team bots and still refuses if scope changes to team at runtime", async () => {
+    const fx = setupFixture({ bot: { scope: "personal" } });
     try {
+      const teamBot = makeBotDefinition({
+        id: "team-bot-no-handoff",
+        scope: "team",
+        teamSlug: "core",
+        ownerMemberId: "alex",
+        enabledBuiltinToolGroups: ["orchestration", "notify"],
+      });
+      fx.botStore.upsertBot(teamBot);
+      const teamTools = createBotBuiltinTools({
+        bot: teamBot,
+        hostId: "host-test",
+        botStore: fx.botStore,
+        memoryStore: fx.memoryStore,
+        usageLedger: fx.usageLedger,
+        botNotifier: fx.botNotifier,
+        sourceThreadId: fx.sourceThread?.threadId ?? null,
+        triggeredByMemberId: "alex",
+      });
+      expect(teamTools.find((t) => t.name === "bot_create_thread")).toBeUndefined();
+
+      fx.botStore.upsertBot({ ...fx.bot, scope: "team", teamSlug: "core" });
       const res = await fx.tool.execute(
         { title: "Team Thread", handoffSummary: "Should be blocked." },
         fx.context,
@@ -433,6 +454,31 @@ describe("bot_create_thread MCP tool", () => {
       expect(res.isError).toBe(true);
       expect(res.text).toContain("personal");
       expect(fx.createCalls).toHaveLength(0);
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it("registers and executes on personal bots with only notify/ops tool groups (no orchestration)", async () => {
+    const fx = setupFixture({
+      bot: {
+        scope: "personal",
+        enabledBuiltinToolGroups: ["notify", "ops"],
+      },
+    });
+    try {
+      expect(fx.tool.name).toBe("bot_create_thread");
+      const res = await fx.tool.execute(
+        { title: "Handoff without orchestration", handoffSummary: "Clean handoff context." },
+        fx.context,
+      );
+      expect(res.isError).toBeFalsy();
+      expect(fx.createCalls).toHaveLength(1);
+      expect(fx.createCalls[0]).toMatchObject({
+        botId: fx.bot.id,
+        actorMemberId: "alex",
+        title: "Handoff without orchestration",
+      });
     } finally {
       fx.cleanup();
     }
