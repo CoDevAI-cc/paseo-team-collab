@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1333,5 +1334,594 @@ describe("DispatchExecutor (C6)", () => {
     } finally {
       failover.dispose();
     }
+  });
+
+  function initTempGitRepo(dir: string, options?: { empty?: boolean; bare?: boolean }): string {
+    fs.mkdirSync(dir, { recursive: true });
+    if (options?.bare) {
+      execFileSync("git", ["init", "--bare", dir], { stdio: "ignore" });
+      return dir;
+    }
+    execFileSync("git", ["init", "-b", "main", dir], { stdio: "ignore" });
+    execFileSync("git", ["-C", dir, "config", "user.name", "Test User"], { stdio: "ignore" });
+    execFileSync("git", ["-C", dir, "config", "user.email", "test@example.com"], {
+      stdio: "ignore",
+    });
+    if (!options?.empty) {
+      fs.writeFileSync(path.join(dir, "README.md"), "hello\n", "utf8");
+      execFileSync("git", ["-C", dir, "add", "README.md"], { stdio: "ignore" });
+      execFileSync("git", ["-C", dir, "commit", "-m", "initial"], { stdio: "ignore" });
+    }
+    return dir;
+  }
+
+  it("captures readonlyBaseline on executeCreate and armFirstByteWatch relay, and refreshes on executeSend without invoking ModelRouter", async () => {
+    vi.useFakeTimers();
+    const repoDir = initTempGitRepo(path.join(tmpDir, "repo-scheme-c"));
+    const bot = makeBotDefinition({
+      id: "bot-scheme-c",
+      name: "Scheme C Bot",
+      provider: "prov-a/m1",
+    });
+    botStore.upsertBot(bot);
+
+    const base = makeRoutingSettings();
+    const settings: HostModelRoutingSettings = {
+      ...base,
+      readonlyGuardMode: "strict",
+      providerConcurrencyLimits: { "prov-a": 2, "prov-b": 2 },
+      presets: {
+        ...base.presets,
+        review: {
+          ...base.presets.review!,
+          primary: "prov-a/m1",
+          preferredModels: ["prov-a/m1", "prov-b/m2"],
+          fallbackChain: [{ provider: "prov-b/m2", strategy: "peer_first" }],
+          readonly: true,
+          heterogeneous: false,
+          firstByteTimeoutSec: 5,
+        },
+      },
+    };
+    const failover = new RoutingFailoverManager({
+      circuitBreaker: new ProviderCircuitBreaker({
+        getSettings: () => settings.circuitBreaker,
+      }),
+    });
+    const modelRouter = new ModelRouter({
+      getHostModelRoutingSettings: () => settings,
+      routingFailover: failover,
+    });
+    const resolveSpy = vi.spyOn(modelRouter, "resolve");
+
+    const createdMetaById = new Map<string, Record<string, unknown>>();
+    const sentMetadataUpdates: Array<{ agentId: string; meta: Record<string, unknown> }> = [];
+    let seq = 0;
+    const paseo = {
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              id: "prov-a",
+              provider: "prov-a",
+              enabled: true,
+              status: "ready",
+              models: [{ id: "m1" }],
+              modes: [
+                { id: "read-only", isReadonly: true, isUnattended: true },
+                { id: "full-access", isUnattended: true },
+              ],
+            },
+            {
+              id: "prov-b",
+              provider: "prov-b",
+              enabled: true,
+              status: "ready",
+              models: [{ id: "m2" }],
+              modes: [
+                { id: "read-only", isReadonly: true, isUnattended: true },
+                { id: "full-access", isUnattended: true },
+              ],
+            },
+          ],
+        }),
+      },
+      workspaces: {
+        ref: () => ({
+          id: "ws_scheme_c",
+          refresh: async () => ({
+            id: "ws_scheme_c",
+            projectDisplayName: "Scheme C Repo",
+            workspaceDirectory: repoDir,
+          }),
+          agents: {
+            create: async (req: { metadata?: Record<string, string> }) => {
+              seq += 1;
+              const id = `ag_sc_${seq}`;
+              createdMetaById.set(id, { ...req.metadata });
+              return { id, turnId: `turn_${seq}` };
+            },
+          },
+        }),
+      },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              workspaceId: "ws_scheme_c",
+              cwd: repoDir,
+              provider: "prov-a/m1",
+              status: "running",
+              labels: { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" },
+              metadata: createdMetaById.get(id) ?? {},
+            },
+          }),
+          current: () => ({
+            id,
+            workspaceId: "ws_scheme_c",
+            cwd: repoDir,
+            status: "running",
+            metadata: createdMetaById.get(id) ?? {},
+          }),
+          timeline: { refetch: async () => ({ entries: [] }) },
+          send: async () => ({}),
+          setMetadata: async (meta: Record<string, unknown>) => {
+            sentMetadataUpdates.push({ agentId: id, meta });
+            const prev = createdMetaById.get(id) ?? {};
+            createdMetaById.set(id, { ...prev, ...meta });
+          },
+          archive: async () => ({}),
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    try {
+      const executor = new DispatchExecutor({
+        hostId: "host-1",
+        botStore,
+        memoryStore,
+        usageLedger,
+        modelRouter,
+        routingFailover: failover,
+        getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+        getHostModelRoutingSettings: () => settings,
+      });
+
+      const createRes = await executor.executeCreate({
+        workspaceId: "ws_scheme_c",
+        prompt: "Review clean repo",
+        profile: "review",
+        notifyOnComplete: true,
+        paseo,
+      });
+      expect(createRes.isError).toBeUndefined();
+      const hop0Raw = createdMetaById.get("ag_sc_1")?.[TEAM_COLLAB_ROUTING_META_KEY] as string;
+      const hop0Meta = JSON.parse(hop0Raw) as AgentRoutingMetadata;
+      expect(hop0Meta.readonly).toBe(true);
+      expect(hop0Meta.readonlyBaseline?.workingTreeDigest).toMatch(/^[0-9a-f]{64}$/);
+      expect(hop0Meta.readonlyBaseline?.isDirty).toBe(false);
+      expect(hop0Meta.readonlyBaseline?.dirtyFileCount).toBe(0);
+      expect("dirtyFiles" in (hop0Meta.readonlyBaseline ?? {})).toBe(false);
+
+      // Dirty repo before failover relay fires so hop 1 captures fresh baseline
+      fs.writeFileSync(path.join(repoDir, "relay-note.txt"), "before relay\n", "utf8");
+      await vi.advanceTimersByTimeAsync(5_500);
+      await vi.waitFor(() => {
+        expect(createdMetaById.has("ag_sc_2")).toBe(true);
+      });
+      const hop1Raw = createdMetaById.get("ag_sc_2")?.[TEAM_COLLAB_ROUTING_META_KEY] as string;
+      const hop1Meta = JSON.parse(hop1Raw) as AgentRoutingMetadata;
+      expect(hop1Meta.readonly).toBe(true);
+      expect(hop1Meta.readonlyBaseline?.workingTreeDigest).not.toBe(
+        hop0Meta.readonlyBaseline?.workingTreeDigest,
+      );
+      expect(hop1Meta.readonlyBaseline?.isDirty).toBe(true);
+      expect(hop1Meta.readonlyBaseline?.dirtyFileCount).toBe(1);
+
+      // Modify again before executeSend follow-up; baseline refreshes WITHOUT invoking ModelRouter.resolve()
+      fs.writeFileSync(path.join(repoDir, "send-note.txt"), "before send\n", "utf8");
+      resolveSpy.mockClear();
+      const sendRes = await executor.executeSend({
+        agentId: "ag_sc_2",
+        prompt: "Follow-up review question",
+        notifyOnComplete: true,
+        paseo,
+      });
+      expect(sendRes.isError).toBeUndefined();
+      expect(resolveSpy).not.toHaveBeenCalled();
+      expect(sentMetadataUpdates).toHaveLength(1);
+      const refreshedMeta = JSON.parse(
+        sentMetadataUpdates[0]!.meta[TEAM_COLLAB_ROUTING_META_KEY] as string,
+      ) as AgentRoutingMetadata;
+      expect(refreshedMeta.readonlyBaseline?.workingTreeDigest).not.toBe(
+        hop1Meta.readonlyBaseline?.workingTreeDigest,
+      );
+      expect(refreshedMeta.readonlyBaseline?.dirtyFileCount).toBe(2);
+      expect(modelRouter.getActiveRouting("ag_sc_2")?.readonlyBaseline?.workingTreeDigest).toBe(
+        refreshedMeta.readonlyBaseline?.workingTreeDigest,
+      );
+    } finally {
+      failover.dispose();
+    }
+  });
+
+  it("warns and skips dirty baseline without blocking readonly create/send on non-Git, bare, and empty repos", async () => {
+    const nonGitDir = path.join(tmpDir, "non-git-dir");
+    fs.mkdirSync(nonGitDir, { recursive: true });
+    const bareDir = initTempGitRepo(path.join(tmpDir, "bare-repo.git"), { bare: true });
+    const emptyDir = initTempGitRepo(path.join(tmpDir, "empty-repo"), { empty: true });
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const bot = makeBotDefinition({
+      id: "bot-skip-baseline",
+      name: "Skip Baseline Bot",
+      provider: "prov-ro/m1",
+    });
+    botStore.upsertBot(bot);
+    const settings = makeRoutingSettings();
+    const createdMetaByWs = new Map<string, Record<string, string>>();
+    const dirsByWs: Record<string, string> = {
+      ws_non_git: nonGitDir,
+      ws_bare: bareDir,
+      ws_empty: emptyDir,
+    };
+    let seq = 0;
+    const paseo = {
+      ...makeProviderSnapshot([
+        {
+          provider: "prov-ro",
+          models: [{ id: "m1" }],
+          modes: [{ id: "read-only", isUnattended: true, isReadonly: true } as never],
+        },
+      ]),
+      workspaces: {
+        ref: (wsId: string) => ({
+          id: wsId,
+          refresh: async () => ({
+            id: wsId,
+            projectDisplayName: wsId,
+            workspaceDirectory: dirsByWs[wsId],
+          }),
+          agents: {
+            create: async (req: { metadata?: Record<string, string> }) => {
+              seq += 1;
+              createdMetaByWs.set(wsId, req.metadata ?? {});
+              return { id: `ag_skip_${seq}` };
+            },
+          },
+        }),
+      },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              workspaceId: "ws_non_git",
+              cwd: nonGitDir,
+              status: "running",
+              labels: { [TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]: "true" },
+              metadata: {},
+            },
+          }),
+          current: () => ({ id, cwd: nonGitDir, status: "running" }),
+          send: async () => ({}),
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    try {
+      const executor = new DispatchExecutor({
+        hostId: "host-1",
+        botStore,
+        memoryStore,
+        usageLedger,
+        getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+        getHostModelRoutingSettings: () => settings,
+      });
+
+      for (const wsId of ["ws_non_git", "ws_bare", "ws_empty"]) {
+        const res = await executor.executeCreate({
+          workspaceId: wsId,
+          prompt: "Read-only check",
+          provider: "prov-ro/m1",
+          readonly: true,
+          notifyOnComplete: true,
+          paseo,
+        });
+        expect(res.isError).toBeUndefined();
+        const meta = JSON.parse(
+          createdMetaByWs.get(wsId)?.[TEAM_COLLAB_ROUTING_META_KEY] ?? "{}",
+        ) as AgentRoutingMetadata;
+        expect(meta.readonly).toBe(true);
+        expect(meta.readonlyBaseline).toBeUndefined();
+      }
+      const sendRes = await executor.executeSend({
+        agentId: "ag_skip_1",
+        prompt: "Follow-up on non-git",
+        notifyOnComplete: true,
+        paseo,
+      });
+      expect(sendRes.isError).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Skipping readonly dirty-guard baseline"),
+      );
+      expect(warnSpy.mock.calls.length).toBeGreaterThanOrEqual(4);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("blocks prompt_only providers in executeRemoteCreate and executeUnroutedCreate under strict readonlyGuardMode while preserving native readonly modes", async () => {
+    const repoDir = initTempGitRepo(path.join(tmpDir, "repo-bypass"));
+    const bot = makeBotDefinition({
+      id: "bot-ro-bypass",
+      name: "Readonly Bypass Bot",
+      provider: "codex/gpt-6.2-sol",
+      guardrails: {
+        ...makeBotDefinition().guardrails,
+        allowedRemoteProjectKeys: ["ez-dev1:core-api"],
+      },
+    });
+    botStore.upsertBot(bot);
+    const strictSettings: HostModelRoutingSettings = {
+      ...makeRoutingSettings(),
+      readonlyGuardMode: "strict",
+    };
+
+    const createdUnrouted: Array<{
+      config: { provider: string; modeId?: string };
+      labels?: Record<string, string>;
+      metadata?: Record<string, string>;
+    }> = [];
+    const createdRemote: Array<{
+      config: { provider: string; modeId?: string };
+      labels?: Record<string, string>;
+      metadata?: Record<string, string>;
+    }> = [];
+
+    const makeRemotePaseo = (
+      modes: Array<{ id: string; isUnattended?: boolean; isReadonly?: boolean }>,
+    ) =>
+      ({
+        hosts: {
+          list: async () => ({
+            hosts: [{ serverId: "ez-dev1", status: "online" }],
+          }),
+          client: async () => ({
+            plugins: {
+              invoke: async () => ({
+                ok: true,
+                authorized: true,
+                authzSource: "roster_member",
+                workspaceId: "ws_remote_ro",
+                projectCandidates: ["core-api"],
+                isManagedBot: false,
+              }),
+            },
+            providers: {
+              snapshot: async () => ({
+                entries: [
+                  {
+                    id: "codex",
+                    provider: "codex",
+                    enabled: true,
+                    status: "ready",
+                    models: [{ id: "gpt-6.2-sol" }],
+                    modes,
+                  },
+                ],
+              }),
+            },
+            workspaces: {
+              ref: () => ({
+                refresh: async () => ({
+                  id: "ws_remote_ro",
+                  projectName: "core-api",
+                  metadata: {},
+                }),
+                current: () => null,
+                agents: {
+                  create: async (req: {
+                    config: { provider: string; modeId?: string };
+                    labels?: Record<string, string>;
+                    metadata?: Record<string, string>;
+                  }) => {
+                    createdRemote.push(req);
+                    return { id: "ag_remote_ro_1" };
+                  },
+                },
+              }),
+            },
+            dispose: async () => {},
+          }),
+        },
+      }) as unknown as PaseoApi;
+
+    const executor = new DispatchExecutor({
+      hostId: "host-1",
+      botStore,
+      memoryStore,
+      usageLedger,
+      getLiveBot: () => botStore.getBot(bot.id) ?? bot,
+      getHostModelRoutingSettings: () => strictSettings,
+    });
+
+    // 1. executeRemoteCreate blocks prompt_only provider under strict mode
+    const remoteBlocked = await executor.executeRemoteCreate({
+      serverId: "ez-dev1",
+      originServerId: "m4",
+      originMemberId: "alice",
+      workspaceId: "ws_remote_ro",
+      prompt: "Remote readonly review",
+      provider: "codex/gpt-6.2-sol",
+      readonly: true,
+      confirmed: true,
+      confirmServerId: "ez-dev1",
+      notifyOnComplete: true,
+      paseo: makeRemotePaseo([
+        { id: "auto", isUnattended: true },
+        { id: "full-access", isUnattended: true },
+      ]),
+    });
+    expect(remoteBlocked.isError).toBe(true);
+    expect(remoteBlocked.structuredContent).toMatchObject({
+      ok: false,
+      errorCode: "readonly_unsupported",
+      serverId: "ez-dev1",
+    });
+    expect(createdRemote).toHaveLength(0);
+
+    // 2. executeRemoteCreate admits provider with native read-only mode and preserves it (no coercion to auto)
+    const remoteAllowed = await executor.executeRemoteCreate({
+      serverId: "ez-dev1",
+      originServerId: "m4",
+      originMemberId: "alice",
+      workspaceId: "ws_remote_ro",
+      prompt: "Remote readonly review",
+      provider: "codex/gpt-6.2-sol",
+      readonly: true,
+      confirmed: true,
+      confirmServerId: "ez-dev1",
+      notifyOnComplete: true,
+      paseo: makeRemotePaseo([
+        { id: "read-only", isUnattended: true, isReadonly: true },
+        { id: "auto", isUnattended: true },
+      ]),
+    });
+    expect(remoteAllowed.isError).toBeUndefined();
+    expect(createdRemote).toHaveLength(1);
+    expect(createdRemote[0]?.config.modeId).toBe("read-only");
+    expect(createdRemote[0]?.labels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]).toBe("true");
+
+    // 3. executeUnroutedCreate blocks prompt_only provider under strict mode
+    const callUnrouted = (
+      executor as unknown as {
+        executeUnroutedCreate: (
+          params: Record<string, unknown>,
+        ) => Promise<
+          | { ok: true; handle: { id: string }; appliedMode: string | undefined }
+          | { ok: false; error: { isError?: boolean; structuredContent?: Record<string, unknown> } }
+        >;
+      }
+    ).executeUnroutedCreate.bind(executor);
+    const makeLocalPaseo = (
+      modes: Array<{ id: string; isUnattended?: boolean; isReadonly?: boolean }>,
+    ) =>
+      ({
+        providers: {
+          snapshot: async () => ({
+            entries: [
+              {
+                id: "codex",
+                provider: "codex",
+                enabled: true,
+                status: "ready",
+                models: [{ id: "gpt-6.2-sol" }],
+                modes,
+              },
+            ],
+          }),
+        },
+      }) as unknown as PaseoApi;
+
+    const unroutedBlocked = await callUnrouted({
+      liveBot: bot,
+      session: {
+        botId: bot.id,
+        sourceThreadId: null,
+        parentAgentId: null,
+        workspaceId: "ws_local_ro",
+        cwd: repoDir,
+        prompt: "Unrouted readonly review",
+        labels: {},
+        notifyOnComplete: true,
+        taskId: null,
+        routing: {
+          explicitProvider: "codex/gpt-6.2-sol",
+          allowInteractiveMode: false,
+          readonly: true,
+        },
+      },
+      wsRef: {
+        agents: {
+          create: async (req: {
+            config: { provider: string; modeId?: string };
+            labels?: Record<string, string>;
+            metadata?: Record<string, string>;
+          }) => {
+            createdUnrouted.push(req);
+            return { id: "ag_unrouted_ro_1" };
+          },
+        },
+      },
+      paseo: makeLocalPaseo([
+        { id: "auto", isUnattended: true },
+        { id: "full-access", isUnattended: true },
+      ]),
+    });
+    expect(unroutedBlocked.ok).toBe(false);
+    if (!unroutedBlocked.ok) {
+      expect(unroutedBlocked.error.isError).toBe(true);
+      expect(unroutedBlocked.error.structuredContent).toMatchObject({
+        ok: false,
+        errorCode: "readonly_unsupported",
+      });
+    }
+    expect(createdUnrouted).toHaveLength(0);
+
+    // 4. executeUnroutedCreate preserves native readonly mode, stamps readonly label, and records baseline
+    const unroutedAllowed = await callUnrouted({
+      liveBot: bot,
+      session: {
+        botId: bot.id,
+        sourceThreadId: null,
+        parentAgentId: null,
+        workspaceId: "ws_local_ro",
+        cwd: repoDir,
+        prompt: "Unrouted readonly review",
+        labels: {},
+        notifyOnComplete: true,
+        taskId: null,
+        routing: {
+          explicitProvider: "codex/gpt-6.2-sol",
+          allowInteractiveMode: false,
+          readonly: true,
+        },
+      },
+      wsRef: {
+        agents: {
+          create: async (req: {
+            config: { provider: string; modeId?: string };
+            labels?: Record<string, string>;
+            metadata?: Record<string, string>;
+          }) => {
+            createdUnrouted.push(req);
+            return { id: "ag_unrouted_ro_1" };
+          },
+        },
+      },
+      paseo: makeLocalPaseo([
+        { id: "read-only", isUnattended: true, isReadonly: true },
+        { id: "auto", isUnattended: true },
+      ]),
+    });
+    expect(unroutedAllowed.ok).toBe(true);
+    expect(createdUnrouted).toHaveLength(1);
+    expect(createdUnrouted[0]?.config.modeId).toBe("read-only");
+    expect(createdUnrouted[0]?.labels?.[TEAM_COLLAB_DISPATCH_READONLY_LABEL_KEY]).toBe("true");
+    const unroutedMeta = JSON.parse(
+      createdUnrouted[0]?.metadata?.[TEAM_COLLAB_ROUTING_META_KEY] ?? "{}",
+    ) as AgentRoutingMetadata;
+    expect(unroutedMeta.readonly).toBe(true);
+    expect(unroutedMeta.readonlyBaseline?.workingTreeDigest).toMatch(/^[0-9a-f]{64}$/);
+
+    const policyEvents = usageLedger.queryAuditEvents({
+      category: "policy_guard",
+      limit: 50,
+    }).events;
+    const blockedEvents = policyEvents.filter((e) => e.action === "bot.dispatch.readonly_blocked");
+    expect(blockedEvents).toHaveLength(2);
+    expect(blockedEvents.every((e) => e.actorSource === "policy_guard")).toBe(true);
   });
 });
