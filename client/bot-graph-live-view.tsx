@@ -10,6 +10,7 @@ import {
   type BotGraphTopologyMemberNode,
   type BotGraphTopologyPayload,
   type BotGraphTopologyWorkspaceGroup,
+  type BotGraphTriggerRunSummary,
 } from "../shared/contracts.js";
 import { ensureContrastColor, withColorAlpha } from "./appearance.js";
 import { BotDigitalOfficeView } from "./bot-digital-office-view.js";
@@ -47,6 +48,7 @@ export type MobileLivePane = "tasks" | "indicator" | "office";
 export interface BotGraphLiveViewProps {
   topology: BotGraphTopologyPayload;
   historyOverlayEdges?: readonly BotGraphTopologyEdge[];
+  triggerRunSummary?: BotGraphTriggerRunSummary;
   show30dOverlay: boolean;
   showIdleBots: boolean;
   hideRightRail?: boolean;
@@ -277,6 +279,7 @@ function synthesizeEdge(
 export function BotGraphLiveView({
   topology,
   historyOverlayEdges,
+  triggerRunSummary: triggerRunSummaryProp,
   show30dOverlay,
   showIdleBots,
   hideRightRail = false,
@@ -332,6 +335,7 @@ export function BotGraphLiveView({
   );
   const [hoveredEdgeKey, setHoveredEdgeKey] = useState<string | null>(null);
   const [hoveredNodeKey, setHoveredNodeKey] = useState<string | null>(null);
+  const [showTriggerSummaryDetail, setShowTriggerSummaryDetail] = useState(false);
   const [internalMobilePane, setInternalMobilePane] = useState<MobileLivePane>("tasks");
   const [mobileTaskFilter, setMobileTaskFilter] = useState<
     "all" | "blocked" | "pending_confirm" | "in_progress"
@@ -360,8 +364,13 @@ export function BotGraphLiveView({
     if (!isActive) {
       setHoveredEdgeKey(null);
       setHoveredNodeKey(null);
+      setShowTriggerSummaryDetail(false);
     }
   }, [isActive]);
+
+  useEffect(() => {
+    setShowTriggerSummaryDetail(false);
+  }, [topology.hostId]);
 
   const isWideSplit = containerWidth >= 1020 && !hideRightRail;
   const isCompactHeader = containerWidth < 760;
@@ -380,6 +389,72 @@ export function BotGraphLiveView({
   const runningAgentCount = useMemo(
     () => computeLiveRunningAgentCount(visibleWorkspaces),
     [visibleWorkspaces],
+  );
+
+  const botLiveRunningStats = useMemo(() => {
+    const map = new Map<string, { wsIds: Set<string>; runningAgents: number }>();
+    visibleWorkspaces.forEach((wg) => {
+      const wsKey = wg.workspaceId ?? wg.nodeKey;
+      const wsOwnerBotId = wg.ownerId?.startsWith("bot:") ? wg.ownerId.slice(4) : null;
+      if (wsOwnerBotId) {
+        const entry = map.get(wsOwnerBotId) ?? { wsIds: new Set<string>(), runningAgents: 0 };
+        entry.wsIds.add(wsKey);
+        map.set(wsOwnerBotId, entry);
+      }
+      wg.activeAgents.forEach((ag) => {
+        const targetBotId = ag.ownerBotId ?? wsOwnerBotId;
+        if (!targetBotId) return;
+        const entry = map.get(targetBotId) ?? { wsIds: new Set<string>(), runningAgents: 0 };
+        entry.wsIds.add(wsKey);
+        if (ag.runtimeStatus === "running") {
+          entry.runningAgents += 1;
+        }
+        map.set(targetBotId, entry);
+      });
+    });
+    return map;
+  }, [visibleWorkspaces]);
+
+  const resolveBotOutgoing = useCallback(
+    (bot: BotGraphTopologyBotNode): { text: string; isBlocked: boolean } | null => {
+      const liveStats = botLiveRunningStats.get(bot.botId);
+      const blocked =
+        typeof bot.outgoingSummary?.blockedCount === "number"
+          ? bot.outgoingSummary.blockedCount
+          : 0;
+      const explicitWsCount =
+        typeof bot.outgoingSummary?.workspaceCount === "number" &&
+        bot.outgoingSummary.workspaceCount > 0
+          ? bot.outgoingSummary.workspaceCount
+          : 0;
+      const wsCount = explicitWsCount > 0 ? explicitWsCount : (liveStats?.wsIds.size ?? 0);
+      const runningAgents = liveStats?.runningAgents ?? 0;
+      if (blocked > 0 && explicitWsCount === 0) {
+        return {
+          text: outgoingFormatters.blocked(blocked),
+          isBlocked: true,
+        };
+      }
+      if (wsCount > 0 && runningAgents > 0) {
+        return {
+          text: t(
+            runningAgents === 1
+              ? "botGraph.liveOutSummaryWsRunningAgentsOne"
+              : "botGraph.liveOutSummaryWsRunningAgents",
+            { ws: wsCount, running: runningAgents },
+          ),
+          isBlocked: false,
+        };
+      }
+      const text = formatOutgoingSummaryLabel(bot.outgoingSummary, outgoingFormatters);
+      if (!text) return null;
+      const outKind = resolveOutgoingSummaryKind(bot.outgoingSummary);
+      return {
+        text,
+        isBlocked: outKind === "blocked" && blocked > 0,
+      };
+    },
+    [botLiveRunningStats, outgoingFormatters, t],
   );
 
   const silentIdleBots = useMemo(
@@ -554,13 +629,17 @@ export function BotGraphLiveView({
     topology.hiddenSummary?.omittedTriggers ?? 0,
     topology.triggers.length,
   );
+  const triggerRunSummary = triggerRunSummaryProp ?? topology.triggerRunSummary;
+  const triggerAnomalyCount = triggerRunSummary
+    ? Math.max(0, triggerRunSummary.failed + triggerRunSummary.fallbackCount)
+    : 0;
   const omittedEmptyWorkspaces = Math.max(
     topology.hiddenSummary?.omittedEmptyWorkspaces ?? 0,
     locallyDroppedWs,
   );
   const omittedIdleBotsCount = silentIdleBots.length;
   const totalWorkspaceCount = visibleWorkspaces.length + omittedEmptyWorkspaces;
-  const showFooter = omittedTriggers > 0 || omittedEmptyWorkspaces > 0 || omittedIdleBotsCount > 0;
+  const showFooter = omittedTriggers > 0 || omittedEmptyWorkspaces > 0 || triggerAnomalyCount > 0;
 
   const ownerNameFallback = sanitizeLiveText(topology.hostName) || "";
   const panelTitle = ownerNameFallback
@@ -844,9 +923,6 @@ export function BotGraphLiveView({
     );
   };
 
-  const idleBotNames = silentIdleBots
-    .map((b) => getBotDisplayShortLabel(b, fallbackBotLabel))
-    .join(" / ");
   const graphPanelContent = (
     <View
       testID="bot-live-graph-panel"
@@ -902,9 +978,9 @@ export function BotGraphLiveView({
                     styles.headBtn,
                     {
                       backgroundColor: show30dOverlay
-                        ? withColorAlpha(theme.colors.accent, 0.14)
+                        ? withColorAlpha(theme.colors.accent, 0.16)
                         : theme.colors.surface0,
-                      borderColor: show30dOverlay ? theme.colors.accent : theme.colors.border,
+                      borderColor: show30dOverlay ? readableAccentOnSurface1 : theme.colors.border,
                     },
                   ]}
                 >
@@ -913,7 +989,7 @@ export function BotGraphLiveView({
                     style={[
                       styles.headBtnText,
                       {
-                        color: show30dOverlay ? theme.colors.accent : theme.colors.foreground,
+                        color: show30dOverlay ? readableAccentOnSurface1 : theme.colors.foreground,
                         fontWeight: show30dOverlay ? "600" : "500",
                       },
                     ]}
@@ -1002,6 +1078,40 @@ export function BotGraphLiveView({
                 {t("botGraph.liveEdgeKindBlocked")}
               </Text>
             </View>
+            <View
+              testID="bot-live-layer-legend"
+              accessibilityLabel={t("botGraph.liveLayerLegendPair")}
+              style={styles.layerLegendGroup}
+            >
+              <View style={styles.badgeKeyItem}>
+                <View
+                  style={[styles.legendLineSolid, { backgroundColor: theme.colors.foreground }]}
+                />
+                <Text style={[styles.badgeKeyLabel, { color: theme.colors.foregroundMuted }]}>
+                  {t("botGraph.liveLayerLegendLive")}
+                </Text>
+              </View>
+              <Text style={[styles.badgeKeyLabel, { color: theme.colors.foregroundMuted }]}>·</Text>
+              <View style={styles.badgeKeyItem}>
+                <View style={styles.legendLineSegmented}>
+                  <View
+                    style={[
+                      styles.legendDashSeg,
+                      { backgroundColor: theme.colors.foregroundMuted },
+                    ]}
+                  />
+                  <View
+                    style={[
+                      styles.legendDashSeg,
+                      { backgroundColor: theme.colors.foregroundMuted },
+                    ]}
+                  />
+                </View>
+                <Text style={[styles.badgeKeyLabel, { color: theme.colors.foregroundMuted }]}>
+                  {t("botGraph.liveLayerLegendHistory")}
+                </Text>
+              </View>
+            </View>
             {chainHighlight.active ? (
               <View
                 testID="bot-live-chain-banner"
@@ -1054,9 +1164,9 @@ export function BotGraphLiveView({
                 styles.headBtn,
                 {
                   backgroundColor: show30dOverlay
-                    ? withColorAlpha(theme.colors.accent, 0.14)
+                    ? withColorAlpha(theme.colors.accent, 0.16)
                     : theme.colors.surface0,
-                  borderColor: show30dOverlay ? theme.colors.accent : theme.colors.border,
+                  borderColor: show30dOverlay ? readableAccentOnSurface1 : theme.colors.border,
                 },
               ]}
             >
@@ -1065,7 +1175,7 @@ export function BotGraphLiveView({
                 style={[
                   styles.headBtnText,
                   {
-                    color: show30dOverlay ? theme.colors.accent : theme.colors.foreground,
+                    color: show30dOverlay ? readableAccentOnSurface1 : theme.colors.foreground,
                     fontWeight: show30dOverlay ? "600" : "500",
                   },
                 ]}
@@ -1357,10 +1467,9 @@ export function BotGraphLiveView({
                 const botShortLabel = getBotDisplayShortLabel(bot, fallbackBotLabel);
                 const showBotSub = shouldShowBotSubtitle(bot, fallbackBotLabel);
                 const botFullName = sanitizeLiveText(bot.name);
-                const outKind = resolveOutgoingSummaryKind(bot.outgoingSummary);
-                const outText = formatOutgoingSummaryLabel(bot.outgoingSummary, outgoingFormatters);
-                const isBlockedOut =
-                  outKind === "blocked" && (bot.outgoingSummary?.blockedCount ?? 0) > 0;
+                const botOutgoing = resolveBotOutgoing(bot);
+                const outText = botOutgoing?.text ?? null;
+                const isBlockedOut = botOutgoing?.isBlocked ?? false;
 
                 return (
                   <View
@@ -1745,84 +1854,239 @@ export function BotGraphLiveView({
         ) : null}
       </View>
 
-      {/* Transparent Hidden-Summary Footer (reuses PR-A hiddenSummary) */}
+      {/* Transparent Hidden-Summary Footer (duplicate idle-bots button removed; top-right toggle is canonical) */}
       {showFooter ? (
         <View
           testID="bot-live-hidden-footer"
           style={[
-            styles.graphFooter,
+            styles.graphFooterWrap,
             { borderTopColor: theme.colors.border, backgroundColor: theme.colors.surface1 },
           ]}
         >
-          <Text style={[styles.footerPrefix, { color: theme.colors.foregroundMuted }]}>
-            {t("botGraph.liveFooterPrefix")}
-          </Text>
-          {omittedTriggers > 0 ? (
-            <Pressable
-              testID="bot-live-footer-triggers"
-              accessibilityRole="button"
-              onPress={onJumpToTriggers}
+          <View style={styles.graphFooter}>
+            <Text style={[styles.footerPrefix, { color: theme.colors.foregroundMuted }]}>
+              {t("botGraph.liveFooterPrefix")}
+            </Text>
+            {omittedTriggers > 0 || (triggerRunSummary && triggerAnomalyCount > 0) ? (
+              <View style={styles.triggerFooterGroup}>
+                {omittedTriggers > 0 ? (
+                  <Pressable
+                    testID="bot-live-footer-triggers"
+                    accessibilityRole="button"
+                    onPress={onJumpToTriggers}
+                    style={[
+                      styles.foldPill,
+                      { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                    ]}
+                  >
+                    <Text style={[styles.foldPillText, { color: theme.colors.foreground }]}>
+                      {t("botGraph.liveFooterTriggersCompact", { count: omittedTriggers })}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {omittedTriggers > 0 && triggerRunSummary && triggerAnomalyCount > 0 ? (
+                  <Text style={[styles.footerPrefix, { color: theme.colors.foregroundMuted }]}>
+                    ·
+                  </Text>
+                ) : null}
+                {triggerRunSummary && triggerAnomalyCount > 0 ? (
+                  <Pressable
+                    testID="bot-live-footer-trigger-anomalies"
+                    accessibilityRole="button"
+                    accessibilityLabel={t("botGraph.liveFooterTriggerBreakdownA11y")}
+                    accessibilityState={{ expanded: showTriggerSummaryDetail }}
+                    onPress={() => setShowTriggerSummaryDetail((prev) => !prev)}
+                    style={[
+                      styles.foldPill,
+                      {
+                        borderColor: withColorAlpha(theme.colors.statusDanger, 0.55),
+                        backgroundColor: showTriggerSummaryDetail
+                          ? withColorAlpha(theme.colors.statusDanger, 0.16)
+                          : withColorAlpha(theme.colors.statusDanger, 0.08),
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.foldPillText,
+                        styles.tabular,
+                        { color: theme.colors.statusDanger, fontWeight: "600" },
+                      ]}
+                    >
+                      {t("botGraph.liveFooterTriggerAnomalies", { count: triggerAnomalyCount })}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
+            {omittedEmptyWorkspaces > 0 ? (
+              <Pressable
+                testID="bot-live-footer-empty-ws"
+                accessibilityRole="button"
+                onPress={onJumpToArchivedWorkspaces}
+                style={[
+                  styles.foldPill,
+                  { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+                ]}
+              >
+                <Text style={[styles.foldPillText, { color: theme.colors.foreground }]}>
+                  {t("botGraph.liveFooterEmptyWs", { count: omittedEmptyWorkspaces })}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+          {showTriggerSummaryDetail && triggerRunSummary && triggerAnomalyCount > 0 ? (
+            <View
+              testID="bot-live-trigger-summary-detail"
               style={[
-                styles.foldPill,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-              ]}
-            >
-              <Text style={[styles.foldPillText, { color: theme.colors.foreground }]}>
-                {t("botGraph.liveFooterTriggers", { count: omittedTriggers })}
-              </Text>
-            </Pressable>
-          ) : null}
-          {omittedEmptyWorkspaces > 0 ? (
-            <Pressable
-              testID="bot-live-footer-empty-ws"
-              accessibilityRole="button"
-              onPress={onJumpToArchivedWorkspaces}
-              style={[
-                styles.foldPill,
-                { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
-              ]}
-            >
-              <Text style={[styles.foldPillText, { color: theme.colors.foreground }]}>
-                {t("botGraph.liveFooterEmptyWs", { count: omittedEmptyWorkspaces })}
-              </Text>
-            </Pressable>
-          ) : null}
-          {omittedIdleBotsCount > 0 ? (
-            <Pressable
-              testID="bot-live-footer-idle-bots"
-              accessibilityRole="button"
-              accessibilityState={{ expanded: showIdleBots }}
-              onPress={onToggleIdleBots}
-              style={[
-                styles.foldPill,
+                styles.triggerSummaryCard,
                 {
-                  borderColor: showIdleBots ? theme.colors.accent : theme.colors.border,
-                  backgroundColor: showIdleBots
-                    ? withColorAlpha(theme.colors.accent, 0.1)
-                    : theme.colors.surface0,
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
                 },
               ]}
             >
-              <Text
-                style={[
-                  styles.foldPillText,
-                  { color: showIdleBots ? theme.colors.accent : theme.colors.foreground },
-                ]}
+              <View style={styles.triggerSummaryHeader}>
+                <Text style={{ fontSize: 12, fontWeight: "600", color: theme.colors.foreground }}>
+                  {t("botGraph.liveFooterTriggerSummaryTitle")}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("botGraph.closeActionA11y")}
+                  onPress={() => setShowTriggerSummaryDetail(false)}
+                >
+                  <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              </View>
+              <View style={styles.triggerSummaryChips}>
+                <View
+                  testID="bot-live-trigger-failed-chip"
+                  style={[
+                    styles.triggerMetricPill,
+                    {
+                      borderColor:
+                        triggerRunSummary.failed > 0
+                          ? withColorAlpha(theme.colors.statusDanger, 0.5)
+                          : theme.colors.border,
+                      backgroundColor:
+                        triggerRunSummary.failed > 0
+                          ? withColorAlpha(theme.colors.statusDanger, 0.1)
+                          : theme.colors.surface1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.foldPillText,
+                      styles.tabular,
+                      {
+                        color:
+                          triggerRunSummary.failed > 0
+                            ? theme.colors.statusDanger
+                            : theme.colors.foregroundMuted,
+                      },
+                    ]}
+                  >
+                    {t("botGraph.liveFooterTriggerFailed", { count: triggerRunSummary.failed })}
+                  </Text>
+                </View>
+                <View
+                  testID="bot-live-trigger-fallback-chip"
+                  style={[
+                    styles.triggerMetricPill,
+                    {
+                      borderColor:
+                        triggerRunSummary.fallbackCount > 0
+                          ? withColorAlpha(theme.colors.statusWarning, 0.5)
+                          : theme.colors.border,
+                      backgroundColor:
+                        triggerRunSummary.fallbackCount > 0
+                          ? withColorAlpha(theme.colors.statusWarning, 0.1)
+                          : theme.colors.surface1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.foldPillText,
+                      styles.tabular,
+                      {
+                        color:
+                          triggerRunSummary.fallbackCount > 0
+                            ? theme.colors.statusWarning
+                            : theme.colors.foregroundMuted,
+                      },
+                    ]}
+                  >
+                    {t("botGraph.liveFooterTriggerFallback", {
+                      count: triggerRunSummary.fallbackCount,
+                    })}
+                  </Text>
+                </View>
+                <Text
+                  style={[
+                    styles.foldPillText,
+                    styles.tabular,
+                    { color: theme.colors.foregroundMuted },
+                  ]}
+                >
+                  {t("botGraph.liveFooterTriggerSucceeded", {
+                    count: triggerRunSummary.succeeded,
+                  })}
+                </Text>
+                {triggerRunSummary.unsettled > 0 ? (
+                  <Text
+                    style={[
+                      styles.foldPillText,
+                      styles.tabular,
+                      { color: theme.colors.foregroundMuted },
+                    ]}
+                  >
+                    {t("botGraph.liveFooterTriggerUnsettled", {
+                      count: triggerRunSummary.unsettled,
+                    })}
+                  </Text>
+                ) : null}
+              </View>
+              {triggerRunSummary.topFallbackReasons.length > 0 ? (
+                <View style={styles.triggerReasonsRow}>
+                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
+                    {t("botGraph.liveFooterTriggerReasonsTitle")}
+                  </Text>
+                  {triggerRunSummary.topFallbackReasons.map((entry) => (
+                    <View
+                      key={entry.reason}
+                      style={[
+                        styles.triggerMetricPill,
+                        {
+                          borderColor: theme.colors.border,
+                          backgroundColor: theme.colors.surface1,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          color: theme.colors.foregroundMuted,
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {`${entry.reason} ×${entry.count}`}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                onPress={onJumpToTriggers}
+                style={styles.triggerJumpLink}
               >
-                {(() => {
-                  if (showIdleBots) {
-                    return t("botGraph.liveHideIdleBots", { count: omittedIdleBotsCount });
-                  }
-                  if (idleBotNames) {
-                    return t("botGraph.liveFooterIdleBotsNamed", {
-                      names: idleBotNames,
-                      count: omittedIdleBotsCount,
-                    });
-                  }
-                  return t("botGraph.liveFooterIdleBots", { count: omittedIdleBotsCount });
-                })()}
-              </Text>
-            </Pressable>
+                <Text style={{ fontSize: 11, fontWeight: "500", color: readableAccentOnSurface1 }}>
+                  {t("botGraph.liveFooterTriggerViewAll")}
+                </Text>
+              </Pressable>
+            </View>
           ) : null}
         </View>
       ) : null}
@@ -2104,10 +2368,9 @@ export function BotGraphLiveView({
                   statusText = t("botGraph.liveStatusRunning");
                 }
                 const botShortLabel = getBotDisplayShortLabel(bot, fallbackBotLabel);
-                const outKind = resolveOutgoingSummaryKind(bot.outgoingSummary);
-                const outText = formatOutgoingSummaryLabel(bot.outgoingSummary, outgoingFormatters);
-                const isBlockedOut =
-                  outKind === "blocked" && (bot.outgoingSummary?.blockedCount ?? 0) > 0;
+                const botOutgoing = resolveBotOutgoing(bot);
+                const outText = botOutgoing?.text ?? null;
+                const isBlockedOut = botOutgoing?.isBlocked ?? false;
                 return (
                   <Pressable
                     key={bot.nodeKey}
@@ -2664,14 +2927,64 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     fontVariant: ["tabular-nums"],
   },
+  graphFooterWrap: {
+    borderTopWidth: 1,
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
   graphFooter: {
     flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
     gap: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderTopWidth: 1,
+  },
+  layerLegendGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    marginLeft: 4,
+  },
+  triggerFooterGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  triggerSummaryCard: {
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  triggerSummaryHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  triggerSummaryChips: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  triggerMetricPill: {
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  triggerReasonsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  triggerJumpLink: {
+    alignSelf: "flex-start",
+    paddingVertical: 2,
   },
   footerPrefix: {
     fontSize: 11,

@@ -557,12 +557,15 @@ describe("PR-B Live Redesign", () => {
       expect(tasksText).toContain("12");
       expect(tasksText).toContain("15");
 
-      // Footer hiddenSummary pills: expand idle bots -> CMO & Curator appear
+      // Footer hiddenSummary pills (duplicate idle-bots entry removed; top-right toggle is canonical)
       expect(findByTestIdUnique(tree.root, "bot-live-footer-triggers")).toBeDefined();
       expect(findByTestIdUnique(tree.root, "bot-live-footer-empty-ws")).toBeDefined();
+      expect(
+        tree.root.findAll((n) => n.props?.testID === "bot-live-footer-idle-bots"),
+      ).toHaveLength(0);
       await act(async () => {
         (
-          findByTestIdUnique(tree.root, "bot-live-footer-idle-bots").props as {
+          findByTestIdUnique(tree.root, "bot-live-idle-bots-toggle").props as {
             onPress: () => void;
           }
         ).onPress();

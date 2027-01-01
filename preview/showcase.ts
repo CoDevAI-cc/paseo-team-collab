@@ -9766,7 +9766,7 @@ function buildShowcaseBotTopologyCommandCenterV3(
       pendingConfirmTaskCount: 1,
       waitingPermissionCount: 0,
       activeThreadCount: 4,
-      needsReplyThreadCount: 0,
+      needsReplyThreadCount: 1,
       threadSummaries: [],
       extraThreads: [],
       primaryThreadId: "thr-cc-cto-1",
@@ -9849,7 +9849,7 @@ function buildShowcaseBotTopologyCommandCenterV3(
       pendingConfirmTaskCount: 0,
       waitingPermissionCount: 0,
       activeThreadCount: 1,
-      needsReplyThreadCount: 0,
+      needsReplyThreadCount: 1,
       threadSummaries: [],
       extraThreads: [],
       primaryThreadId: "thr-cc-cmo-1",
@@ -9953,7 +9953,7 @@ function buildShowcaseBotTopologyCommandCenterV3(
       ownerBotId: "acme-cto",
       ownerName: "CTO",
       agentCount: 3,
-      runningCount: 2,
+      runningCount: 0,
       archivedCount: 1,
     },
     {
@@ -9963,7 +9963,7 @@ function buildShowcaseBotTopologyCommandCenterV3(
       ownerBotId: "acme-cto",
       ownerName: "CTO",
       agentCount: 3,
-      runningCount: 1,
+      runningCount: 0,
       archivedCount: 0,
     },
     {
@@ -9993,7 +9993,7 @@ function buildShowcaseBotTopologyCommandCenterV3(
       ownerBotId: "acme-ops",
       ownerName: "OPS",
       agentCount: 3,
-      runningCount: 0,
+      runningCount: 2,
       archivedCount: 1,
     },
     {
@@ -10084,6 +10084,8 @@ function buildShowcaseBotTopologyCommandCenterV3(
       let runtimeStatus: "running" | "failed" | "waiting_permission" | "idle" = "idle";
       if (ws.id === "ws-cc-05" && idx === 0) {
         runtimeStatus = "failed";
+      } else if (ws.id === "ws-cc-05" && (idx === 1 || idx === 2)) {
+        runtimeStatus = "running";
       } else if (ws.id === "ws-cc-02" && idx === 1) {
         runtimeStatus = "waiting_permission";
       } else if (idx < ws.runningCount) {
@@ -10556,7 +10558,7 @@ function buildShowcaseBotTopologyCommandCenterV3(
     },
   ];
 
-  const threads: NonNullable<BotGraphTopologyPayload["threads"]> = [
+  const baseThreads: NonNullable<BotGraphTopologyPayload["threads"]> = [
     {
       nodeKey: "thread:thr-cc-ops-1",
       threadId: "thr-cc-ops-1",
@@ -10620,64 +10622,150 @@ function buildShowcaseBotTopologyCommandCenterV3(
       isExpanded: true,
       relatedRootTaskIds: ["tsk_cc_03"],
     },
+    {
+      nodeKey: "thread:thr-cc-cto-1",
+      threadId: "thr-cc-cto-1",
+      botId: "acme-cto",
+      agentId: "ag-cc-cto-main",
+      title: "Approve token contrast audit",
+      kind: "human",
+      isPrimary: true,
+      lifecycleState: "active",
+      runtimeStatus: "needs_input",
+      needsReply: true,
+      triggerSource: "member",
+      waitingSince: pastIso(38),
+      waitingDurationMs: 38 * 60_000,
+      lastActivityAt: pastIso(28),
+      taskCount: 1,
+      outboundCount: 1,
+      foldedTaskCount: 0,
+      isExpanded: true,
+      relatedRootTaskIds: ["tsk_cc_05"],
+    },
+    {
+      nodeKey: "thread:thr-cc-cmo-1",
+      threadId: "thr-cc-cmo-1",
+      botId: "acme-cmo",
+      agentId: "ag-cc-cmo-main",
+      title: "Review changelog wording",
+      kind: "human",
+      isPrimary: true,
+      lifecycleState: "active",
+      runtimeStatus: "needs_input",
+      needsReply: true,
+      triggerSource: "member",
+      waitingSince: pastIso(92),
+      waitingDurationMs: 92 * 60_000,
+      lastActivityAt: pastIso(65),
+      taskCount: 1,
+      outboundCount: 0,
+      foldedTaskCount: 0,
+      isExpanded: true,
+      relatedRootTaskIds: ["tsk_cc_11"],
+    },
+  ];
+  const threadOwnerPool = [
+    { botId: "acme-ops", agentId: "ag-cc-ops-main" },
+    { botId: "acme-cto", agentId: "ag-cc-cto-main" },
+    { botId: "acme-coo", agentId: "ag-cc-coo-main" },
+    { botId: "acme-cmo", agentId: "ag-cc-cmo-main" },
+    { botId: "acme-curator", agentId: "ag-cc-cur-main" },
+  ] as const;
+  const generatedThreads: NonNullable<BotGraphTopologyPayload["threads"]> = Array.from(
+    { length: 91 },
+    (_, idx) => {
+      const owner = threadOwnerPool[idx % threadOwnerPool.length]!;
+      const num = idx + 6;
+      const threadId = `thr-cc-gen-${String(num).padStart(2, "0")}`;
+      const isSchedule = idx % 4 === 0;
+      const isDelegation = !isSchedule && idx % 3 === 0;
+      let kind: "human" | "delegation" | "schedule" = "human";
+      let triggerSource: "member" | "delegation" | "schedule" = "member";
+      if (isSchedule) {
+        kind = "schedule";
+        triggerSource = "schedule";
+      } else if (isDelegation) {
+        kind = "delegation";
+        triggerSource = "delegation";
+      }
+      return {
+        nodeKey: `thread:${threadId}`,
+        threadId,
+        botId: owner.botId,
+        agentId: owner.agentId,
+        title: `Follow-up thread #${num}`,
+        kind,
+        isPrimary: false,
+        lifecycleState: idx % 5 === 0 ? "ready_to_archive" : "active",
+        runtimeStatus: idx === 1 || idx === 2 ? "running" : "idle",
+        needsReply: false,
+        triggerSource,
+        waitingSince: null,
+        waitingDurationMs: null,
+        lastActivityAt: pastIso(100 + idx * 12),
+        taskCount: idx % 2,
+        outboundCount: 0,
+        foldedTaskCount: 0,
+        isExpanded: false,
+        relatedRootTaskIds: [],
+      };
+    },
+  );
+  const threads: NonNullable<BotGraphTopologyPayload["threads"]> = [
+    ...baseThreads,
+    ...generatedThreads,
   ];
 
-  const allTriggers: BotGraphTopologyPayload["triggers"] = [
-    {
-      nodeKey: "trig:schedule:acme-ops:task_reconcile",
-      kind: "schedule",
-      sourceKind: "task_reconcile",
-      triggerId: "task_reconcile",
-      name: "task_reconcile",
-      label: "task_reconcile",
-      botId: "acme-ops",
-      botName: "OPS",
-      schedule: "every 5m",
+  const opsBot = bots.find((b) => b.botId === "acme-ops");
+  if (opsBot) {
+    const opsThreads = threads
+      .filter((thr) => thr.botId === "acme-ops")
+      .map((thr) => ({
+        threadId: thr.threadId,
+        botId: thr.botId,
+        agentId: thr.agentId,
+        title: thr.title,
+        kind: thr.kind,
+        lifecycleState: thr.lifecycleState,
+        runtimeStatus: thr.runtimeStatus,
+        isPrimary: thr.isPrimary,
+        needsReply: thr.needsReply,
+        waitingSince: thr.waitingSince,
+        waitingDurationMs: thr.waitingDurationMs,
+        lastActivityAt: thr.lastActivityAt,
+      }));
+    opsBot.activeThreadCount = opsThreads.length;
+    opsBot.needsReplyThreadCount = opsThreads.filter((thr) => thr.needsReply).length;
+    opsBot.threadSummaries = opsThreads.slice(0, 5);
+    opsBot.extraThreads = opsThreads.slice(5);
+  }
+
+  const allTriggers: BotGraphTopologyPayload["triggers"] = Array.from({ length: 29 }, (_, idx) => {
+    const owner = threadOwnerPool[idx % threadOwnerPool.length]!;
+    const num = idx + 1;
+    const isEvent = idx % 6 === 5;
+    const isAnomaly = idx === 2 || idx === 8 || idx === 14 || idx === 21;
+    const botShort = owner.botId.replace("acme-", "").toUpperCase();
+    return {
+      nodeKey: `trig:${isEvent ? "event" : "schedule"}:${owner.botId}:sch_${String(num).padStart(2, "0")}`,
+      kind: isEvent ? "event" : "schedule",
+      sourceKind: isEvent ? "event" : "schedule",
+      triggerId: `trig_${String(num).padStart(2, "0")}`,
+      name: isEvent ? `Event hook #${num}` : `Scheduled check #${num}`,
+      label: isEvent ? `Event hook #${num} (${botShort})` : `Scheduled check #${num} (${botShort})`,
+      botId: owner.botId,
+      botName: botShort,
+      schedule: isEvent ? null : `*/${((idx % 4) + 1) * 15} * * * *`,
       enabled: true,
-      status: "active",
-      activeTaskCount: 0,
-      recentRunCount: 20,
-      runs: 20,
-      lastRunAt: pastIso(4),
-      lastRunStatus: "completed",
-    },
-    {
-      nodeKey: "trig:schedule:acme-cto:sch_ci",
-      kind: "schedule",
-      sourceKind: "schedule",
-      triggerId: "sch_ci",
-      name: "CI stability scan",
-      label: "CI stability scan (CTO)",
-      botId: "acme-cto",
-      botName: "CTO",
-      schedule: "*/30 * * * *",
-      enabled: true,
-      status: "active",
-      activeTaskCount: 0,
-      recentRunCount: 12,
-      runs: 12,
-      lastRunAt: pastIso(10),
-      lastRunStatus: "completed",
-    },
-    {
-      nodeKey: "trig:schedule:acme-ops:sch_guard",
-      kind: "schedule",
-      sourceKind: "schedule",
-      triggerId: "sch_guard",
-      name: "Staging health probe",
-      label: "Staging health probe (OPS)",
-      botId: "acme-ops",
-      botName: "OPS",
-      schedule: "*/15 * * * *",
-      enabled: true,
-      status: "active",
-      activeTaskCount: 0,
-      recentRunCount: 24,
-      runs: 24,
-      lastRunAt: pastIso(3),
-      lastRunStatus: "completed",
-    },
-  ];
+      status: isAnomaly ? "warning" : "active",
+      activeTaskCount: isAnomaly ? 1 : 0,
+      recentRunCount: 8 + (idx % 10),
+      runs: 8 + (idx % 10),
+      lastRunAt: pastIso(5 + idx * 9),
+      lastRunStatus: isAnomaly ? "failed" : "completed",
+    };
+  });
 
   const visibleWorkspaces = workspaceGroups.filter((ws) => ws.activeAgents.length > 0);
   const emptyWorkspaces = workspaceGroups.filter((ws) => ws.activeAgents.length === 0);
@@ -10688,8 +10776,8 @@ function buildShowcaseBotTopologyCommandCenterV3(
     generatedAt,
     mode: effectiveMode,
     includeHidden: options.includeHidden ?? false,
-    needsReplyBotCount: 2,
-    needsReplyThreadCount: 3,
+    needsReplyBotCount: 4,
+    needsReplyThreadCount: 5,
     truncated: {
       tasks: true,
       dispatches: true,
@@ -10698,26 +10786,30 @@ function buildShowcaseBotTopologyCommandCenterV3(
       taskEvents: false,
     },
     droppedCounts: {
-      tasks: 42,
-      dispatches: 128,
+      tasks: 420,
+      dispatches: 1280,
       delegations: 0,
-      triggerRuns: 315,
+      triggerRuns: 2420,
       taskEvents: 0,
     },
     droppedActiveCount: 0,
-    triggerRunSummary: {
-      total: 371,
-      succeeded: 356,
-      failed: 9,
-      unsettled: 2,
-      fallbackCount: 4,
-      topFallbackReasons: [
-        { reason: "rate_limit_backoff", count: 3 },
-        { reason: "provider_timeout_retry", count: 1 },
-      ],
-    },
+    ...(isLive
+      ? {}
+      : {
+          triggerRunSummary: {
+            total: 371,
+            succeeded: 356,
+            failed: 9,
+            unsettled: 2,
+            fallbackCount: 4,
+            topFallbackReasons: [
+              { reason: "rate_limit_backoff", count: 3 },
+              { reason: "provider_timeout_retry", count: 1 },
+            ],
+          },
+        }),
     commandCenterSummary: {
-      rootThreads: { total: 12, settled: 9, active: 3, needsReply: 3 },
+      rootThreads: { total: 96, settled: 91, active: 5, needsReply: 5 },
       rootTasks: { total: 16, done: 7, inProgress: 4, pendingConfirm: 3, blocked: 2, cancelled: 0 },
       subtasks: { total: 43, done: 31, inProgress: 7, pendingConfirm: 3, blocked: 2, cancelled: 0 },
       crossBotOwnership: [
@@ -10748,13 +10840,13 @@ function buildShowcaseBotTopologyCommandCenterV3(
         lifecycleSummary: {
           totalBots: 5,
           runningBots: 2,
-          needsReplyBots: 2,
-          needsReplyBotCount: 2,
-          needsReplyThreadCount: 3,
+          needsReplyBots: 1,
+          needsReplyBotCount: 4,
+          needsReplyThreadCount: 5,
           waitingPermissionBots: 0,
           errorBots: 0,
           pausedBots: 0,
-          idleBots: 1,
+          idleBots: 2,
         },
       },
     ],
@@ -10819,7 +10911,7 @@ function buildShowcaseBotTopologyCommandCenterV3(
     foldedThreadCount: 0,
     foldedTaskCount: 0,
     hiddenSummary: {
-      omittedTriggers: 1,
+      omittedTriggers: allTriggers.length,
       omittedEmptyWorkspaces: emptyWorkspaces.length,
       omittedIdleBots: 0,
     },

@@ -550,6 +550,90 @@ export function BotTriggersTabView({
         theme={theme}
         testID="bot-triggers-truncated-banner"
       />
+      {topology?.triggerRunSummary ? (
+        <View
+          testID="bot-triggers-run-summary-bar"
+          style={[
+            styles.summaryStrip,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Text
+            style={{
+              fontSize: 12,
+              fontWeight: "600",
+              color: theme.colors.foreground,
+            }}
+          >
+            {t("botGraph.liveFooterTriggerSummaryTitle")}
+          </Text>
+          <Text
+            style={{
+              fontSize: 11,
+              color:
+                topology.triggerRunSummary.failed > 0
+                  ? theme.colors.statusDanger
+                  : theme.colors.foregroundMuted,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {t("botGraph.liveFooterTriggerFailed", { count: topology.triggerRunSummary.failed })}
+          </Text>
+          <Text
+            style={{
+              fontSize: 11,
+              color:
+                topology.triggerRunSummary.fallbackCount > 0
+                  ? theme.colors.statusWarning
+                  : theme.colors.foregroundMuted,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {t("botGraph.liveFooterTriggerFallback", {
+              count: topology.triggerRunSummary.fallbackCount,
+            })}
+          </Text>
+          <Text
+            style={{
+              fontSize: 11,
+              color: theme.colors.foregroundMuted,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {t("botGraph.liveFooterTriggerSucceeded", {
+              count: topology.triggerRunSummary.succeeded,
+            })}
+          </Text>
+          {topology.triggerRunSummary.unsettled > 0 ? (
+            <Text
+              style={{
+                fontSize: 11,
+                color: theme.colors.foregroundMuted,
+                fontVariant: ["tabular-nums"],
+              }}
+            >
+              {t("botGraph.liveFooterTriggerUnsettled", {
+                count: topology.triggerRunSummary.unsettled,
+              })}
+            </Text>
+          ) : null}
+          {topology.triggerRunSummary.topFallbackReasons.map((entry) => (
+            <Text
+              key={entry.reason}
+              style={{
+                fontSize: 11,
+                color: theme.colors.foregroundMuted,
+                fontVariant: ["tabular-nums"],
+              }}
+            >
+              {`${entry.reason} ×${entry.count}`}
+            </Text>
+          ))}
+        </View>
+      ) : null}
       {errorMsg ? <ErrorInlineBanner message={errorMsg} theme={theme} onRetry={onRetry} /> : null}
       {loading && !topology ? <Loading /> : null}
 
@@ -1569,6 +1653,16 @@ const styles = StyleSheet.create({
   tabRoot: {
     flex: 1,
     gap: 12,
+  },
+  summaryStrip: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 10,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
   },
   inlineToolbar: {
     flexDirection: "row",
