@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Platform } from "react-native";
+import { sanitizeRelatedPrUrl } from "../shared/contracts.js";
 import * as PaseoPluginClient from "@getpaseo/plugin/client";
 import type { SettingsState } from "@getpaseo/plugin/client";
 import {
@@ -355,6 +356,69 @@ export function removeSessionStorageItem(key: string): void {
   } catch {
     // Ignore storage removal errors in restricted webviews/sandboxes
   }
+}
+
+export function readLocalStorageItem(key: string): string | null {
+  const storage = getWebLocalStorage();
+  if (!storage) {
+    return null;
+  }
+  try {
+    return storage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function writeLocalStorageItem(key: string, value: string): boolean {
+  const storage = getWebLocalStorage();
+  if (!storage || typeof storage.setItem !== "function") {
+    return false;
+  }
+  try {
+    storage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function renderWebSafeExternalLink(params: {
+  href: string;
+  children: React.ReactNode;
+  testID?: string;
+  accessibilityLabel?: string;
+  style?: Record<string, unknown>;
+  onPressFallback?: () => void;
+}): React.ReactElement | null {
+  if (Platform.OS !== "web") {
+    return null;
+  }
+  const safeHref = sanitizeRelatedPrUrl(params.href);
+  if (!safeHref) {
+    return null;
+  }
+  return React.createElement(
+    "a",
+    {
+      href: safeHref,
+      target: "_blank",
+      rel: "noopener noreferrer",
+      ...(params.testID ? { "data-testid": params.testID } : {}),
+      ...(params.accessibilityLabel ? { "aria-label": params.accessibilityLabel } : {}),
+      style: {
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 4,
+        textDecoration: "none",
+        ...params.style,
+      },
+      onClick: (ev: { stopPropagation?: () => void }) => {
+        ev?.stopPropagation?.();
+      },
+    },
+    params.children,
+  );
 }
 
 export function normalizeMemberId(raw: unknown): string | null {

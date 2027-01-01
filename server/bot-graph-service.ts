@@ -18,6 +18,7 @@ import {
   deriveBotTaskThreadLifecycleState,
   filterTopologyEdgesByHistoryToggle,
   foldArchivedAgentsByWorkspace,
+  formatLiveTopologyEdgeKey,
   hasBotTaskPendingPermission,
   isBareTopologyId,
   isBareWorkspaceId,
@@ -28,6 +29,8 @@ import {
   OfficeRoomPresenceSchema,
   pickLaterIsoTimestamp,
   resolveBotThreadKind,
+  sanitizeRelatedPrUrl,
+  sanitizeThreadReplySnippet,
   sortBotGraphThreadSummaries,
   sortBotGraphTopologyThreads,
   summarizeMemberBotLifecycle,
@@ -1783,6 +1786,54 @@ export class BotGraphService {
       }
     }
 
+    // Batched read-only enrichment for thread summaries (origin, edgeKey, waitingOn, snippet, PR URL).
+    // Uses chunked IN (...) queries so 96+ threads never trigger N+1 SQL reads.
+    const inboundDelegationsByThread = new Map<
+      string,
+      ReturnType<BotMemoryStore["listDelegationsForThreads"]>
+    >();
+    const outboundDelegationsByThread = new Map<
+      string,
+      ReturnType<BotMemoryStore["listDelegationsForThreads"]>
+    >();
+    if (
+      allActiveVisibleThreadIds.length > 0 &&
+      typeof this.memoryStore.listDelegationsForThreads === "function"
+    ) {
+      const threadDelegations =
+        this.memoryStore.listDelegationsForThreads(allActiveVisibleThreadIds);
+      for (const del of threadDelegations) {
+        if (del.botThreadId && activeVisibleThreadIdSet.has(del.botThreadId)) {
+          const list = inboundDelegationsByThread.get(del.botThreadId) ?? [];
+          list.push(del);
+          inboundDelegationsByThread.set(del.botThreadId, list);
+        }
+        if (del.callerThreadId && activeVisibleThreadIdSet.has(del.callerThreadId)) {
+          const list = outboundDelegationsByThread.get(del.callerThreadId) ?? [];
+          list.push(del);
+          outboundDelegationsByThread.set(del.callerThreadId, list);
+        }
+      }
+    }
+    const allLinkedTaskIds: string[] = [];
+    for (const list of tasksByVisibleThreadId.values()) {
+      for (const task of list) {
+        allLinkedTaskIds.push(task.taskId);
+      }
+    }
+    const latestEventByTaskId =
+      allLinkedTaskIds.length > 0 &&
+      typeof this.memoryStore.listLatestTaskEventsForTasks === "function"
+        ? this.memoryStore.listLatestTaskEventsForTasks(allLinkedTaskIds)
+        : new Map();
+
+    const getVisibleBotDisplayLabel = (targetBotId: string | null | undefined): string | null => {
+      if (!targetBotId || !visibleBotIdSet.has(targetBotId)) return null;
+      const def = visibleBotMap.get(targetBotId);
+      if (!def) return null;
+      return def.shortName?.trim() || def.name.trim() || def.id;
+    };
+
     for (const bot of visibleBots) {
       const threads = threadsByVisibleBot.get(bot.id) ?? [];
       const readerKey = resolveBotReaderKey(bot, params.actorMemberId);
@@ -1852,6 +1903,142 @@ export class BotGraphService {
         const lastActivityAt =
           pickLaterIsoTimestamp(thr.lastActivityAt, live?.lastActivityAt) ?? thr.lastActivityAt;
 
+        const thrTasks = tasksByVisibleThreadId.get(thr.threadId) ?? [];
+        const inboundDels = inboundDelegationsByThread.get(thr.threadId) ?? [];
+        const outboundDels = outboundDelegationsByThread.get(thr.threadId) ?? [];
+
+        // Derive originBotId strictly from real caller columns (never expose hidden/self bot IDs).
+        let originBotId: string | null = null;
+        for (const del of inboundDels) {
+          if (del.callerBotId && del.callerBotId !== thr.botId) {
+            if (visibleBotIdSet.has(del.callerBotId)) {
+              originBotId = del.callerBotId;
+            }
+            break;
+          }
+        }
+        if (!originBotId && thr.sourceAgentRef) {
+          const refBotId = threadAgentToBotId.get(thr.sourceAgentRef);
+          if (refBotId && refBotId !== thr.botId && visibleBotIdSet.has(refBotId)) {
+            originBotId = refBotId;
+          }
+        }
+        if (!originBotId) {
+          for (const task of thrTasks) {
+            if (task.requesterKind === "bot") {
+              const reqBotId = extractBotIdFromRequester(task.requesterId);
+              if (reqBotId && reqBotId !== thr.botId && visibleBotIdSet.has(reqBotId)) {
+                originBotId = reqBotId;
+                break;
+              }
+            }
+          }
+        }
+
+        // Derive originMemberId strictly from bot_threads.created_by_member_id, visible delegation actor, or task requester.
+        let originMemberId: string | null = thr.createdByMemberId?.trim() || null;
+        if (!originMemberId) {
+          for (const del of inboundDels) {
+            if (
+              del.callerBotId &&
+              del.callerBotId !== thr.botId &&
+              !visibleBotIdSet.has(del.callerBotId)
+            ) {
+              continue;
+            }
+            if (del.actorMemberId?.trim()) {
+              originMemberId = del.actorMemberId.trim();
+              break;
+            }
+          }
+        }
+        if (!originMemberId) {
+          for (const task of thrTasks) {
+            if (task.requesterKind === "member" && task.requesterId?.trim()) {
+              originMemberId = task.requesterId.trim();
+              break;
+            }
+          }
+        }
+
+        // Reuse canonical live edge key format (`<from>-><to>:a`) shared with client/bot-graph-live-model.ts.
+        let edgeKey: string | null = null;
+        if (originBotId) {
+          edgeKey = formatLiveTopologyEdgeKey(`bot:${originBotId}`, `bot:${thr.botId}`, false);
+        } else if (originMemberId) {
+          edgeKey = formatLiveTopologyEdgeKey(
+            `member:${originMemberId}`,
+            `bot:${thr.botId}`,
+            false,
+          );
+        }
+
+        // Derive waitingOnLabel only when a real waiting/blocked/upstream relationship exists.
+        let waitingOnLabel: string | null = null;
+        const activeOutboundDel = outboundDels.find((del) => isDelegationActiveStatus(del.status));
+        if (activeOutboundDel) {
+          waitingOnLabel =
+            getVisibleBotDisplayLabel(activeOutboundDel.botId) ??
+            (visibleBotIdSet.has(activeOutboundDel.botId)
+              ? activeOutboundDel.botName?.trim() || null
+              : null);
+        } else if (runtimeStatus === "delegation_waiting") {
+          waitingOnLabel = getVisibleBotDisplayLabel(originBotId);
+        } else if (runtimeStatus === "waiting_permission") {
+          const permMemberId = originMemberId || bot.ownerMemberId;
+          waitingOnLabel = permMemberId ? (rosterNameById.get(permMemberId) ?? permMemberId) : null;
+        } else if (needsReply || runtimeStatus === "needs_input") {
+          waitingOnLabel =
+            getVisibleBotDisplayLabel(originBotId) ??
+            (originMemberId ? (rosterNameById.get(originMemberId) ?? originMemberId) : null);
+        } else {
+          const blockedTask = thrTasks.find((tk) => tk.status === "blocked");
+          if (blockedTask) {
+            const unmetBot = blockedTask.unmetDependencies
+              .map((dep) => {
+                const depRow = getVisibleTaskRow(dep.taskId);
+                return depRow ? getVisibleBotDisplayLabel(depRow.ownerBotId) : null;
+              })
+              .find((lbl): lbl is string => Boolean(lbl));
+            waitingOnLabel = unmetBot ?? getVisibleBotDisplayLabel(originBotId);
+          }
+        }
+
+        // Derive lastReplySnippet from latest non-empty delegation result_summary, fallback to latest task event summary.
+        let rawSnippet: string | null = null;
+        for (const del of inboundDels) {
+          if (del.resultSummary && del.resultSummary.trim()) {
+            rawSnippet = del.resultSummary;
+            break;
+          }
+        }
+        if (!rawSnippet && thrTasks.length > 0) {
+          let latestAt = "";
+          for (const tk of thrTasks) {
+            const ev = latestEventByTaskId.get(tk.taskId);
+            if (ev?.summary?.trim() && (!latestAt || ev.createdAt > latestAt)) {
+              latestAt = ev.createdAt;
+              rawSnippet = ev.summary;
+            }
+          }
+        }
+        const lastReplySnippet = sanitizeThreadReplySnippet(rawSnippet);
+
+        // Extract relatedPrUrl strictly from hydrated bot_task_deliverables with kind === "pr", validated as safe http/https URL.
+        let relatedPrUrl: string | null = null;
+        for (const tk of thrTasks) {
+          const deliverables = tk.deliverables ?? [];
+          for (const deliv of deliverables) {
+            if (deliv.kind !== "pr") continue;
+            const safeUrl = sanitizeRelatedPrUrl(deliv.ref);
+            if (safeUrl) {
+              relatedPrUrl = safeUrl;
+              break;
+            }
+          }
+          if (relatedPrUrl) break;
+        }
+
         const summary: BotGraphBotThreadSummary = {
           threadId: thr.threadId,
           botId: thr.botId,
@@ -1865,6 +2052,12 @@ export class BotGraphService {
           waitingSince,
           waitingDurationMs,
           lastActivityAt,
+          ...(originMemberId ? { originMemberId } : {}),
+          ...(originBotId ? { originBotId } : {}),
+          ...(edgeKey ? { edgeKey } : {}),
+          ...(waitingOnLabel ? { waitingOnLabel } : {}),
+          ...(lastReplySnippet ? { lastReplySnippet } : {}),
+          ...(relatedPrUrl ? { relatedPrUrl } : {}),
         };
         threadSummaryById.set(thr.threadId, summary);
         return summary;

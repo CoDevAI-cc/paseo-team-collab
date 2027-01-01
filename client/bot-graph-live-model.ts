@@ -1,4 +1,5 @@
 import {
+  formatLiveTopologyEdgeKey,
   inferOrgArchetype,
   isBareTopologyId,
   isBareWorkspaceId,
@@ -159,6 +160,22 @@ export interface LiveGraphLayout {
   readonly botRects: readonly LiveGraphNodeRect[];
   readonly workspaceRects: readonly LiveGraphNodeRect[];
   readonly edgePaths: readonly LiveGraphEdgePath[];
+}
+
+export function formatTriggerFallbackReasonLabel(
+  reason: string,
+  t: (
+    key:
+      | "botGraph.fallbackReasonRateLimitBackoff"
+      | "botGraph.fallbackReasonProviderTimeoutRetry"
+      | "botGraph.fallbackReasonRedacted",
+  ) => string,
+): string {
+  const norm = reason.trim().toLowerCase();
+  if (norm === "rate_limit_backoff") return t("botGraph.fallbackReasonRateLimitBackoff");
+  if (norm === "provider_timeout_retry") return t("botGraph.fallbackReasonProviderTimeoutRetry");
+  if (norm === "redacted") return t("botGraph.fallbackReasonRedacted");
+  return reason;
 }
 
 export function sanitizeLiveText(raw: string | null | undefined): string {
@@ -1313,7 +1330,7 @@ export function computeLiveGraphLayout(params: {
     const toKey = resolveLiveNodeKey(edge.toNodeKey);
     if (!fromKey || !toKey || fromKey === toKey) return;
 
-    const pairKey = `${fromKey}->${toKey}:${isHist ? "h" : "a"}`;
+    const pairKey = formatLiveTopologyEdgeKey(fromKey, toKey, isHist);
     const existing = bucketMap.get(pairKey);
     if (existing) {
       existing.count += Math.max(1, edge.count);

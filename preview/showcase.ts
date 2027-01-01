@@ -10768,43 +10768,126 @@ function buildShowcaseBotTopologyCommandCenterV3(
     ...generatedThreads,
   ];
 
-  const opsBot = bots.find((b) => b.botId === "acme-ops");
-  if (opsBot) {
-    const opsThreads = threads
-      .filter((thr) => thr.botId === "acme-ops")
-      .map((thr) => ({
-        threadId: thr.threadId,
-        botId: thr.botId,
-        agentId: thr.agentId,
-        title: thr.title,
-        kind: thr.kind,
-        lifecycleState: thr.lifecycleState,
-        runtimeStatus: thr.runtimeStatus,
-        isPrimary: thr.isPrimary,
-        needsReply: thr.needsReply,
-        waitingSince: thr.waitingSince,
-        waitingDurationMs: thr.waitingDurationMs,
-        lastActivityAt: thr.lastActivityAt,
-      }));
-    opsBot.activeThreadCount = opsThreads.length;
-    opsBot.needsReplyThreadCount = opsThreads.filter((thr) => thr.needsReply).length;
-    opsBot.threadSummaries = opsThreads.slice(0, 5);
-    opsBot.extraThreads = opsThreads.slice(5);
-  }
+  const enrichThreadSummary = (
+    thr: NonNullable<BotGraphTopologyPayload["threads"]>[number],
+    idx: number,
+  ) => {
+    let originMemberId: string | null = "acme-owner";
+    let originBotId: string | null = null;
+    let edgeKey: string | null = null;
+    let waitingOnLabel: string | null = null;
+    let lastReplySnippet: string | null = null;
+    let relatedPrUrl: string | null = null;
 
+    if (thr.threadId === "thr-cc-ops-1") {
+      originBotId = "acme-coo";
+      edgeKey = "bot:acme-coo->bot:acme-ops:a";
+      waitingOnLabel = "COO";
+      lastReplySnippet = "Staging blueprint import awaits token rotation approval before cutover.";
+      relatedPrUrl = "https://github.com/acme-corp/platform-hub/pull/412";
+    } else if (thr.threadId === "thr-cc-coo-1") {
+      originMemberId = "acme-owner";
+      edgeKey = "member:acme-owner->bot:acme-coo:a";
+      waitingOnLabel = "Maya Lin";
+      lastReplySnippet = "Release checklist passed smoke tests; confirm milestone rollout window.";
+      relatedPrUrl = "https://github.com/acme-corp/atlas-shell/pull/188";
+    } else if (thr.threadId === "thr-cc-cto-1") {
+      originBotId = "acme-coo";
+      edgeKey = "bot:acme-coo->bot:acme-cto:a";
+      waitingOnLabel = "COO";
+      lastReplySnippet = "WCAG AA contrast audit reached 4.7:1 on light and dark drawer tabs.";
+      relatedPrUrl = "https://github.com/acme-corp/atlas-shell/pull/204";
+    } else if (thr.threadId === "thr-cc-cmo-1") {
+      originMemberId = "acme-owner";
+      edgeKey = "member:acme-owner->bot:acme-cmo:a";
+      waitingOnLabel = "Maya Lin";
+      lastReplySnippet = "Drafted concise release notes covering drawer tabs and edge filters.";
+    } else if (thr.botId === "acme-ops" && thr.kind === "delegation") {
+      originBotId = "acme-coo";
+      edgeKey = "bot:acme-coo->bot:acme-ops:a";
+      if (thr.runtimeStatus === "delegation_waiting") {
+        waitingOnLabel = "COO";
+        lastReplySnippet = "Waiting on staging secret rotation confirmation from COO.";
+      } else if (thr.runtimeStatus === "running") {
+        lastReplySnippet = "Health probe running across blue-green staging endpoints.";
+        relatedPrUrl = "https://github.com/acme-corp/ops-runner/pull/97";
+      } else if (idx % 3 === 0) {
+        lastReplySnippet = "Verified rollout check and archived smoke test evidence.";
+      }
+    } else if (thr.botId === "acme-cto" && thr.kind === "delegation") {
+      originBotId = "acme-coo";
+      edgeKey = "bot:acme-coo->bot:acme-cto:a";
+      if (idx % 4 === 0) {
+        lastReplySnippet = "CI stability run green on Node 24 matrix; ready for sign-off.";
+        relatedPrUrl = "https://github.com/acme-corp/checkout-web/pull/315";
+      }
+    } else if (thr.botId === "acme-coo") {
+      originMemberId = "acme-owner";
+      edgeKey = "member:acme-owner->bot:acme-coo:a";
+    } else {
+      edgeKey = `member:acme-owner->bot:${thr.botId}:a`;
+    }
+
+    return {
+      threadId: thr.threadId,
+      botId: thr.botId,
+      agentId: thr.agentId,
+      title: thr.title,
+      kind: thr.kind,
+      lifecycleState: thr.lifecycleState,
+      runtimeStatus: thr.runtimeStatus,
+      isPrimary: thr.isPrimary,
+      needsReply: thr.needsReply,
+      waitingSince: thr.waitingSince,
+      waitingDurationMs: thr.waitingDurationMs,
+      lastActivityAt: thr.lastActivityAt,
+      ...(originMemberId ? { originMemberId } : {}),
+      ...(originBotId ? { originBotId } : {}),
+      ...(edgeKey ? { edgeKey } : {}),
+      ...(waitingOnLabel ? { waitingOnLabel } : {}),
+      ...(lastReplySnippet ? { lastReplySnippet } : {}),
+      ...(relatedPrUrl ? { relatedPrUrl } : {}),
+    };
+  };
+
+  const botIdsWithSummaries = ["acme-ops", "acme-coo", "acme-cto", "acme-cmo", "acme-curator"];
+  botIdsWithSummaries.forEach((targetBotId) => {
+    const targetBot = bots.find((b) => b.botId === targetBotId);
+    if (!targetBot) return;
+    const targetThreads = threads
+      .filter((thr) => thr.botId === targetBotId)
+      .map((thr, idx) => enrichThreadSummary(thr, idx));
+    targetBot.activeThreadCount = targetThreads.length;
+    targetBot.needsReplyThreadCount = targetThreads.filter((thr) => thr.needsReply).length;
+    targetBot.threadSummaries = targetThreads.slice(0, 5);
+    targetBot.extraThreads = targetThreads.slice(5);
+  });
+
+  // 29 total triggers (preserves PR-A scale invariant), with exactly 8 owned by acme-ops including 2 failed/anomaly entries.
+  const opsTriggerIndices = new Set([0, 5, 10, 15, 20, 24, 25, 28]);
   const allTriggers: BotGraphTopologyPayload["triggers"] = Array.from({ length: 29 }, (_, idx) => {
-    const owner = threadOwnerPool[idx % threadOwnerPool.length]!;
+    const owner = opsTriggerIndices.has(idx)
+      ? threadOwnerPool[0]!
+      : threadOwnerPool[((idx % (threadOwnerPool.length - 1)) + 1) % threadOwnerPool.length]!;
     const num = idx + 1;
     const isEvent = idx % 6 === 5;
-    const isAnomaly = idx === 2 || idx === 8 || idx === 14 || idx === 21;
+    const isAnomaly = idx === 5 || idx === 20 || idx === 8 || idx === 14;
     const botShort = owner.botId.replace("acme-", "").toUpperCase();
+    let triggerName = isEvent ? `Event hook #${num}` : `Scheduled check #${num}`;
+    let triggerLabel = isEvent
+      ? `Event hook #${num} (${botShort})`
+      : `Scheduled check #${num} (${botShort})`;
+    if (idx === 0) {
+      triggerName = "Staging health probe";
+      triggerLabel = `Staging health probe (${botShort})`;
+    }
     return {
       nodeKey: `trig:${isEvent ? "event" : "schedule"}:${owner.botId}:sch_${String(num).padStart(2, "0")}`,
       kind: isEvent ? "event" : "schedule",
       sourceKind: isEvent ? "event" : "schedule",
-      triggerId: `trig_${String(num).padStart(2, "0")}`,
-      name: isEvent ? `Event hook #${num}` : `Scheduled check #${num}`,
-      label: isEvent ? `Event hook #${num} (${botShort})` : `Scheduled check #${num} (${botShort})`,
+      triggerId: idx === 0 ? "sch_cc_ops_guard" : `trig_${String(num).padStart(2, "0")}`,
+      name: triggerName,
+      label: triggerLabel,
       botId: owner.botId,
       botName: botShort,
       schedule: isEvent ? null : `*/${((idx % 4) + 1) * 15} * * * *`,

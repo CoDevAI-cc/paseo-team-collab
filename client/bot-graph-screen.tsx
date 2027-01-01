@@ -34,7 +34,12 @@ import {
   type DispatchedBlockedThreadEntry,
   type PendingBlockedRetryEntry,
 } from "./bot-graph-blocked-drawer-body.js";
-import { BotGraphDetailDrawer, type BotGraphSelection } from "./bot-graph-detail-drawer.js";
+import {
+  BOT_GRAPH_DRAWER_DEFAULT_WIDTH,
+  BotGraphDetailDrawer,
+  type BotGraphSelection,
+} from "./bot-graph-detail-drawer.js";
+import type { BotGraphEdgeFilterState } from "./bot-graph-drawer-threads-section.js";
 import {
   computeLiveRunningAgentCount,
   extractLiveP0Items,
@@ -358,6 +363,9 @@ export function BotGraphScreen({
   const [focusRootTaskIds, setFocusRootTaskIds] = useState<string[]>(() => [...paramRootTaskIds]);
   const [pendingHighlightTaskId, setPendingHighlightTaskId] = useState<string | null>(paramTaskId);
   const [selection, setSelection] = useState<BotGraphSelection | null>(null);
+  const [edgeFilter, setEdgeFilter] = useState<BotGraphEdgeFilterState | null>(null);
+  const [drawerWidth, setDrawerWidth] = useState<number>(BOT_GRAPH_DRAWER_DEFAULT_WIDTH);
+  const tabRequestIdRef = useRef(0);
   const [drawerConfirmModalOpen, setDrawerConfirmModalOpen] = useState(false);
   const [pendingBlockedRetries, setPendingBlockedRetries] = useState<
     Record<string, PendingBlockedRetryEntry>
@@ -1498,11 +1506,28 @@ export function BotGraphScreen({
     }
     if (selection.kind === "bot") {
       const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
-      return fresh ? { kind: "bot", bot: fresh } : null;
+      return fresh
+        ? {
+            kind: "bot",
+            bot: fresh,
+            ...(selection.initialTab ? { initialTab: selection.initialTab } : {}),
+            ...(selection.tabRequestId !== undefined
+              ? { tabRequestId: selection.tabRequestId }
+              : {}),
+          }
+        : null;
     }
     if (selection.kind === "bot_schedules") {
       const fresh = activeDrawerTopology.bots.find((b) => b.nodeKey === selection.bot.nodeKey);
-      return fresh ? { kind: "bot_schedules", bot: fresh } : null;
+      return fresh
+        ? {
+            kind: "bot_schedules",
+            bot: fresh,
+            ...(selection.tabRequestId !== undefined
+              ? { tabRequestId: selection.tabRequestId }
+              : {}),
+          }
+        : null;
     }
     if (selection.kind === "bot_blocked") {
       const botPool = topology?.bots ?? activeDrawerTopology.bots;
@@ -1629,7 +1654,69 @@ export function BotGraphScreen({
     );
   }, [activeActorPendingRetries, resolvedSelection, topology?.tasks]);
 
+  const resolveEdgeNodeLabel = useCallback(
+    (nodeKey: string, topo: BotGraphTopologyPayload | null): string => {
+      if (!topo) return nodeKey;
+      const bot = topo.bots.find((b) => b.nodeKey === nodeKey);
+      if (bot) return bot.shortName?.trim() || bot.name;
+      const mem = topo.members.find((m) => m.nodeKey === nodeKey);
+      if (mem) return mem.name;
+      const thr = (topo.threads ?? []).find((item) => item.nodeKey === nodeKey);
+      if (thr) return thr.title;
+      const task = (topo.tasks ?? []).find((item) => item.nodeKey === nodeKey);
+      if (task) return task.title;
+      for (const wg of topo.workspaceGroups) {
+        if (wg.nodeKey === nodeKey) return wg.displayLabel || wg.name;
+      }
+      return nodeKey;
+    },
+    [],
+  );
+
+  const handleSelectWithEdgeFilter = useCallback(
+    (nextSel: BotGraphSelection) => {
+      if (nextSel.kind === "edge") {
+        const activeTopo = topologyRef.current ?? triggersTopology ?? archivedTopology ?? null;
+        const fromKey = nextSel.edge.fromNodeKey;
+        const toKey = nextSel.edge.toNodeKey;
+        let fromBotId: string | null = null;
+        let fromMemberId: string | null = null;
+        if (fromKey.startsWith("bot:")) {
+          fromBotId = fromKey.slice(4);
+        } else if (fromKey.startsWith("member:")) {
+          fromMemberId = fromKey.slice(7);
+        } else if (fromKey.startsWith("thread:")) {
+          const thr = (activeTopo?.threads ?? []).find((item) => item.nodeKey === fromKey);
+          if (thr) fromBotId = thr.botId;
+        }
+        setEdgeFilter({
+          edgeKey: nextSel.edge.edgeKey,
+          fromNodeKey: fromKey,
+          toNodeKey: toKey,
+          fromLabel: resolveEdgeNodeLabel(fromKey, activeTopo),
+          toLabel: resolveEdgeNodeLabel(toKey, activeTopo),
+          ...(fromBotId ? { fromBotId } : {}),
+          ...(fromMemberId ? { fromMemberId } : {}),
+          ...(nextSel.sourceEdges && nextSel.sourceEdges.length > 0
+            ? { sourceEdgeKeys: nextSel.sourceEdges.map((se) => se.edgeKey) }
+            : {}),
+        });
+      } else {
+        setEdgeFilter(null);
+      }
+      setSelection(nextSel);
+    },
+    [resolveEdgeNodeLabel, triggersTopology, archivedTopology],
+  );
+
   const wideDesktop = containerWidth >= 1100;
+  const drawerInset = wideDesktop && resolvedSelection ? drawerWidth + 16 : 0;
+
+  useEffect(() => {
+    if (!resolvedSelection && edgeFilter) {
+      setEdgeFilter(null);
+    }
+  }, [resolvedSelection, edgeFilter]);
   const isNarrowTopBar = layout.compact || containerWidth < 920;
   const isNativeCompact = Platform.OS !== "web" && layout.compact;
   const selectedKey = getSelectionKey(resolvedSelection);
@@ -3545,12 +3632,25 @@ export function BotGraphScreen({
                     topology={topology}
                     selectedKey={selectedKey}
                     containerWidth={
-                      wideDesktop && resolvedSelection ? containerWidth - 396 : containerWidth - 24
+                      wideDesktop && resolvedSelection
+                        ? containerWidth - drawerInset
+                        : containerWidth - 24
                     }
                     theme={theme}
-                    onSelect={(nextSel) => setSelection(nextSel)}
-                    onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
-                    onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
+                    onSelect={handleSelectWithEdgeFilter}
+                    onOpenBotSchedules={(bot) => {
+                      setEdgeFilter(null);
+                      tabRequestIdRef.current += 1;
+                      setSelection({
+                        kind: "bot_schedules",
+                        bot,
+                        tabRequestId: tabRequestIdRef.current,
+                      });
+                    }}
+                    onOpenBotBlockedTasks={(bot) => {
+                      setEdgeFilter(null);
+                      setSelection({ kind: "bot_blocked", bot });
+                    }}
                   />
                 ) : null}
                 {viewMode === "topology" &&
@@ -3573,16 +3673,40 @@ export function BotGraphScreen({
                       selectedKey={selectedKey}
                       containerWidth={
                         wideDesktop && resolvedSelection
-                          ? containerWidth - 396
+                          ? containerWidth - drawerInset
                           : containerWidth - (isMobileCompact ? 8 : 24)
                       }
                       theme={theme}
                       onToggle30dOverlay={handleToggle30dOverlay}
                       onToggleIdleBots={() => setShowIdleBots((prev) => !prev)}
-                      onClearSelection={() => setSelection(null)}
-                      onSelect={(nextSel) => setSelection(nextSel)}
-                      onOpenBotSchedules={(bot) => setSelection({ kind: "bot_schedules", bot })}
-                      onOpenBotBlockedTasks={(bot) => setSelection({ kind: "bot_blocked", bot })}
+                      onClearSelection={() => {
+                        setEdgeFilter(null);
+                        setSelection(null);
+                      }}
+                      onSelect={handleSelectWithEdgeFilter}
+                      onOpenBotSchedules={(bot) => {
+                        setEdgeFilter(null);
+                        tabRequestIdRef.current += 1;
+                        setSelection({
+                          kind: "bot_schedules",
+                          bot,
+                          tabRequestId: tabRequestIdRef.current,
+                        });
+                      }}
+                      onOpenBotWorkspaces={(bot) => {
+                        setEdgeFilter(null);
+                        tabRequestIdRef.current += 1;
+                        setSelection({
+                          kind: "bot",
+                          bot,
+                          initialTab: "workspaces",
+                          tabRequestId: tabRequestIdRef.current,
+                        });
+                      }}
+                      onOpenBotBlockedTasks={(bot) => {
+                        setEdgeFilter(null);
+                        setSelection({ kind: "bot_blocked", bot });
+                      }}
                       onOpenBlockedForRoot={(choice) => {
                         const blockedSubtask = (topology.tasks ?? []).find(
                           (tk) => tk.rootTaskId === choice.rootTaskId && tk.status === "blocked",
@@ -3638,7 +3762,7 @@ export function BotGraphScreen({
                     selectedTaskId={selectedKey ?? pendingHighlightTaskId}
                     containerWidth={
                       wideDesktop && resolvedSelection
-                        ? containerWidth - 396
+                        ? containerWidth - drawerInset
                         : containerWidth - (isMobileCompact ? 8 : 24)
                     }
                     compactLayout={layout.compact}
@@ -3659,7 +3783,7 @@ export function BotGraphScreen({
                     errorMsg={tabErrorMsg}
                     containerWidth={
                       wideDesktop && resolvedSelection
-                        ? containerWidth - 396
+                        ? containerWidth - drawerInset
                         : containerWidth - (isMobileCompact ? 8 : 24)
                     }
                     theme={theme}
@@ -3678,7 +3802,7 @@ export function BotGraphScreen({
                     errorMsg={tabErrorMsg}
                     containerWidth={
                       wideDesktop && resolvedSelection
-                        ? containerWidth - 396
+                        ? containerWidth - drawerInset
                         : containerWidth - (isMobileCompact ? 8 : 24)
                     }
                     theme={theme}
@@ -3719,6 +3843,11 @@ export function BotGraphScreen({
           }
           flow={flow}
           wideDesktop={wideDesktop}
+          viewportWidth={containerWidth}
+          edgeFilter={edgeFilter}
+          fallbackTriggerRunSummary={
+            topology?.triggerRunSummary ?? triggersTopology?.triggerRunSummary ?? null
+          }
           theme={theme}
           layout={layout}
           navigation={navigation}
@@ -3727,17 +3856,31 @@ export function BotGraphScreen({
           dispatchedBlockedThreads={dispatchedBlockedThreads}
           onChangeDispatchedBlockedThreads={setDispatchedBlockedThreads}
           onClose={() => {
+            setEdgeFilter(null);
             setSelection(null);
             setPendingHighlightTaskId(null);
           }}
           onOpenTaskFlow={handleOpenTaskFlow}
           onLocateInTopology={handleLocateInTopology}
           onOpenTriggersTab={() => {
+            setEdgeFilter(null);
             setViewMode("triggers");
             setSelection(null);
           }}
+          onViewAllBotThreads={(bot) => {
+            setEdgeFilter(null);
+            tabRequestIdRef.current += 1;
+            setSelection({
+              kind: "bot",
+              bot,
+              initialTab: "threads",
+              tabRequestId: tabRequestIdRef.current,
+            });
+          }}
+          onDrawerWidthChange={setDrawerWidth}
           onPermissionCompleted={refreshActiveTab}
           onClearEdgeFilter={() => {
+            setEdgeFilter(null);
             setSelection(null);
             setPendingHighlightTaskId(null);
           }}

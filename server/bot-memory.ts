@@ -10102,19 +10102,98 @@ export class BotMemoryStore {
     if (this.closed || taskIds.length === 0) return out;
     const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
     if (unique.length === 0) return out;
-    const placeholders = unique.map(() => "?").join(", ");
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM bot_task_deliverables
-         WHERE task_id IN (${placeholders})
-         ORDER BY created_at ASC`,
-      )
-      .all(...unique) as Record<string, unknown>[];
-    for (const row of rows) {
-      const del = this.mapTaskDeliverableRow(row);
-      const list = out.get(del.taskId) ?? [];
-      list.push(del);
-      out.set(del.taskId, list);
+    const BATCH_SIZE = 400;
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM bot_task_deliverables
+           WHERE task_id IN (${placeholders})
+           ORDER BY created_at ASC`,
+        )
+        .all(...chunk) as Record<string, unknown>[];
+      for (const row of rows) {
+        const del = this.mapTaskDeliverableRow(row);
+        const list = out.get(del.taskId) ?? [];
+        list.push(del);
+        out.set(del.taskId, list);
+      }
+    }
+    return out;
+  }
+
+  listDelegationsForThreads(threadIds: readonly string[]): BotDelegationRecord[] {
+    if (this.closed || threadIds.length === 0) return [];
+    const unique = Array.from(new Set(threadIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return [];
+    const seen = new Set<string>();
+    const out: BotDelegationRecord[] = [];
+    // Two IN clauses per query -> chunk by 200 (<= 400 params, safely under SQLite's 999 limit).
+    const BATCH_SIZE = 200;
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT ${DELEGATION_SELECT_COLS}
+           FROM bot_delegations
+           WHERE bot_thread_id IN (${placeholders})
+              OR caller_thread_id IN (${placeholders})
+           ORDER BY COALESCE(completed_at, updated_at, created_at) DESC, rowid DESC`,
+        )
+        .all(...chunk, ...chunk) as BotDelegationRow[];
+      for (const row of rows) {
+        if (seen.has(row.delegation_id)) continue;
+        seen.add(row.delegation_id);
+        out.push(this.mapDelegationRow(row));
+      }
+    }
+    if (unique.length > BATCH_SIZE && out.length > 1) {
+      out.sort((a, b) => {
+        const tsA = a.completedAt ?? a.updatedAt ?? a.createdAt;
+        const tsB = b.completedAt ?? b.updatedAt ?? b.createdAt;
+        if (tsA !== tsB) return tsB.localeCompare(tsA);
+        return b.delegationId.localeCompare(a.delegationId);
+      });
+    }
+    return out;
+  }
+
+  listLatestTaskEventsForTasks(
+    taskIds: readonly string[],
+    eventKinds: readonly string[] = ["progress_note", "status_changed", "blocked"],
+  ): Map<string, BotTaskEvent> {
+    const out = new Map<string, BotTaskEvent>();
+    if (this.closed || taskIds.length === 0 || eventKinds.length === 0) return out;
+    const unique = Array.from(new Set(taskIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return out;
+    const kindPlaceholders = eventKinds.map(() => "?").join(", ");
+    const BATCH_SIZE = 400;
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM (
+             SELECT *,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY task_id
+                      ORDER BY created_at DESC, rowid DESC
+                    ) AS rn
+             FROM bot_task_events
+             WHERE task_id IN (${placeholders})
+               AND event_kind IN (${kindPlaceholders})
+               AND summary IS NOT NULL
+               AND TRIM(summary) != ''
+           )
+           WHERE rn = 1`,
+        )
+        .all(...chunk, ...eventKinds) as Record<string, unknown>[];
+      for (const row of rows) {
+        const mapped = this.mapTaskEventRow(row);
+        out.set(mapped.taskId, mapped);
+      }
     }
     return out;
   }
