@@ -358,6 +358,7 @@ export function BotGraphScreen({
   const [focusRootTaskIds, setFocusRootTaskIds] = useState<string[]>(() => [...paramRootTaskIds]);
   const [pendingHighlightTaskId, setPendingHighlightTaskId] = useState<string | null>(paramTaskId);
   const [selection, setSelection] = useState<BotGraphSelection | null>(null);
+  const [drawerConfirmModalOpen, setDrawerConfirmModalOpen] = useState(false);
   const [pendingBlockedRetries, setPendingBlockedRetries] = useState<
     Record<string, PendingBlockedRetryEntry>
   >({});
@@ -1380,14 +1381,20 @@ export function BotGraphScreen({
   }, [mobileMenuOpen]);
 
   useEffect(() => {
-    if (!selection || mobileMenuOpen || showTruncatedPopover || showFilterPopover) {
+    if (
+      !selection ||
+      drawerConfirmModalOpen ||
+      mobileMenuOpen ||
+      showTruncatedPopover ||
+      showFilterPopover
+    ) {
       return;
     }
     return subscribeWebEscapeKey(() => {
       setSelection(null);
       setPendingHighlightTaskId(null);
     });
-  }, [selection, mobileMenuOpen, showTruncatedPopover, showFilterPopover]);
+  }, [selection, drawerConfirmModalOpen, mobileMenuOpen, showTruncatedPopover, showFilterPopover]);
 
   const activeDrawerTopology = useMemo(() => {
     if (viewMode === "triggers") return triggersTopology ?? topology;
@@ -3730,6 +3737,11 @@ export function BotGraphScreen({
             setSelection(null);
           }}
           onPermissionCompleted={refreshActiveTab}
+          onClearEdgeFilter={() => {
+            setSelection(null);
+            setPendingHighlightTaskId(null);
+          }}
+          onConfirmModalOpenChange={setDrawerConfirmModalOpen}
           onToast={showCommandCenterToast}
         />
       </View>

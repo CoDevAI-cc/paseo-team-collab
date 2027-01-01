@@ -43,6 +43,7 @@ import {
 import { ensureContrastColor, pickReadableForeground, withColorAlpha } from "./appearance.js";
 import { BotAvatar } from "./bot-avatars.js";
 import { BotTaskDecisionsSection } from "./bot-task-decisions-section.js";
+import { BotGraphDrawerThreadsSection } from "./bot-graph-drawer-threads-section.js";
 import {
   formatOutgoingSummaryLabel,
   formatScheduleClockBadge,
@@ -120,6 +121,8 @@ export interface BotGraphDetailDrawerProps {
   >;
   onOpenTriggersTab?(): void;
   onPermissionCompleted(): void;
+  onClearEdgeFilter?(): void;
+  onConfirmModalOpenChange?(open: boolean): void;
   onToast?(toast: { tone: "ok" | "warn" | "bad"; message: string }): void;
 }
 
@@ -260,6 +263,8 @@ export function BotGraphDetailDrawer({
   onChangeDispatchedBlockedThreads: controlledSetDispatchedThreads,
   onOpenTriggersTab,
   onPermissionCompleted,
+  onClearEdgeFilter,
+  onConfirmModalOpenChange,
   onToast,
 }: BotGraphDetailDrawerProps) {
   const { t } = useTeamCollabTranslation();
@@ -1504,212 +1509,17 @@ export function BotGraphDetailDrawer({
             return renderPermissionEntries(botPermissionEntries, null, botOwner);
           })()}
 
-          {(() => {
-            const allBotThreads = [...(b.threadSummaries ?? []), ...(b.extraThreads ?? [])];
-            const hasLoadedThreads = allBotThreads.length > 0;
-            // Never pair "Unarchived threads (N)" with "No unarchived threads" / "0 / N".
-            const threadSectionCount = hasLoadedThreads
-              ? Math.max(b.activeThreadCount ?? 0, allBotThreads.length)
-              : 0;
-            const pendingThreadCount = Math.max(
-              b.needsReplyThreadCount ?? 0,
-              allBotThreads.filter(
-                (thr) =>
-                  thr.needsReply ||
-                  thr.runtimeStatus === "needs_input" ||
-                  thr.runtimeStatus === "waiting_permission",
-              ).length,
-            );
-            const truncatedCount = hasLoadedThreads
-              ? Math.max(0, threadSectionCount - allBotThreads.length)
-              : 0;
-            return (
-              <View
-                testID="bot-graph-drawer-bot-threads"
-                accessibilityLabel={t("botGraph.botThreadsSection", {
-                  count: threadSectionCount,
-                })}
-                style={styles.sectionBlock}
-              >
-                <View style={styles.threadSectionHeaderRow}>
-                  <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
-                    {t("botGraph.botThreadsSectionLabel")}
-                  </Text>
-                  <View
-                    testID="bot-graph-drawer-bot-threads-count"
-                    style={[
-                      styles.threadCountBadge,
-                      {
-                        backgroundColor: theme.colors.surface2,
-                        borderColor: theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[styles.threadCountBadgeText, { color: theme.colors.foregroundMuted }]}
-                    >
-                      {threadSectionCount}
-                    </Text>
-                  </View>
-                  {pendingThreadCount > 0 ? (
-                    <View style={styles.threadPendingInline}>
-                      <View
-                        testID="bot-graph-drawer-bot-threads-pending-dot"
-                        style={[styles.statusDot, { backgroundColor: theme.colors.statusWarning }]}
-                      />
-                      <Text
-                        style={{
-                          fontSize: 11,
-                          fontWeight: "500",
-                          color: theme.colors.statusWarning,
-                          fontVariant: ["tabular-nums"],
-                        }}
-                      >
-                        {t("botGraph.botThreadsPendingHint", { count: pendingThreadCount })}
-                      </Text>
-                    </View>
-                  ) : null}
-                </View>
-                {allBotThreads.length === 0 ? (
-                  <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                    {t("botGraph.botThreadsEmptyHint")}
-                  </Text>
-                ) : (
-                  allBotThreads.map((thr) => {
-                    const waitMs = resolveThreadWaitingDurationMs(thr, topology?.generatedAt);
-                    let statusHint: string | null = null;
-                    let statusColor = theme.colors.foregroundMuted;
-                    if (thr.runtimeStatus === "waiting_permission") {
-                      statusHint = t("botGraph.runtimeStatusWaitingPermission");
-                      statusColor = theme.colors.statusDanger;
-                    } else if (thr.needsReply || thr.runtimeStatus === "needs_input") {
-                      statusHint = t("botGraph.runtimeStatusNeedsInput");
-                      statusColor = theme.colors.statusWarning;
-                    } else if (thr.runtimeStatus === "delegation_waiting") {
-                      statusHint = t("botGraph.runtimeStatusDelegationWaiting");
-                      statusColor = theme.colors.foregroundMuted;
-                    } else if (thr.runtimeStatus === "unread") {
-                      statusHint = t("botGraph.runtimeStatusUnread");
-                      statusColor = theme.colors.accent;
-                    }
-                    const lifecycleColor =
-                      thr.lifecycleState === "ready_to_archive"
-                        ? theme.colors.statusWarning
-                        : theme.colors.accent;
-                    return (
-                      <View
-                        key={thr.threadId}
-                        style={[
-                          styles.itemCard,
-                          {
-                            backgroundColor: theme.colors.surface0,
-                            borderColor: thr.needsReply
-                              ? theme.colors.statusWarning
-                              : theme.colors.border,
-                          },
-                        ]}
-                      >
-                        <View style={styles.rowBetween}>
-                          <View
-                            style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1 }}
-                          >
-                            <Icon name="MessageSquare" size={11} color={lifecycleColor} />
-                            <Text
-                              numberOfLines={1}
-                              style={{
-                                fontSize: 12,
-                                fontWeight: "500",
-                                color: theme.colors.foreground,
-                                flex: 1,
-                              }}
-                            >
-                              {thr.title}
-                            </Text>
-                          </View>
-                          {thr.isPrimary ? (
-                            <View
-                              style={[
-                                styles.pill,
-                                {
-                                  borderColor: theme.colors.border,
-                                  backgroundColor: theme.colors.surface1,
-                                },
-                              ]}
-                            >
-                              <Text style={{ fontSize: 10, color: theme.colors.foregroundMuted }}>
-                                {t("botGraph.botThreadPrimaryBadge")}
-                              </Text>
-                            </View>
-                          ) : null}
-                        </View>
-                        <View style={styles.rowBetween}>
-                          <View style={{ flex: 1, gap: 2 }}>
-                            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                              {t(getGraphThreadKindLabelKey(thr.kind))} ·{" "}
-                              <Text style={{ fontSize: 11, color: lifecycleColor }}>
-                                {t(getGraphThreadLifecycleLabelKey(thr.lifecycleState))}
-                              </Text>
-                              {statusHint ? (
-                                <Text style={{ fontSize: 11, color: statusColor }}>
-                                  {" "}
-                                  · {statusHint}
-                                </Text>
-                              ) : null}
-                            </Text>
-                            {waitMs !== null ? (
-                              <Text style={{ fontSize: 10, color: statusColor }}>
-                                {t("botGraph.botThreadWaitingFor", {
-                                  duration: formatTaskDurationCompact(waitMs),
-                                })}
-                              </Text>
-                            ) : null}
-                          </View>
-                          <Pressable
-                            testID={`bot-graph-drawer-open-bot-thread-${thr.threadId}`}
-                            accessibilityRole="button"
-                            hitSlop={4}
-                            onPress={() =>
-                              openHostBotWorkbench({
-                                hostId,
-                                botId: b.botId,
-                                ...(b.name?.trim() ? { botName: b.name.trim() } : {}),
-                                threadId: thr.threadId,
-                                ...(actorMemberId ? { actorMemberId } : {}),
-                              })
-                            }
-                            style={[
-                              styles.smallBtn,
-                              !wideDesktop && styles.compactTouchBtn,
-                              {
-                                borderColor: theme.colors.border,
-                                backgroundColor: theme.colors.surface1,
-                              },
-                            ]}
-                          >
-                            <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
-                            <Text style={{ fontSize: 11, color: theme.colors.accent }}>
-                              {t("botGraph.openThreadAction")}
-                            </Text>
-                          </Pressable>
-                        </View>
-                      </View>
-                    );
-                  })
-                )}
-                {truncatedCount > 0 ? (
-                  <Text
-                    testID="bot-graph-drawer-bot-threads-truncated"
-                    style={{ fontSize: 11, color: theme.colors.foregroundMuted }}
-                  >
-                    {t("botGraph.botThreadsTruncatedHint", {
-                      shown: allBotThreads.length,
-                      total: threadSectionCount,
-                    })}
-                  </Text>
-                ) : null}
-              </View>
-            );
-          })()}
+          <BotGraphDrawerThreadsSection
+            bot={b}
+            hostId={hostId}
+            actorMemberId={actorMemberId}
+            topology={topology}
+            wideDesktop={wideDesktop}
+            theme={theme}
+            onMutated={onPermissionCompleted}
+            onToast={onToast}
+            onConfirmModalOpenChange={onConfirmModalOpenChange}
+          />
 
           {relatedRoots.length > 0 ? (
             <View style={styles.sectionBlock}>
@@ -2853,6 +2663,46 @@ export function BotGraphDetailDrawer({
       if (edge.items.length > 0) {
         edgeBody = (
           <View style={styles.sectionBlock}>
+            <View
+              testID="bot-graph-drawer-edge-only-notice"
+              style={[
+                styles.alertBox,
+                {
+                  borderColor: withColorAlpha(theme.colors.accent, 0.4),
+                  backgroundColor: withColorAlpha(theme.colors.accent, 0.08),
+                  justifyContent: "space-between",
+                },
+              ]}
+            >
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: "500",
+                  color: theme.colors.foreground,
+                  flex: 1,
+                }}
+              >
+                {t("botGraph.edgeItemsOnlyNotice")}
+              </Text>
+              <Pressable
+                testID="bot-graph-drawer-edge-show-all-btn"
+                accessibilityRole="button"
+                hitSlop={4}
+                onPress={() => (onClearEdgeFilter ? onClearEdgeFilter() : onClose())}
+                style={[
+                  styles.smallBtn,
+                  !wideDesktop && styles.compactTouchBtn,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  },
+                ]}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "500", color: theme.colors.accent }}>
+                  {t("botGraph.edgeItemsShowAllAction")}
+                </Text>
+              </Pressable>
+            </View>
             {edge.items.map((item) => (
               <View
                 key={`${item.kind}:${item.id}`}
@@ -3636,28 +3486,6 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     gap: 6,
     flexShrink: 0,
-  },
-  threadSectionHeaderRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: 6,
-  },
-  threadCountBadge: {
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-  },
-  threadCountBadgeText: {
-    fontSize: 10,
-    fontWeight: "600",
-    fontVariant: ["tabular-nums"],
-  },
-  threadPendingInline: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
   },
   pill: {
     flexDirection: "row",
