@@ -1001,6 +1001,93 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
     });
   });
 
+  it("enforces Round 3 geometry fit at 1440x900 and 1024x768 plus hidden-bot trigger anomaly counting", () => {
+    const topo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const visibleWs = filterLiveWorkspaces(topo.workspaceGroups).visible;
+    const visibleBots = topo.bots.filter((b) => b.hidden !== true);
+
+    // 1440x900 split (graphPanelWidth - 2 = 1002) and 1024x768 stacked (graphPanelWidth - 2 = 998)
+    [1002, 998].forEach((availableWidth) => {
+      const fitLayout = computeLiveGraphLayout({
+        topology: topo,
+        visibleBots,
+        visibleWorkspaces: visibleWs,
+        show30dOverlay: true,
+        width: availableWidth,
+      });
+      expect(fitLayout.width).toBeLessThanOrEqual(availableWidth);
+      const wsCol = fitLayout.columns.find((c) => c.role === "ws")!;
+      const execCol = fitLayout.columns.find((c) => c.role === "exec")!;
+      // Right margin >= 14px inside viewport
+      expect(availableWidth - (wsCol.x + wsCol.width)).toBeGreaterThanOrEqual(14);
+      // 30d bot badge budget stays generous (botW >= 215, outText >= 138px)
+      expect(execCol.width).toBeGreaterThanOrEqual(215);
+      const bottom30d = computeLiveBottomPortBadgeMaxWidths(execCol.width, true);
+      expect(bottom30d.outMaxWidth).toBeGreaterThanOrEqual(138);
+      // Col 3 -> Col 4 edgeCap clearance from OPS right edge >= 12px and vertical gap >= 6px
+      const col34Caps = fitLayout.edgePaths.filter(
+        (ep) =>
+          ep.fromNodeKey === "bot:acme-ops" ||
+          (ep.fromNodeKey.startsWith("bot:acme-cto") && ep.toNodeKey.startsWith("ws:")),
+      );
+      col34Caps.forEach((ep) => {
+        const capLeft = ep.midX - LIVE_EDGE_CAP_MIN_WIDTH / 2;
+        expect(capLeft - (execCol.x + execCol.width)).toBeGreaterThanOrEqual(12);
+      });
+      for (let i = 0; i < col34Caps.length; i += 1) {
+        for (let j = i + 1; j < col34Caps.length; j += 1) {
+          const a = col34Caps[i]!;
+          const b = col34Caps[j]!;
+          if (Math.abs(a.midX - b.midX) < LIVE_EDGE_CAP_MIN_WIDTH + 8) {
+            expect(Math.abs(a.midY - b.midY) - LIVE_EDGE_CAP_HEIGHT).toBeGreaterThanOrEqual(6);
+          }
+        }
+      }
+    });
+
+    // Neon R2 LOW-1: trigger failure on a hidden bot (not in visibleBotKeys) still counts in anomalyCount
+    const clean = makeAllNormalTopology();
+    const hiddenTriggerTopo: BotGraphTopologyPayload = {
+      ...clean,
+      triggers: [
+        {
+          nodeKey: "trig:schedule:acme-legacy-watch:t1",
+          kind: "schedule",
+          sourceKind: "schedule",
+          triggerId: "t_hidden_fail",
+          name: "Hidden bot check",
+          label: "Hidden bot check",
+          botId: "acme-legacy-watch",
+          botName: "Legacy",
+          schedule: "0 0 * * *",
+          enabled: true,
+          status: "warning",
+          activeTaskCount: 0,
+          recentRunCount: 1,
+          runs: 1,
+          lastRunAt: clean.generatedAt,
+          lastRunStatus: "failed",
+        },
+      ],
+    };
+    const hiddenLayout = computeLiveGraphLayout({
+      topology: hiddenTriggerTopo,
+      visibleBots: hiddenTriggerTopo.bots.filter((b) => b.hidden !== true),
+      visibleWorkspaces: filterLiveWorkspaces(hiddenTriggerTopo.workspaceGroups).visible,
+      show30dOverlay: false,
+      width: 1002,
+    });
+    const hiddenFocus = computeLiveAnomalyFocus({
+      topology: hiddenTriggerTopo,
+      layout: hiddenLayout,
+      referenceIso: hiddenTriggerTopo.generatedAt,
+    });
+    expect(hiddenFocus.hasVisibleCanvasAnomaly).toBe(false);
+    expect(hiddenFocus.anomalyTriggerCount).toBe(1);
+    expect(hiddenFocus.anomalyCount).toBe(1);
+    expect(hiddenFocus.hasAnyAnomaly).toBe(true);
+  });
+
   it("identifies all 4 anomaly categories including >48h wait, dims normal nodes, and shows safe empty notice", () => {
     const clean = makeAllNormalTopology();
     const cleanWithWait = {

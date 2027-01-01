@@ -287,8 +287,11 @@ export function computeLiveAnomalyFocus(params: {
   });
 
   const hasVisibleCanvasAnomaly = anomalyNodeKeys.size > 0 || anomalyEdgeKeys.size > 0;
+  const hasUnattributedTriggerAnomaly =
+    triggerAnomalyBotIds.size === 0 ||
+    Array.from(triggerAnomalyBotIds).every((id) => !visibleBotKeys.has(`bot:${id}`));
   const unattributedTriggerAnomaly =
-    triggerAnomalyBotIds.size === 0 && anomalyTriggerCount > 0 ? 1 : 0;
+    hasUnattributedTriggerAnomaly && anomalyTriggerCount > 0 ? 1 : 0;
   const anomalyCount =
     anomalyBotCount + anomalyWorkspaceCount + orphanAnomalyEdgeCount + unattributedTriggerAnomaly;
   const hasAnyAnomaly = hasVisibleCanvasAnomaly || anomalyTriggerCount > 0;
@@ -1411,13 +1414,13 @@ export function computeLiveGraphLayout(params: {
   const hasCoordinator = coordBots.length > 0 && archetype !== "single" && archetype !== "flat";
   const columnCount: 3 | 4 = hasCoordinator ? 4 : 3;
 
-  const padX = 20;
+  const padX = 14;
   const topY = archetype === "hybrid" ? 56 : 44;
   const bottomPad = archetype === "hybrid" ? 40 : 32;
 
-  const ownerW = Math.min(136, Math.max(112, Math.round(totalWidth * 0.14)));
-  const wsW = Math.min(220, Math.max(182, Math.round(totalWidth * 0.24)));
-  const botW = Math.min(220, Math.max(188, Math.round(totalWidth * 0.22)));
+  const ownerW = Math.min(114, Math.max(96, Math.round(totalWidth * 0.115)));
+  const wsW = Math.min(210, Math.max(182, Math.round(totalWidth * 0.2)));
+  const botW = Math.min(218, Math.max(196, Math.round(totalWidth * 0.216)));
 
   const columns: LiveGraphColumnHeader[] = [];
   let ownerX = padX;
@@ -1427,7 +1430,7 @@ export function computeLiveGraphLayout(params: {
 
   if (columnCount === 4) {
     const remaining = Math.max(84, totalWidth - padX * 2 - ownerW - botW * 2 - wsW);
-    const gap = Math.max(64, Math.round(remaining / 3));
+    const gap = Math.max(58, Math.floor(remaining / 3));
     ownerX = padX;
     coordX = ownerX + ownerW + gap;
     execX = coordX + botW + gap;
@@ -1440,7 +1443,7 @@ export function computeLiveGraphLayout(params: {
     );
   } else {
     const remaining = Math.max(84, totalWidth - padX * 2 - ownerW - botW - wsW);
-    const gap = Math.max(64, Math.round(remaining / 2));
+    const gap = Math.max(58, Math.floor(remaining / 2));
     ownerX = padX;
     execX = ownerX + ownerW + gap;
     wsX = execX + botW + gap;
