@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotGraphService, type BotGraphTopologyTiming } from "../server/bot-graph-service.js";
+import { normalizeActiveTurnStartedAt } from "../server/host-snapshot-service.js";
 import { BotMemoryStore } from "../server/bot-memory.js";
 import { BotStore } from "../server/bot-store.js";
 import { BotTaskService } from "../server/bot-task-service.js";
@@ -5394,6 +5395,251 @@ describe("Team Bots Phase 3: BotGraphService", () => {
       const ws = topo.workspaceGroups.find((w) => w.workspaceId === "ws-fb");
       expect(ws).toBeDefined();
       expect(ws!.hostStatus).toBeUndefined();
+    });
+
+    it("guards Round 1 privacy, overflow timestamps, chunking >400, task_id ASC tie-breaker, >5 hidden tasks, and globalRunningAgents parity", async () => {
+      // 1. normalizeActiveTurnStartedAt rejects overflow / negative / 1969 ISO without throwing
+      expect(normalizeActiveTurnStartedAt(9e15)).toBeNull();
+      expect(normalizeActiveTurnStartedAt(Number.MAX_SAFE_INTEGER)).toBeNull();
+      expect(normalizeActiveTurnStartedAt(-1000)).toBeNull();
+      expect(normalizeActiveTurnStartedAt(0)).toBeNull();
+      expect(normalizeActiveTurnStartedAt("1969-12-31T23:59:59.000Z")).toBeNull();
+      expect(normalizeActiveTurnStartedAt("not-a-date")).toBeNull();
+      expect(normalizeActiveTurnStartedAt("2027-01-01T12:00:00.000Z")).toBe(
+        "2027-01-01T12:00:00.000Z",
+      );
+
+      // 2. Empty array & >400 chunking & task_id ASC tie-breaker
+      expect(memoryStore.listTaskSummariesByWorkspaceIds([]).size).toBe(0);
+      expect(memoryStore.listLatestDispatchesByWorkspaceIds([]).size).toBe(0);
+
+      const sharedBot = makeTeamBot("bot-r1-shared", "Shared", "alice");
+      const alicePriv = makeBotDefinition({
+        id: "bot-r1-priv",
+        name: "Alice Private",
+        scope: "personal",
+        ownerMemberId: "alice",
+        teamSlug: null,
+        primaryAgentId: "ag_r1_priv",
+      });
+      botStore.upsertBot(sharedBot);
+      botStore.upsertBot(alicePriv);
+
+      const chunkWsIds = Array.from({ length: 420 }, (_, i) => `ws-chunk-${i}`);
+      const tieTaskB = memoryStore.createTask({
+        taskId: "tsk_tie_b",
+        title: "Tie B",
+        ownerBotId: sharedBot.id,
+        requesterKind: "member",
+        requesterId: "bob",
+        status: "in_progress",
+        nowIso: "2027-01-01T11:00:00.000Z",
+      });
+      const tieTaskA = memoryStore.createTask({
+        taskId: "tsk_tie_a",
+        title: "Tie A",
+        ownerBotId: sharedBot.id,
+        requesterKind: "member",
+        requesterId: "bob",
+        status: "in_progress",
+        nowIso: "2027-01-01T11:00:00.000Z",
+      });
+      memoryStore.addTaskLink({
+        taskId: tieTaskB.taskId,
+        kind: "workspace",
+        targetId: chunkWsIds[415]!,
+        workspaceId: chunkWsIds[415]!,
+        relation: "executes",
+        nowIso: "2027-01-01T11:00:00.000Z",
+      });
+      memoryStore.addTaskLink({
+        taskId: tieTaskA.taskId,
+        kind: "workspace",
+        targetId: chunkWsIds[415]!,
+        workspaceId: chunkWsIds[415]!,
+        relation: "executes",
+        nowIso: "2027-01-01T11:00:00.000Z",
+      });
+      // Duplicate link for deduplication
+      memoryStore.addTaskLink({
+        taskId: tieTaskA.taskId,
+        kind: "agent",
+        targetId: "ag_dedup",
+        workspaceId: chunkWsIds[415]!,
+        relation: "executes",
+        nowIso: "2027-01-01T11:01:00.000Z",
+      });
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_chunk_415",
+        sourceBotId: sharedBot.id,
+        targetAgentId: "ag_chunk_415",
+        workspaceId: chunkWsIds[415]!,
+        action: "create",
+        promptPreview: "chunk check",
+        createdAt: "2027-01-01T11:05:00.000Z",
+      });
+
+      const chunkedTasks = memoryStore.listTaskSummariesByWorkspaceIds(chunkWsIds, {
+        perWorkspaceLimit: 10,
+      });
+      const ws415Tasks = chunkedTasks.get(chunkWsIds[415]!) ?? [];
+      expect(ws415Tasks.map((r) => r.taskId)).toEqual(["tsk_tie_a", "tsk_tie_b"]);
+      const chunkedDispatches = memoryStore.listLatestDispatchesByWorkspaceIds(chunkWsIds);
+      expect(chunkedDispatches.get(chunkWsIds[415]!)?.dispatchId).toBe("dsp_chunk_415");
+      memoryStore.updateBotDispatchStatus("dsp_chunk_415", { status: "completed" });
+
+      // 3. Invisible callerBotId delegation doesn't leak callerThreadId or actorMemberId
+      memoryStore.createDelegation({
+        delegationId: "del_priv_caller",
+        callerAgentId: "ag_r1_priv",
+        callerWorkspaceId: "ws-r1-sec",
+        callerTitle: "Secret",
+        callerBotId: alicePriv.id,
+        callerThreadId: "thr_secret_caller",
+        callerTaskId: null,
+        depth: 0,
+        delegationChain: [],
+        botId: sharedBot.id,
+        botName: sharedBot.name,
+        botThreadId: "thr_r1_shared",
+        botAgentId: "ag_r1_priv_del",
+        actorMemberId: "secret-member-id",
+        taskSummary: "Secret delegation",
+        intent: "task",
+        mode: "async",
+        status: "running",
+        verdict: null,
+        resultSummary: null,
+        outcomeKind: null,
+        callbackDelivered: false,
+        callbackDeliveredAt: null,
+        callbackAttempts: 0,
+        callbackLastError: null,
+        callbackRetryability: null,
+        callbackNextRetryAt: null,
+        syncFallback: false,
+        lastNotifiedTaskStatus: null,
+        taskId: null,
+        createdAt: "2027-01-01T11:50:00.000Z",
+        updatedAt: "2027-01-01T11:55:00.000Z",
+        completedAt: null,
+      });
+
+      // 4. >5 newer hidden tasks on ws-r1-sec must NOT mask visible task title (perWorkspaceLimit=10)
+      const visR1 = memoryStore.createTask({
+        taskId: "tsk_r1_visible",
+        title: "Visible Release Title",
+        ownerBotId: sharedBot.id,
+        requesterKind: "member",
+        requesterId: "bob",
+        status: "in_progress",
+        nowIso: "2027-01-01T11:00:00.000Z",
+      });
+      memoryStore.addTaskLink({
+        taskId: visR1.taskId,
+        kind: "workspace",
+        targetId: "ws-r1-sec",
+        workspaceId: "ws-r1-sec",
+        relation: "executes",
+        nowIso: "2027-01-01T11:00:00.000Z",
+      });
+      for (let i = 0; i < 6; i += 1) {
+        const hiddenTask = memoryStore.createTask({
+          taskId: `tsk_r1_hid_${i}`,
+          title: `HIDDEN SECRET ${i}`,
+          ownerBotId: alicePriv.id,
+          requesterKind: "member",
+          requesterId: "alice",
+          status: "in_progress",
+          nowIso: `2027-01-01T11:5${i}:00.000Z`,
+        });
+        memoryStore.addTaskLink({
+          taskId: hiddenTask.taskId,
+          kind: "workspace",
+          targetId: "ws-r1-sec",
+          workspaceId: "ws-r1-sec",
+          relation: "executes",
+          nowIso: `2027-01-01T11:5${i}:00.000Z`,
+        });
+      }
+
+      // 5. globalRunningAgents skips invisible agents and matches fallback mode
+      memoryStore.createBotDispatch({
+        dispatchId: "dsp_r1_vis",
+        sourceBotId: sharedBot.id,
+        targetAgentId: "ag_r1_worker",
+        workspaceId: "ws-r1-sec",
+        action: "create",
+        promptPreview: "Visible worker",
+        createdAt: "2027-01-01T11:50:00.000Z",
+      });
+      const graphWithLive = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+        getPaseo: () => ({
+          agents: {
+            list: async () => ({
+              entries: [
+                {
+                  id: "ag_r1_worker",
+                  title: "Visible Worker",
+                  status: "running",
+                  workspaceId: "ws-r1-sec",
+                  activeTurn: { startedAt: Number.MAX_SAFE_INTEGER },
+                },
+                {
+                  id: "ag_r1_priv_running",
+                  title: "Private Running",
+                  status: "running",
+                  workspaceId: "ws-r1-priv",
+                },
+              ],
+            }),
+          },
+          workspaces: {
+            list: async () => ({
+              entries: [
+                { id: "ws-r1-sec", name: "sec-repo", branch: "main" },
+                {
+                  id: "ws-r1-priv",
+                  name: "priv-repo",
+                  branch: "main",
+                  metadata: {
+                    [TEAM_COLLAB_OWNER_META_KEY]: {
+                      id: `bot:${alicePriv.id}`,
+                      kind: "bot",
+                      name: "Alice Private",
+                    },
+                  },
+                },
+              ],
+            }),
+          },
+        }),
+      });
+      const topoLive = await graphWithLive.getTopology({ actorMemberId: "bob", mode: "live" });
+      const wsLive = topoLive.workspaceGroups.find((w) => w.workspaceId === "ws-r1-sec");
+      expect(wsLive).toBeDefined();
+      expect(wsLive!.activeTaskTitle).toBe("Visible Release Title");
+      expect(wsLive!.sourceThreadId).not.toBe("thr_secret_caller");
+      expect(wsLive!.requester).not.toBe("secret-member-id");
+      expect(wsLive!.activeTurnStartedAt).toBeUndefined();
+      expect(wsLive!.concurrency?.globalRunning).toBe(1);
+
+      const graphNoLive = new BotGraphService({
+        botStore,
+        memoryStore,
+        taskService,
+        getHostId: () => "mac-studio-01",
+        getRosterMembers: () => members,
+        listWorkspaces: async () => [{ id: "ws-r1-sec", name: "sec-repo", branch: "main" }],
+      });
+      const topoFallback = await graphNoLive.getTopology({ actorMemberId: "bob", mode: "live" });
+      const wsFallback = topoFallback.workspaceGroups.find((w) => w.workspaceId === "ws-r1-sec");
+      expect(wsFallback?.concurrency?.globalRunning).toBe(1);
     });
   });
 });

@@ -32,6 +32,8 @@ import {
   formatLiveElapsedDuration,
 } from "../client/bot-graph-live-model.js";
 import { blendOpaqueColor } from "../client/appearance.js";
+import { openExternalUrl } from "@getpaseo/plugin/client";
+import { BotGraphDetailDrawer } from "../client/bot-graph-detail-drawer.js";
 import { BotGraphLiveView } from "../client/bot-graph-live-view.js";
 import { BOT_GRAPH_AUTO_REFRESH_INTERVAL_MS, BotGraphScreen } from "../client/bot-graph-screen.js";
 import { registerTeamCollabHost, resetTeamCollabHostRegistry } from "../client/host-registry.js";
@@ -671,8 +673,10 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
       findByTestId(tree.root, "bot-live-canvas").props.style,
     )?.transform as Array<Record<string, number>> | undefined;
     const txAfterWheel = wheelTransform?.find((t) => "translateX" in t)?.translateX;
-    // Anchored zoom shifts pan smoothly from 0 to keep center stationary.
-    expect(txAfterWheel).toBeLessThan(0);
+    const tyAfterWheel = wheelTransform?.find((t) => "translateY" in t)?.translateY;
+    // HIGH-3 / P1-1: zooming never applies negative translateX/Y that clips column headers or left nodes.
+    expect(txAfterWheel).toBeGreaterThanOrEqual(0);
+    expect(tyAfterWheel).toBeGreaterThanOrEqual(0);
 
     // Drag on interactive button must NOT pan
     act(() => {
@@ -1482,7 +1486,7 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
       calcOverlap(placementNoScroll, 80),
     );
 
-    // 3. LOW-2: zoom around pointer keeps world point under pointer anchored & clamps pan
+    // 3. LOW-2 / HIGH-3: zoom around pointer keeps world point stationary via scroll+non-negative pan
     const prevZoom = 1;
     const prevPan = { x: 20, y: 10 };
     const anchorX = 320;
@@ -1495,14 +1499,18 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
       prevPan,
       anchorX,
       anchorY,
+      scrollLeft: 0,
+      scrollTop: 0,
       layoutWidth: 1000,
       layoutHeight: 700,
       viewportWidth: 960,
       viewportHeight: 600,
     });
     expect(zoomed.zoom).toBe(1.3);
-    const worldXAfter = (anchorX - zoomed.pan.x) / zoomed.zoom;
-    const worldYAfter = (anchorY - zoomed.pan.y) / zoomed.zoom;
+    expect(zoomed.pan.x).toBeGreaterThanOrEqual(0);
+    expect(zoomed.pan.y).toBeGreaterThanOrEqual(0);
+    const worldXAfter = (anchorX + zoomed.scroll.x - zoomed.pan.x) / zoomed.zoom;
+    const worldYAfter = (anchorY + zoomed.scroll.y - zoomed.pan.y) / zoomed.zoom;
     expect(Math.abs(worldXAfter - worldXBefore)).toBeLessThan(1.5);
     expect(Math.abs(worldYAfter - worldYBefore)).toBeLessThan(1.5);
 
@@ -1516,7 +1524,44 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
       viewportHeight: 600,
     });
     expect(clampedFar.x).toBeLessThan(1000);
-    expect(clampedFar.y).toBeGreaterThan(-1000);
+    expect(clampedFar.y).toBe(0);
+
+    // MEDIUM-1: NaN / zoom <= 0 guards on math helpers
+    expect(
+      clampCanvasPan({
+        x: Number.NaN,
+        y: Number.NaN,
+        layoutWidth: Number.NaN,
+        layoutHeight: -5,
+        zoom: 0,
+        viewportWidth: Number.NaN,
+        viewportHeight: Number.NaN,
+      }),
+    ).toEqual({ x: 0, y: 0 });
+    expect(
+      computeCanvasSpacerSize({
+        layoutWidth: Number.NaN,
+        layoutHeight: 400,
+        zoom: -1,
+        pan: { x: Number.NaN, y: 20 },
+      }),
+    ).toEqual({ width: 0, height: 220 });
+    const centeredOffsetPlacement = computeEdgePreviewPosition({
+      edgeMidX: 300,
+      edgeMidY: 200,
+      viewportWidth: 1200,
+      viewportHeight: 700,
+      scrollLeft: 0,
+      scrollTop: 0,
+      stageOffsetX: 120,
+      stageOffsetY: 40,
+      canvasZoom: -2,
+      canvasPan: { x: Number.NaN, y: Number.NaN },
+      previewHeight: Number.NaN,
+      nodeRects: allNodes,
+    });
+    expect(Number.isFinite(centeredOffsetPlacement.left)).toBe(true);
+    expect(Number.isFinite(centeredOffsetPlacement.top)).toBe(true);
 
     // Spacer expands with positive pan
     const spacerNoPan = computeCanvasSpacerSize({
@@ -1560,6 +1605,7 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
       show30dOverlay: false,
       width: 998,
     });
+    expect(bypassLayout.topShift).toBeGreaterThan(0);
     bypassLayout.columns.forEach((col) => {
       expect(col.y).toBe(12 + bypassLayout.topShift);
     });
@@ -1644,7 +1690,51 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
       const metaAfter = findByTestId(tree!.root, `ws-meta-line-${wsId}`);
       expect(metaAfter.props.children).toContain("3m");
 
-      // Unmount cleans up local interval
+      // isActive={false} cleans up the 30s local interval
+      act(() => {
+        tree!.update(
+          <BotGraphLiveView
+            topology={legacyTopo}
+            show30dOverlay={false}
+            showIdleBots={false}
+            selectedKey={null}
+            containerWidth={1024}
+            theme={DARK_THEME}
+            isActive={false}
+            onToggle30dOverlay={vi.fn()}
+            onToggleIdleBots={vi.fn()}
+            onSelect={vi.fn()}
+            onOpenBotSchedules={vi.fn()}
+            onOpenRootTask={vi.fn()}
+            onJumpToTriggers={vi.fn()}
+            onJumpToArchivedWorkspaces={vi.fn()}
+          />,
+        );
+      });
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Re-activate then unmount cleans up interval
+      act(() => {
+        tree!.update(
+          <BotGraphLiveView
+            topology={legacyTopo}
+            show30dOverlay={false}
+            showIdleBots={false}
+            selectedKey={null}
+            containerWidth={1024}
+            theme={DARK_THEME}
+            isActive
+            onToggle30dOverlay={vi.fn()}
+            onToggleIdleBots={vi.fn()}
+            onSelect={vi.fn()}
+            onOpenBotSchedules={vi.fn()}
+            onOpenRootTask={vi.fn()}
+            onJumpToTriggers={vi.fn()}
+            onJumpToArchivedWorkspaces={vi.fn()}
+          />,
+        );
+      });
+      expect(vi.getTimerCount()).toBeGreaterThanOrEqual(1);
       await act(async () => {
         tree?.unmount();
       });
@@ -1658,6 +1748,85 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
       }
       vi.useRealTimers();
       restorePlatformAndWindow(savedEnv);
+    }
+  });
+
+  it("PR-E1 drawer: deduplicates identical origin/host, shows CTO workspace count badge, and catches openExternalUrl rejection", async () => {
+    const topo = buildShowcaseBotTopology("mac-studio-01", { density: "cc_v3", mode: "live" });
+    const cto = topo.bots.find((b) => b.botId === "acme-cto")!;
+    const ctoWorkspaces = topo.workspaceGroups.filter(
+      (wg) =>
+        wg.ownerId === `bot:${cto.botId}` ||
+        wg.activeAgents.some((ag) => ag.ownerBotId === cto.botId),
+    );
+    expect(ctoWorkspaces.length).toBeGreaterThan(0);
+
+    const openMock = vi.mocked(openExternalUrl);
+    openMock.mockRejectedValueOnce(new Error("blocked external url"));
+
+    let drawerTree: TestRenderer.ReactTestRenderer | undefined;
+    try {
+      act(() => {
+        drawerTree = TestRenderer.create(
+          <BotGraphDetailDrawer
+            selection={{ kind: "bot", bot: cto, initialTab: "workspaces" }}
+            hostId="mac-studio-01"
+            actorMemberId="maya"
+            topology={topo}
+            flow={null}
+            wideDesktop
+            theme={DARK_THEME}
+            layout={{ compact: false, platform: "web" }}
+            onClose={vi.fn()}
+            onOpenTaskFlow={vi.fn()}
+            onLocateInTopology={vi.fn()}
+            onPermissionCompleted={vi.fn()}
+          />,
+        );
+      });
+      // Tab badge reflects related workspace count (not runningAgentCount = 0)
+      const wsTab = findByTestId(drawerTree!.root, "bot-graph-drawer-tab-workspaces");
+      expect(collectText(wsTab).join(" ")).toContain(String(ctoWorkspaces.length));
+
+      // Verify originServerId === hostId is deduplicated inside ws-cc-05 meta block
+      const ws05 = topo.workspaceGroups.find((w) => w.workspaceId === "ws-cc-05")!;
+      act(() => {
+        drawerTree!.update(
+          <BotGraphDetailDrawer
+            selection={{ kind: "workspace", workspace: ws05 }}
+            hostId="mac-studio-01"
+            actorMemberId="maya"
+            topology={topo}
+            flow={null}
+            wideDesktop
+            theme={DARK_THEME}
+            layout={{ compact: false, platform: "web" }}
+            onClose={vi.fn()}
+            onOpenTaskFlow={vi.fn()}
+            onLocateInTopology={vi.fn()}
+            onPermissionCompleted={vi.fn()}
+          />,
+        );
+      });
+      const metaText = collectText(
+        findByTestId(drawerTree!.root, "bot-graph-ws-meta-ws-cc-05"),
+      ).join(" ");
+      expect(metaText).not.toContain("来源主机 build-node-01");
+      expect(metaText).toContain("build-node-01 · 在线");
+
+      // openExternalUrl rejection is swallowed safely (no unhandledRejection)
+      const prBtn = findByTestId(drawerTree!.root, "bot-graph-ws-pr-link-ws-cc-05");
+      await act(async () => {
+        prBtn.props.onPress?.();
+        await Promise.resolve();
+      });
+      expect(openMock).toHaveBeenCalledWith(ws05.relatedPrUrl);
+    } finally {
+      if (drawerTree) {
+        await act(async () => {
+          drawerTree?.unmount();
+        });
+      }
     }
   });
 });
