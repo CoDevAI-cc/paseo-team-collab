@@ -982,21 +982,40 @@ export const BOT_MEMORY_SCHEMA_VERSION = 21;
 const ISO_FULL_TIMESTAMP_RE =
   /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:?\d{2})$/;
 
+/** Strictly less than `0000-01-01T00:00:00Z` (-62167219200) so invalid rows never collide with pre-1970 dates. */
+const INVALID_CURSOR_EPOCH_SEC = -62_167_219_201;
+
 function sqlNormalizedIsoExpr(col: string): string {
   const u = `UPPER(${col})`;
   return `CASE WHEN LENGTH(${u}) >= 5 AND SUBSTR(${u}, -5, 1) IN ('+', '-') AND SUBSTR(${u}, -4) GLOB '[0-9][0-9][0-9][0-9]' THEN SUBSTR(${u}, 1, LENGTH(${u}) - 2) || ':' || SUBSTR(${u}, -2) ELSE ${u} END`;
 }
 
+function sqlIsValidCanonicalIsoExpr(norm: string): string {
+  const fracTail = `CASE WHEN SUBSTR(${norm}, -1) = 'Z' THEN SUBSTR(${norm}, 20, LENGTH(${norm}) - 20) ELSE SUBSTR(${norm}, 20, LENGTH(${norm}) - 25) END`;
+  return `(
+    ${norm} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*'
+    AND (
+      (LENGTH(${norm}) >= 20 AND SUBSTR(${norm}, -1) = 'Z')
+      OR (LENGTH(${norm}) >= 25 AND SUBSTR(${norm}, -6, 1) IN ('+', '-') AND SUBSTR(${norm}, -5) GLOB '[0-9][0-9]:[0-9][0-9]')
+    )
+    AND (
+      ${fracTail} = ''
+      OR (SUBSTR(${fracTail}, 1, 1) = '.' AND LENGTH(${fracTail}) >= 2 AND SUBSTR(${fracTail}, 2) NOT GLOB '*[^0-9]*')
+    )
+    AND date(SUBSTR(${norm}, 1, 10)) = SUBSTR(${norm}, 1, 10)
+    AND unixepoch(${norm}) IS NOT NULL
+  )`;
+}
+
 function sqlEpochSecExpr(col: string): string {
   const norm = sqlNormalizedIsoExpr(col);
-  return `CASE WHEN LENGTH(${col}) >= 10 AND date(SUBSTR(${col}, 1, 10)) = SUBSTR(${col}, 1, 10) THEN COALESCE(unixepoch(${norm}), -1) ELSE -1 END`;
+  return `CASE WHEN ${sqlIsValidCanonicalIsoExpr(norm)} THEN unixepoch(${norm}) ELSE ${INVALID_CURSOR_EPOCH_SEC} END`;
 }
 
 function sqlSubsecNanosExpr(col: string): string {
-  const u = `UPPER(${col})`;
   const norm = sqlNormalizedIsoExpr(col);
-  const frac = `CASE WHEN SUBSTR(${u}, 20, 1) = '.' THEN CASE WHEN INSTR(SUBSTR(${u}, 21), 'Z') > 0 THEN SUBSTR(SUBSTR(${u}, 21), 1, INSTR(SUBSTR(${u}, 21), 'Z') - 1) WHEN INSTR(SUBSTR(${u}, 21), '+') > 0 THEN SUBSTR(SUBSTR(${u}, 21), 1, INSTR(SUBSTR(${u}, 21), '+') - 1) WHEN INSTR(SUBSTR(${u}, 21), '-') > 0 THEN SUBSTR(SUBSTR(${u}, 21), 1, INSTR(SUBSTR(${u}, 21), '-') - 1) ELSE SUBSTR(${u}, 21) END ELSE '' END`;
-  return `CASE WHEN LENGTH(${col}) >= 10 AND date(SUBSTR(${col}, 1, 10)) = SUBSTR(${col}, 1, 10) AND unixepoch(${norm}) IS NOT NULL THEN CAST(SUBSTR(${frac} || '000000000', 1, 9) AS INTEGER) ELSE 0 END`;
+  const fracTail = `CASE WHEN SUBSTR(${norm}, -1) = 'Z' THEN SUBSTR(${norm}, 20, LENGTH(${norm}) - 20) ELSE SUBSTR(${norm}, 20, LENGTH(${norm}) - 25) END`;
+  return `CASE WHEN ${sqlIsValidCanonicalIsoExpr(norm)} AND SUBSTR(${fracTail}, 1, 1) = '.' THEN CAST(SUBSTR(SUBSTR(${fracTail}, 2) || '000000000', 1, 9) AS INTEGER) ELSE 0 END`;
 }
 
 const DISPATCH_CREATED_SEC_SQL = sqlEpochSecExpr("created_at");
@@ -1113,7 +1132,11 @@ function compareCursorTimestampPart(a: string, b: string): number {
     if (msCmp !== 0) return msCmp;
     return compareOrdered(aParsed.subMsFrac9, bParsed.subMsFrac9);
   }
-  return compareOrdered(a, b);
+  // Align with SQL ordering: invalid timestamps share the sentinel floor before all valid ISOs
+  // and tie-break solely by dispatchId inside compareSyncCursors.
+  if (aParsed && !bParsed) return 1;
+  if (!aParsed && bParsed) return -1;
+  return 0;
 }
 
 /**
@@ -5669,9 +5692,10 @@ export class BotMemoryStore {
         );
         args.push(cursorSec, cursorSec, cursorNs, cursorNs, options.afterCursor.dispatchId);
       } else {
-        // Invalid timestamps share key (-1, 0, dispatch_id), matching ORDER BY consistently.
+        // Invalid timestamps share sentinel key (INVALID_CURSOR_EPOCH_SEC, 0, dispatch_id),
+        // matching ORDER BY consistently without colliding with pre-1970 valid timestamps.
         clauses.push(
-          `(${DISPATCH_CREATED_SEC_SQL} ${op} -1 OR (${DISPATCH_CREATED_SEC_SQL} = -1 AND dispatch_id ${op} ?))`,
+          `(${DISPATCH_CREATED_SEC_SQL} ${op} ${INVALID_CURSOR_EPOCH_SEC} OR (${DISPATCH_CREATED_SEC_SQL} = ${INVALID_CURSOR_EPOCH_SEC} AND dispatch_id ${op} ?))`,
         );
         args.push(options.afterCursor.dispatchId);
       }

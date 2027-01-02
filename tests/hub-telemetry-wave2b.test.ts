@@ -401,17 +401,23 @@ describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset paginati
     void botStore;
   });
 
-  it("handles ISO-8601 offsets (+0800, +05:30, -04:00), lowercase z, >9 fractional digits, .999999999Z, and invalid dates consistently", () => {
+  it("handles ISO-8601 offsets (+0800, +05:30, -0400), lowercase t/z, >9 fractional digits, .999999999Z, pre-1970, bare dates, and invalid dates across persisted watermarks", () => {
     const dir = makeTempDir("wave2b-iso-matrix-");
     const { memoryStore, usageLedger } = setupStores(dir);
     const db = (memoryStore as unknown as { db: DatabaseSync }).db;
     const rows = [
-      ["inv_cal", "2027-02-30T00:00:00Z"],
-      ["inv_txt", "not-a-date"],
+      ["inv_a", "zzz-bad"], // invalid sentinel, id 1st
+      ["inv_b", "aaa-bad"], // invalid sentinel, id 2nd (ASCII ts < inv_a must NOT stall!)
+      ["inv_bare_date", "2027-01-01"], // bare date without time/TZ -> invalid sentinel in both SQL & JS
+      ["inv_cal", "2027-02-30T00:00:00Z"], // calendar rollover -> invalid sentinel
+      ["inv_txt", "not-a-date"], // invalid sentinel
+      ["dsp_1969", "1969-12-31T23:59:59.500Z"], // valid pre-1970 (epochSec=-1, must sort AFTER sentinel!)
       ["dsp_m4", "2026-12-31T20:00:00-04:00"], // 2027-01-01T00:00:00.000Z
       ["dsp_p800", "2027-01-01T08:00:00+0800"], // 2027-01-01T00:00:00.000Z
       ["dsp_p530", "2027-01-01T05:30:00.250+05:30"], // 2027-01-01T00:00:00.250Z
-      ["dsp_lower_z", "2027-01-01T00:00:00.500z"], // 2027-01-01T00:00:00.500Z
+      ["dsp_lower_tz", "2027-01-01t00:00:00.500z"], // 2027-01-01T00:00:00.500Z
+      ["dsp_m400_frac", "2026-12-31T20:00:00.500-0400"], // 2027-01-01T00:00:00.500Z
+      ["dsp_p800_frac", "2027-01-01T08:00:00.500+0800"], // 2027-01-01T00:00:00.500Z
       ["dsp_12d", "2027-01-01T00:00:00.500123456789Z"], // truncated to .500123456Z
       ["dsp_999999", "2027-01-01T00:00:00.999999Z"], // sec=1798761600, ns=999999000
       ["dsp_999999999", "2027-01-01T00:00:00.999999999Z"], // sec=1798761600, ns=999999999
@@ -425,13 +431,28 @@ describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset paginati
       ).run(id, ts, ts, ts);
     }
 
+    // Verify compareSyncCursors matches SQL sentinel ordering directly
+    expect(compareSyncCursors("zzz-bad|inv_a", "aaa-bad|inv_b")).toBe(-1);
+    expect(
+      compareSyncCursors("2027-02-30T00:00:00Z|inv_cal", "1969-12-31T23:59:59.500Z|dsp_1969"),
+    ).toBe(-1);
+    expect(
+      compareSyncCursors("2027-01-01|inv_bare_date", "1969-12-31T23:59:59.500Z|dsp_1969"),
+    ).toBe(-1);
+
     const expected = [
+      "inv_a",
+      "inv_b",
+      "inv_bare_date",
       "inv_cal",
       "inv_txt",
+      "dsp_1969",
       "dsp_m4",
       "dsp_p800",
       "dsp_p530",
-      "dsp_lower_z",
+      "dsp_lower_tz",
+      "dsp_m400_frac",
+      "dsp_p800_frac",
       "dsp_12d",
       "dsp_999999",
       "dsp_999999999",
@@ -439,8 +460,18 @@ describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset paginati
     ];
     for (const pageSize of [1, 2]) {
       const seen: string[] = [];
-      let afterCursor: { createdAt: string; dispatchId: string } | null = null;
-      for (let page = 0; page < 20; page += 1) {
+      let prevWm: string | null = null;
+      const streamKey = `test_iso_matrix_${pageSize}`;
+      for (let page = 0; page < 25; page += 1) {
+        const persisted = memoryStore.getHubSyncWatermark(streamKey);
+        let afterCursor: { createdAt: string; dispatchId: string } | null = null;
+        if (persisted) {
+          const sep = persisted.indexOf("|");
+          afterCursor = {
+            createdAt: persisted.slice(0, sep),
+            dispatchId: persisted.slice(sep + 1),
+          };
+        }
         const batch = memoryStore.listPendingHubReportDispatches(pageSize, {
           includeNonRecipe: true,
           terminalOnly: true,
@@ -452,10 +483,24 @@ describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset paginati
           seen.push(item.dispatchId);
         }
         const last = batch[batch.length - 1]!;
-        afterCursor = { createdAt: last.createdAt, dispatchId: last.dispatchId };
+        expect(
+          memoryStore.advanceHubSyncWatermark(streamKey, `${last.createdAt}|${last.dispatchId}`),
+        ).toBe(true);
+        const nextWm = memoryStore.getHubSyncWatermark(streamKey);
+        if (prevWm) {
+          expect(compareSyncCursors(nextWm!, prevWm)).toBe(1);
+        }
+        prevWm = nextWm;
       }
       expect(seen).toEqual(expected);
     }
+
+    // Explicit round-trip check: not-a-date -> invalid calendar -> valid ISO, never stalling
+    const rt = "test_invalid_roundtrip";
+    expect(memoryStore.advanceHubSyncWatermark(rt, "not-a-date|inv_txt")).toBe(true);
+    expect(memoryStore.advanceHubSyncWatermark(rt, "2027-02-30T00:00:00Z|inv_txt_2")).toBe(true);
+    expect(memoryStore.advanceHubSyncWatermark(rt, "1969-12-31T23:59:59.500Z|dsp_1969")).toBe(true);
+    expect(memoryStore.getHubSyncWatermark(rt)).toBe("1969-12-31T23:59:59.500Z|dsp_1969");
 
     usageLedger.close();
     memoryStore.close();
