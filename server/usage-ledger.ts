@@ -534,6 +534,7 @@ export interface PendingHubTurnEventRow {
   turnId: string | null;
   dispatchId: string | null;
   ownerId: string;
+  ownerKind: string;
   workspaceId: string | null;
   agentId: string;
   provider: string;
@@ -6418,7 +6419,7 @@ export class UsageLedger {
         : 200;
     const rows = this.stmt(
       `SELECT
-         id, turn_key, turn_id, dispatch_id, owner_id, workspace_id, agent_id,
+         id, turn_key, turn_id, dispatch_id, owner_id, owner_kind, workspace_id, agent_id,
          provider, model, outcome, stop_kind, nudge_kind, asks_user,
          duration_ms, input_tokens, cached_input_tokens, output_tokens,
          tool_call_count, cost_usd, cost_source, timestamp
@@ -6436,6 +6437,7 @@ export class UsageLedger {
       turn_id: string | null;
       dispatch_id: string | null;
       owner_id: string;
+      owner_kind: string;
       workspace_id: string | null;
       agent_id: string;
       provider: string;
@@ -6459,6 +6461,7 @@ export class UsageLedger {
       turnId: row.turn_id ?? null,
       dispatchId: row.dispatch_id ?? null,
       ownerId: row.owner_id,
+      ownerKind: row.owner_kind,
       workspaceId: row.workspace_id ?? null,
       agentId: row.agent_id,
       provider: row.provider,

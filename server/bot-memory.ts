@@ -982,6 +982,13 @@ export const BOT_MEMORY_SCHEMA_VERSION = 21;
 const ISO_FULL_TIMESTAMP_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})$/;
 
+function sqlSubsecNanosExpr(col: string): string {
+  return `CAST(SUBSTR(CASE WHEN SUBSTR(${col}, 20, 1) = '.' THEN CASE WHEN INSTR(SUBSTR(${col}, 21), 'Z') > 0 THEN SUBSTR(SUBSTR(${col}, 21), 1, INSTR(SUBSTR(${col}, 21), 'Z') - 1) WHEN INSTR(SUBSTR(${col}, 21), '+') > 0 THEN SUBSTR(SUBSTR(${col}, 21), 1, INSTR(SUBSTR(${col}, 21), '+') - 1) WHEN INSTR(SUBSTR(${col}, 21), '-') > 0 THEN SUBSTR(SUBSTR(${col}, 21), 1, INSTR(SUBSTR(${col}, 21), '-') - 1) ELSE SUBSTR(${col}, 21) END ELSE '' END || '000000000', 1, 9) AS INTEGER)`;
+}
+
+const DISPATCH_CREATED_SEC_SQL = "unixepoch(created_at)";
+const DISPATCH_CREATED_NS_SQL = sqlSubsecNanosExpr("created_at");
+
 function compareOrdered<T extends number | string>(a: T, b: T): number {
   if (a < b) return -1;
   if (a > b) return 1;
@@ -5614,18 +5621,18 @@ export class BotMemoryStore {
     const order = options?.order === "asc" ? "asc" : "desc";
     if (options?.afterCursor) {
       const op = order === "asc" ? ">" : "<";
-      const cursorIsIso = parseCanonicalCursorTimestamp(options.afterCursor.createdAt) !== null;
-      if (cursorIsIso) {
-        // Order by julianday(created_at) so mixed fractional precision (e.g. `.500Z` vs `Z`) and
-        // timezone offsets stay strictly chronological without rewriting historical TEXT rows.
+      const parsedCursor = parseCanonicalCursorTimestamp(options.afterCursor.createdAt);
+      if (parsedCursor) {
+        // Compare exact integer (unixepoch_sec, subsec_nanos9, dispatch_id) so neither ASCII
+        // `'Z' > '.'` nor SQLite julianday() float64 millisecond rounding (e.g. `.500999Z` -> `.501Z`)
+        // can reorder, duplicate, or stall mixed-precision pagination.
+        const cursorSec = Math.floor(parsedCursor.epochMs / 1000);
+        const cursorMs = ((parsedCursor.epochMs % 1000) + 1000) % 1000;
+        const cursorNs = cursorMs * 1_000_000 + parsedCursor.subMsFrac9;
         clauses.push(
-          `(julianday(created_at) ${op} julianday(?) OR (julianday(created_at) = julianday(?) AND dispatch_id ${op} ?))`,
+          `(${DISPATCH_CREATED_SEC_SQL} ${op} ? OR (${DISPATCH_CREATED_SEC_SQL} = ? AND (${DISPATCH_CREATED_NS_SQL} ${op} ? OR (${DISPATCH_CREATED_NS_SQL} = ? AND dispatch_id ${op} ?))))`,
         );
-        args.push(
-          options.afterCursor.createdAt,
-          options.afterCursor.createdAt,
-          options.afterCursor.dispatchId,
-        );
+        args.push(cursorSec, cursorSec, cursorNs, cursorNs, options.afterCursor.dispatchId);
       } else {
         clauses.push(`(created_at ${op} ? OR (created_at = ? AND dispatch_id ${op} ?))`);
         args.push(
@@ -5640,11 +5647,11 @@ export class BotMemoryStore {
       : 100;
     args.push(bounded);
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    let orderSql = "ORDER BY julianday(created_at) DESC, created_at DESC, rowid DESC";
+    let orderSql = `ORDER BY ${DISPATCH_CREATED_SEC_SQL} DESC, ${DISPATCH_CREATED_NS_SQL} DESC, rowid DESC`;
     if (order === "asc") {
-      orderSql = "ORDER BY julianday(created_at) ASC, dispatch_id ASC";
+      orderSql = `ORDER BY ${DISPATCH_CREATED_SEC_SQL} ASC, ${DISPATCH_CREATED_NS_SQL} ASC, dispatch_id ASC`;
     } else if (options?.afterCursor) {
-      orderSql = "ORDER BY julianday(created_at) DESC, dispatch_id DESC";
+      orderSql = `ORDER BY ${DISPATCH_CREATED_SEC_SQL} DESC, ${DISPATCH_CREATED_NS_SQL} DESC, dispatch_id DESC`;
     }
     const rows = this.db
       .prepare(
@@ -6061,7 +6068,7 @@ export class BotMemoryStore {
       | undefined;
     const prevCursor =
       typeof existingRow?.watermark_cursor === "string" ? existingRow.watermark_cursor : null;
-    if (!this.isCursorStrictlyNewer(normalizedCursor, prevCursor)) {
+    if (!this.isCursorStrictlyNewer(cleanCursor, prevCursor)) {
       return false;
     }
     this.db
@@ -6194,6 +6201,7 @@ export class BotMemoryStore {
    */
   listPendingHubDelegationTransitions(options?: {
     excludeSyncedStreamKey?: string;
+    excludeToBotIds?: readonly string[];
     limit?: number;
   }): Array<{
     delegationId: string;
@@ -6215,6 +6223,16 @@ export class BotMemoryStore {
     if (this.closed) return [];
     const clauses: string[] = [];
     const args: Array<string | number> = [];
+    if (options?.excludeToBotIds && options.excludeToBotIds.length > 0) {
+      const cleanExcludes = Array.from(
+        new Set(options.excludeToBotIds.map((id) => id.trim()).filter(Boolean)),
+      ).slice(0, 500);
+      if (cleanExcludes.length > 0) {
+        const placeholders = cleanExcludes.map(() => "?").join(", ");
+        clauses.push(`bot_id NOT IN (${placeholders})`);
+        args.push(...cleanExcludes);
+      }
+    }
     const streamKey = options?.excludeSyncedStreamKey?.trim();
     if (streamKey) {
       clauses.push(

@@ -309,10 +309,12 @@ describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset paginati
     const db = (memoryStore as unknown as { db: DatabaseSync }).db;
     const rows = [
       ["dsp_plus8", "2027-01-01T07:59:59.900+08:00"], // 23:59:59.900Z (1st)
-      ["dsp_z", "2027-01-01T00:00:00Z"], // 00:00:00.000Z (2nd)
-      ["dsp_000", "2027-01-01T00:00:00.000Z"], // 00:00:00.000Z (3rd, after dsp_z? No: dsp_000 < dsp_z!)
+      ["dsp_000", "2027-01-01T00:00:00.000Z"], // 00:00:00.000Z (2nd: dsp_000 < dsp_z)
+      ["dsp_z", "2027-01-01T00:00:00Z"], // 00:00:00.000Z (3rd)
       ["dsp_500", "2027-01-01T00:00:00.500Z"], // 00:00:00.500Z (4th)
-      ["dsp_501", "2027-01-01T00:00:00.501Z"], // 00:00:00.501Z (5th)
+      ["dsp_z_500123", "2027-01-01T00:00:00.500123Z"], // 00:00:00.500123Z (5th)
+      ["dsp_a_500999", "2027-01-01T00:00:00.500999Z"], // 00:00:00.500999Z (6th: must follow dsp_z_500123!)
+      ["dsp_501", "2027-01-01T00:00:00.501Z"], // 00:00:00.501Z (7th)
     ] as const;
     for (const [id, ts] of rows) {
       db.prepare(
@@ -322,35 +324,48 @@ describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset paginati
       ).run(id, ts, ts, ts);
     }
 
-    const seen: string[] = [];
-    let afterCursor: { createdAt: string; dispatchId: string } | null = null;
-    for (let page = 0; page < 10; page += 1) {
-      const batch = memoryStore.listPendingHubReportDispatches(2, {
-        includeNonRecipe: true,
-        terminalOnly: true,
-        order: "asc",
-        afterCursor,
-      });
-      if (batch.length === 0) break;
-      for (const item of batch) {
-        seen.push(item.dispatchId);
+    const expectedOrder = [
+      "dsp_plus8",
+      "dsp_000",
+      "dsp_z",
+      "dsp_500",
+      "dsp_z_500123",
+      "dsp_a_500999",
+      "dsp_501",
+    ];
+    for (const pageSize of [1, 2]) {
+      const seen: string[] = [];
+      let afterCursor: { createdAt: string; dispatchId: string } | null = null;
+      const streamKey = `test_cursor_stream_${pageSize}`;
+      for (let page = 0; page < 15; page += 1) {
+        const batch = memoryStore.listPendingHubReportDispatches(pageSize, {
+          includeNonRecipe: true,
+          terminalOnly: true,
+          order: "asc",
+          afterCursor,
+        });
+        if (batch.length === 0) break;
+        for (const item of batch) {
+          seen.push(item.dispatchId);
+        }
+        const last = batch[batch.length - 1]!;
+        // Keep raw createdAt in pagination cursor so sub-ms precision never loops on SQLite rounding.
+        afterCursor = {
+          createdAt: last.createdAt,
+          dispatchId: last.dispatchId,
+        };
+        // Pass raw cursor into advanceHubSyncWatermark so comparison keeps sub-ms precision;
+        // storage still normalizes hub_sync_state.watermark_cursor to 24-char UTC.
+        expect(
+          memoryStore.advanceHubSyncWatermark(streamKey, `${last.createdAt}|${last.dispatchId}`),
+        ).toBe(true);
+        expect(memoryStore.getHubSyncWatermark(streamKey)).toMatch(
+          /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\|/,
+        );
       }
-      const last = batch[batch.length - 1]!;
-      afterCursor = {
-        createdAt: formatCanonicalSyncTimestamp(last.createdAt) ?? last.createdAt,
-        dispatchId: last.dispatchId,
-      };
-      expect(
-        memoryStore.advanceHubSyncWatermark(
-          "test_cursor_stream",
-          `${afterCursor.createdAt}|${afterCursor.dispatchId}`,
-        ),
-      ).toBe(true);
+      expect(seen).toEqual(expectedOrder);
+      expect(memoryStore.getHubSyncWatermark(streamKey)).toBe("2027-01-01T00:00:00.501Z|dsp_501");
     }
-
-    expect(seen).toEqual(["dsp_plus8", "dsp_000", "dsp_z", "dsp_500", "dsp_501"]);
-    const wm = memoryStore.getHubSyncWatermark("test_cursor_stream");
-    expect(wm).toBe("2027-01-01T00:00:00.501Z|dsp_501");
 
     usageLedger.close();
     memoryStore.close();
@@ -721,6 +736,7 @@ describe("Wave 2B: HubTelemetryReporter (4 streams, sanitization, backoff, legac
         turnId: "t1",
         dispatchId: null,
         ownerId: "alice",
+        ownerKind: "member",
         workspaceId: "ws_1",
         agentId: "ag_1",
         provider: "openai",
@@ -739,6 +755,126 @@ describe("Wave 2B: HubTelemetryReporter (4 streams, sanitization, backoff, legac
         timestamp: "2027-01-02T01:00:00Z",
       }).ok,
     ).toBe(true);
+
+    // R1 #1 & #2: model=null normalizes to "unknown"; unclaimed/non-member owner maps to memberId=null
+    const nullModelUnclaimed = buildUsageEventIngestItem({
+      id: 2,
+      turnKey: "ag:t2",
+      turnId: "t2",
+      dispatchId: null,
+      ownerId: "unclaimed",
+      ownerKind: "member",
+      workspaceId: "ws_1",
+      agentId: "ag_1",
+      provider: "openai",
+      model: null,
+      outcome: "completed",
+      stopKind: "completed",
+      nudgeKind: null,
+      asksUser: false,
+      durationMs: 50,
+      inputTokens: 5,
+      cachedInputTokens: 0,
+      outputTokens: 2,
+      toolCallCount: 0,
+      costUsd: 0,
+      costSource: "none",
+      timestamp: "2027-01-02T01:00:00Z",
+    });
+    expect(nullModelUnclaimed.ok).toBe(true);
+    if (nullModelUnclaimed.ok) {
+      expect(nullModelUnclaimed.item.model).toBe("unknown");
+      expect(nullModelUnclaimed.item.memberId).toBeNull();
+    }
+    const botOwner = buildUsageEventIngestItem({
+      id: 3,
+      turnKey: "ag:t3",
+      turnId: "t3",
+      dispatchId: null,
+      ownerId: "bot-cto",
+      ownerKind: "bot",
+      workspaceId: "ws_1",
+      agentId: "ag_1",
+      provider: "openai",
+      model: "gpt-5",
+      outcome: "completed",
+      stopKind: "completed",
+      nudgeKind: null,
+      asksUser: false,
+      durationMs: 50,
+      inputTokens: 5,
+      cachedInputTokens: 0,
+      outputTokens: 2,
+      toolCallCount: 0,
+      costUsd: 0,
+      costSource: "none",
+      timestamp: "2027-01-02T01:00:00Z",
+    });
+    expect(botOwner.ok).toBe(true);
+    if (botOwner.ok) {
+      expect(botOwner.item.memberId).toBeNull();
+    }
+
+    // R1 #6: Hub-aligned regex & underscore-prefix sensitive patterns
+    const colonActor = buildUsageAuditIngestItem({
+      id: 2,
+      auditId: "aud_colon_actor",
+      category: "permission",
+      action: "grant",
+      riskLevel: "info",
+      actorSource: "system",
+      actorId: `member:alice:${"x".repeat(60)}`,
+      targetOwnerId: "target:bob:42",
+      workspaceId: null,
+      agentId: null,
+      requestId: null,
+      isCrossMember: false,
+      isPersistent: false,
+      timestamp: "2027-01-02T01:00:00Z",
+    });
+    expect(colonActor.ok).toBe(true);
+
+    expect(
+      buildTaskEventIngestItem({
+        eventId: "tev_bad_status",
+        taskId: "tsk_1",
+        eventKind: "status_changed",
+        actorKind: "bot",
+        actorId: "bot-cto",
+        fromStatus: "pending:bad",
+        toStatus: "done",
+        fromBotId: null,
+        toBotId: null,
+        createdAt: "2027-01-02T01:00:00Z",
+      }),
+    ).toEqual({ ok: false, sensitive: false, code: "INVALID_FROM_STATUS" });
+
+    for (const secret of [
+      "agent_sk-1234",
+      "foo_MEMORY.md",
+      "foo_ghp_abcd",
+      "foo_glpat-1234",
+      "foo_eyJabcd",
+    ]) {
+      expect(
+        buildUsageAuditIngestItem({
+          id: 9,
+          auditId: "aud_s",
+          category: "permission",
+          action: "read",
+          riskLevel: "low",
+          actorSource: "system",
+          actorId: secret,
+          targetOwnerId: null,
+          workspaceId: null,
+          agentId: null,
+          requestId: null,
+          isCrossMember: false,
+          isPersistent: false,
+          timestamp: "2027-01-02T01:00:00Z",
+        }),
+      ).toEqual({ ok: false, sensitive: true, code: "SENSITIVE_CONTENT_FORBIDDEN" });
+    }
 
     expect(
       buildUsageAuditIngestItem({
@@ -792,5 +928,201 @@ describe("Wave 2B: HubTelemetryReporter (4 streams, sanitization, backoff, legac
         updatedAt: "2027-01-02T01:00:00Z",
       }),
     ).toEqual({ ok: false, sensitive: true, code: "SENSITIVE_CONTENT_FORBIDDEN" });
+  });
+
+  it("excludes detached bots in SQL so 505 earlier detached delegations never starve attached ones", async () => {
+    const dir = makeTempDir("wave2b-delegation-starve-");
+    const { botStore, memoryStore, usageLedger } = setupStores(dir);
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot-detached",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "core",
+        hubBinding: {
+          hubUrl: TEST_HUB.hubUrl,
+          envId: TEST_HUB.envId!,
+          envSlug: TEST_HUB.envSlug!,
+          blueprintId: "bp-det",
+          state: "detached",
+          lastSyncedDigest: null,
+          lastSyncedDetailDigest: null,
+          lastSyncedAt: null,
+          lastSeenDigest: null,
+          lastSeenAt: null,
+        },
+      }),
+    );
+    const dbMem = (memoryStore as unknown as { db: DatabaseSync }).db;
+    const insertStmt = dbMem.prepare(
+      `INSERT INTO bot_delegations (
+         delegation_id, caller_agent_id, depth, bot_id, bot_name, bot_thread_id, bot_agent_id,
+         task_summary, intent, mode, status, sync_fallback, created_at, updated_at
+       ) VALUES (?, 'ag_c', 0, ?, 'Bot', 'thr', 'ag_b', 's', 'task', 'async', 'completed', 0, ?, ?)`,
+    );
+    dbMem.exec("BEGIN IMMEDIATE");
+    for (let i = 0; i < 505; i += 1) {
+      const ts = new Date(Date.parse("2027-01-01T00:00:00.000Z") + i * 1000).toISOString();
+      insertStmt.run(`dlg_det_${i}`, "bot-detached", ts, ts);
+    }
+    insertStmt.run(
+      "dlg_attached_ok",
+      "bot-cto",
+      "2027-01-02T01:00:00.000Z",
+      "2027-01-02T01:00:00.000Z",
+    );
+    dbMem.exec("COMMIT");
+
+    const sentIds: string[] = [];
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+        items: Array<{ sourceEventId: string }>;
+      };
+      const keys = parsed.items.map((it) => it.sourceEventId);
+      sentIds.push(...keys);
+      return jsonResponse(makeOkIngestResponse(keys));
+    });
+    const reporter = new HubTelemetryReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getEnabled: () => true,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      warn: vi.fn(),
+    });
+    const res = await reporter.flush(Date.parse("2027-01-02T02:00:00.000Z"));
+    expect(res.status).toBe("ok");
+    expect(sentIds).toEqual(["dlg_attached_ok:completed"]);
+
+    usageLedger.close();
+    memoryStore.close();
+  });
+
+  it("falls back to itemRes.index only for rejected/conflict (never inserted/duplicate) and short-circuits empty budget", async () => {
+    const dir = makeTempDir("wave2b-index-fallback-");
+    const { botStore, memoryStore, usageLedger } = setupStores(dir);
+    const dbUsage = (usageLedger as unknown as { db: DatabaseSync }).db;
+    const warnSpy = vi.fn();
+
+    usageLedger.recordTurnEnd({
+      agentId: "ag_1",
+      turnId: "t_invalid_key_reject",
+      finishedAt: "2027-01-02T01:00:00.000Z",
+      owner: makeOwner(),
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "completed",
+    });
+    usageLedger.recordTurnEnd({
+      agentId: "ag_1",
+      turnId: "t_valid_ok",
+      finishedAt: "2027-01-02T01:01:00.000Z",
+      owner: makeOwner(),
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "completed",
+    });
+    usageLedger.recordAuditEvent({
+      auditId: "aud_skip_budget",
+      timestamp: "2027-01-02T01:02:00.000Z",
+      category: "permission",
+      action: "grant",
+      riskLevel: "info",
+      actorSource: "system",
+      summary: "should not be queried when budget=1 consumed",
+    });
+    const auditSpy = vi.spyOn(usageLedger, "listPendingHubAuditEvents");
+
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+        items: Array<{ turnKey: string }>;
+      };
+      expect(parsed.items).toHaveLength(2);
+      return jsonResponse({
+        ok: true,
+        envId: TEST_HUB.envId!,
+        envSlug: TEST_HUB.envSlug!,
+        summary: { total: 2, inserted: 1, duplicate: 0, conflict: 0, rejected: 1 },
+        results: [
+          { index: 0, key: "(invalid)", status: "rejected", code: "SENSITIVE_CONTENT_FORBIDDEN" },
+          { index: 1, key: parsed.items[1]!.turnKey, status: "inserted" },
+        ],
+      });
+    });
+
+    const reporter = new HubTelemetryReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      maxBatchesPerTick: 1,
+      getEnabled: () => true,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      warn: warnSpy,
+    });
+    const res = await reporter.flush(Date.parse("2027-01-02T02:00:00.000Z"));
+    expect(res.status).toBe("ok");
+    if (res.status === "ok") {
+      expect(res.rejected).toBe(1);
+      expect(res.acked).toBe(1);
+    }
+    // Budget exhausted by usage_events -> audit_events SQL scan must not run
+    expect(auditSpy).not.toHaveBeenCalled();
+
+    const rejectedState = memoryStore.getHubSyncState(
+      HUB_SYNC_STREAM_USAGE_EVENTS,
+      "ag_1:t_invalid_key_reject",
+    );
+    expect(rejectedState?.status).toBe("rejected");
+    expect(rejectedState?.lastErrorCode).toBe("SENSITIVE_CONTENT_FORBIDDEN");
+    const rows = dbUsage
+      .prepare("SELECT turn_id, hub_acked_at FROM turn_events ORDER BY id ASC")
+      .all() as Array<{ turn_id: string; hub_acked_at: string | null }>;
+    expect(rows.find((r) => r.turn_id === "t_invalid_key_reject")?.hub_acked_at).toBeNull();
+    expect(rows.find((r) => r.turn_id === "t_valid_ok")?.hub_acked_at).not.toBeNull();
+    expect(memoryStore.getHubSyncWatermark(HUB_SYNC_STREAM_USAGE_EVENTS)).toBeNull();
+
+    // Also verify inserted with mismatched key NEVER ACKs via index fallback
+    const dir2 = makeTempDir("wave2b-no-ack-index-");
+    const s2 = setupStores(dir2);
+    s2.usageLedger.recordTurnEnd({
+      agentId: "ag_2",
+      turnId: "t_no_ack_by_index",
+      finishedAt: "2027-01-02T01:00:00.000Z",
+      owner: makeOwner(),
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "completed",
+    });
+    const rep2 = new HubTelemetryReporter({
+      botStore: s2.botStore,
+      memoryStore: s2.memoryStore,
+      usageLedger: s2.usageLedger,
+      getEnabled: () => true,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: (async () =>
+        jsonResponse({
+          ok: true,
+          envId: TEST_HUB.envId!,
+          envSlug: TEST_HUB.envSlug!,
+          summary: { total: 1, inserted: 1, duplicate: 0, conflict: 0, rejected: 0 },
+          results: [{ index: 0, key: "(invalid)", status: "inserted" }],
+        })) as unknown as typeof fetch,
+      warn: vi.fn(),
+    });
+    const r2 = await rep2.flush(Date.parse("2027-01-02T02:00:00.000Z"));
+    expect(r2.status).toBe("ok");
+    if (r2.status === "ok") {
+      expect(r2.acked).toBe(0);
+    }
+    expect(s2.memoryStore.getHubSyncWatermark(HUB_SYNC_STREAM_USAGE_EVENTS)).toBeNull();
+    expect(DEFAULT_TEAM_COLLAB_SETTINGS.hubTelemetrySyncEnabled).toBe(false);
+    expect(TeamCollabSettingsSchema.parse({}).hubTelemetrySyncEnabled).toBe(false);
+
+    s2.usageLedger.close();
+    s2.memoryStore.close();
+    usageLedger.close();
+    memoryStore.close();
   });
 });

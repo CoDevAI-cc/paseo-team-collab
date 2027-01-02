@@ -66,11 +66,13 @@ const SUPPRESSED_SYNC_STATUSES: readonly HubSyncStateStatus[] = [
 ];
 
 const TERMINAL_USAGE_OUTCOMES = new Set(["completed", "failed", "aborted", "timeout", "error"]);
+const RESERVED_NON_MEMBER_OWNER_IDS = new Set(["unclaimed", "system-bot", "unknown", "none"]);
 const SAFE_CODE_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 const TOKEN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const MEMBER_OR_BOT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const TEAM_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/i;
 const SHORT_KIND_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,47}$/;
+const STATUS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
 const ACTION_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const PROVIDER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
@@ -80,22 +82,22 @@ const TELEMETRY_SENSITIVE_PATTERNS: readonly RegExp[] = [
   /\/home\//i,
   /\/etc\//i,
   /\/root\//i,
-  /~\/\.(?:ssh|paseo)\b/i,
+  /~\/\.(?:ssh|paseo)(?=$|[^A-Za-z0-9])/i,
   /(?:^|[^A-Za-z0-9])MEMORY\.md(?=$|[^A-Za-z0-9])/i,
   /(?:^|[^A-Za-z0-9])USER\.md(?=$|[^A-Za-z0-9])/i,
   /(?:^|[^A-Za-z0-9])profiles[/\\]/i,
   /(?:^|[^A-Za-z0-9])memory[/\\]daily[/\\]/i,
   /(?:^|[^A-Za-z0-9])daily[/\\]/i,
   /(?:^|[\s/\\])\.(?:env)(?:$|[.\s/\\])/i,
-  /\bsecrets\.json\b/i,
-  /\bbots\.sqlite\b/i,
-  /\busage\.sqlite\b/i,
-  /cdah_[A-Za-z0-9_-]*/i,
-  /sk-[A-Za-z0-9_-]{8,}/,
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}/,
-  /\bglpat[-_][A-Za-z0-9_-]{8,}/,
-  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
-  /\bBearer\b/i,
+  /(?:^|[^A-Za-z0-9])secrets\.json(?=$|[^A-Za-z0-9])/i,
+  /(?:^|[^A-Za-z0-9])bots\.sqlite(?=$|[^A-Za-z0-9])/i,
+  /(?:^|[^A-Za-z0-9])usage\.sqlite(?=$|[^A-Za-z0-9])/i,
+  /(?:^|[^A-Za-z0-9])cdah_[A-Za-z0-9_-]*/i,
+  /(?:^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{4,}/,
+  /(?:^|[^A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{4,}/,
+  /(?:^|[^A-Za-z0-9])glpat[-_][A-Za-z0-9_-]{4,}/,
+  /(?:^|[^A-Za-z0-9])eyJ[A-Za-z0-9_-]{4,}/,
+  /(?:^|[^A-Za-z0-9])Bearer(?=$|[^A-Za-z0-9])/i,
   /PRIVATE KEY/i,
 ];
 
@@ -117,12 +119,6 @@ function containsSensitiveTelemetryMaterial(raw: string): boolean {
   return false;
 }
 
-function isCleanTelemetryString(raw: string, pattern: RegExp): boolean {
-  if (!raw || !pattern.test(raw)) return false;
-  if (!isSafeIdentifierToken(raw)) return false;
-  return !containsSensitiveTelemetryMaterial(raw);
-}
-
 function sanitizeOptionalToken(
   raw: string | null | undefined,
   pattern: RegExp,
@@ -141,8 +137,8 @@ function sanitizeOptionalToken(
   ) {
     return { ok: false, sensitive: false };
   }
-  if (!isCleanTelemetryString(trimmed, pattern)) {
-    return { ok: false, sensitive: containsSensitiveTelemetryMaterial(trimmed) };
+  if (!pattern.test(trimmed) || !isSafeIdentifierToken(trimmed)) {
+    return { ok: false, sensitive: false };
   }
   return { ok: true, value: trimmed };
 }
@@ -212,7 +208,7 @@ export interface UsageEventIngestItem {
   workspaceId: string | null;
   agentId: string;
   provider: string;
-  model: string | null;
+  model: string;
   outcome: "completed" | "failed" | "aborted" | "timeout" | "error";
   stopKind: string | null;
   nudgeKind: string | null;
@@ -421,10 +417,15 @@ export function buildUsageEventIngestItem(
       code: nudgeKindRes.sensitive ? "SENSITIVE_CONTENT_FORBIDDEN" : "INVALID_NUDGE_KIND",
     };
   }
-  const memberRes = sanitizeOptionalToken(
-    context?.ownerMemberId ?? row.ownerId,
-    MEMBER_OR_BOT_ID_RE,
-  );
+  const fallbackMemberOwner =
+    row.ownerKind === "member" &&
+    row.ownerId.trim().length > 0 &&
+    !RESERVED_NON_MEMBER_OWNER_IDS.has(row.ownerId.trim().toLowerCase())
+      ? row.ownerId.trim()
+      : null;
+  const resolvedMemberCandidate =
+    context && "ownerMemberId" in context ? context.ownerMemberId : fallbackMemberOwner;
+  const memberRes = sanitizeOptionalToken(resolvedMemberCandidate, MEMBER_OR_BOT_ID_RE);
   if (!memberRes.ok) {
     return {
       ok: false,
@@ -450,6 +451,7 @@ export function buildUsageEventIngestItem(
   }
 
   // Strict allowlist construction — never spread raw DB rows.
+  // Hub Wave 2A requires non-null `model`; normalize missing/empty model to `"unknown"`.
   const item: UsageEventIngestItem = {
     turnKey: turnKeyRes.value,
     turnId: turnIdRes.value,
@@ -460,7 +462,7 @@ export function buildUsageEventIngestItem(
     workspaceId: workspaceIdRes.value,
     agentId: agentIdRes.value,
     provider: providerRes.value,
-    model: modelRes.value,
+    model: modelRes.value ?? "unknown",
     outcome: normalizedOutcome as UsageEventIngestItem["outcome"],
     stopKind: stopKindRes.value,
     nudgeKind: nudgeKindRes.value,
@@ -527,7 +529,7 @@ export function buildUsageAuditIngestItem(
           : "INVALID_ACTOR_KIND",
     };
   }
-  const actorIdRes = sanitizeOptionalToken(row.actorId, MEMBER_OR_BOT_ID_RE);
+  const actorIdRes = sanitizeOptionalToken(row.actorId, TOKEN_ID_RE);
   if (!actorIdRes.ok) {
     return {
       ok: false,
@@ -535,7 +537,7 @@ export function buildUsageAuditIngestItem(
       code: actorIdRes.sensitive ? "SENSITIVE_CONTENT_FORBIDDEN" : "INVALID_ACTOR_ID",
     };
   }
-  const targetOwnerIdRes = sanitizeOptionalToken(row.targetOwnerId, MEMBER_OR_BOT_ID_RE);
+  const targetOwnerIdRes = sanitizeOptionalToken(row.targetOwnerId, TOKEN_ID_RE);
   if (!targetOwnerIdRes.ok) {
     return {
       ok: false,
@@ -647,9 +649,9 @@ export function buildTaskEventIngestItem(row: {
           : "INVALID_ACTOR_KIND",
     };
   }
-  const actorIdRes = sanitizeOptionalToken(row.actorId, MEMBER_OR_BOT_ID_RE);
-  const fromStatusRes = sanitizeOptionalToken(row.fromStatus, SHORT_KIND_RE);
-  const toStatusRes = sanitizeOptionalToken(row.toStatus, SHORT_KIND_RE);
+  const actorIdRes = sanitizeOptionalToken(row.actorId, TOKEN_ID_RE);
+  const fromStatusRes = sanitizeOptionalToken(row.fromStatus, STATUS_RE);
+  const toStatusRes = sanitizeOptionalToken(row.toStatus, STATUS_RE);
   const fromBotIdRes = sanitizeOptionalToken(row.fromBotId, MEMBER_OR_BOT_ID_RE);
   const toBotIdRes = sanitizeOptionalToken(row.toBotId, MEMBER_OR_BOT_ID_RE);
   for (const [res, code] of [
@@ -755,7 +757,7 @@ export function buildDelegationTransitionIngestItem(row: {
       code: !modeRes.ok && modeRes.sensitive ? "SENSITIVE_CONTENT_FORBIDDEN" : "INVALID_MODE",
     };
   }
-  const statusRes = sanitizeOptionalToken(row.status, SHORT_KIND_RE);
+  const statusRes = sanitizeOptionalToken(row.status, STATUS_RE);
   if (!statusRes.ok || !statusRes.value) {
     return {
       ok: false,
@@ -765,7 +767,7 @@ export function buildDelegationTransitionIngestItem(row: {
   }
   const taskIdRes = sanitizeOptionalToken(row.taskId, TOKEN_ID_RE);
   const callerBotIdRes = sanitizeOptionalToken(row.callerBotId, MEMBER_OR_BOT_ID_RE);
-  const actorIdRes = sanitizeOptionalToken(row.actorId, MEMBER_OR_BOT_ID_RE);
+  const actorIdRes = sanitizeOptionalToken(row.actorId, TOKEN_ID_RE);
   const verdictRes = sanitizeOptionalToken(row.verdict, SHORT_KIND_RE);
   const outcomeKindRes = sanitizeOptionalToken(row.outcomeKind, SHORT_KIND_RE);
   for (const [res, code] of [
@@ -1326,16 +1328,29 @@ export class HubTelemetryReporter {
     let maxAckedOccurredAt: string | null = null;
 
     for (const itemRes of body.results) {
-      if (seenKeys.has(itemRes.key)) continue;
-      const fp = batch.fingerprints.get(itemRes.key);
-      if (!fp) continue;
-      seenKeys.add(itemRes.key);
-      const sourceUpdatedAt = batch.sourceUpdatedAtByKey.get(itemRes.key) ?? attemptIso;
+      let resolvedKey = itemRes.key;
+      let fp = batch.fingerprints.get(resolvedKey);
+      // Only fall back to `itemRes.index` for terminal rejections/conflicts (e.g. Hub key: "(invalid)").
+      // Never fall back by index for `inserted`/`duplicate` ACKs.
+      if (
+        !fp &&
+        (itemRes.status === "conflict" || itemRes.status === "rejected") &&
+        typeof itemRes.index === "number" &&
+        Number.isInteger(itemRes.index) &&
+        itemRes.index >= 0 &&
+        itemRes.index < batch.keys.length
+      ) {
+        resolvedKey = batch.keys[itemRes.index]!;
+        fp = batch.fingerprints.get(resolvedKey);
+      }
+      if (!fp || seenKeys.has(resolvedKey)) continue;
+      seenKeys.add(resolvedKey);
+      const sourceUpdatedAt = batch.sourceUpdatedAtByKey.get(resolvedKey) ?? attemptIso;
       if (itemRes.status === "inserted" || itemRes.status === "duplicate") {
-        ackedKeys.push(itemRes.key);
+        ackedKeys.push(resolvedKey);
         stateWrites.push({
           streamKey,
-          entityId: itemRes.key,
+          entityId: resolvedKey,
           status: "acked",
           fingerprint: fp,
           sourceUpdatedAt,
@@ -1344,7 +1359,7 @@ export class HubTelemetryReporter {
           lastErrorCode: null,
           updatedAt: attemptIso,
         });
-        const occ = batch.occurredAtByKey.get(itemRes.key);
+        const occ = batch.occurredAtByKey.get(resolvedKey);
         if (occ && (!maxAckedOccurredAt || occ > maxAckedOccurredAt)) {
           maxAckedOccurredAt = occ;
         }
@@ -1355,7 +1370,7 @@ export class HubTelemetryReporter {
         const safeCode = sanitizeSafeLogCode(itemRes.code, hub.envCredential);
         stateWrites.push({
           streamKey,
-          entityId: itemRes.key,
+          entityId: resolvedKey,
           status: itemRes.status,
           fingerprint: fp,
           sourceUpdatedAt,
@@ -1536,10 +1551,15 @@ export class HubTelemetryReporter {
             continue;
           }
         }
+        const rawOwnerId = row.ownerId.trim();
+        const isMemberOwner =
+          row.ownerKind === "member" &&
+          rawOwnerId.length > 0 &&
+          !RESERVED_NON_MEMBER_OWNER_IDS.has(rawOwnerId.toLowerCase());
         const built = buildUsageEventIngestItem(row, {
           botId: bot?.id ?? sourceBotId,
           teamSlug: bot?.teamSlug ?? null,
-          ownerMemberId: bot?.ownerMemberId ?? row.ownerId,
+          ownerMemberId: bot?.ownerMemberId ?? (isMemberOwner ? rawOwnerId : null),
         });
         if (!built.ok) {
           if (built.sensitive) stats.skippedSensitive += 1;
@@ -1725,8 +1745,17 @@ export class HubTelemetryReporter {
       occurredAt: string;
       sourceUpdatedAt: string;
     }> = [];
+    const excludeToBotIds: string[] = [];
+    for (const bot of botById.values()) {
+      if (bot.hubBinding) {
+        if (bot.hubBinding.state === "detached" || !doesHubMatchBinding(hub, bot.hubBinding)) {
+          excludeToBotIds.push(bot.id);
+        }
+      }
+    }
     const rows = this.memoryStore.listPendingHubDelegationTransitions({
       excludeSyncedStreamKey: HUB_SYNC_STREAM_DELEGATION_TRANSITIONS,
+      excludeToBotIds,
       limit: this.queryLimit,
     });
     const maxCollect = this.maxBatchesPerTick * MAX_TELEMETRY_INGEST_BATCH_SIZE;
@@ -1844,150 +1873,95 @@ export class HubTelemetryReporter {
       }
 
       const budget = { remainingBatches: this.maxBatchesPerTick };
-
-      const usageEntries = this.collectUsageEntries(
-        hub,
-        botById,
-        attemptIso,
-        streams[HUB_SYNC_STREAM_USAGE_EVENTS],
-      );
-      if (usageEntries.length > 0 && budget.remainingBatches > 0) {
-        const packed = packTelemetryIngestBatches(usageEntries);
+      const flushStream = async <T>(
+        streamKey: HubTelemetryStreamKey,
+        path: string,
+        collect: () => Array<{
+          key: string;
+          item: T;
+          occurredAt: string;
+          sourceUpdatedAt: string;
+        }>,
+        onAckKeys: (keys: string[], ackedAtIso: string) => void,
+      ): Promise<HubTelemetryFlushResult | null> => {
+        if (budget.remainingBatches <= 0) return null;
+        const entries = collect();
+        if (entries.length === 0) return null;
+        const packed = packTelemetryIngestBatches(entries);
         const allSettledRef = { value: true };
         const outcome = await this.sendStreamBatches({
-          streamKey: HUB_SYNC_STREAM_USAGE_EVENTS,
-          path: TELEMETRY_USAGE_INGEST_PATH,
+          streamKey,
+          path,
           packed,
           hub,
           nowMs,
           attemptIso,
           signal: controller.signal,
           budget,
-          stats: streams[HUB_SYNC_STREAM_USAGE_EVENTS],
-          onAckKeys: (keys, ackedAtIso) => {
+          stats: streams[streamKey],
+          onAckKeys,
+          allSettledSoFarRef: allSettledRef,
+        });
+        if (this.disposed) return { status: "disposed" };
+        if (outcome.kind === "stopped") {
+          return {
+            status: "stopped",
+            reason: outcome.reason,
+            httpStatus: outcome.httpStatus,
+            code: outcome.code,
+            nextAttemptAtMs: this.nextAttemptAtMs,
+            ...aggregate(),
+          };
+        }
+        return null;
+      };
+
+      const stopped =
+        (await flushStream(
+          HUB_SYNC_STREAM_USAGE_EVENTS,
+          TELEMETRY_USAGE_INGEST_PATH,
+          () =>
+            this.collectUsageEntries(
+              hub,
+              botById,
+              attemptIso,
+              streams[HUB_SYNC_STREAM_USAGE_EVENTS],
+            ),
+          (keys, ackedAtIso) => {
             this.usageLedger.markTurnEventsHubAcked(keys, ackedAtIso);
           },
-          allSettledSoFarRef: allSettledRef,
-        });
-        if (this.disposed) return { status: "disposed" };
-        if (outcome.kind === "stopped") {
-          return {
-            status: "stopped",
-            reason: outcome.reason,
-            httpStatus: outcome.httpStatus,
-            code: outcome.code,
-            nextAttemptAtMs: this.nextAttemptAtMs,
-            ...aggregate(),
-          };
-        }
-      }
-
-      const auditEntries = this.collectAuditEntries(
-        attemptIso,
-        streams[HUB_SYNC_STREAM_AUDIT_EVENTS],
-      );
-      if (auditEntries.length > 0 && budget.remainingBatches > 0) {
-        const packed = packTelemetryIngestBatches(auditEntries);
-        const allSettledRef = { value: true };
-        const outcome = await this.sendStreamBatches({
-          streamKey: HUB_SYNC_STREAM_AUDIT_EVENTS,
-          path: TELEMETRY_AUDIT_INGEST_PATH,
-          packed,
-          hub,
-          nowMs,
-          attemptIso,
-          signal: controller.signal,
-          budget,
-          stats: streams[HUB_SYNC_STREAM_AUDIT_EVENTS],
-          onAckKeys: (keys, ackedAtIso) => {
+        )) ??
+        (await flushStream(
+          HUB_SYNC_STREAM_AUDIT_EVENTS,
+          TELEMETRY_AUDIT_INGEST_PATH,
+          () => this.collectAuditEntries(attemptIso, streams[HUB_SYNC_STREAM_AUDIT_EVENTS]),
+          (keys, ackedAtIso) => {
             this.usageLedger.markAuditEventsHubAcked(keys, ackedAtIso);
           },
-          allSettledSoFarRef: allSettledRef,
-        });
-        if (this.disposed) return { status: "disposed" };
-        if (outcome.kind === "stopped") {
-          return {
-            status: "stopped",
-            reason: outcome.reason,
-            httpStatus: outcome.httpStatus,
-            code: outcome.code,
-            nextAttemptAtMs: this.nextAttemptAtMs,
-            ...aggregate(),
-          };
-        }
-      }
-
-      const taskEntries = this.collectTaskEventEntries(
-        attemptIso,
-        streams[HUB_SYNC_STREAM_TASK_EVENTS],
-      );
-      if (taskEntries.length > 0 && budget.remainingBatches > 0) {
-        const packed = packTelemetryIngestBatches(taskEntries);
-        const allSettledRef = { value: true };
-        const outcome = await this.sendStreamBatches({
-          streamKey: HUB_SYNC_STREAM_TASK_EVENTS,
-          path: TELEMETRY_AUDIT_INGEST_PATH,
-          packed,
-          hub,
-          nowMs,
-          attemptIso,
-          signal: controller.signal,
-          budget,
-          stats: streams[HUB_SYNC_STREAM_TASK_EVENTS],
-          onAckKeys: () => {
+        )) ??
+        (await flushStream(
+          HUB_SYNC_STREAM_TASK_EVENTS,
+          TELEMETRY_AUDIT_INGEST_PATH,
+          () => this.collectTaskEventEntries(attemptIso, streams[HUB_SYNC_STREAM_TASK_EVENTS]),
+          () => {
             // Tracked via hub_sync_state only; bots.sqlite task events are not pruned.
           },
-          allSettledSoFarRef: allSettledRef,
-        });
-        if (this.disposed) return { status: "disposed" };
-        if (outcome.kind === "stopped") {
-          return {
-            status: "stopped",
-            reason: outcome.reason,
-            httpStatus: outcome.httpStatus,
-            code: outcome.code,
-            nextAttemptAtMs: this.nextAttemptAtMs,
-            ...aggregate(),
-          };
-        }
-      }
-
-      const delegationEntries = this.collectDelegationTransitionEntries(
-        hub,
-        botById,
-        attemptIso,
-        streams[HUB_SYNC_STREAM_DELEGATION_TRANSITIONS],
-      );
-      if (delegationEntries.length > 0 && budget.remainingBatches > 0) {
-        const packed = packTelemetryIngestBatches(delegationEntries);
-        const allSettledRef = { value: true };
-        const outcome = await this.sendStreamBatches({
-          streamKey: HUB_SYNC_STREAM_DELEGATION_TRANSITIONS,
-          path: TELEMETRY_AUDIT_INGEST_PATH,
-          packed,
-          hub,
-          nowMs,
-          attemptIso,
-          signal: controller.signal,
-          budget,
-          stats: streams[HUB_SYNC_STREAM_DELEGATION_TRANSITIONS],
-          onAckKeys: () => {
+        )) ??
+        (await flushStream(
+          HUB_SYNC_STREAM_DELEGATION_TRANSITIONS,
+          TELEMETRY_AUDIT_INGEST_PATH,
+          () =>
+            this.collectDelegationTransitionEntries(
+              hub,
+              botById,
+              attemptIso,
+              streams[HUB_SYNC_STREAM_DELEGATION_TRANSITIONS],
+            ),
+          () => {
             // Tracked via hub_sync_state only; bots.sqlite delegations are not pruned.
           },
-          allSettledSoFarRef: allSettledRef,
-        });
-        if (this.disposed) return { status: "disposed" };
-        if (outcome.kind === "stopped") {
-          return {
-            status: "stopped",
-            reason: outcome.reason,
-            httpStatus: outcome.httpStatus,
-            code: outcome.code,
-            nextAttemptAtMs: this.nextAttemptAtMs,
-            ...aggregate(),
-          };
-        }
-      }
+        ));
+      if (stopped) return stopped;
 
       const totals = aggregate();
       if (
