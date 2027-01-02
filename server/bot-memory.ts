@@ -6144,11 +6144,10 @@ export class BotMemoryStore {
   advanceHubSyncWatermark(streamKey: string, cursor: string, updatedAt?: string): boolean {
     if (this.closed) return false;
     const cleanStream = streamKey.trim();
-    const cleanCursor = cursor.trim();
-    if (!cleanStream || !cleanCursor) return false;
+    if (!cleanStream || !cursor || !cursor.trim()) return false;
     const timestamp = updatedAt?.trim() || new Date().toISOString();
     return this.withImmediateTx(() =>
-      this.advanceHubSyncWatermarkInner(cleanStream, cleanCursor, timestamp),
+      this.advanceHubSyncWatermarkInner(cleanStream, cursor, timestamp),
     );
   }
 

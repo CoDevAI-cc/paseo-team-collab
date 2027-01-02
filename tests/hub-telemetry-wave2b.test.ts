@@ -409,7 +409,9 @@ describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset paginati
       ["inv_a", "zzz-bad"], // invalid sentinel, id 1st
       ["inv_b", "aaa-bad"], // invalid sentinel, id 2nd (ASCII ts < inv_a must NOT stall!)
       ["inv_bare_date", "2027-01-01"], // bare date without time/TZ -> invalid sentinel in both SQL & JS
+      ["inv_blank_ws", "   "], // whitespace-only -> invalid sentinel
       ["inv_cal", "2027-02-30T00:00:00Z"], // calendar rollover -> invalid sentinel
+      ["inv_lead_ws", " 2027-01-01T00:00:00Z"], // leading whitespace only -> invalid sentinel (must not trim/promote)
       ["inv_no_tz", "2027-01-01T00:00:00"], // missing timezone -> invalid sentinel
       ["inv_space", "2027-01-01 00:00:00"], // space separator + no TZ -> invalid sentinel
       ["inv_space_z", "2027-01-01 00:00:00Z"], // space separator -> invalid sentinel
@@ -446,12 +448,18 @@ describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset paginati
     expect(
       compareSyncCursors(" 2027-01-01T00:00:00Z |inv_ws", "1969-12-31T23:59:59.500Z|dsp_1969"),
     ).toBe(-1);
+    expect(
+      compareSyncCursors(" 2027-01-01T00:00:00Z|inv_lead_ws", "1969-12-31T23:59:59.500Z|dsp_1969"),
+    ).toBe(-1);
+    expect(compareSyncCursors("   |inv_blank_ws", "1969-12-31T23:59:59.500Z|dsp_1969")).toBe(-1);
 
     const expected = [
       "inv_a",
       "inv_b",
       "inv_bare_date",
+      "inv_blank_ws",
       "inv_cal",
+      "inv_lead_ws",
       "inv_no_tz",
       "inv_space",
       "inv_space_z",
