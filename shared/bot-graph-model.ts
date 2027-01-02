@@ -30,6 +30,8 @@ import { redactSecrets, truncateCodePoints } from "./turn-classifier.js";
 
 export const BOT_GRAPH_HISTORY_WINDOW_DAYS = 30 as const;
 export const BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT = 5 as const;
+export const BOT_GRAPH_RECENT_DISPATCHES_LIMIT = 10 as const;
+export const BOT_GRAPH_LIVE_WS_MAX_DIRECT_DISPATCH_ROWS = 3 as const;
 export const BOT_GRAPH_THREAD_REPLY_SNIPPET_MAX_CHARS = 140 as const;
 
 export const BOT_GRAPH_TOPOLOGY_MAX_THREADS_PER_BOT = 3 as const;
@@ -568,6 +570,34 @@ export const BotGraphHiddenSummarySchema = z.object({
 });
 export type BotGraphHiddenSummary = z.infer<typeof BotGraphHiddenSummarySchema>;
 
+export const BotGraphRecentDispatchActionSchema = z.enum(["send", "create"]);
+export type BotGraphRecentDispatchAction = z.infer<typeof BotGraphRecentDispatchActionSchema>;
+
+export const BotGraphRecentDispatchStatusSchema = z.enum([
+  "running",
+  "completed",
+  "failed",
+  "aborted",
+  "closed",
+]);
+export type BotGraphRecentDispatchStatus = z.infer<typeof BotGraphRecentDispatchStatusSchema>;
+
+export const BotGraphRecentDispatchSchema = z.object({
+  dispatchId: z.string().min(1),
+  targetAgentId: z.string().min(1),
+  action: BotGraphRecentDispatchActionSchema.catch("send").default("send"),
+  status: BotGraphRecentDispatchStatusSchema.catch("closed").default("closed"),
+  workspaceId: z.string().nullable().default(null),
+  taskId: z.string().nullable().default(null),
+  taskTitle: z.string().nullable().optional(),
+  agentTitle: z.string().nullable().optional(),
+  recipeId: z.string().nullable().optional(),
+  modelTier: z.string().nullable().optional(),
+  createdAt: z.string().min(1),
+  completedAt: z.string().nullable().optional(),
+});
+export type BotGraphRecentDispatch = z.infer<typeof BotGraphRecentDispatchSchema>;
+
 export const BotGraphTopologyBotNodeSchema = z.object({
   nodeKey: z.string().min(1),
   botId: BotIdSchema,
@@ -610,6 +640,9 @@ export const BotGraphTopologyBotNodeSchema = z.object({
   roleLabel: z.string().nullable().optional(),
   upcomingSchedules: z.array(BotGraphUpcomingScheduleSchema).optional(),
   outgoingSummary: BotGraphOutgoingSummarySchema.optional(),
+  recentDispatches: z.array(BotGraphRecentDispatchSchema).optional(),
+  recentDispatchesTotal: z.number().int().nonnegative().optional(),
+  runningDispatchCount: z.number().int().nonnegative().optional(),
   canEdit: z.boolean().optional(),
   updatedAt: z.string().min(1).nullable().optional(),
 });

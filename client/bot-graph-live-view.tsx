@@ -3,6 +3,7 @@ import { Platform, type LayoutChangeEvent, Pressable, StyleSheet, Text, View } f
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import {
+  BOT_GRAPH_LIVE_WS_MAX_DIRECT_DISPATCH_ROWS,
   sanitizeRelatedPrUrl,
   type BotGraphOrgArchetype,
   type BotGraphRootTaskChoice,
@@ -54,17 +55,20 @@ import {
   formatLiveElapsedDuration,
   formatOutgoingSummaryLabel,
   formatTriggerFallbackReasonLabel,
+  getBotDirectDispatchCounts,
   getBotDisplayShortLabel,
   getWorkspaceHostStatusLabelKey,
   getWorkspacePrStateLabelKey,
   isSilentIdleBot,
   resolveOutgoingSummaryKind,
   sanitizeLiveText,
+  selectWorkspaceDirectDispatchRows,
   shouldShowBotSubtitle,
   sortRootTasksByUrgency,
   type LiveBusinessStage,
   type LiveEdgeSemantic,
   type LiveGraphEdgePath,
+  type LiveWorkspaceDirectDispatchStatus,
 } from "./bot-graph-live-model.js";
 import { formatWorkspaceLabel } from "./bot-topology-view.js";
 import { getTeamCollabHostEntry } from "./host-registry.js";
@@ -214,14 +218,61 @@ function resolveLiveEdgeStyle(
   }
   if (semantic === "subagent") {
     return {
-      stroke: ensureContrastColor(theme.colors.foregroundMuted, theme.colors.surface0, 3.2),
-      strokeWidth: 1.75,
-      strokeDasharray: "4 3",
+      stroke: blendOpaqueColor(theme.colors.surface0, theme.colors.foreground, 0.72),
+      strokeWidth: isBypass ? 2.25 : 2,
+      strokeDasharray: "6 3",
     };
   }
   return {
     stroke: ensureContrastColor(theme.colors.accent, theme.colors.surface0, 3.2),
     strokeWidth: isBypass ? 2.25 : 2,
+  };
+}
+
+function getDirectDispatchStatusMeta(
+  status: LiveWorkspaceDirectDispatchStatus,
+  t: TeamCollabTranslateFn,
+  theme: PluginHostProps["theme"],
+): { label: string; color: string } {
+  if (status === "running") {
+    return {
+      label: t("botGraph.dispatchStatusRunning"),
+      color: ensureContrastColor(theme.colors.statusSuccess, theme.colors.surface1, 4.5),
+    };
+  }
+  if (status === "waiting_permission") {
+    return {
+      label: t("botGraph.dispatchStatusWaitingPermission"),
+      color: ensureContrastColor(theme.colors.statusWarning, theme.colors.surface1, 4.5),
+    };
+  }
+  if (status === "failed") {
+    return {
+      label: t("botGraph.dispatchStatusFailed"),
+      color: ensureContrastColor(theme.colors.statusDanger, theme.colors.surface1, 4.5),
+    };
+  }
+  if (status === "aborted") {
+    return {
+      label: t("botGraph.dispatchStatusAborted"),
+      color: ensureContrastColor(theme.colors.statusDanger, theme.colors.surface1, 4.5),
+    };
+  }
+  if (status === "completed") {
+    return {
+      label: t("botGraph.dispatchStatusCompleted"),
+      color: theme.colors.foregroundMuted,
+    };
+  }
+  if (status === "closed") {
+    return {
+      label: t("botGraph.dispatchStatusClosed"),
+      color: theme.colors.foregroundMuted,
+    };
+  }
+  return {
+    label: t("botGraph.dispatchStatusIdle"),
+    color: theme.colors.foregroundMuted,
   };
 }
 
@@ -804,7 +855,9 @@ export function BotGraphLiveView({
   }, [visibleWorkspaces]);
 
   const resolveBotOutgoing = useCallback(
-    (bot: BotGraphTopologyBotNode): { text: string; isBlocked: boolean } | null => {
+    (
+      bot: BotGraphTopologyBotNode,
+    ): { text: string; isBlocked: boolean; opensWorkspaces: boolean } | null => {
       const liveStats = botLiveRunningStats.get(bot.botId);
       const blocked =
         typeof bot.outgoingSummary?.blockedCount === "number"
@@ -821,6 +874,7 @@ export function BotGraphLiveView({
         return {
           text: outgoingFormatters.blocked(blocked),
           isBlocked: true,
+          opensWorkspaces: false,
         };
       }
       if (wsCount > 0 && runningAgents > 0) {
@@ -832,14 +886,31 @@ export function BotGraphLiveView({
             { ws: wsCount, running: runningAgents },
           ),
           isBlocked: false,
+          opensWorkspaces: true,
         };
       }
       const text = formatOutgoingSummaryLabel(bot.outgoingSummary, outgoingFormatters);
-      if (!text) return null;
+      if (!text) {
+        const dispatchCounts = getBotDirectDispatchCounts(bot);
+        if (dispatchCounts.total > 0) {
+          return {
+            text: translateCount(
+              t,
+              dispatchCounts.total,
+              "botGraph.liveOutSummaryRecentDispatchesOne",
+              "botGraph.liveOutSummaryRecentDispatches",
+            ),
+            isBlocked: false,
+            opensWorkspaces: true,
+          };
+        }
+        return null;
+      }
       const outKind = resolveOutgoingSummaryKind(bot.outgoingSummary);
       return {
         text,
         isBlocked: outKind === "blocked" && blocked > 0,
+        opensWorkspaces: outKind === "ws_agents" || outKind === "agents",
       };
     },
     [botLiveRunningStats, outgoingFormatters, t],
@@ -1165,7 +1236,7 @@ export function BotGraphLiveView({
         if (isDirectActive || isInChain || isAnomalyEdge) {
           opacity = 1;
         } else if (isDimmed) {
-          opacity = 0.22;
+          opacity = isLightTheme && ep.semantic === "subagent" && !ep.isHistory ? 0.45 : 0.22;
         } else if (ep.isHistory) {
           opacity = 0.62;
         }
@@ -1430,6 +1501,14 @@ export function BotGraphLiveView({
     const showCardCancelAction = Boolean(onRequestCancelAgent && primaryRunningAgent);
     const cardCancelBg = blendOpaqueColor(theme.colors.surface0, theme.colors.statusWarning, 0.12);
     const cardCancelFg = ensureContrastColor(theme.colors.statusWarning, cardCancelBg, 4.5);
+    const wsDispatchPreview = selectWorkspaceDirectDispatchRows(
+      wg,
+      topology.bots,
+      BOT_GRAPH_LIVE_WS_MAX_DIRECT_DISPATCH_ROWS,
+    );
+    const wsOverflowBot = wsDispatchPreview.primaryBotId
+      ? (topology.bots.find((b) => b.botId === wsDispatchPreview.primaryBotId) ?? null)
+      : null;
 
     return (
       <View
@@ -1476,6 +1555,79 @@ export function BotGraphLiveView({
             </Text>
           </View>
         </Pressable>
+        {wsDispatchPreview.rows.length > 0 ? (
+          <View
+            testID={`bot-live-ws-dispatches-${wg.workspaceId ?? wg.nodeKey}`}
+            style={[styles.wsDispatchList, { borderTopColor: theme.colors.border }]}
+          >
+            {wsDispatchPreview.rows.map((row) => {
+              const stMeta = getDirectDispatchStatusMeta(row.status, t, theme);
+              const rowBot = row.sourceBotId
+                ? (topology.bots.find((b) => b.botId === row.sourceBotId) ?? null)
+                : null;
+              return (
+                <Pressable
+                  key={row.key}
+                  testID={`bot-live-ws-dispatch-row-${wg.workspaceId ?? wg.nodeKey}-${row.targetAgentId}`}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    if (rowBot && onOpenBotWorkspaces) {
+                      onOpenBotWorkspaces(rowBot);
+                    } else {
+                      onSelect({ kind: "workspace", workspace: wg });
+                    }
+                  }}
+                  style={styles.wsDispatchRow}
+                >
+                  <View style={[styles.wsDispatchDot, { backgroundColor: stMeta.color }]} />
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.wsDispatchTitle, { color: theme.colors.foreground }]}
+                  >
+                    {row.title}
+                  </Text>
+                  {row.sourceBotLabel ? (
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.wsDispatchMeta, { color: theme.colors.foregroundMuted }]}
+                    >
+                      {row.sourceBotLabel}
+                    </Text>
+                  ) : null}
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.wsDispatchStatus, { color: stMeta.color }]}
+                  >
+                    {stMeta.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+            {wsDispatchPreview.overflowCount > 0 ? (
+              <Pressable
+                testID={`bot-live-ws-dispatches-more-${wg.workspaceId ?? wg.nodeKey}`}
+                accessibilityRole="button"
+                accessibilityLabel={t("botGraph.liveDirectDispatchesMoreA11y", {
+                  count: wsDispatchPreview.overflowCount,
+                })}
+                onPress={() => {
+                  if (wsOverflowBot && onOpenBotWorkspaces) {
+                    onOpenBotWorkspaces(wsOverflowBot);
+                  } else {
+                    onSelect({ kind: "workspace", workspace: wg });
+                  }
+                }}
+                style={styles.wsDispatchMoreRow}
+              >
+                <Text style={[styles.wsDispatchMoreText, { color: readableAccentOnSurface1 }]}>
+                  {t("botGraph.liveDirectDispatchesMore", {
+                    count: wsDispatchPreview.overflowCount,
+                  })}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
         {showCardCancelAction && primaryRunningAgent ? (
           <View style={{ flexDirection: "row", justifyContent: "flex-end", marginTop: 6 }}>
             <Pressable
@@ -2580,11 +2732,7 @@ export function BotGraphLiveView({
                             ev?.stopPropagation?.();
                             if (isBlockedOut && onOpenBotBlockedTasks) {
                               onOpenBotBlockedTasks(bot);
-                            } else if (
-                              onOpenBotWorkspaces &&
-                              ((bot.outgoingSummary?.agentCount ?? 0) > 0 ||
-                                (bot.outgoingSummary?.workspaceCount ?? 0) > 0)
-                            ) {
+                            } else if (onOpenBotWorkspaces && botOutgoing?.opensWorkspaces) {
                               onOpenBotWorkspaces(bot);
                             } else {
                               onSelect({ kind: "bot", bot });
@@ -2758,6 +2906,16 @@ export function BotGraphLiveView({
                     rect.width,
                     wsHasBottomLeft ? "paired" : "single",
                   );
+                  const wsDispatchPreview = selectWorkspaceDirectDispatchRows(
+                    wg,
+                    topology.bots,
+                    BOT_GRAPH_LIVE_WS_MAX_DIRECT_DISPATCH_ROWS,
+                  );
+                  const wsOverflowBot = wsDispatchPreview.primaryBotId
+                    ? (botByKey.get(`bot:${wsDispatchPreview.primaryBotId}`) ??
+                      topology.bots.find((b) => b.botId === wsDispatchPreview.primaryBotId) ??
+                      null)
+                    : null;
 
                   return (
                     <View
@@ -2774,16 +2932,10 @@ export function BotGraphLiveView({
                         },
                       ]}
                     >
-                      <Pressable
-                        testID={`graph-node-${wg.nodeKey}`}
-                        accessibilityRole="button"
-                        onPress={() => onSelect({ kind: "workspace", workspace: wg })}
-                        onHoverIn={() => setHoveredNodeKey(wg.nodeKey)}
-                        onHoverOut={() =>
-                          setHoveredNodeKey((cur) => (cur === wg.nodeKey ? null : cur))
-                        }
+                      <View
                         style={[
                           styles.nodeCard,
+                          styles.wsNodeCard,
                           {
                             backgroundColor: theme.colors.surface1,
                             borderColor: wsBorderColor,
@@ -2791,127 +2943,237 @@ export function BotGraphLiveView({
                           },
                         ]}
                       >
-                        <Text
-                          numberOfLines={1}
-                          style={[styles.wsRepoText, { color: theme.colors.foregroundMuted }]}
+                        <Pressable
+                          testID={`graph-node-${wg.nodeKey}`}
+                          accessibilityRole="button"
+                          onPress={() => onSelect({ kind: "workspace", workspace: wg })}
+                          onHoverIn={() => setHoveredNodeKey(wg.nodeKey)}
+                          onHoverOut={() =>
+                            setHoveredNodeKey((cur) => (cur === wg.nodeKey ? null : cur))
+                          }
+                          style={styles.wsCardBodyPress}
                         >
-                          {repo}
-                        </Text>
-                        {branch ? (
                           <Text
                             numberOfLines={1}
-                            style={[styles.wsBranchText, { color: theme.colors.foreground }]}
+                            style={[styles.wsRepoText, { color: theme.colors.foregroundMuted }]}
                           >
-                            {branch}
+                            {repo}
                           </Text>
-                        ) : null}
-                        {wsSubtitle ? (
-                          <Text
-                            numberOfLines={1}
-                            style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
-                          >
-                            {wsSubtitle}
-                          </Text>
-                        ) : null}
-                        {wsTaskTitle ? (
-                          <Text
-                            testID={`ws-task-title-${wg.workspaceId ?? wg.nodeKey}`}
-                            numberOfLines={1}
-                            style={[styles.wsMetaText, { color: theme.colors.foreground }]}
-                          >
-                            {wsTaskTitle}
-                          </Text>
-                        ) : null}
-                        {wsModelLine ? (
-                          <Text
-                            testID={`ws-meta-line-${wg.workspaceId ?? wg.nodeKey}`}
-                            numberOfLines={1}
-                            style={[
-                              styles.wsMetaText,
-                              styles.tabular,
-                              { color: theme.colors.foregroundMuted },
-                            ]}
-                          >
-                            {wsModelLine}
-                          </Text>
-                        ) : null}
-                        {wsHasStatusRow ? (
-                          <View
-                            testID={`ws-status-row-${wg.workspaceId ?? wg.nodeKey}`}
-                            style={styles.wsStatusBadgeRow}
-                          >
-                            {wsHostStatusKey ? (
-                              <View style={styles.wsStatusInline}>
-                                <View
-                                  testID={`ws-host-status-${wg.workspaceId ?? wg.nodeKey}`}
+                          {branch ? (
+                            <Text
+                              numberOfLines={1}
+                              style={[styles.wsBranchText, { color: theme.colors.foreground }]}
+                            >
+                              {branch}
+                            </Text>
+                          ) : null}
+                          {wsSubtitle ? (
+                            <Text
+                              numberOfLines={1}
+                              style={[styles.nodeSub, { color: theme.colors.foregroundMuted }]}
+                            >
+                              {wsSubtitle}
+                            </Text>
+                          ) : null}
+                          {wsTaskTitle ? (
+                            <Text
+                              testID={`ws-task-title-${wg.workspaceId ?? wg.nodeKey}`}
+                              numberOfLines={1}
+                              style={[styles.wsMetaText, { color: theme.colors.foreground }]}
+                            >
+                              {wsTaskTitle}
+                            </Text>
+                          ) : null}
+                          {wsModelLine ? (
+                            <Text
+                              testID={`ws-meta-line-${wg.workspaceId ?? wg.nodeKey}`}
+                              numberOfLines={1}
+                              style={[
+                                styles.wsMetaText,
+                                styles.tabular,
+                                { color: theme.colors.foregroundMuted },
+                              ]}
+                            >
+                              {wsModelLine}
+                            </Text>
+                          ) : null}
+                          {wsHasStatusRow ? (
+                            <View
+                              testID={`ws-status-row-${wg.workspaceId ?? wg.nodeKey}`}
+                              style={styles.wsStatusBadgeRow}
+                            >
+                              {wsHostStatusKey ? (
+                                <View style={styles.wsStatusInline}>
+                                  <View
+                                    testID={`ws-host-status-${wg.workspaceId ?? wg.nodeKey}`}
+                                    style={[
+                                      styles.wsHostDot,
+                                      {
+                                        backgroundColor:
+                                          wg.hostStatus === "error"
+                                            ? theme.colors.statusDanger
+                                            : theme.colors.foregroundMuted,
+                                      },
+                                    ]}
+                                  />
+                                  <Text
+                                    numberOfLines={1}
+                                    style={[
+                                      styles.wsMetaText,
+                                      {
+                                        color:
+                                          wg.hostStatus === "error"
+                                            ? ensureContrastColor(
+                                                theme.colors.statusDanger,
+                                                theme.colors.surface1,
+                                                4.5,
+                                              )
+                                            : theme.colors.foregroundMuted,
+                                      },
+                                    ]}
+                                  >
+                                    {t(wsHostStatusKey)}
+                                  </Text>
+                                </View>
+                              ) : null}
+                              {wg.isDirty === true ? (
+                                <Text
                                   style={[
-                                    styles.wsHostDot,
+                                    styles.wsMetaText,
                                     {
-                                      backgroundColor:
-                                        wg.hostStatus === "error"
-                                          ? theme.colors.statusDanger
-                                          : theme.colors.foregroundMuted,
+                                      color: ensureContrastColor(
+                                        theme.colors.statusWarning,
+                                        theme.colors.surface1,
+                                        4.5,
+                                      ),
+                                      fontWeight: "600",
                                     },
                                   ]}
-                                />
+                                >
+                                  {t("botGraph.liveWsDirtyBadge")}
+                                </Text>
+                              ) : null}
+                              {wsPrBadgeLabel ? (
                                 <Text
+                                  testID={`ws-pr-badge-${wg.workspaceId ?? wg.nodeKey}`}
                                   numberOfLines={1}
                                   style={[
                                     styles.wsMetaText,
                                     {
                                       color:
-                                        wg.hostStatus === "error"
-                                          ? ensureContrastColor(
-                                              theme.colors.statusDanger,
-                                              theme.colors.surface1,
-                                              4.5,
-                                            )
-                                          : theme.colors.foregroundMuted,
+                                        wg.prState === "merged"
+                                          ? theme.colors.foregroundMuted
+                                          : readableAccentOnSurface1,
+                                      fontWeight: "500",
                                     },
                                   ]}
                                 >
-                                  {t(wsHostStatusKey)}
+                                  {wsPrBadgeLabel}
                                 </Text>
-                              </View>
-                            ) : null}
-                            {wg.isDirty === true ? (
-                              <Text
-                                style={[
-                                  styles.wsMetaText,
-                                  {
-                                    color: ensureContrastColor(
-                                      theme.colors.statusWarning,
-                                      theme.colors.surface1,
-                                      4.5,
-                                    ),
-                                    fontWeight: "600",
-                                  },
-                                ]}
+                              ) : null}
+                            </View>
+                          ) : null}
+                        </Pressable>
+                        {wsDispatchPreview.rows.length > 0 ? (
+                          <View
+                            testID={`ws-dispatches-${wg.workspaceId ?? wg.nodeKey}`}
+                            style={[styles.wsDispatchList, { borderTopColor: theme.colors.border }]}
+                          >
+                            {wsDispatchPreview.rows.map((row) => {
+                              const stMeta = getDirectDispatchStatusMeta(row.status, t, theme);
+                              const rowBot = row.sourceBotId
+                                ? (botByKey.get(`bot:${row.sourceBotId}`) ??
+                                  topology.bots.find((b) => b.botId === row.sourceBotId) ??
+                                  null)
+                                : null;
+                              return (
+                                <Pressable
+                                  key={row.key}
+                                  testID={`ws-dispatch-row-${wg.workspaceId ?? wg.nodeKey}-${row.targetAgentId}`}
+                                  accessibilityRole="button"
+                                  onHoverIn={() => setHoveredNodeKey(wg.nodeKey)}
+                                  onHoverOut={() =>
+                                    setHoveredNodeKey((cur) => (cur === wg.nodeKey ? null : cur))
+                                  }
+                                  onPress={() => {
+                                    if (rowBot && onOpenBotWorkspaces) {
+                                      onOpenBotWorkspaces(rowBot);
+                                    } else {
+                                      onSelect({ kind: "workspace", workspace: wg });
+                                    }
+                                  }}
+                                  style={styles.wsDispatchRow}
+                                >
+                                  <View
+                                    style={[
+                                      styles.wsDispatchDot,
+                                      { backgroundColor: stMeta.color },
+                                    ]}
+                                  />
+                                  <Text
+                                    numberOfLines={1}
+                                    style={[
+                                      styles.wsDispatchTitle,
+                                      { color: theme.colors.foreground },
+                                    ]}
+                                  >
+                                    {row.title}
+                                  </Text>
+                                  {row.sourceBotLabel ? (
+                                    <Text
+                                      numberOfLines={1}
+                                      style={[
+                                        styles.wsDispatchMeta,
+                                        { color: theme.colors.foregroundMuted },
+                                      ]}
+                                    >
+                                      {row.sourceBotLabel}
+                                    </Text>
+                                  ) : null}
+                                  <Text
+                                    numberOfLines={1}
+                                    style={[styles.wsDispatchStatus, { color: stMeta.color }]}
+                                  >
+                                    {stMeta.label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                            {wsDispatchPreview.overflowCount > 0 ? (
+                              <Pressable
+                                testID={`ws-dispatches-more-${wg.workspaceId ?? wg.nodeKey}`}
+                                accessibilityRole="button"
+                                accessibilityLabel={t("botGraph.liveDirectDispatchesMoreA11y", {
+                                  count: wsDispatchPreview.overflowCount,
+                                })}
+                                onHoverIn={() => setHoveredNodeKey(wg.nodeKey)}
+                                onHoverOut={() =>
+                                  setHoveredNodeKey((cur) => (cur === wg.nodeKey ? null : cur))
+                                }
+                                onPress={() => {
+                                  if (wsOverflowBot && onOpenBotWorkspaces) {
+                                    onOpenBotWorkspaces(wsOverflowBot);
+                                  } else {
+                                    onSelect({ kind: "workspace", workspace: wg });
+                                  }
+                                }}
+                                style={styles.wsDispatchMoreRow}
                               >
-                                {t("botGraph.liveWsDirtyBadge")}
-                              </Text>
-                            ) : null}
-                            {wsPrBadgeLabel ? (
-                              <Text
-                                testID={`ws-pr-badge-${wg.workspaceId ?? wg.nodeKey}`}
-                                numberOfLines={1}
-                                style={[
-                                  styles.wsMetaText,
-                                  {
-                                    color:
-                                      wg.prState === "merged"
-                                        ? theme.colors.foregroundMuted
-                                        : readableAccentOnSurface1,
-                                    fontWeight: "500",
-                                  },
-                                ]}
-                              >
-                                {wsPrBadgeLabel}
-                              </Text>
+                                <Text
+                                  style={[
+                                    styles.wsDispatchMoreText,
+                                    { color: readableAccentOnSurface1 },
+                                  ]}
+                                >
+                                  {t("botGraph.liveDirectDispatchesMore", {
+                                    count: wsDispatchPreview.overflowCount,
+                                  })}
+                                </Text>
+                              </Pressable>
                             ) : null}
                           </View>
                         ) : null}
-                      </Pressable>
+                      </View>
 
                       {/* Top-Left: IN agents count */}
                       <Pressable
@@ -4499,6 +4761,61 @@ const styles = StyleSheet.create({
     height: 6,
     borderRadius: 3,
     flexShrink: 0,
+  },
+  wsNodeCard: {
+    justifyContent: "flex-start",
+    overflow: "hidden",
+  },
+  wsCardBodyPress: {
+    gap: 2,
+    minWidth: 0,
+  },
+  wsDispatchList: {
+    borderTopWidth: 1,
+    marginTop: 6,
+    paddingTop: 4,
+    gap: 2,
+    minWidth: 0,
+  },
+  wsDispatchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    height: 18,
+    minWidth: 0,
+  },
+  wsDispatchDot: {
+    width: 5,
+    height: 5,
+    borderRadius: 3,
+    flexShrink: 0,
+  },
+  wsDispatchTitle: {
+    fontSize: 10,
+    fontWeight: "500",
+    flex: 1,
+    minWidth: 0,
+  },
+  wsDispatchMeta: {
+    fontSize: 10,
+    flexShrink: 0,
+    maxWidth: 44,
+  },
+  wsDispatchStatus: {
+    fontSize: 10,
+    fontWeight: "500",
+    flexShrink: 0,
+  },
+  wsDispatchMoreRow: {
+    alignSelf: "flex-start",
+    justifyContent: "center",
+    height: 18,
+    paddingHorizontal: 2,
+  },
+  wsDispatchMoreText: {
+    fontSize: 10,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
   },
   portBadge: {
     position: "absolute",

@@ -1,4 +1,5 @@
 import {
+  BOT_GRAPH_LIVE_WS_MAX_DIRECT_DISPATCH_ROWS,
   formatLiveTopologyEdgeKey,
   formatTaskDurationCompact,
   inferOrgArchetype,
@@ -11,6 +12,7 @@ import {
   type BotGraphChainTraceResult,
   type BotGraphHostStatus,
   type BotGraphOrgArchetype,
+  type BotGraphRecentDispatch,
   type BotGraphRootTaskChoice,
   type BotGraphTopologyBotNode,
   type BotGraphTopologyEdge,
@@ -51,6 +53,207 @@ export const LIVE_GRAPH_MIN_WIDTH_4COL =
   LIVE_GRAPH_WS_MIN_W +
   LIVE_GRAPH_COL_MIN_GAP * 3;
 export const LIVE_ANOMALY_WAITING_THRESHOLD_MS = 48 * 60 * 60 * 1000;
+
+export type LiveWorkspaceDirectDispatchStatus =
+  | "running"
+  | "waiting_permission"
+  | "completed"
+  | "failed"
+  | "aborted"
+  | "closed"
+  | "idle";
+
+export interface LiveWorkspaceDirectDispatchRow {
+  readonly key: string;
+  readonly dispatchId: string | null;
+  readonly targetAgentId: string;
+  readonly title: string;
+  readonly status: LiveWorkspaceDirectDispatchStatus;
+  readonly sourceBotId: string | null;
+  readonly sourceBotLabel: string | null;
+  readonly timestamp: string | null;
+}
+
+export interface LiveWorkspaceDirectDispatchPreview {
+  readonly rows: readonly LiveWorkspaceDirectDispatchRow[];
+  readonly overflowCount: number;
+  readonly totalCount: number;
+  readonly primaryBotId: string | null;
+}
+
+export function getBotDirectDispatchCounts(
+  bot: Pick<
+    BotGraphTopologyBotNode,
+    "recentDispatches" | "recentDispatchesTotal" | "runningDispatchCount"
+  >,
+): { items: readonly BotGraphRecentDispatch[]; total: number; running: number } {
+  const items = bot.recentDispatches ?? [];
+  const total = Math.max(
+    typeof bot.recentDispatchesTotal === "number" && Number.isFinite(bot.recentDispatchesTotal)
+      ? Math.max(0, Math.floor(bot.recentDispatchesTotal))
+      : 0,
+    items.length,
+  );
+  const runningFromItems = items.filter((d) => d.status === "running").length;
+  const running =
+    typeof bot.runningDispatchCount === "number" && Number.isFinite(bot.runningDispatchCount)
+      ? Math.max(0, Math.floor(bot.runningDispatchCount))
+      : runningFromItems;
+  return { items, total, running };
+}
+
+function rankDirectDispatchStatus(status: LiveWorkspaceDirectDispatchStatus): number {
+  if (status === "running") return 0;
+  if (status === "waiting_permission") return 1;
+  if (status === "failed") return 2;
+  if (status === "aborted") return 3;
+  if (status === "completed") return 4;
+  if (status === "closed") return 5;
+  return 6;
+}
+
+function mapAgentStatusToDirectDispatchStatus(
+  rawStatus: string,
+  hasPendingPermissions: boolean,
+): LiveWorkspaceDirectDispatchStatus {
+  if (hasPendingPermissions || rawStatus === "waiting_permission") return "waiting_permission";
+  if (rawStatus === "running" || rawStatus === "initializing") return "running";
+  if (rawStatus === "failed" || rawStatus === "error") return "failed";
+  if (rawStatus === "aborted" || rawStatus === "canceled" || rawStatus === "cancelled") {
+    return "aborted";
+  }
+  if (rawStatus === "completed") return "completed";
+  if (rawStatus === "closed" || rawStatus === "archived") return "closed";
+  return "idle";
+}
+
+function toTimestampMs(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function selectWorkspaceDirectDispatchRows(
+  workspace: Pick<BotGraphTopologyWorkspaceGroup, "workspaceId" | "ownerId" | "activeAgents">,
+  bots: readonly BotGraphTopologyBotNode[],
+  maxRows: number = BOT_GRAPH_LIVE_WS_MAX_DIRECT_DISPATCH_ROWS,
+): LiveWorkspaceDirectDispatchPreview {
+  const safeMax = Math.max(1, Math.floor(maxRows));
+  const byAgentId = new Map<string, LiveWorkspaceDirectDispatchRow>();
+  const botLabelById = new Map<string, string>();
+  bots.forEach((bot) => {
+    botLabelById.set(bot.botId, getBotDisplayShortLabel(bot));
+  });
+
+  if (workspace.workspaceId) {
+    bots.forEach((bot) => {
+      const sourceLabel = botLabelById.get(bot.botId) ?? bot.botId;
+      (bot.recentDispatches ?? []).forEach((d) => {
+        if (d.workspaceId !== workspace.workspaceId) return;
+        const cleanTitle =
+          sanitizeLiveText(d.taskTitle) || sanitizeLiveText(d.agentTitle) || d.targetAgentId;
+        const timestamp = d.completedAt ?? d.createdAt ?? null;
+        const nextRow: LiveWorkspaceDirectDispatchRow = {
+          key: d.dispatchId,
+          dispatchId: d.dispatchId,
+          targetAgentId: d.targetAgentId,
+          title: cleanTitle,
+          status: d.status,
+          sourceBotId: bot.botId,
+          sourceBotLabel: sourceLabel,
+          timestamp,
+        };
+        const existing = byAgentId.get(d.targetAgentId);
+        if (!existing) {
+          byAgentId.set(d.targetAgentId, nextRow);
+          return;
+        }
+        const nextRank = rankDirectDispatchStatus(nextRow.status);
+        const curRank = rankDirectDispatchStatus(existing.status);
+        if (
+          nextRank < curRank ||
+          (nextRank === curRank &&
+            toTimestampMs(nextRow.timestamp) > toTimestampMs(existing.timestamp))
+        ) {
+          byAgentId.set(d.targetAgentId, nextRow);
+        }
+      });
+    });
+  }
+
+  workspace.activeAgents.forEach((ag) => {
+    const existing = byAgentId.get(ag.agentId);
+    const mappedStatus = mapAgentStatusToDirectDispatchStatus(
+      ag.runtimeStatus,
+      ag.pendingPermissions.length > 0,
+    );
+    const fallbackTitle =
+      sanitizeLiveText(ag.taskTitle) || sanitizeLiveText(ag.title) || ag.agentId;
+    const ownerBotId = ag.ownerBotId ?? null;
+    const ownerLabel = ownerBotId ? (botLabelById.get(ownerBotId) ?? ownerBotId) : null;
+    if (existing) {
+      let upgradedStatus = existing.status;
+      if (mappedStatus === "waiting_permission") {
+        upgradedStatus = "waiting_permission";
+      } else if (existing.status === "running" && mappedStatus === "failed") {
+        upgradedStatus = "failed";
+      }
+      const upgradedTitle =
+        existing.title === existing.targetAgentId && fallbackTitle !== ag.agentId
+          ? fallbackTitle
+          : existing.title;
+      if (upgradedStatus !== existing.status || upgradedTitle !== existing.title) {
+        byAgentId.set(ag.agentId, {
+          ...existing,
+          status: upgradedStatus,
+          title: upgradedTitle,
+        });
+      }
+      return;
+    }
+    byAgentId.set(ag.agentId, {
+      key: `agent:${ag.agentId}`,
+      dispatchId: null,
+      targetAgentId: ag.agentId,
+      title: fallbackTitle,
+      status: mappedStatus,
+      sourceBotId: ownerBotId,
+      sourceBotLabel: ownerLabel,
+      timestamp: ag.lastActivityAt ?? ag.startedAt ?? null,
+    });
+  });
+
+  const sorted = Array.from(byAgentId.values()).sort((a, b) => {
+    const rankDiff = rankDirectDispatchStatus(a.status) - rankDirectDispatchStatus(b.status);
+    if (rankDiff !== 0) return rankDiff;
+    const timeDiff = toTimestampMs(b.timestamp) - toTimestampMs(a.timestamp);
+    if (timeDiff !== 0) return timeDiff;
+    return a.key.localeCompare(b.key);
+  });
+
+  const rows = sorted.slice(0, safeMax);
+  const wsOwnerBotId = workspace.ownerId?.startsWith("bot:") ? workspace.ownerId.slice(4) : null;
+  const primaryBotId =
+    sorted.find((r) => r.sourceBotId)?.sourceBotId ??
+    (wsOwnerBotId && botLabelById.has(wsOwnerBotId) ? wsOwnerBotId : null);
+
+  return {
+    rows,
+    overflowCount: Math.max(0, sorted.length - safeMax),
+    totalCount: sorted.length,
+    primaryBotId,
+  };
+}
+
+export function computeLiveWorkspaceCardHeight(params: {
+  rowCount: number;
+  overflowCount: number;
+}): number {
+  const baseH = 116;
+  if (params.rowCount <= 0) return baseH;
+  // 4px grid: 16px section/border overhead + 20px per dispatch row + 20px for "+N" + 12px bottom port-badge clearance
+  return baseH + 16 + params.rowCount * 20 + (params.overflowCount > 0 ? 20 : 0) + 12;
+}
 
 export function computeLiveGraphMinWidth(columnCount: 3 | 4): number {
   return columnCount === 4 ? LIVE_GRAPH_MIN_WIDTH_4COL : LIVE_GRAPH_MIN_WIDTH_3COL;
@@ -1844,6 +2047,19 @@ export function computeLiveGraphLayout(params: {
   const botH = 84;
   const wsH = 116;
   const gapY = archetype === "hybrid" ? 44 : 36;
+  const wsHeights = visibleWorkspaces.map((ws) => {
+    const preview = selectWorkspaceDirectDispatchRows(
+      ws,
+      topology.bots,
+      BOT_GRAPH_LIVE_WS_MAX_DIRECT_DISPATCH_ROWS,
+    );
+    return computeLiveWorkspaceCardHeight({
+      rowCount: preview.rows.length,
+      overflowCount: preview.overflowCount,
+    });
+  });
+  const wsTotalColH =
+    wsHeights.reduce((sum, h) => sum + h, 0) + Math.max(0, visibleWorkspaces.length - 1) * gapY;
   const hybridGroupGap = 40;
   // Reserve headroom inside each hybrid band: 6px pad + 18px label + 20px gap + 12px top port badge overhang = 56px.
   const hybridBandTopPad = 56;
@@ -1891,7 +2107,7 @@ export function computeLiveGraphLayout(params: {
     colHeight(ownerCount, ownerH),
     colHeight(coordCount, botH),
     colHeight(execCount, botH),
-    colHeight(wsCount, wsH) + 32,
+    wsCount > 0 ? wsTotalColH + 32 : 0,
   );
   const stageHeight = topY + contentHeight + bottomPad;
 
@@ -2041,19 +2257,26 @@ export function computeLiveGraphLayout(params: {
 
   const wsColIndex: 2 | 3 = hasCoordinator ? 3 : 2;
   const workspaceRects: LiveGraphNodeRect[] = [];
-  const wsYs = distributeColumn(visibleWorkspaces.length, wsH);
+  const wsCenteredOffset = Math.max(0, Math.round((contentHeight - wsTotalColH) / 2));
+  const wsViewportAnchor = Math.max(
+    0,
+    Math.round((Math.min(contentHeight, 540) - wsTotalColH) / 2),
+  );
+  let cursorWsY = topY + (contentHeight > 620 ? wsViewportAnchor : wsCenteredOffset);
   visibleWorkspaces.forEach((ws, idx) => {
+    const cardH = wsHeights[idx] ?? wsH;
     const rect: LiveGraphNodeRect = {
       nodeKey: ws.nodeKey,
       kind: "workspace",
       col: wsColIndex,
       x: wsX,
-      y: wsYs[idx]!,
+      y: cursorWsY,
       width: wsW,
-      height: wsH,
+      height: cardH,
     };
     workspaceRects.push(rect);
     rectByKey.set(rect.nodeKey, rect);
+    cursorWsY += cardH + gapY;
   });
 
   // Map thread/agent/task node keys back to visible Live card keys
