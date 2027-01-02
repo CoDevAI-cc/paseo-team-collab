@@ -1,0 +1,796 @@
+// @vitest-environment node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  BotMemoryStore,
+  compareSyncCursors,
+  formatCanonicalSyncTimestamp,
+} from "../server/bot-memory.js";
+import { BotStore } from "../server/bot-store.js";
+import type { HubCredentials } from "../server/hub-credentials.js";
+import {
+  buildDelegationTransitionIngestItem,
+  buildTaskEventIngestItem,
+  buildUsageAuditIngestItem,
+  buildUsageEventIngestItem,
+  HUB_SYNC_STREAM_AUDIT_EVENTS,
+  HUB_SYNC_STREAM_DELEGATION_TRANSITIONS,
+  HUB_SYNC_STREAM_TASK_EVENTS,
+  HUB_SYNC_STREAM_USAGE_EVENTS,
+  HubTelemetryReporter,
+  TELEMETRY_AUDIT_INGEST_PATH,
+  TELEMETRY_USAGE_INGEST_PATH,
+} from "../server/hub-telemetry-reporter.js";
+import { UsageLedger } from "../server/usage-ledger.js";
+import {
+  DEFAULT_TEAM_COLLAB_SETTINGS,
+  resolveEffectiveHubAckStreams,
+  STANDALONE_RETENTION_DAYS_DEFAULT,
+  TeamCollabSettingsSchema,
+} from "../shared/settings.js";
+import { makeBotDefinition } from "./helpers/bot-fixtures.js";
+
+const TEST_HUB: HubCredentials = {
+  hubUrl: "https://hub.example.test",
+  envCredential: "cdah_env_wave2b_test_secret_token_987654",
+  envId: 12,
+  envSlug: "wave2b-test",
+};
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeOwner(id = "alice") {
+  return {
+    id,
+    name: "Alice",
+    email: "alice@acme.example",
+    kind: "member" as const,
+    assignedAt: "2026-01-01T00:00:00.000Z",
+  };
+}
+
+function jsonResponse(body: unknown, status = 200, headers?: Record<string, string>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", ...headers },
+  });
+}
+
+function makeOkIngestResponse(
+  keys: string[],
+  overrides?: Record<string, "inserted" | "duplicate" | "conflict" | "rejected">,
+) {
+  let inserted = 0;
+  let duplicate = 0;
+  let conflict = 0;
+  let rejected = 0;
+  const results = keys.map((key, index) => {
+    const status = overrides?.[key] ?? "inserted";
+    if (status === "inserted") inserted += 1;
+    else if (status === "duplicate") duplicate += 1;
+    else if (status === "conflict") conflict += 1;
+    else rejected += 1;
+    if (status === "conflict" || status === "rejected") {
+      return {
+        index,
+        key,
+        status,
+        code: "TEST_REJECT",
+        error: "test rejected raw_should_not_echo",
+      };
+    }
+    return { index, key, status };
+  });
+  return {
+    ok: true as const,
+    envId: TEST_HUB.envId!,
+    envSlug: TEST_HUB.envSlug!,
+    summary: { total: keys.length, inserted, duplicate, conflict, rejected },
+    results,
+  };
+}
+
+function setupStores(
+  dir: string,
+  ledgerOptions?: Partial<ConstructorParameters<typeof UsageLedger>[0]>,
+) {
+  const botStore = new BotStore({ dataDir: dir });
+  const bot = makeBotDefinition({
+    id: "bot-cto",
+    scope: "team",
+    ownerMemberId: "alice",
+    teamSlug: "core",
+    hubBinding: {
+      hubUrl: TEST_HUB.hubUrl,
+      envId: TEST_HUB.envId!,
+      envSlug: TEST_HUB.envSlug!,
+      blueprintId: "bp-1",
+      state: "attached",
+      lastSyncedDigest: null,
+      lastSyncedDetailDigest: null,
+      lastSyncedAt: "2026-12-30T00:00:00.000Z",
+      lastSeenDigest: null,
+      lastSeenAt: null,
+    },
+  });
+  botStore.upsertBot(bot);
+  const memoryStore = new BotMemoryStore(botStore);
+  const usageLedger = new UsageLedger({ dataDir: dir, ...ledgerOptions });
+  return { botStore, memoryStore, usageLedger, bot };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("Wave 2B: per-stream Hub ACK pruning gate (D1)", () => {
+  it("keeps 90d standalone default, falls back to legacy requireHubAckBeforePrune, and exempts all 4 auxiliary tables", () => {
+    expect(DEFAULT_TEAM_COLLAB_SETTINGS.retentionDays).toBe(STANDALONE_RETENTION_DAYS_DEFAULT);
+    expect(STANDALONE_RETENTION_DAYS_DEFAULT).toBe(90);
+    expect(resolveEffectiveHubAckStreams({ requireHubAckBeforePrune: true })).toEqual({
+      turnEvents: true,
+      auditEvents: true,
+    });
+    expect(
+      resolveEffectiveHubAckStreams({
+        requireHubAckBeforePrune: true,
+        requireHubAckStreams: { auditEvents: false },
+      }),
+    ).toEqual({
+      turnEvents: true,
+      auditEvents: false,
+    });
+    const parsed = TeamCollabSettingsSchema.parse({
+      requireHubAckStreams: { turnEvents: true, auditEvents: "bad" },
+      hubTelemetrySyncEnabled: "bad",
+    });
+    expect(parsed.requireHubAckStreams).toEqual({ turnEvents: true, auditEvents: undefined });
+    expect(parsed.hubTelemetrySyncEnabled).toBe(false);
+
+    const dir = makeTempDir("wave2b-ack-gate-");
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const ledger = new UsageLedger({
+      dataDir: dir,
+      getHubBindingState: () => "attached",
+      getRetentionDays: () => 90,
+      getHubRetentionDays: () => 30,
+      getAuditRetentionDays: () => 30,
+      getRequireHubAckBeforePrune: () => true,
+    });
+    const db = (ledger as unknown as { db: DatabaseSync }).db;
+    const refMs = Date.parse("2027-01-02T12:00:00.000Z");
+    const oldIso = "2026-11-01T10:00:00.000Z";
+    const owner = makeOwner();
+
+    ledger.recordTurnEnd({
+      agentId: "ag_1",
+      turnId: "t_unacked",
+      finishedAt: oldIso,
+      owner,
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "completed",
+      referenceNowMs: Date.parse(oldIso) + 1000,
+    });
+    ledger.recordTurnEnd({
+      agentId: "ag_1",
+      turnId: "t_acked",
+      finishedAt: oldIso,
+      owner,
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "completed",
+      referenceNowMs: Date.parse(oldIso) + 1000,
+    });
+    ledger.markTurnEventsHubAcked(["ag_1:t_acked"], "2026-11-02T00:00:00.000Z");
+
+    ledger.recordAuditEvent({
+      auditId: "aud_unacked",
+      timestamp: oldIso,
+      category: "permission",
+      action: "grant",
+      riskLevel: "high",
+      actorSource: "plugin_rpc",
+      summary: "unacked audit",
+      referenceNowMs: Date.parse(oldIso) + 1000,
+    });
+    ledger.recordAuditEvent({
+      auditId: "aud_acked",
+      timestamp: oldIso,
+      category: "permission",
+      action: "grant",
+      riskLevel: "info",
+      actorSource: "plugin_rpc",
+      summary: "acked audit",
+      referenceNowMs: Date.parse(oldIso) + 1000,
+    });
+    ledger.markAuditEventsHubAcked(["aud_acked"], "2026-11-02T00:00:00.000Z");
+
+    // Seed all 4 auxiliary tables with hub_acked_at = NULL (expired & terminal)
+    db.exec(`
+      INSERT INTO budget_alert_events (date, scope_kind, scope_id, level, triggered_at, spent_usd, limit_usd, hub_acked_at)
+      VALUES ('2026-11-01', 'member', 'alice', 'warn_80', '${oldIso}', 8, 10, NULL);
+      INSERT INTO cross_host_transfers (transfer_id, status, updated_at, hub_acked_at)
+      VALUES ('tr_done_unacked', 'succeeded', '${oldIso}', NULL);
+      INSERT INTO handoff_annotations (annotation_id, workspace_id, anchor_type, anchor_key, kind, status, author_id, author_name, body, created_at, resolved_at, hub_acked_at)
+      VALUES ('ann_res_unacked', 'ws_1', 'workspace', 'general', 'note', 'resolved', 'alice', 'Alice', 'note', '${oldIso}', '${oldIso}', NULL);
+      INSERT INTO handoff_events (handoff_id, workspace_id, seq, action_kind, status, to_target_kind, created_at, hub_acked_at)
+      VALUES
+        ('ho_old_1', 'ws_1', 1, 'handoff', 'claimed', 'member', '${oldIso}', NULL),
+        ('ho_latest_2', 'ws_1', 2, 'handoff', 'claimed', 'member', '${oldIso}', NULL),
+        ('ho_other_ws_1', 'ws_2', 1, 'handoff', 'claimed', 'member', '${oldIso}', NULL);
+    `);
+
+    const res = ledger.pruneExpiredRows({ referenceNowMs: refMs });
+    expect(res.deletedTurnEvents).toBe(1);
+    expect(res.deletedAuditEvents).toBe(1);
+    expect(res.deletedBudgetAlerts).toBe(1);
+    expect(res.deletedCrossHostTransfers).toBe(1);
+    expect(res.deletedHandoffAnnotations).toBe(1);
+    expect(res.deletedHandoffEvents).toBe(1);
+    expect(res.ackBlockedSkipped).toEqual({ turnEvents: 1, auditEvents: 1 });
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("turnEvents=1"));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("auditEvents=1"));
+
+    // handoff_events retains MAX(seq) per workspace
+    const keptHandoffs = (
+      db
+        .prepare("SELECT handoff_id FROM handoff_events ORDER BY workspace_id ASC, seq ASC")
+        .all() as Array<{
+        handoff_id: string;
+      }>
+    ).map((r) => r.handoff_id);
+    expect(keptHandoffs).toEqual(["ho_latest_2", "ho_other_ws_1"]);
+
+    // Independent stream override: disable auditEvents gate while keeping turnEvents gated
+    const res2 = ledger.pruneExpiredRows({
+      referenceNowMs: refMs,
+      requireHubAckStreams: { turnEvents: true, auditEvents: false },
+    });
+    expect(res2.deletedTurnEvents).toBe(0);
+    expect(res2.deletedAuditEvents).toBe(1);
+    expect(res2.ackBlockedSkipped).toEqual({ turnEvents: 1, auditEvents: 0 });
+
+    // Standalone state disables ACK gate even if legacy requireHubAckBeforePrune is true
+    const standaloneRes = ledger.pruneExpiredRows({
+      referenceNowMs: refMs,
+      hubBindingState: "standalone",
+      retentionDays: 7,
+      requireHubAckBeforePrune: true,
+    });
+    expect(standaloneRes.policy.retentionDays).toBe(90);
+    expect(standaloneRes.policy.requireHubAckStreams).toEqual({
+      turnEvents: false,
+      auditEvents: false,
+    });
+
+    warnSpy.mockRestore();
+    ledger.close();
+  });
+});
+
+describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset pagination", () => {
+  it("normalizes canonical 24-char UTC timestamps and compares (epochMs, subMsFrac9, dispatchId)", () => {
+    expect(formatCanonicalSyncTimestamp("2027-01-01T00:00:00Z")).toBe("2027-01-01T00:00:00.000Z");
+    expect(formatCanonicalSyncTimestamp("2027-01-01T08:00:00.5+08:00")).toBe(
+      "2027-01-01T00:00:00.500Z",
+    );
+    expect(formatCanonicalSyncTimestamp("2027-01-01T00:00:00.500123Z")).toBe(
+      "2027-01-01T00:00:00.500Z",
+    );
+    expect(formatCanonicalSyncTimestamp("2026-02-30T00:00:00Z")).toBeNull();
+
+    expect(compareSyncCursors("2027-01-01T00:00:00Z", "2027-01-01T00:00:00.000Z")).toBe(0);
+    expect(compareSyncCursors("2027-01-01T00:00:00Z", "2027-01-01T00:00:00.500Z")).toBe(-1);
+    expect(compareSyncCursors("2027-01-01T00:00:00.500123Z", "2027-01-01T00:00:00.500999Z")).toBe(
+      -1,
+    );
+    expect(compareSyncCursors("2027-01-01T08:00:00+08:00", "2027-01-01T00:00:00.000Z")).toBe(0);
+    expect(compareSyncCursors("2027-01-01T08:00:01+08:00", "2027-01-01T00:00:00.999Z")).toBe(1);
+    expect(
+      compareSyncCursors("2027-01-01T00:00:00.500123Z|dsp_a", "2027-01-01T00:00:00.500123Z|dsp_b"),
+    ).toBe(-1);
+  });
+
+  it("paginates mixed-precision bot_dispatches chronologically with zero stalls or duplicates", () => {
+    const dir = makeTempDir("wave2b-cursor-db-");
+    const { botStore, memoryStore, usageLedger } = setupStores(dir);
+    const db = (memoryStore as unknown as { db: DatabaseSync }).db;
+    const rows = [
+      ["dsp_plus8", "2027-01-01T07:59:59.900+08:00"], // 23:59:59.900Z (1st)
+      ["dsp_z", "2027-01-01T00:00:00Z"], // 00:00:00.000Z (2nd)
+      ["dsp_000", "2027-01-01T00:00:00.000Z"], // 00:00:00.000Z (3rd, after dsp_z? No: dsp_000 < dsp_z!)
+      ["dsp_500", "2027-01-01T00:00:00.500Z"], // 00:00:00.500Z (4th)
+      ["dsp_501", "2027-01-01T00:00:00.501Z"], // 00:00:00.501Z (5th)
+    ] as const;
+    for (const [id, ts] of rows) {
+      db.prepare(
+        `INSERT INTO bot_dispatches (
+           dispatch_id, source_bot_id, target_agent_id, action, status, created_at, updated_at, completed_at
+         ) VALUES (?, 'bot-cto', 'ag_1', 'create', 'completed', ?, ?, ?)`,
+      ).run(id, ts, ts, ts);
+    }
+
+    const seen: string[] = [];
+    let afterCursor: { createdAt: string; dispatchId: string } | null = null;
+    for (let page = 0; page < 10; page += 1) {
+      const batch = memoryStore.listPendingHubReportDispatches(2, {
+        includeNonRecipe: true,
+        terminalOnly: true,
+        order: "asc",
+        afterCursor,
+      });
+      if (batch.length === 0) break;
+      for (const item of batch) {
+        seen.push(item.dispatchId);
+      }
+      const last = batch[batch.length - 1]!;
+      afterCursor = {
+        createdAt: formatCanonicalSyncTimestamp(last.createdAt) ?? last.createdAt,
+        dispatchId: last.dispatchId,
+      };
+      expect(
+        memoryStore.advanceHubSyncWatermark(
+          "test_cursor_stream",
+          `${afterCursor.createdAt}|${afterCursor.dispatchId}`,
+        ),
+      ).toBe(true);
+    }
+
+    expect(seen).toEqual(["dsp_plus8", "dsp_000", "dsp_z", "dsp_500", "dsp_501"]);
+    const wm = memoryStore.getHubSyncWatermark("test_cursor_stream");
+    expect(wm).toBe("2027-01-01T00:00:00.501Z|dsp_501");
+
+    usageLedger.close();
+    memoryStore.close();
+    void botStore;
+  });
+});
+
+describe("Wave 2B: HubTelemetryReporter (4 streams, sanitization, backoff, legacy Hub)", () => {
+  it("stays disabled by default and silently skips in standalone mode with zero warnings", async () => {
+    const dir = makeTempDir("wave2b-disabled-");
+    const { botStore, memoryStore, usageLedger } = setupStores(dir);
+    const fetchSpy = vi.fn();
+    const warnSpy = vi.fn();
+
+    usageLedger.recordTurnEnd({
+      agentId: "ag_1",
+      turnId: "t_1",
+      finishedAt: "2027-01-02T01:00:00.000Z",
+      owner: makeOwner(),
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "completed",
+    });
+
+    const disabledReporter = new HubTelemetryReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+      warn: warnSpy,
+    });
+    expect(await disabledReporter.flush()).toEqual({ status: "disabled" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const standaloneReporter = new HubTelemetryReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getEnabled: () => true,
+      loadCredentials: () => ({ ok: false, reason: "file_missing" }),
+      fetchImpl: fetchSpy as unknown as typeof fetch,
+      warn: warnSpy,
+    });
+    expect(await standaloneReporter.flush()).toEqual({
+      status: "skipped",
+      reason: "no_credentials",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    usageLedger.close();
+    memoryStore.close();
+  });
+
+  it("uploads all 4 streams with strict allowlists, strips sensitive items without echoing secrets, and handles partial rejects", async () => {
+    const dir = makeTempDir("wave2b-4streams-");
+    const { botStore, memoryStore, usageLedger } = setupStores(dir);
+    const dbUsage = (usageLedger as unknown as { db: DatabaseSync }).db;
+    const dbMem = (memoryStore as unknown as { db: DatabaseSync }).db;
+    const warnSpy = vi.fn();
+    const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+    // 1. usage_events: 1 clean, 1 sensitive, 1 non-terminal, 1 will be rejected by Hub
+    usageLedger.recordTurnEnd({
+      agentId: "ag_1",
+      turnId: "t_clean",
+      finishedAt: "2027-01-02T01:00:00Z",
+      owner: makeOwner(),
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "completed",
+      promptPreview: "SECRET PROMPT SHOULD NEVER UPLOAD",
+      resultSummary: "SECRET RESULT SHOULD NEVER UPLOAD",
+      nudgeQuote: "SECRET NUDGE QUOTE",
+    });
+    usageLedger.recordTurnEnd({
+      agentId: "ag_1",
+      turnId: "t_will_reject",
+      finishedAt: "2027-01-02T01:01:00.000Z",
+      owner: makeOwner(),
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "completed",
+    });
+    usageLedger.recordTurnEnd({
+      agentId: "ag_1",
+      turnId: "t_running",
+      finishedAt: "2027-01-02T01:02:00.000Z",
+      owner: makeOwner(),
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "running",
+    });
+    dbUsage
+      .prepare(
+        `INSERT INTO turn_events (
+           turn_key, turn_id, timestamp, date, owner_id, owner_name, owner_email, owner_kind,
+           agent_id, provider, outcome, duration_ms, input_tokens, cached_input_tokens, output_tokens, cost_usd, cost_source
+         ) VALUES (?, ?, ?, '2027-01-02', 'alice', 'Alice', 'a@b.c', 'member', 'ag_1', 'anthropic', 'completed', 10, 1, 0, 1, 0, 'reported')`,
+      )
+      .run("sk-supersecretkey123456789", "t_secret", "2027-01-02T01:00:30.000Z");
+
+    // 2. audit_events: 1 clean (riskLevel info -> low), 1 sensitive
+    usageLedger.recordAuditEvent({
+      auditId: "aud_clean_1",
+      timestamp: "2027-01-02T01:03:00+08:00",
+      category: "permission",
+      action: "grant_once",
+      riskLevel: "info",
+      actorSource: "plugin_rpc",
+      actorId: "alice",
+      actorName: "Alice Secret Display Name",
+      deviceReaderId: "dev_secret",
+      summary: "FREE TEXT SUMMARY MUST NOT UPLOAD",
+      detail: "FREE TEXT DETAIL MUST NOT UPLOAD",
+    });
+    dbUsage
+      .prepare(
+        `INSERT INTO audit_events (
+           audit_id, timestamp, date, category, action, risk_level, actor_source, summary
+         ) VALUES ('aud_mem_leak', '2027-01-02T01:03:30.000Z', '2027-01-02', 'permission', 'read:/Users/jerry/MEMORY.md', 'high', 'system', 'leak')`,
+      )
+      .run();
+
+    // 3. task_events
+    dbMem
+      .prepare(
+        `INSERT INTO bot_task_events (
+           event_id, task_id, event_kind, actor_kind, actor_id, from_status, to_status, summary, detail_json, created_at
+         ) VALUES ('tev_1', 'tsk_1', 'status_changed', 'bot', 'bot-cto', 'pending', 'completed', 'SECRET SUMMARY', '{"x":1}', '2027-01-02T01:04:00Z')`,
+      )
+      .run();
+
+    // 4. delegation_transitions
+    dbMem
+      .prepare(
+        `INSERT INTO bot_delegations (
+           delegation_id, caller_agent_id, caller_title, caller_bot_id, depth, delegation_chain,
+           bot_id, bot_name, bot_thread_id, bot_agent_id, actor_member_id, task_summary,
+           intent, mode, status, verdict, result_summary, outcome_kind, callback_last_error,
+           sync_fallback, task_id, created_at, updated_at
+         ) VALUES (
+           'dlg_1', 'ag_c', 'SECRET CALLER TITLE', 'bot-cto', 1, '["secret"]',
+           'bot-cto', 'CTO', 'thr_1', 'ag_b', 'alice', 'SECRET TASK SUMMARY',
+           'task', 'async', 'running', NULL, 'SECRET RESULT', NULL, 'SECRET ERR',
+           0, 'tsk_1', '2027-01-02T01:05:00.000Z', '2027-01-02T01:05:00.000Z'
+         )`,
+      )
+      .run();
+
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const parsedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      requests.push({ url, body: parsedBody });
+      const items = (parsedBody.items as Array<Record<string, unknown>>) ?? [];
+      const keys = items.map((it) =>
+        url.endsWith(TELEMETRY_USAGE_INGEST_PATH) ? String(it.turnKey) : String(it.sourceEventId),
+      );
+      const overrides: Record<string, "rejected"> = {};
+      if (keys.includes("ag_1:t_will_reject")) {
+        overrides["ag_1:t_will_reject"] = "rejected";
+      }
+      return jsonResponse(makeOkIngestResponse(keys, overrides));
+    });
+
+    const reporter = new HubTelemetryReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getEnabled: () => true,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      warn: warnSpy,
+    });
+
+    const res = await reporter.flush(Date.parse("2027-01-02T02:00:00.000Z"));
+    expect(res.status).toBe("ok");
+    if (res.status !== "ok") return;
+
+    expect(res.acked).toBe(4); // t_clean, aud_clean_1, tev_1, dlg_1:running
+    expect(res.rejected).toBe(1); // t_will_reject
+    expect(res.skippedSensitive).toBe(2); // sk-..., MEMORY.md
+
+    // Verify zero forbidden strings or fields leaked
+    const serializedAll = JSON.stringify(requests);
+    for (const forbidden of [
+      "sk-supersecretkey123456789",
+      "MEMORY.md",
+      "/Users/jerry",
+      "SECRET PROMPT",
+      "SECRET RESULT",
+      "SECRET NUDGE QUOTE",
+      "FREE TEXT SUMMARY",
+      "FREE TEXT DETAIL",
+      "Alice Secret Display Name",
+      "dev_secret",
+      "SECRET SUMMARY",
+      "SECRET CALLER TITLE",
+      "SECRET TASK SUMMARY",
+      "SECRET ERR",
+      "envId",
+      "env_id",
+      "ownerUserId",
+      "prompt_preview",
+      "result_summary",
+      "changed_files_json",
+      "pr_url",
+      "nudge_quote",
+      "owner_email",
+      "owner_name",
+      "quota_reset_at",
+      "detail_json",
+      "delegation_chain",
+    ]) {
+      expect(serializedAll).not.toContain(forbidden);
+    }
+
+    // Warnings never echo offending sensitive strings
+    const warnText = warnSpy.mock.calls.map((c) => c.join(" ")).join("\n");
+    expect(warnText).not.toContain("sk-supersecretkey123456789");
+    expect(warnText).not.toContain("/Users/jerry");
+    expect(warnText).not.toContain("MEMORY.md");
+    expect(warnText).not.toContain("raw_should_not_echo");
+
+    // Partial reject keeps t_will_reject un-acked and pins usage_events watermark
+    const turnRows = dbUsage
+      .prepare("SELECT turn_id, hub_acked_at FROM turn_events ORDER BY id ASC")
+      .all() as Array<{ turn_id: string; hub_acked_at: string | null }>;
+    expect(turnRows.find((r) => r.turn_id === "t_clean")?.hub_acked_at).not.toBeNull();
+    expect(turnRows.find((r) => r.turn_id === "t_will_reject")?.hub_acked_at).toBeNull();
+    expect(memoryStore.getHubSyncWatermark(HUB_SYNC_STREAM_USAGE_EVENTS)).toBeNull();
+    expect(memoryStore.getHubSyncWatermark(HUB_SYNC_STREAM_AUDIT_EVENTS)).toBe(
+      "2027-01-01T17:03:00.000Z",
+    );
+    expect(memoryStore.getHubSyncWatermark(HUB_SYNC_STREAM_TASK_EVENTS)).toBe(
+      "2027-01-02T01:04:00.000Z",
+    );
+    expect(memoryStore.getHubSyncWatermark(HUB_SYNC_STREAM_DELEGATION_TRANSITIONS)).toBe(
+      "2027-01-02T01:05:00.000Z",
+    );
+
+    // Verify riskLevel mapping info -> low
+    const auditReq = requests.find((r) => r.url.endsWith(TELEMETRY_AUDIT_INGEST_PATH));
+    const auditItems = Array.isArray(auditReq?.body.items)
+      ? (auditReq.body.items as Array<Record<string, unknown>>)
+      : [];
+    expect(auditItems[0]?.riskLevel).toBe("low");
+
+    // Transition delegation status running -> completed emits a NEW sourceEventId
+    dbMem
+      .prepare(
+        `UPDATE bot_delegations SET status = 'completed', verdict = 'APPROVE', updated_at = '2027-01-02T01:10:00.000Z' WHERE delegation_id = 'dlg_1'`,
+      )
+      .run();
+    const res2 = await reporter.flush(Date.parse("2027-01-02T02:01:00.000Z"));
+    expect(res2.status).toBe("ok");
+    if (res2.status === "ok") {
+      expect(res2.streams[HUB_SYNC_STREAM_DELEGATION_TRANSITIONS].acked).toBe(1);
+    }
+
+    usageLedger.close();
+    memoryStore.close();
+  });
+
+  it("obeys 429 Retry-After and gracefully stops on legacy Hub 404/400 without advancing watermark", async () => {
+    const dir = makeTempDir("wave2b-backoff-");
+    const { botStore, memoryStore, usageLedger } = setupStores(dir);
+    const dbUsage = (usageLedger as unknown as { db: DatabaseSync }).db;
+    const warnSpy = vi.fn();
+
+    usageLedger.recordTurnEnd({
+      agentId: "ag_1",
+      turnId: "t_b1",
+      finishedAt: "2027-01-02T01:00:00.000Z",
+      owner: makeOwner(),
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "completed",
+    });
+
+    let mode: "429" | "404" | "400" | "ok" = "429";
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      if (mode === "429") {
+        return jsonResponse({ error: "RATE_LIMITED" }, 429, { "retry-after": "120" });
+      }
+      if (mode === "404") {
+        return jsonResponse({ error: "NOT_FOUND" }, 404);
+      }
+      if (mode === "400") {
+        return jsonResponse({ error: "INVALID_REQUEST" }, 400);
+      }
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+        items: Array<{ turnKey: string }>;
+      };
+      return jsonResponse(makeOkIngestResponse(parsed.items.map((i) => i.turnKey)));
+    });
+
+    const reporter = new HubTelemetryReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getEnabled: () => true,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      warn: warnSpy,
+    });
+
+    const t0 = Date.parse("2027-01-02T02:00:00.000Z");
+    const r429 = await reporter.flush(t0);
+    expect(r429.status).toBe("stopped");
+    if (r429.status === "stopped") {
+      expect(r429.reason).toBe("rate_limited");
+      expect(r429.nextAttemptAtMs).toBe(t0 + 120_000);
+    }
+    expect(await reporter.flush(t0 + 60_000)).toEqual({
+      status: "backoff",
+      nextAttemptAtMs: t0 + 120_000,
+    });
+
+    // Legacy 404 after backoff
+    mode = "404";
+    const r404 = await reporter.flush(t0 + 120_000);
+    expect(r404.status).toBe("stopped");
+    if (r404.status === "stopped") {
+      expect(r404.reason).toBe("endpoint_unavailable");
+      expect(r404.httpStatus).toBe(404);
+    }
+    expect(memoryStore.getHubSyncWatermark(HUB_SYNC_STREAM_USAGE_EVENTS)).toBeNull();
+    expect(
+      (
+        dbUsage.prepare("SELECT hub_acked_at FROM turn_events WHERE turn_id = 't_b1'").get() as {
+          hub_acked_at: string | null;
+        }
+      ).hub_acked_at,
+    ).toBeNull();
+
+    // Legacy 400 after backoff
+    mode = "400";
+    const r400 = await reporter.flush(t0 + 120_000 + 15 * 60_000);
+    expect(r400.status).toBe("stopped");
+    if (r400.status === "stopped") {
+      expect(r400.reason).toBe("endpoint_unavailable");
+      expect(r400.httpStatus).toBe(400);
+    }
+    expect(memoryStore.getHubSyncWatermark(HUB_SYNC_STREAM_USAGE_EVENTS)).toBeNull();
+
+    // Recovery catches up cleanly
+    mode = "ok";
+    const rOk = await reporter.flush(t0 + 120_000 + 20 * 60_000);
+    expect(rOk.status).toBe("ok");
+    if (rOk.status === "ok") {
+      expect(rOk.acked).toBe(1);
+    }
+    expect(memoryStore.getHubSyncWatermark(HUB_SYNC_STREAM_USAGE_EVENTS)).toBe(
+      "2027-01-02T01:00:00.000Z",
+    );
+
+    usageLedger.close();
+    memoryStore.close();
+  });
+
+  it("blocks sensitive builders across all 4 item constructors", () => {
+    expect(
+      buildUsageEventIngestItem({
+        id: 1,
+        turnKey: "ag:t1",
+        turnId: "t1",
+        dispatchId: null,
+        ownerId: "alice",
+        workspaceId: "ws_1",
+        agentId: "ag_1",
+        provider: "openai",
+        model: "gpt-5",
+        outcome: "completed",
+        stopKind: "completed",
+        nudgeKind: null,
+        asksUser: false,
+        durationMs: 100,
+        inputTokens: 10,
+        cachedInputTokens: 0,
+        outputTokens: 5,
+        toolCallCount: 1,
+        costUsd: 0.01,
+        costSource: "reported",
+        timestamp: "2027-01-02T01:00:00Z",
+      }).ok,
+    ).toBe(true);
+
+    expect(
+      buildUsageAuditIngestItem({
+        id: 1,
+        auditId: "aud_1",
+        category: "permission",
+        action: "read",
+        riskLevel: "info",
+        actorSource: "system",
+        actorId: "glpat-secret12345",
+        targetOwnerId: null,
+        workspaceId: null,
+        agentId: null,
+        requestId: null,
+        isCrossMember: false,
+        isPersistent: false,
+        timestamp: "2027-01-02T01:00:00Z",
+      }),
+    ).toEqual({ ok: false, sensitive: true, code: "SENSITIVE_CONTENT_FORBIDDEN" });
+
+    expect(
+      buildTaskEventIngestItem({
+        eventId: "tev_1",
+        taskId: "tsk_profiles/secret",
+        eventKind: "status_changed",
+        actorKind: "bot",
+        actorId: "bot-cto",
+        fromStatus: "pending",
+        toStatus: "done",
+        fromBotId: null,
+        toBotId: null,
+        createdAt: "2027-01-02T01:00:00Z",
+      }),
+    ).toEqual({ ok: false, sensitive: true, code: "SENSITIVE_CONTENT_FORBIDDEN" });
+
+    expect(
+      buildDelegationTransitionIngestItem({
+        delegationId: "dlg_1",
+        sourceEventId: "dlg_1:completed",
+        taskId: "tsk_1",
+        callerBotId: "bot-cto",
+        toBotId: "cdah_env_leak",
+        actorId: "alice",
+        depth: 1,
+        intent: "task",
+        mode: "async",
+        status: "completed",
+        verdict: "APPROVE",
+        outcomeKind: "ok",
+        syncFallback: false,
+        updatedAt: "2027-01-02T01:00:00Z",
+      }),
+    ).toEqual({ ok: false, sensitive: true, code: "SENSITIVE_CONTENT_FORBIDDEN" });
+  });
+});
