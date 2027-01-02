@@ -248,4 +248,161 @@ describe("Plan A backend: per-bot recent dispatches window query & live topology
     expect(emptyNode.recentDispatchesTotal).toBe(0);
     expect(emptyNode.runningDispatchCount).toBe(0);
   });
+
+  it("handles NaN limitPerBot, duplicate/blank botIds, >400 chunking, and sinceIso windowing", () => {
+    const baseMs = Date.parse("2026-12-30T12:00:00.000Z");
+    const ts = (daysAgo: number) => new Date(baseMs - daysAgo * 86_400_000).toISOString();
+    const cutoffIso = ts(30);
+
+    // 1 stale running (should be KEPT), 1 stale completed (should be FILTERED), 1 recent completed (KEPT)
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp-old-run",
+      sourceBotId: "bot-chunk-0",
+      targetAgentId: "ag-old-run",
+      action: "create",
+      createdAt: ts(45),
+    });
+    const oldDone = memoryStore.createBotDispatch({
+      dispatchId: "dsp-old-done",
+      sourceBotId: "bot-chunk-0",
+      targetAgentId: "ag-old-done",
+      action: "send",
+      createdAt: ts(45),
+    });
+    memoryStore.updateBotDispatchStatus(oldDone.dispatchId, {
+      status: "completed",
+      completedAt: ts(44),
+    });
+    const newDone = memoryStore.createBotDispatch({
+      dispatchId: "dsp-new-done",
+      sourceBotId: "bot-chunk-405",
+      targetAgentId: "ag-new-done",
+      action: "send",
+      createdAt: ts(5),
+    });
+    memoryStore.updateBotDispatchStatus(newDone.dispatchId, {
+      status: "completed",
+      completedAt: ts(4),
+    });
+
+    const manyIds: string[] = ["  ", "", "bot-chunk-0", "bot-chunk-0"];
+    for (let i = 1; i <= 405; i += 1) {
+      manyIds.push(`bot-chunk-${i}`);
+    }
+    const res = memoryStore.listRecentDispatchesPerBot(manyIds, Number.NaN, cutoffIso);
+    const b0 = res.get("bot-chunk-0")!;
+    expect(b0.items.map((x) => x.dispatchId)).toEqual(["dsp-old-run"]);
+    expect(b0.total).toBe(1);
+    expect(b0.runningCount).toBe(1);
+
+    const b405 = res.get("bot-chunk-405")!;
+    expect(b405.items.map((x) => x.dispatchId)).toEqual(["dsp-new-done"]);
+    expect(b405.total).toBe(1);
+    expect(b405.runningCount).toBe(0);
+  });
+
+  it("redacts hidden taskId and filters invisible target agents while deducting counts", async () => {
+    const teamBot = makeTeamBot("bot-team", "TeamBot");
+    const privBot = makeBotDefinition({
+      id: "bot-priv",
+      name: "Bob Private",
+      scope: "personal",
+      ownerMemberId: "bob",
+      teamSlug: null,
+      primaryAgentId: "ag-priv-thread",
+    });
+    const nowIso = new Date().toISOString();
+    botStore.upsertBot(teamBot);
+    botStore.upsertBot(privBot);
+    memoryStore.upsertThread({
+      threadId: "thr-priv-bob",
+      botId: "bot-priv",
+      agentId: "ag-priv-thread",
+      title: "Bob Private Thread",
+      isPrimary: true,
+      createdByMemberId: "bob",
+      createdAt: nowIso,
+      lastActivityAt: nowIso,
+    });
+
+    const hiddenTask = memoryStore.createTask({
+      title: "Secret Private Task",
+      ownerBotId: "bot-priv",
+      requesterKind: "member",
+      requesterId: "bob",
+      status: "in_progress",
+    });
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp-hidden-task",
+      sourceBotId: "bot-team",
+      targetAgentId: "ag-visible-worker",
+      workspaceId: "ws-shared",
+      action: "create",
+      taskId: hiddenTask.taskId,
+      createdAt: nowIso,
+    });
+    memoryStore.createBotDispatch({
+      dispatchId: "dsp-hidden-agent",
+      sourceBotId: "bot-team",
+      targetAgentId: "ag-priv-thread",
+      workspaceId: "ws-shared",
+      action: "send",
+      createdAt: nowIso,
+    });
+
+    const graphService = new BotGraphService({
+      botStore,
+      memoryStore,
+      taskService,
+      getHostId: () => "mac-studio-01",
+      getRosterMembers: () => [
+        ...members,
+        {
+          id: "bob",
+          name: "Bob Patel",
+          email: "bob@acme.example",
+          teams: ["release"],
+          enabled: true,
+        },
+      ],
+      listWorkspaces: async () => [],
+      listAgents: undefined,
+    } as never);
+
+    const topo = await graphService.getTopology({
+      actorMemberId: "alice",
+      mode: "live",
+      paseo: {
+        agents: {
+          list: async () => ({
+            entries: [
+              {
+                id: "ag-visible-worker",
+                title: "Visible Worker",
+                status: "running",
+                workspaceId: "ws-shared",
+                lastActivityAt: nowIso,
+              },
+              {
+                id: "ag-priv-thread",
+                title: "Bob Private Thread",
+                status: "running",
+                workspaceId: "ws-shared",
+                lastActivityAt: nowIso,
+              },
+            ],
+            pageInfo: { hasNextPage: false, endCursor: null },
+          }),
+        },
+      } as never,
+    });
+
+    const teamNode = topo.bots.find((b) => b.botId === "bot-team")!;
+    expect(teamNode.recentDispatches).toHaveLength(1);
+    expect(teamNode.recentDispatchesTotal).toBe(1);
+    expect(teamNode.runningDispatchCount).toBe(1);
+    expect(teamNode.recentDispatches![0]!.dispatchId).toBe("dsp-hidden-task");
+    expect(teamNode.recentDispatches![0]!.taskId).toBeNull();
+    expect(teamNode.recentDispatches![0]!.taskTitle).toBeUndefined();
+  });
 });

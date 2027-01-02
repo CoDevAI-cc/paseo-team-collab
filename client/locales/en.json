@@ -3374,6 +3374,7 @@
     "drawerDirectDispatchesEmpty": "No recent direct dispatches",
     "drawerDirectDispatchesTotal": "{{count}} recent",
     "drawerDirectDispatchesRunning": "{{count}} running",
+    "drawerDirectDispatchesTruncated": "Showing latest {{shown}} of {{total}}",
     "dispatchActionCreate": "Create",
     "dispatchActionSend": "Send",
     "dispatchStatusRunning": "Running",

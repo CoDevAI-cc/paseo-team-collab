@@ -192,8 +192,12 @@ export function selectWorkspaceDirectDispatchRows(
     const ownerBotId = ag.ownerBotId ?? null;
     const ownerLabel = ownerBotId ? (botLabelById.get(ownerBotId) ?? ownerBotId) : null;
     if (existing) {
-      const upgradedStatus =
-        mappedStatus === "waiting_permission" ? "waiting_permission" : existing.status;
+      let upgradedStatus = existing.status;
+      if (mappedStatus === "waiting_permission") {
+        upgradedStatus = "waiting_permission";
+      } else if (existing.status === "running" && mappedStatus === "failed") {
+        upgradedStatus = "failed";
+      }
       const upgradedTitle =
         existing.title === existing.targetAgentId && fallbackTitle !== ag.agentId
           ? fallbackTitle
@@ -247,8 +251,8 @@ export function computeLiveWorkspaceCardHeight(params: {
 }): number {
   const baseH = 116;
   if (params.rowCount <= 0) return baseH;
-  // 4px grid: 8px section gap + 20px per dispatch row + 20px for "+N" overflow row
-  return baseH + 8 + params.rowCount * 20 + (params.overflowCount > 0 ? 20 : 0);
+  // 4px grid: 16px section/border overhead + 20px per dispatch row + 20px for "+N" + 12px bottom port-badge clearance
+  return baseH + 16 + params.rowCount * 20 + (params.overflowCount > 0 ? 20 : 0) + 12;
 }
 
 export function computeLiveGraphMinWidth(columnCount: 3 | 4): number {

@@ -855,7 +855,9 @@ export function BotGraphLiveView({
   }, [visibleWorkspaces]);
 
   const resolveBotOutgoing = useCallback(
-    (bot: BotGraphTopologyBotNode): { text: string; isBlocked: boolean } | null => {
+    (
+      bot: BotGraphTopologyBotNode,
+    ): { text: string; isBlocked: boolean; opensWorkspaces: boolean } | null => {
       const liveStats = botLiveRunningStats.get(bot.botId);
       const blocked =
         typeof bot.outgoingSummary?.blockedCount === "number"
@@ -872,6 +874,7 @@ export function BotGraphLiveView({
         return {
           text: outgoingFormatters.blocked(blocked),
           isBlocked: true,
+          opensWorkspaces: false,
         };
       }
       if (wsCount > 0 && runningAgents > 0) {
@@ -883,6 +886,7 @@ export function BotGraphLiveView({
             { ws: wsCount, running: runningAgents },
           ),
           isBlocked: false,
+          opensWorkspaces: true,
         };
       }
       const text = formatOutgoingSummaryLabel(bot.outgoingSummary, outgoingFormatters);
@@ -897,6 +901,7 @@ export function BotGraphLiveView({
               "botGraph.liveOutSummaryRecentDispatches",
             ),
             isBlocked: false,
+            opensWorkspaces: true,
           };
         }
         return null;
@@ -905,6 +910,7 @@ export function BotGraphLiveView({
       return {
         text,
         isBlocked: outKind === "blocked" && blocked > 0,
+        opensWorkspaces: outKind === "ws_agents" || outKind === "agents",
       };
     },
     [botLiveRunningStats, outgoingFormatters, t],
@@ -1230,7 +1236,7 @@ export function BotGraphLiveView({
         if (isDirectActive || isInChain || isAnomalyEdge) {
           opacity = 1;
         } else if (isDimmed) {
-          opacity = 0.22;
+          opacity = isLightTheme && ep.semantic === "subagent" && !ep.isHistory ? 0.45 : 0.22;
         } else if (ep.isHistory) {
           opacity = 0.62;
         }
@@ -2726,12 +2732,7 @@ export function BotGraphLiveView({
                             ev?.stopPropagation?.();
                             if (isBlockedOut && onOpenBotBlockedTasks) {
                               onOpenBotBlockedTasks(bot);
-                            } else if (
-                              onOpenBotWorkspaces &&
-                              ((bot.outgoingSummary?.agentCount ?? 0) > 0 ||
-                                (bot.outgoingSummary?.workspaceCount ?? 0) > 0 ||
-                                getBotDirectDispatchCounts(bot).total > 0)
-                            ) {
+                            } else if (onOpenBotWorkspaces && botOutgoing?.opensWorkspaces) {
                               onOpenBotWorkspaces(bot);
                             } else {
                               onSelect({ kind: "bot", bot });
@@ -3090,6 +3091,10 @@ export function BotGraphLiveView({
                                   key={row.key}
                                   testID={`ws-dispatch-row-${wg.workspaceId ?? wg.nodeKey}-${row.targetAgentId}`}
                                   accessibilityRole="button"
+                                  onHoverIn={() => setHoveredNodeKey(wg.nodeKey)}
+                                  onHoverOut={() =>
+                                    setHoveredNodeKey((cur) => (cur === wg.nodeKey ? null : cur))
+                                  }
                                   onPress={() => {
                                     if (rowBot && onOpenBotWorkspaces) {
                                       onOpenBotWorkspaces(rowBot);
@@ -3141,6 +3146,10 @@ export function BotGraphLiveView({
                                 accessibilityLabel={t("botGraph.liveDirectDispatchesMoreA11y", {
                                   count: wsDispatchPreview.overflowCount,
                                 })}
+                                onHoverIn={() => setHoveredNodeKey(wg.nodeKey)}
+                                onHoverOut={() =>
+                                  setHoveredNodeKey((cur) => (cur === wg.nodeKey ? null : cur))
+                                }
                                 onPress={() => {
                                   if (wsOverflowBot && onOpenBotWorkspaces) {
                                     onOpenBotWorkspaces(wsOverflowBot);

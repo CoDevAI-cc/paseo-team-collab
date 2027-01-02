@@ -12333,16 +12333,54 @@ export class BotMemoryStore {
   listRecentDispatchesPerBot(
     botIds: readonly string[],
     limitPerBot = 10,
+    sinceIso?: string | null,
   ): Map<string, BotRecentDispatchesPerBotEntry> {
     const result = new Map<string, BotRecentDispatchesPerBotEntry>();
     if (this.closed || botIds.length === 0) return result;
     const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
     if (unique.length === 0) return result;
-    const bounded = Math.max(1, Math.min(50, Math.floor(limitPerBot)));
-    const placeholders = unique.map(() => "?").join(", ");
-    const rows = this.db
-      .prepare(
-        `WITH ranked AS (
+    const safeLimit = Number.isFinite(limitPerBot) ? Math.floor(limitPerBot) : 10;
+    const bounded = Math.max(1, Math.min(50, safeLimit));
+    const cleanSinceIso = typeof sinceIso === "string" && sinceIso.trim() ? sinceIso.trim() : null;
+    const BOT_DISPATCH_SQL_BATCH_SIZE = 400;
+
+    for (let i = 0; i < unique.length; i += BOT_DISPATCH_SQL_BATCH_SIZE) {
+      const chunk = unique.slice(i, i + BOT_DISPATCH_SQL_BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const sinceClause = cleanSinceIso
+        ? "AND (status = 'running' OR COALESCE(completed_at, updated_at, created_at) >= ?)"
+        : "";
+      const params: Array<string | number> = cleanSinceIso
+        ? [...chunk, cleanSinceIso, bounded]
+        : [...chunk, bounded];
+      const rows = this.db
+        .prepare(
+          `WITH ranked AS (
+             SELECT
+               dispatch_id,
+               source_bot_id,
+               target_agent_id,
+               action,
+               status,
+               workspace_id,
+               task_id,
+               recipe_id,
+               model_tier,
+               created_at,
+               completed_at,
+               ROW_NUMBER() OVER (
+                 PARTITION BY source_bot_id
+                 ORDER BY
+                   CASE WHEN status = 'running' THEN 0 ELSE 1 END ASC,
+                   created_at DESC,
+                   rowid DESC
+               ) AS rn,
+               COUNT(*) OVER (PARTITION BY source_bot_id) AS total_for_bot,
+               SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) OVER (PARTITION BY source_bot_id) AS running_for_bot
+             FROM bot_dispatches
+             WHERE source_bot_id IN (${placeholders})
+               ${sinceClause}
+           )
            SELECT
              dispatch_id,
              source_bot_id,
@@ -12355,78 +12393,55 @@ export class BotMemoryStore {
              model_tier,
              created_at,
              completed_at,
-             ROW_NUMBER() OVER (
-               PARTITION BY source_bot_id
-               ORDER BY
-                 CASE WHEN status = 'running' THEN 0 ELSE 1 END ASC,
-                 created_at DESC,
-                 rowid DESC
-             ) AS rn,
-             COUNT(*) OVER (PARTITION BY source_bot_id) AS total_for_bot,
-             SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) OVER (PARTITION BY source_bot_id) AS running_for_bot
-           FROM bot_dispatches
-           WHERE source_bot_id IN (${placeholders})
-         )
-         SELECT
-           dispatch_id,
-           source_bot_id,
-           target_agent_id,
-           action,
-           status,
-           workspace_id,
-           task_id,
-           recipe_id,
-           model_tier,
-           created_at,
-           completed_at,
-           total_for_bot,
-           running_for_bot
-         FROM ranked
-         WHERE rn <= ?
-         ORDER BY source_bot_id ASC, rn ASC`,
-      )
-      .all(...unique, bounded) as Array<Record<string, unknown>>;
+             total_for_bot,
+             running_for_bot
+           FROM ranked
+           WHERE rn <= ?
+           ORDER BY source_bot_id ASC, rn ASC`,
+        )
+        .all(...params) as Array<Record<string, unknown>>;
 
-    for (const row of rows) {
-      const sourceBotId = String(row.source_bot_id ?? "");
-      if (!sourceBotId) continue;
-      const rawStatus = String(row.status ?? "closed");
-      let status: BotDispatchStatus = "closed";
-      if (
-        rawStatus === "running" ||
-        rawStatus === "completed" ||
-        rawStatus === "failed" ||
-        rawStatus === "aborted" ||
-        rawStatus === "closed"
-      ) {
-        status = rawStatus;
+      for (const row of rows) {
+        const sourceBotId = String(row.source_bot_id ?? "");
+        if (!sourceBotId) continue;
+        const rawStatus = String(row.status ?? "closed");
+        let status: BotDispatchStatus = "closed";
+        if (
+          rawStatus === "running" ||
+          rawStatus === "completed" ||
+          rawStatus === "failed" ||
+          rawStatus === "aborted" ||
+          rawStatus === "closed"
+        ) {
+          status = rawStatus;
+        }
+        const action: "send" | "create" = row.action === "create" ? "create" : "send";
+        const totalForBot = Number(row.total_for_bot ?? 0);
+        const runningForBot = Number(row.running_for_bot ?? 0);
+        const item: BotRecentDispatchSummaryRow = {
+          dispatchId: String(row.dispatch_id ?? ""),
+          sourceBotId,
+          targetAgentId: String(row.target_agent_id ?? ""),
+          action,
+          status,
+          workspaceId:
+            typeof row.workspace_id === "string" && row.workspace_id ? row.workspace_id : null,
+          taskId: typeof row.task_id === "string" && row.task_id ? row.task_id : null,
+          recipeId: typeof row.recipe_id === "string" && row.recipe_id ? row.recipe_id : null,
+          modelTier: typeof row.model_tier === "string" && row.model_tier ? row.model_tier : null,
+          createdAt: String(row.created_at ?? ""),
+          completedAt:
+            typeof row.completed_at === "string" && row.completed_at ? row.completed_at : null,
+          totalForBot,
+          runningForBot,
+        };
+        let bucket = result.get(sourceBotId);
+        if (!bucket) {
+          bucket = { items: [], total: totalForBot, runningCount: runningForBot };
+          result.set(sourceBotId, bucket);
+        }
+        bucket.items.push(item);
       }
-      const action: "send" | "create" = row.action === "create" ? "create" : "send";
-      const totalForBot = Number(row.total_for_bot ?? 0);
-      const runningForBot = Number(row.running_for_bot ?? 0);
-      const item: BotRecentDispatchSummaryRow = {
-        dispatchId: String(row.dispatch_id ?? ""),
-        sourceBotId,
-        targetAgentId: String(row.target_agent_id ?? ""),
-        action,
-        status,
-        workspaceId:
-          typeof row.workspace_id === "string" && row.workspace_id ? row.workspace_id : null,
-        taskId: typeof row.task_id === "string" && row.task_id ? row.task_id : null,
-        recipeId: typeof row.recipe_id === "string" && row.recipe_id ? row.recipe_id : null,
-        modelTier: typeof row.model_tier === "string" && row.model_tier ? row.model_tier : null,
-        createdAt: String(row.created_at ?? ""),
-        completedAt:
-          typeof row.completed_at === "string" && row.completed_at ? row.completed_at : null,
-        totalForBot,
-        runningForBot,
-      };
-      let bucket = result.get(sourceBotId);
-      if (!bucket) {
-        bucket = { items: [], total: totalForBot, runningCount: runningForBot };
-        result.set(sourceBotId, bucket);
-      }
-      bucket.items.push(item);
     }
     return result;
   }

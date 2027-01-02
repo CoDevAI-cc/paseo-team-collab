@@ -3374,6 +3374,7 @@
     "drawerDirectDispatchesEmpty": "暂无近期直接分派记录",
     "drawerDirectDispatchesTotal": "近期 {{count}} 条",
     "drawerDirectDispatchesRunning": "{{count}} 运行中",
+    "drawerDirectDispatchesTruncated": "仅显示最近 {{shown}} 条，共 {{total}} 条",
     "dispatchActionCreate": "新建",
     "dispatchActionSend": "续派",
     "dispatchStatusRunning": "运行中",

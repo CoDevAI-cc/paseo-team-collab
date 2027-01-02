@@ -1497,6 +1497,7 @@ export class BotGraphService {
         ? this.memoryStore.listRecentDispatchesPerBot(
             visibleBotIds,
             BOT_GRAPH_RECENT_DISPATCHES_LIMIT,
+            since30dIso,
           )
         : new Map<string, BotRecentDispatchesPerBotEntry>();
     const dispatchesTruncated = rawDispatches.length > TOPOLOGY_DISPATCHES_LIMIT;
@@ -2270,33 +2271,59 @@ export class BotGraphService {
       }
 
       const perBotDispatches = recentDispatchesByBot.get(bot.id);
-      // Keep running and recent terminal direct dispatches regardless of mode="live".
-      const recentDispatches: BotGraphRecentDispatch[] = perBotDispatches
-        ? perBotDispatches.items.map((d) => {
-            const visibleTaskTitle = d.taskId
+      let hiddenDispatchCount = 0;
+      let hiddenRunningCount = 0;
+      // Keep running and recent terminal direct dispatches regardless of mode="live",
+      // while pruning invisible target agents / hidden workspace owners and redacting hidden taskIds.
+      const recentDispatches: BotGraphRecentDispatch[] = [];
+      if (perBotDispatches) {
+        for (const d of perBotDispatches.items) {
+          const wsInfo = d.workspaceId ? workspacesById.get(d.workspaceId) : undefined;
+          const wsOwnerBotId = wsInfo
+            ? extractWorkspaceBotOwnerId(wsInfo.ownerKind, wsInfo.ownerId)
+            : null;
+          const isHiddenWsOwner = Boolean(wsOwnerBotId && !visibleBotIdSet.has(wsOwnerBotId));
+          if (invisibleAgentIds.has(d.targetAgentId) || isHiddenWsOwner) {
+            hiddenDispatchCount += 1;
+            if (d.status === "running") {
+              hiddenRunningCount += 1;
+            }
+            continue;
+          }
+          const taskVis = d.taskId ? getTaskVisibility(d.taskId) : null;
+          const safeTaskId = taskVis?.state === "hidden" ? null : d.taskId;
+          const visibleTaskTitle =
+            safeTaskId && taskVis?.state !== "hidden"
               ? truncateWorkspaceTaskTitle(
-                  hydratedTaskById.get(d.taskId)?.title ?? getVisibleTaskRow(d.taskId)?.title,
+                  hydratedTaskById.get(safeTaskId)?.title ?? getVisibleTaskRow(safeTaskId)?.title,
                 )
               : null;
-            const liveAgentTitle = d.targetAgentId
-              ? truncateWorkspaceTaskTitle(liveMap?.get(d.targetAgentId)?.title)
-              : null;
-            return {
-              dispatchId: d.dispatchId,
-              targetAgentId: d.targetAgentId,
-              action: d.action,
-              status: d.status,
-              workspaceId: d.workspaceId,
-              taskId: d.taskId,
-              ...(visibleTaskTitle ? { taskTitle: visibleTaskTitle } : {}),
-              ...(liveAgentTitle ? { agentTitle: liveAgentTitle } : {}),
-              ...(d.recipeId ? { recipeId: d.recipeId } : {}),
-              ...(d.modelTier ? { modelTier: d.modelTier } : {}),
-              createdAt: d.createdAt,
-              ...(d.completedAt ? { completedAt: d.completedAt } : {}),
-            };
-          })
-        : [];
+          const liveAgentTitle = d.targetAgentId
+            ? truncateWorkspaceTaskTitle(liveMap?.get(d.targetAgentId)?.title)
+            : null;
+          recentDispatches.push({
+            dispatchId: d.dispatchId,
+            targetAgentId: d.targetAgentId,
+            action: d.action,
+            status: d.status,
+            workspaceId: d.workspaceId,
+            taskId: safeTaskId,
+            ...(visibleTaskTitle ? { taskTitle: visibleTaskTitle } : {}),
+            ...(liveAgentTitle ? { agentTitle: liveAgentTitle } : {}),
+            ...(d.recipeId ? { recipeId: d.recipeId } : {}),
+            ...(d.modelTier ? { modelTier: d.modelTier } : {}),
+            createdAt: d.createdAt,
+            ...(d.completedAt ? { completedAt: d.completedAt } : {}),
+          });
+        }
+      }
+      const recentDispatchesTotal = perBotDispatches
+        ? Math.max(recentDispatches.length, perBotDispatches.total - hiddenDispatchCount)
+        : 0;
+      const runningInVisible = recentDispatches.filter((d) => d.status === "running").length;
+      const runningDispatchCount = perBotDispatches
+        ? Math.max(runningInVisible, perBotDispatches.runningCount - hiddenRunningCount)
+        : 0;
 
       botNodes.push({
         nodeKey: `bot:${bot.id}`,
@@ -2341,8 +2368,8 @@ export class BotGraphService {
         ...(bot.roleLabel ? { roleLabel: bot.roleLabel } : {}),
         upcomingSchedules: buildBotUpcomingSchedules(bot, this.memoryStore, nowMs),
         recentDispatches,
-        recentDispatchesTotal: perBotDispatches?.total ?? 0,
-        runningDispatchCount: perBotDispatches?.runningCount ?? 0,
+        recentDispatchesTotal,
+        runningDispatchCount,
         canEdit: canMemberEditBot(bot, params.actorMemberId),
         updatedAt: bot.updatedAt,
       });

@@ -182,7 +182,7 @@ describe("Plan A: direct dispatches model, live view, detail drawer, and cc_v3 s
     expect(preview.rows[2]?.status).toBe("failed");
 
     expect(computeLiveWorkspaceCardHeight({ rowCount: 0, overflowCount: 0 })).toBe(116);
-    expect(computeLiveWorkspaceCardHeight({ rowCount: 3, overflowCount: 2 })).toBe(204);
+    expect(computeLiveWorkspaceCardHeight({ rowCount: 3, overflowCount: 2 })).toBe(224);
 
     const layout = computeLiveGraphLayout({
       topology: topo,
@@ -192,7 +192,28 @@ describe("Plan A: direct dispatches model, live view, detail drawer, and cc_v3 s
       width: 1100,
     });
     const ws2Rect = layout.workspaceRects.find((r) => r.nodeKey === "ws:ws-cc-02")!;
-    expect(ws2Rect.height).toBe(204);
+    expect(ws2Rect.height).toBe(224);
+
+    // Stale running dispatch is overridden to failed when live activeAgent reports failed
+    const staleRunningBot: BotGraphTopologyBotNode = {
+      ...cto,
+      recentDispatches: [
+        {
+          dispatchId: "dsp-stale-run",
+          targetAgentId: "ag-ws-cc-05-1",
+          action: "send",
+          status: "running",
+          workspaceId: "ws-cc-05",
+          taskId: null,
+          agentTitle: "Stale runner",
+          createdAt: "2026-12-31T07:00:00.000Z",
+        },
+      ],
+    };
+    const ws5 = topo.workspaceGroups.find((w) => w.workspaceId === "ws-cc-05")!;
+    const ws5Preview = selectWorkspaceDirectDispatchRows(ws5, [staleRunningBot], 3);
+    const failedRow = ws5Preview.rows.find((r) => r.targetAgentId === "ag-ws-cc-05-1");
+    expect(failedRow?.status).toBe("failed");
   });
 
   it("renders max 3 direct-dispatch rows + clickable +N overflow and terminal-only bot badge in Live view", async () => {
@@ -262,6 +283,118 @@ describe("Plan A: direct dispatches model, live view, detail drawer, and cc_v3 s
       expect.objectContaining({ botId: "acme-cmo" }),
     );
 
+    // Pure activeTaskCount badge does NOT jump to workspaces tab; blocked-only calls onOpenBotBlockedTasks
+    const tasksOnlyBot: BotGraphTopologyBotNode = {
+      ...topo.bots.find((b) => b.botId === "acme-curator")!,
+      outgoingSummary: {
+        workspaceCount: 0,
+        agentCount: 0,
+        blockedCount: 0,
+        activeTaskCount: 3,
+      },
+    };
+    const blockedOnlyBot: BotGraphTopologyBotNode = {
+      ...topo.bots.find((b) => b.botId === "acme-ops")!,
+      outgoingSummary: {
+        workspaceCount: 0,
+        agentCount: 0,
+        blockedCount: 2,
+        activeTaskCount: 0,
+      },
+    };
+    const patchedTopo2: BotGraphTopologyPayload = {
+      ...topo,
+      bots: topo.bots.map((b) => {
+        if (b.botId === "acme-curator") return tasksOnlyBot;
+        if (b.botId === "acme-ops") return blockedOnlyBot;
+        return b;
+      }),
+    };
+    const onOpenBotBlockedTasks = vi.fn();
+    onOpenBotWorkspaces.mockClear();
+    onSelect.mockClear();
+    let mobileTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      mobileTree = TestRenderer.create(
+        <BotGraphLiveView
+          topology={patchedTopo2}
+          show30dOverlay={false}
+          showIdleBots={true}
+          mobileCompact={true}
+          mobileLivePane="indicator"
+          selectedKey={null}
+          containerWidth={390}
+          theme={DARK_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={onSelect}
+          onOpenBotSchedules={() => {}}
+          onOpenBotWorkspaces={onOpenBotWorkspaces}
+          onOpenBotBlockedTasks={onOpenBotBlockedTasks}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
+    });
+    const compactDispatches = findByTestId(mobileTree.root, "bot-live-ws-dispatches-ws-cc-02");
+    const compactRowIds = new Set(
+      compactDispatches
+        .findAll(
+          (n) =>
+            typeof n.props?.testID === "string" &&
+            n.props.testID.startsWith("bot-live-ws-dispatch-row-ws-cc-02-"),
+        )
+        .map((n) => String(n.props.testID)),
+    );
+    expect(compactRowIds.size).toBe(3);
+    expect(
+      collectText(findByTestId(mobileTree.root, "bot-live-ws-dispatches-more-ws-cc-02")).join(" "),
+    ).toContain("+2");
+    await act(async () => mobileTree.unmount());
+
+    let badgeTree!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      badgeTree = TestRenderer.create(
+        <BotGraphLiveView
+          topology={patchedTopo2}
+          show30dOverlay={false}
+          showIdleBots={true}
+          selectedKey={null}
+          containerWidth={1280}
+          theme={DARK_THEME}
+          onToggle30dOverlay={() => {}}
+          onToggleIdleBots={() => {}}
+          onSelect={onSelect}
+          onOpenBotSchedules={() => {}}
+          onOpenBotWorkspaces={onOpenBotWorkspaces}
+          onOpenBotBlockedTasks={onOpenBotBlockedTasks}
+          onOpenRootTask={() => {}}
+          onJumpToTriggers={() => {}}
+          onJumpToArchivedWorkspaces={() => {}}
+        />,
+      );
+    });
+    await act(async () => {
+      (
+        findByTestId(badgeTree.root, "bot-badge-out-acme-curator").props as { onPress: () => void }
+      ).onPress();
+      (
+        findByTestId(badgeTree.root, "bot-badge-out-acme-ops").props as { onPress: () => void }
+      ).onPress();
+    });
+    expect(onOpenBotWorkspaces).not.toHaveBeenCalled();
+    expect(onSelect).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "bot",
+        bot: expect.objectContaining({ botId: "acme-curator" }),
+      }),
+    );
+    expect(onOpenBotBlockedTasks).toHaveBeenCalledWith(
+      expect.objectContaining({ botId: "acme-ops" }),
+    );
+    await act(async () => badgeTree.unmount());
+
     await act(async () => tree.unmount());
   });
 
@@ -303,6 +436,12 @@ describe("Plan A: direct dispatches model, live view, detail drawer, and cc_v3 s
     expect(directText).toContain("失败");
     expect(directText).toContain("已中止");
     expect(directText).toContain("已关闭");
+    expect(directText).toContain("待审批");
+    expect(
+      collectText(findByTestId(zhTree.root, "bot-graph-direct-dispatches-truncated-acme-cto")).join(
+        " ",
+      ),
+    ).toContain("仅显示最近 10 条，共 14 条");
     expect(collectText(ownershipSection).join(" ")).toContain("工作区归属");
 
     const items = directSection.findAll(
@@ -346,5 +485,48 @@ describe("Plan A: direct dispatches model, live view, detail drawer, and cc_v3 s
       ),
     ).toContain("Workspace ownership");
     await act(async () => enTree.unmount());
+
+    // When a bot has 0 owned workspaces but >0 recent dispatches, workspaces tab badge falls back to dispatch total
+    const dispatchOnlyBot: BotGraphTopologyBotNode = {
+      ...curator,
+      recentDispatches: cto.recentDispatches,
+      recentDispatchesTotal: 14,
+      runningDispatchCount: 2,
+    };
+    const dispatchOnlyTopo: BotGraphTopologyPayload = {
+      ...topo,
+      workspaceGroups: [],
+      bots: topo.bots.map((b) => (b.botId === "acme-curator" ? dispatchOnlyBot : b)),
+    };
+    let badgeDrawer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      badgeDrawer = TestRenderer.create(
+        <BotGraphDetailDrawer
+          selection={{ kind: "bot", bot: dispatchOnlyBot, initialTab: "workspaces" }}
+          hostId="mac-studio-01"
+          actorMemberId="acme-owner"
+          topology={dispatchOnlyTopo}
+          flow={null}
+          wideDesktop={true}
+          theme={DARK_THEME}
+          layout={{ compact: false, platform: "web" }}
+          onClose={() => {}}
+          onOpenTaskFlow={() => {}}
+          onLocateInTopology={() => {}}
+          onPermissionCompleted={() => {}}
+        />,
+      );
+    });
+    expect(
+      collectText(findByTestId(badgeDrawer.root, "bot-graph-drawer-tab-workspaces-badge")).join(
+        " ",
+      ),
+    ).toBe("14");
+    expect(
+      collectText(
+        findByTestId(badgeDrawer.root, "bot-graph-direct-dispatches-truncated-acme-curator"),
+      ).join(" "),
+    ).toContain("Showing latest 10 of 14");
+    await act(async () => badgeDrawer.unmount());
   });
 });

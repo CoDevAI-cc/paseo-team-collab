@@ -2601,16 +2601,29 @@ export function BotGraphDetailDrawer({
     const dispatchCounts = getBotDirectDispatchCounts(b);
     const recentDispatches = dispatchCounts.items;
     const workspaceNameById = new Map<string, string>();
+    const liveAgentById = new Map<string, BotGraphTopologyAgentSummary>();
     (topology?.workspaceGroups ?? []).forEach((wg) => {
       if (wg.workspaceId) {
         workspaceNameById.set(wg.workspaceId, formatWorkspaceLabel(wg));
       }
+      wg.activeAgents.forEach((ag) => {
+        liveAgentById.set(ag.agentId, ag);
+      });
     });
     const relatedWorkspaces = (topology?.workspaceGroups ?? []).filter(
       (wg) =>
         wg.ownerId === `bot:${b.botId}` || wg.activeAgents.some((ag) => ag.ownerBotId === b.botId),
     );
-    const getDispatchStatusInfo = (status: BotGraphRecentDispatch["status"]) => {
+    const getDispatchStatusInfo = (
+      status: BotGraphRecentDispatch["status"] | "waiting_permission",
+    ) => {
+      if (status === "waiting_permission") {
+        return {
+          label: t("botGraph.dispatchStatusWaitingPermission"),
+          color: ensureContrastColor(theme.colors.statusWarning, theme.colors.surface0, 4.5),
+          bg: withColorAlpha(theme.colors.statusWarning, 0.14),
+        };
+      }
       if (status === "running") {
         return {
           label: t("botGraph.dispatchStatusRunning"),
@@ -2721,7 +2734,20 @@ export function BotGraphDetailDrawer({
             </View>
           ) : (
             recentDispatches.map((d) => {
-              const statusInfo = getDispatchStatusInfo(d.status);
+              const liveAgent = liveAgentById.get(d.targetAgentId);
+              let effectiveStatus: BotGraphRecentDispatch["status"] | "waiting_permission" =
+                d.status;
+              if (d.status === "running" && liveAgent) {
+                if (
+                  liveAgent.pendingPermissions.length > 0 ||
+                  liveAgent.runtimeStatus === "waiting_permission"
+                ) {
+                  effectiveStatus = "waiting_permission";
+                } else if (liveAgent.runtimeStatus === "failed") {
+                  effectiveStatus = "failed";
+                }
+              }
+              const statusInfo = getDispatchStatusInfo(effectiveStatus);
               const title =
                 sanitizeLiveText(d.taskTitle) || sanitizeLiveText(d.agentTitle) || d.targetAgentId;
               const wsLabel = d.workspaceId
@@ -2796,6 +2822,22 @@ export function BotGraphDetailDrawer({
               );
             })
           )}
+          {dispatchCounts.total > recentDispatches.length ? (
+            <Text
+              testID={`bot-graph-direct-dispatches-truncated-${b.botId}`}
+              style={{
+                fontSize: 10,
+                color: theme.colors.foregroundMuted,
+                fontVariant: ["tabular-nums"],
+                paddingHorizontal: 4,
+              }}
+            >
+              {t("botGraph.drawerDirectDispatchesTruncated", {
+                shown: recentDispatches.length,
+                total: dispatchCounts.total,
+              })}
+            </Text>
+          ) : null}
         </View>
 
         {/* Clear divider separating direct dispatches from workspace ownership */}
@@ -3180,7 +3222,10 @@ export function BotGraphDetailDrawer({
       {
         key: "workspaces",
         label: t("botGraph.drawerTabWorkspaces"),
-        badge: relatedWorkspacesForTab.length,
+        badge:
+          relatedWorkspacesForTab.length > 0
+            ? relatedWorkspacesForTab.length
+            : getBotDirectDispatchCounts(b).total,
         dotColor:
           runningAgentCount > 0 || (b.runningDispatchCount ?? 0) > 0
             ? theme.colors.statusSuccess
@@ -5724,21 +5769,23 @@ const styles = StyleSheet.create({
   tabBar: {
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "space-between",
     gap: 2,
     borderWidth: 1,
     borderRadius: 8,
-    padding: 3,
+    padding: 2,
   },
   tabBtn: {
-    flex: 1,
+    flexGrow: 0,
+    flexShrink: 0,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    gap: 4,
+    gap: 3,
     borderWidth: 1,
     borderColor: "transparent",
     borderRadius: 6,
-    paddingHorizontal: 4,
+    paddingHorizontal: 6,
     paddingVertical: 6,
     minHeight: 30,
   },
