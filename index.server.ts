@@ -60,6 +60,10 @@ import { loadHubCredentials } from "./server/hub-credentials.js";
 import { HubLeaseBroker, maskLeaseIdForLog } from "./server/hub-lease-broker.js";
 import { doesHubMatchBinding } from "./server/hub-baseline-client.js";
 import { HubRecipeRunsReporter } from "./server/hub-recipe-runs-reporter.js";
+import {
+  HubTelemetryReporter,
+  TELEMETRY_INGEST_INTERVAL_MS,
+} from "./server/hub-telemetry-reporter.js";
 import { createTopologyReporter } from "./server/hub-topology-reporter.js";
 import { LabelColorsReader } from "./server/label-colors.js";
 import { MemberPrefsStore } from "./server/member-prefs-store.js";
@@ -486,6 +490,8 @@ export default function contribute(
     retentionDays: cachedSettings.retentionDays,
     hubRetentionDays: cachedSettings.hubRetentionDays,
     requireHubAckBeforePrune: cachedSettings.requireHubAckBeforePrune,
+    requireHubAckStreams: cachedSettings.requireHubAckStreams,
+    hubTelemetrySyncEnabled: cachedSettings.hubTelemetrySyncEnabled,
     auditRetentionDays: cachedSettings.auditRetentionDays,
     dailyMemberBudgetUsd: cachedSettings.dailyMemberBudgetUsd,
     dailyWorkspaceBudgetUsd: cachedSettings.dailyWorkspaceBudgetUsd,
@@ -694,8 +700,9 @@ export default function contribute(
     getHubRetentionDays: () => cachedSettings.hubRetentionDays,
     getAuditRetentionDays: () => cachedSettings.auditRetentionDays,
     getRequireHubAckBeforePrune: () => cachedSettings.requireHubAckBeforePrune,
-    // Phase 0: keep live host retention in standalone floor (90d) until Phase 1/2/3 uploads
-    // turn_events to Hub and enables requireHubAckBeforePrune.
+    getRequireHubAckStreams: () => cachedSettings.requireHubAckStreams,
+    // Phase 0/2: keep live host retention in standalone floor (90d) until Phase 3 enables
+    // 30d/7d shrinking after 7-day Hub reconciliation.
     getHubBindingState: () => "standalone",
     getRosterMembers: () => secretStore.getEffectiveRoster(cachedSettings.members),
     estimateTurnCost: (input) => modelsDevPricing.estimateTurnCost(input),
@@ -710,6 +717,7 @@ export default function contribute(
       "retentionDays",
       "hubRetentionDays",
       "requireHubAckBeforePrune",
+      "hubTelemetrySyncEnabled",
       "auditRetentionDays",
       "dailyMemberBudgetUsd",
       "dailyWorkspaceBudgetUsd",
@@ -730,6 +738,11 @@ export default function contribute(
     const decisionProxyChanged = JSON.stringify(prevDp) !== JSON.stringify(nextDp);
     if (decisionProxyChanged) {
       changes.decisionProxy = { from: prevDp, to: nextDp };
+    }
+    const prevAckStreams = prev.requireHubAckStreams;
+    const nextAckStreams = next.requireHubAckStreams;
+    if (JSON.stringify(prevAckStreams) !== JSON.stringify(nextAckStreams)) {
+      changes.requireHubAckStreams = { from: prevAckStreams, to: nextAckStreams };
     }
     const changedKeys = Object.keys(changes);
     if (changedKeys.length === 0) {
@@ -1466,6 +1479,14 @@ export default function contribute(
     usageLedger,
     loadCredentials: loadHubCredentials,
   });
+  const TELEMETRY_INGEST_INITIAL_DELAY_MS = 60_000;
+  const hubTelemetryReporter = new HubTelemetryReporter({
+    botStore,
+    memoryStore: botMemoryStore,
+    usageLedger,
+    getEnabled: () => cachedSettings.hubTelemetrySyncEnabled === true,
+    loadCredentials: loadHubCredentials,
+  });
   let lastStaleSweepMs = 0;
   let lastTaskCompletedSweepMs = 0;
   let lastHostArchiveSyncMs = 0;
@@ -1475,6 +1496,7 @@ export default function contribute(
   let lastDailyMemoryFoldMs = 0;
   let lastMemoryDreamMs = 0;
   let lastRecipeRunsIngestMs = 0;
+  let lastTelemetryIngestMs = 0;
   let staleDelegationSweepInFlight = false;
   let taskCompletedSweepInFlight = false;
   let hostArchiveSyncInFlight = false;
@@ -1657,6 +1679,19 @@ export default function contribute(
         void hubRecipeRunsReporter.flush(nowMs).catch((err) => {
           console.warn(
             "[TeamCollab] Hub recipe runs ingest tick failed:",
+            err instanceof Error ? err.name : "unknown_error",
+          );
+        });
+      }
+      const telemetryIngestDue =
+        lastTelemetryIngestMs === 0
+          ? nowMs - daemonStartedAtMs >= TELEMETRY_INGEST_INITIAL_DELAY_MS
+          : nowMs - lastTelemetryIngestMs >= TELEMETRY_INGEST_INTERVAL_MS;
+      if (telemetryIngestDue) {
+        lastTelemetryIngestMs = nowMs;
+        void hubTelemetryReporter.flush(nowMs).catch((err) => {
+          console.warn(
+            "[TeamCollab] Hub telemetry ingest tick failed:",
             err instanceof Error ? err.name : "unknown_error",
           );
         });
@@ -5496,6 +5531,7 @@ export default function contribute(
     void giteaUdsServer.dispose();
     void hubLeaseBroker.dispose();
     hubRecipeRunsReporter.dispose();
+    hubTelemetryReporter.dispose();
     topologyReporter.dispose();
     botMemoryStore.close();
     usageLedger.close();

@@ -243,6 +243,7 @@ describe("persisted settings schemas & evolution guards", () => {
       retentionDays: 90,
       hubRetentionDays: 30,
       requireHubAckBeforePrune: false,
+      hubTelemetrySyncEnabled: false,
       auditRetentionDays: 180,
       dailyMemberBudgetUsd: 0,
       dailyWorkspaceBudgetUsd: 42.5,

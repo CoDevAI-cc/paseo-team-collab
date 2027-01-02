@@ -980,7 +980,46 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
 export const BOT_MEMORY_SCHEMA_VERSION = 21;
 
 const ISO_FULL_TIMESTAMP_RE =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/;
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:?\d{2})$/;
+
+/** Strictly less than `0000-01-01T00:00:00Z` (-62167219200) so invalid rows never collide with pre-1970 dates. */
+const INVALID_CURSOR_EPOCH_SEC = -62_167_219_201;
+
+function sqlNormalizedIsoExpr(col: string): string {
+  const u = `UPPER(${col})`;
+  return `CASE WHEN LENGTH(${u}) >= 5 AND SUBSTR(${u}, -5, 1) IN ('+', '-') AND SUBSTR(${u}, -4) GLOB '[0-9][0-9][0-9][0-9]' THEN SUBSTR(${u}, 1, LENGTH(${u}) - 2) || ':' || SUBSTR(${u}, -2) ELSE ${u} END`;
+}
+
+function sqlIsValidCanonicalIsoExpr(norm: string): string {
+  const fracTail = `CASE WHEN SUBSTR(${norm}, -1) = 'Z' THEN SUBSTR(${norm}, 20, LENGTH(${norm}) - 20) ELSE SUBSTR(${norm}, 20, LENGTH(${norm}) - 25) END`;
+  return `(
+    ${norm} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*'
+    AND (
+      (LENGTH(${norm}) >= 20 AND SUBSTR(${norm}, -1) = 'Z')
+      OR (LENGTH(${norm}) >= 25 AND SUBSTR(${norm}, -6, 1) IN ('+', '-') AND SUBSTR(${norm}, -5) GLOB '[0-9][0-9]:[0-9][0-9]')
+    )
+    AND (
+      ${fracTail} = ''
+      OR (SUBSTR(${fracTail}, 1, 1) = '.' AND LENGTH(${fracTail}) >= 2 AND SUBSTR(${fracTail}, 2) NOT GLOB '*[^0-9]*')
+    )
+    AND date(SUBSTR(${norm}, 1, 10)) = SUBSTR(${norm}, 1, 10)
+    AND unixepoch(${norm}) IS NOT NULL
+  )`;
+}
+
+function sqlEpochSecExpr(col: string): string {
+  const norm = sqlNormalizedIsoExpr(col);
+  return `CASE WHEN ${sqlIsValidCanonicalIsoExpr(norm)} THEN unixepoch(${norm}) ELSE ${INVALID_CURSOR_EPOCH_SEC} END`;
+}
+
+function sqlSubsecNanosExpr(col: string): string {
+  const norm = sqlNormalizedIsoExpr(col);
+  const fracTail = `CASE WHEN SUBSTR(${norm}, -1) = 'Z' THEN SUBSTR(${norm}, 20, LENGTH(${norm}) - 20) ELSE SUBSTR(${norm}, 20, LENGTH(${norm}) - 25) END`;
+  return `CASE WHEN ${sqlIsValidCanonicalIsoExpr(norm)} AND SUBSTR(${fracTail}, 1, 1) = '.' THEN CAST(SUBSTR(SUBSTR(${fracTail}, 2) || '000000000', 1, 9) AS INTEGER) ELSE 0 END`;
+}
+
+const DISPATCH_CREATED_SEC_SQL = sqlEpochSecExpr("created_at");
+const DISPATCH_CREATED_NS_SQL = sqlSubsecNanosExpr("created_at");
 
 function compareOrdered<T extends number | string>(a: T, b: T): number {
   if (a < b) return -1;
@@ -988,22 +1027,118 @@ function compareOrdered<T extends number | string>(a: T, b: T): number {
   return 0;
 }
 
-function compareCursorTimestampPart(a: string, b: string): number {
-  if (ISO_FULL_TIMESTAMP_RE.test(a) && ISO_FULL_TIMESTAMP_RE.test(b)) {
-    const aMs = Date.parse(a);
-    const bMs = Date.parse(b);
-    if (Number.isFinite(aMs) && Number.isFinite(bMs)) {
-      return compareOrdered(aMs, bMs);
-    }
+interface ParsedCursorTimestamp {
+  epochMs: number;
+  /** Sub-millisecond fractional digits padded to 9 digits (the 6 digits after milliseconds, 0..999_999). */
+  subMsFrac9: number;
+}
+
+function parseCanonicalCursorTimestamp(raw: string): ParsedCursorTimestamp | null {
+  const match = ISO_FULL_TIMESTAMP_RE.exec(raw);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  // Reject calendar rollovers (e.g. 2026-02-30) that Date.parse silently shifts.
+  const checkDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day
+  ) {
+    return null;
   }
-  return compareOrdered(a, b);
+  const fracPadded = (match[7] ?? "").slice(0, 9).padEnd(9, "0");
+  const msPart = Number(fracPadded.slice(0, 3));
+  const subMsFrac9 = Number(fracPadded.slice(3, 9));
+  let tz = match[8]!.toUpperCase();
+  if (/^[+-]\d{4}$/.test(tz)) {
+    tz = `${tz.slice(0, 3)}:${tz.slice(3)}`;
+  }
+  const wholeSecIso = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${tz}`;
+  const wholeSecMs = Date.parse(wholeSecIso);
+  if (!Number.isFinite(wholeSecMs)) return null;
+  return {
+    epochMs: wholeSecMs + msPart,
+    subMsFrac9,
+  };
+}
+
+/**
+ * Formats an ISO-8601 timestamp into a canonical UTC string with millisecond precision
+ * (`YYYY-MM-DDTHH:mm:ss.sssZ`). Returns `null` for missing or invalid calendar timestamps.
+ */
+export function formatCanonicalSyncTimestamp(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) return null;
+  const normalizedInput = trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
+  const withTz = /(?:[Zz]|[+-]\d{2}:?\d{2})$/.test(normalizedInput)
+    ? normalizedInput
+    : `${normalizedInput}Z`;
+  const parsed = parseCanonicalCursorTimestamp(withTz);
+  if (!parsed) return null;
+  return new Date(parsed.epochMs).toISOString();
+}
+
+/**
+ * Formats an ISO-8601 timestamp into a lossless canonical UTC string for watermark persistence:
+ * - Whole-millisecond values (`subMsFrac9 === 0`) emit 24-char `YYYY-MM-DDTHH:mm:ss.sssZ`.
+ * - Sub-millisecond values (`subMsFrac9 > 0`) retain 9 fractional digits `YYYY-MM-DDTHH:mm:ss.sssssssssZ`.
+ */
+function formatLosslessCanonicalSyncTimestamp(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string" || raw.length > 128) return null;
+  const parsed = parseCanonicalCursorTimestamp(raw);
+  if (!parsed) return null;
+  const baseIso = new Date(parsed.epochMs).toISOString();
+  if (parsed.subMsFrac9 === 0) {
+    return baseIso;
+  }
+  const subMs = String(parsed.subMsFrac9).padStart(6, "0");
+  return `${baseIso.slice(0, -1)}${subMs}Z`;
+}
+
+function normalizeSyncCursorForStorage(cursor: string): string {
+  const sep = cursor.indexOf("|");
+  if (sep > 0 && sep < cursor.length - 1) {
+    const rawTs = cursor.slice(0, sep);
+    const id = cursor.slice(sep + 1);
+    const canonicalTs = formatLosslessCanonicalSyncTimestamp(rawTs);
+    if (canonicalTs) {
+      return `${canonicalTs}|${id}`;
+    }
+    return cursor;
+  }
+  const canonicalTs = formatLosslessCanonicalSyncTimestamp(cursor);
+  return canonicalTs ?? cursor;
+}
+
+function compareCursorTimestampPart(a: string, b: string): number {
+  const aParsed = parseCanonicalCursorTimestamp(a);
+  const bParsed = parseCanonicalCursorTimestamp(b);
+  if (aParsed && bParsed) {
+    const msCmp = compareOrdered(aParsed.epochMs, bParsed.epochMs);
+    if (msCmp !== 0) return msCmp;
+    return compareOrdered(aParsed.subMsFrac9, bParsed.subMsFrac9);
+  }
+  // Align with SQL ordering: invalid timestamps share the sentinel floor before all valid ISOs
+  // and tie-break solely by dispatchId inside compareSyncCursors.
+  if (aParsed && !bParsed) return 1;
+  if (!aParsed && bParsed) return -1;
+  return 0;
 }
 
 /**
  * Compares sync cursors in exact keyset order:
- * - Composite `<createdAt>|<dispatchId>` cursors compare `(createdAt, dispatchId)` as a 2-tuple
- *   so mixed fractional precision (e.g. `Z` vs `.500Z`) never flips order on ASCII `|` (124) > `.` (46).
- * - Full ISO-8601 cursors compare chronologically across timezone offsets.
+ * - Composite `<createdAt>|<dispatchId>` cursors compare `(epochMs, subMsFrac9, dispatchId)` as a
+ *   3-tuple so mixed fractional precision (e.g. `Z` vs `.000Z` vs `.500123Z` vs `.500999Z`) and
+ *   timezone offsets (e.g. `+08:00` vs `Z`) never flip order on ASCII `'Z' > '.'`.
+ * - Standalone ISO-8601 cursors compare `(epochMs, subMsFrac9)`.
  */
 export function compareSyncCursors(a: string, b: string): number {
   const aSep = a.indexOf("|");
@@ -5538,23 +5673,37 @@ export class BotMemoryStore {
     const order = options?.order === "asc" ? "asc" : "desc";
     if (options?.afterCursor) {
       const op = order === "asc" ? ">" : "<";
-      clauses.push(`(created_at ${op} ? OR (created_at = ? AND dispatch_id ${op} ?))`);
-      args.push(
-        options.afterCursor.createdAt,
-        options.afterCursor.createdAt,
-        options.afterCursor.dispatchId,
-      );
+      const parsedCursor = parseCanonicalCursorTimestamp(options.afterCursor.createdAt);
+      if (parsedCursor) {
+        // Compare exact integer (unixepoch_sec, subsec_nanos9, dispatch_id) so neither ASCII
+        // `'Z' > '.'` nor SQLite julianday() float64 millisecond rounding (e.g. `.500999Z` -> `.501Z`)
+        // can reorder, duplicate, or stall mixed-precision pagination.
+        const cursorSec = Math.floor(parsedCursor.epochMs / 1000);
+        const cursorMs = ((parsedCursor.epochMs % 1000) + 1000) % 1000;
+        const cursorNs = cursorMs * 1_000_000 + parsedCursor.subMsFrac9;
+        clauses.push(
+          `(${DISPATCH_CREATED_SEC_SQL} ${op} ? OR (${DISPATCH_CREATED_SEC_SQL} = ? AND (${DISPATCH_CREATED_NS_SQL} ${op} ? OR (${DISPATCH_CREATED_NS_SQL} = ? AND dispatch_id ${op} ?))))`,
+        );
+        args.push(cursorSec, cursorSec, cursorNs, cursorNs, options.afterCursor.dispatchId);
+      } else {
+        // Invalid timestamps share sentinel key (INVALID_CURSOR_EPOCH_SEC, 0, dispatch_id),
+        // matching ORDER BY consistently without colliding with pre-1970 valid timestamps.
+        clauses.push(
+          `(${DISPATCH_CREATED_SEC_SQL} ${op} ${INVALID_CURSOR_EPOCH_SEC} OR (${DISPATCH_CREATED_SEC_SQL} = ${INVALID_CURSOR_EPOCH_SEC} AND dispatch_id ${op} ?))`,
+        );
+        args.push(options.afterCursor.dispatchId);
+      }
     }
     const bounded = Number.isFinite(options?.limit)
       ? Math.max(1, Math.min(500, Math.floor(options!.limit!)))
       : 100;
     args.push(bounded);
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-    let orderSql = "ORDER BY created_at DESC, rowid DESC";
+    let orderSql = `ORDER BY ${DISPATCH_CREATED_SEC_SQL} DESC, ${DISPATCH_CREATED_NS_SQL} DESC, rowid DESC`;
     if (order === "asc") {
-      orderSql = "ORDER BY created_at ASC, dispatch_id ASC";
+      orderSql = `ORDER BY ${DISPATCH_CREATED_SEC_SQL} ASC, ${DISPATCH_CREATED_NS_SQL} ASC, dispatch_id ASC`;
     } else if (options?.afterCursor) {
-      orderSql = "ORDER BY created_at DESC, dispatch_id DESC";
+      orderSql = `ORDER BY ${DISPATCH_CREATED_SEC_SQL} DESC, ${DISPATCH_CREATED_NS_SQL} DESC, dispatch_id DESC`;
     }
     const rows = this.db
       .prepare(
@@ -5902,7 +6051,7 @@ export class BotMemoryStore {
           ackedAt,
           input.lastAttemptAt ?? null,
           input.lastErrorCode ?? null,
-          input.watermarkCursor ?? null,
+          input.watermarkCursor ? normalizeSyncCursorForStorage(input.watermarkCursor) : null,
           input.updatedAt?.trim() || nowIso,
         );
         written += 1;
@@ -5963,6 +6112,7 @@ export class BotMemoryStore {
     cleanCursor: string,
     timestamp: string,
   ): boolean {
+    const normalizedCursor = normalizeSyncCursorForStorage(cleanCursor);
     const existingRow = this.db
       .prepare(`SELECT watermark_cursor FROM hub_sync_state WHERE stream_key = ? AND entity_id = ?`)
       .get(cleanStream, HUB_SYNC_STREAM_WATERMARK_ENTITY_ID) as
@@ -5970,7 +6120,7 @@ export class BotMemoryStore {
       | undefined;
     const prevCursor =
       typeof existingRow?.watermark_cursor === "string" ? existingRow.watermark_cursor : null;
-    if (!this.isCursorStrictlyNewer(cleanCursor, prevCursor)) {
+    if (!this.isCursorStrictlyNewer(normalizedCursor, prevCursor)) {
       return false;
     }
     this.db
@@ -5984,7 +6134,7 @@ export class BotMemoryStore {
            watermark_cursor = excluded.watermark_cursor,
            updated_at = excluded.updated_at`,
       )
-      .run(cleanStream, HUB_SYNC_STREAM_WATERMARK_ENTITY_ID, cleanCursor, timestamp);
+      .run(cleanStream, HUB_SYNC_STREAM_WATERMARK_ENTITY_ID, normalizedCursor, timestamp);
     return true;
   }
 
@@ -5994,16 +6144,232 @@ export class BotMemoryStore {
   advanceHubSyncWatermark(streamKey: string, cursor: string, updatedAt?: string): boolean {
     if (this.closed) return false;
     const cleanStream = streamKey.trim();
-    const cleanCursor = cursor.trim();
-    if (!cleanStream || !cleanCursor) return false;
+    if (!cleanStream || !cursor || !cursor.trim()) return false;
     const timestamp = updatedAt?.trim() || new Date().toISOString();
     return this.withImmediateTx(() =>
-      this.advanceHubSyncWatermarkInner(cleanStream, cleanCursor, timestamp),
+      this.advanceHubSyncWatermarkInner(cleanStream, cursor, timestamp),
     );
   }
 
   setHubSyncWatermark(streamKey: string, cursor: string, updatedAt?: string): boolean {
     return this.advanceHubSyncWatermark(streamKey, cursor, updatedAt);
+  }
+
+  /**
+   * Lists `bot_task_events` rows not yet settled in `hub_sync_state` strictly via integer `rowid`
+   * keyset projection. Deliberately omits free-text columns (`summary`, `detail_json`).
+   */
+  listPendingHubTaskEvents(options?: {
+    excludeSyncedStreamKey?: string;
+    afterRowId?: number;
+    limit?: number;
+  }): Array<{
+    rowid: number;
+    eventId: string;
+    taskId: string;
+    eventKind: string;
+    actorKind: string;
+    actorId: string | null;
+    fromStatus: string | null;
+    toStatus: string | null;
+    fromBotId: string | null;
+    toBotId: string | null;
+    createdAt: string;
+  }> {
+    if (this.closed) return [];
+    const clauses: string[] = [];
+    const args: Array<string | number> = [];
+    const afterRowId =
+      typeof options?.afterRowId === "number" &&
+      Number.isFinite(options.afterRowId) &&
+      options.afterRowId > 0
+        ? Math.floor(options.afterRowId)
+        : 0;
+    if (afterRowId > 0) {
+      clauses.push("rowid > ?");
+      args.push(afterRowId);
+    }
+    const streamKey = options?.excludeSyncedStreamKey?.trim();
+    if (streamKey) {
+      clauses.push(
+        `NOT EXISTS (
+           SELECT 1 FROM hub_sync_state hss
+           WHERE hss.stream_key = ?
+             AND hss.entity_id = bot_task_events.event_id
+             AND hss.status IN ('acked', 'conflict', 'rejected', 'invalid', 'oversized')
+         )`,
+      );
+      args.push(streamKey);
+    }
+    const bounded =
+      typeof options?.limit === "number" && Number.isFinite(options.limit)
+        ? Math.max(1, Math.min(500, Math.floor(options.limit)))
+        : 200;
+    args.push(bounded);
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT rowid, event_id, task_id, event_kind, actor_kind, actor_id,
+                from_status, to_status, from_bot_id, to_bot_id, created_at
+         FROM bot_task_events
+         ${whereSql}
+         ORDER BY rowid ASC
+         LIMIT ?`,
+      )
+      .all(...args) as Array<{
+      rowid: number;
+      event_id: string;
+      task_id: string;
+      event_kind: string;
+      actor_kind: string;
+      actor_id: string | null;
+      from_status: string | null;
+      to_status: string | null;
+      from_bot_id: string | null;
+      to_bot_id: string | null;
+      created_at: string;
+    }>;
+    return rows.map((row) => ({
+      rowid: Number(row.rowid),
+      eventId: row.event_id,
+      taskId: row.task_id,
+      eventKind: row.event_kind,
+      actorKind: row.actor_kind,
+      actorId: row.actor_id ?? null,
+      fromStatus: row.from_status ?? null,
+      toStatus: row.to_status ?? null,
+      fromBotId: row.from_bot_id ?? null,
+      toBotId: row.to_bot_id ?? null,
+      createdAt: row.created_at,
+    }));
+  }
+
+  /**
+   * Lists `bot_delegations` status transitions not yet settled in `hub_sync_state`.
+   * Each transition is keyed as `${delegation_id}:${status}` so subsequent status updates emit
+   * distinct audit rows. Deliberately omits free-text columns (`task_summary`, `result_summary`,
+   * `callback_last_error`, `caller_title`, `delegation_chain`).
+   */
+  listPendingHubDelegationTransitions(options?: {
+    excludeSyncedStreamKey?: string;
+    excludeToBotIds?: readonly string[];
+    limit?: number;
+  }): Array<{
+    delegationId: string;
+    sourceEventId: string;
+    taskId: string | null;
+    callerBotId: string | null;
+    toBotId: string;
+    actorId: string | null;
+    depth: number;
+    intent: string;
+    mode: string;
+    status: string;
+    verdict: string | null;
+    outcomeKind: string | null;
+    syncFallback: boolean;
+    updatedAt: string;
+    createdAt: string;
+  }> {
+    if (this.closed) return [];
+    const clauses: string[] = [];
+    const args: Array<string | number> = [];
+    if (options?.excludeToBotIds && options.excludeToBotIds.length > 0) {
+      const cleanExcludes = Array.from(
+        new Set(options.excludeToBotIds.map((id) => id.trim()).filter(Boolean)),
+      ).slice(0, 500);
+      if (cleanExcludes.length > 0) {
+        const placeholders = cleanExcludes.map(() => "?").join(", ");
+        clauses.push(`bot_id NOT IN (${placeholders})`);
+        args.push(...cleanExcludes);
+      }
+    }
+    const streamKey = options?.excludeSyncedStreamKey?.trim();
+    if (streamKey) {
+      clauses.push(
+        `NOT EXISTS (
+           SELECT 1 FROM hub_sync_state hss
+           WHERE hss.stream_key = ?
+             AND hss.entity_id = (bot_delegations.delegation_id || ':' || bot_delegations.status)
+             AND hss.status IN ('acked', 'conflict', 'rejected', 'invalid', 'oversized')
+         )`,
+      );
+      args.push(streamKey);
+    }
+    const bounded =
+      typeof options?.limit === "number" && Number.isFinite(options.limit)
+        ? Math.max(1, Math.min(500, Math.floor(options.limit)))
+        : 200;
+    args.push(bounded);
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT delegation_id, task_id, caller_bot_id, bot_id, actor_member_id,
+                depth, intent, mode, status, verdict, outcome_kind, sync_fallback,
+                updated_at, created_at
+         FROM bot_delegations
+         ${whereSql}
+         ORDER BY julianday(updated_at) ASC, delegation_id ASC
+         LIMIT ?`,
+      )
+      .all(...args) as Array<{
+      delegation_id: string;
+      task_id: string | null;
+      caller_bot_id: string | null;
+      bot_id: string;
+      actor_member_id: string | null;
+      depth: number;
+      intent: string;
+      mode: string;
+      status: string;
+      verdict: string | null;
+      outcome_kind: string | null;
+      sync_fallback: number;
+      updated_at: string;
+      created_at: string;
+    }>;
+    return rows.map((row) => ({
+      delegationId: row.delegation_id,
+      sourceEventId: `${row.delegation_id}:${row.status}`,
+      taskId: row.task_id ?? null,
+      callerBotId: row.caller_bot_id ?? null,
+      toBotId: row.bot_id,
+      actorId: row.actor_member_id ?? null,
+      depth: Number(row.depth) || 0,
+      intent: row.intent,
+      mode: row.mode,
+      status: row.status,
+      verdict: row.verdict ?? null,
+      outcomeKind: row.outcome_kind ?? null,
+      syncFallback: Number(row.sync_fallback) === 1,
+      updatedAt: row.updated_at,
+      createdAt: row.created_at,
+    }));
+  }
+
+  /**
+   * Lightweight sourceBotId lookup for enriching `usage_events` telemetry without reading free text.
+   */
+  lookupDispatchSourceBots(dispatchIds: readonly string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    if (this.closed || dispatchIds.length === 0) return out;
+    const uniqueIds = Array.from(new Set(dispatchIds.map((id) => id.trim()).filter(Boolean)));
+    const CHUNK = 400;
+    for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+      const slice = uniqueIds.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT dispatch_id, source_bot_id FROM bot_dispatches WHERE dispatch_id IN (${placeholders})`,
+        )
+        .all(...slice) as Array<{ dispatch_id: string; source_bot_id: string }>;
+      for (const row of rows) {
+        if (row.dispatch_id && row.source_bot_id) {
+          out.set(row.dispatch_id, row.source_bot_id);
+        }
+      }
+    }
+    return out;
   }
 
   /**
