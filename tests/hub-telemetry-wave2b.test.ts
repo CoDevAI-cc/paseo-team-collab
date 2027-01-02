@@ -410,7 +410,11 @@ describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset paginati
       ["inv_b", "aaa-bad"], // invalid sentinel, id 2nd (ASCII ts < inv_a must NOT stall!)
       ["inv_bare_date", "2027-01-01"], // bare date without time/TZ -> invalid sentinel in both SQL & JS
       ["inv_cal", "2027-02-30T00:00:00Z"], // calendar rollover -> invalid sentinel
+      ["inv_no_tz", "2027-01-01T00:00:00"], // missing timezone -> invalid sentinel
+      ["inv_space", "2027-01-01 00:00:00"], // space separator + no TZ -> invalid sentinel
+      ["inv_space_z", "2027-01-01 00:00:00Z"], // space separator -> invalid sentinel
       ["inv_txt", "not-a-date"], // invalid sentinel
+      ["inv_ws", " 2027-01-01T00:00:00Z "], // leading/trailing whitespace -> invalid sentinel
       ["dsp_1969", "1969-12-31T23:59:59.500Z"], // valid pre-1970 (epochSec=-1, must sort AFTER sentinel!)
       ["dsp_m4", "2026-12-31T20:00:00-04:00"], // 2027-01-01T00:00:00.000Z
       ["dsp_p800", "2027-01-01T08:00:00+0800"], // 2027-01-01T00:00:00.000Z
@@ -439,13 +443,20 @@ describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset paginati
     expect(
       compareSyncCursors("2027-01-01|inv_bare_date", "1969-12-31T23:59:59.500Z|dsp_1969"),
     ).toBe(-1);
+    expect(
+      compareSyncCursors(" 2027-01-01T00:00:00Z |inv_ws", "1969-12-31T23:59:59.500Z|dsp_1969"),
+    ).toBe(-1);
 
     const expected = [
       "inv_a",
       "inv_b",
       "inv_bare_date",
       "inv_cal",
+      "inv_no_tz",
+      "inv_space",
+      "inv_space_z",
       "inv_txt",
+      "inv_ws",
       "dsp_1969",
       "dsp_m4",
       "dsp_p800",
@@ -462,7 +473,7 @@ describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset paginati
       const seen: string[] = [];
       let prevWm: string | null = null;
       const streamKey = `test_iso_matrix_${pageSize}`;
-      for (let page = 0; page < 25; page += 1) {
+      for (let page = 0; page < 30; page += 1) {
         const persisted = memoryStore.getHubSyncWatermark(streamKey);
         let afterCursor: { createdAt: string; dispatchId: string } | null = null;
         if (persisted) {

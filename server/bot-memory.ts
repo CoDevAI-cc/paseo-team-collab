@@ -1092,14 +1092,8 @@ export function formatCanonicalSyncTimestamp(raw: string | null | undefined): st
  * - Sub-millisecond values (`subMsFrac9 > 0`) retain 9 fractional digits `YYYY-MM-DDTHH:mm:ss.sssssssssZ`.
  */
 function formatLosslessCanonicalSyncTimestamp(raw: string | null | undefined): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 128) return null;
-  const normalizedInput = trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
-  const withTz = /(?:[Zz]|[+-]\d{2}:?\d{2})$/.test(normalizedInput)
-    ? normalizedInput
-    : `${normalizedInput}Z`;
-  const parsed = parseCanonicalCursorTimestamp(withTz);
+  if (typeof raw !== "string" || raw.length > 128) return null;
+  const parsed = parseCanonicalCursorTimestamp(raw);
   if (!parsed) return null;
   const baseIso = new Date(parsed.epochMs).toISOString();
   if (parsed.subMsFrac9 === 0) {
@@ -1112,8 +1106,8 @@ function formatLosslessCanonicalSyncTimestamp(raw: string | null | undefined): s
 function normalizeSyncCursorForStorage(cursor: string): string {
   const sep = cursor.indexOf("|");
   if (sep > 0 && sep < cursor.length - 1) {
-    const rawTs = cursor.slice(0, sep).trim();
-    const id = cursor.slice(sep + 1).trim();
+    const rawTs = cursor.slice(0, sep);
+    const id = cursor.slice(sep + 1);
     const canonicalTs = formatLosslessCanonicalSyncTimestamp(rawTs);
     if (canonicalTs) {
       return `${canonicalTs}|${id}`;
