@@ -918,12 +918,15 @@ describe("Phase 0: UsageLedger hub_acked_at gate, standalone floor, and settings
     const res = ledger.pruneExpiredRows({ referenceNowMs: refMs });
     expect(res.policy.retentionDays).toBe(7);
     expect(res.policy.requireHubAckBeforePrune).toBe(true);
+    expect(res.policy.requireHubAckStreams).toEqual({ turnEvents: true, auditEvents: true });
     expect(res.deletedTurnEvents).toBe(1);
     expect(res.deletedAuditEvents).toBe(1);
-    expect(res.deletedBudgetAlerts).toBe(1);
-    expect(res.deletedCrossHostTransfers).toBe(1);
-    expect(res.deletedHandoffAnnotations).toBe(1);
-    expect(res.deletedHandoffEvents).toBe(1);
+    // D1 (telemetry-offload-phase2): the 4 non-uploaded auxiliary tables are exempt from Hub ACK gating.
+    expect(res.deletedBudgetAlerts).toBe(2);
+    expect(res.deletedCrossHostTransfers).toBe(2);
+    expect(res.deletedHandoffAnnotations).toBe(2);
+    expect(res.deletedHandoffEvents).toBe(2);
+    expect(res.ackBlockedSkipped).toEqual({ turnEvents: 1, auditEvents: 1 });
 
     const remainingTurns = (
       internalDb.prepare("SELECT turn_id FROM turn_events ORDER BY turn_id ASC").all() as Array<{
@@ -944,21 +947,21 @@ describe("Phase 0: UsageLedger hub_acked_at gate, standalone floor, and settings
         .prepare("SELECT transfer_id FROM cross_host_transfers ORDER BY transfer_id ASC")
         .all() as Array<{ transfer_id: string }>
     ).map((r) => r.transfer_id);
-    expect(remainingTransfers).toEqual(["tr_done_unacked", "tr_pending_acked"]);
+    expect(remainingTransfers).toEqual(["tr_pending_acked"]);
 
     const remainingHandoffs = (
       internalDb.prepare("SELECT handoff_id FROM handoff_events ORDER BY seq ASC").all() as Array<{
         handoff_id: string;
       }>
     ).map((r) => r.handoff_id);
-    expect(remainingHandoffs).toEqual(["ho_nonterm_acked", "ho_term_unacked", "ho_latest_acked"]);
+    expect(remainingHandoffs).toEqual(["ho_nonterm_acked", "ho_latest_acked"]);
 
     const remainingAnns = (
       internalDb
         .prepare("SELECT annotation_id FROM handoff_annotations ORDER BY annotation_id ASC")
         .all() as Array<{ annotation_id: string }>
     ).map((r) => r.annotation_id);
-    expect(remainingAnns).toEqual(["ann_open_acked", "ann_res_unacked"]);
+    expect(remainingAnns).toEqual(["ann_open_acked"]);
 
     const sourceCommitsCnt = (
       internalDb.prepare("SELECT COUNT(*) AS c FROM cross_host_source_commits").get() as {
@@ -1261,7 +1264,8 @@ describe("Phase 0: UsageLedger hub_acked_at gate, standalone floor, and settings
     expect(mem.advanceHubSyncWatermark(isoStream, "2026-12-30T10:00:00.000Z")).toBe(true);
     expect(mem.advanceHubSyncWatermark(isoStream, "2026-12-30T17:00:00.000+08:00")).toBe(false);
     expect(mem.advanceHubSyncWatermark(isoStream, "2026-12-30T19:00:00.000+08:00")).toBe(true);
-    expect(mem.getHubSyncWatermark(isoStream)).toBe("2026-12-30T19:00:00.000+08:00");
+    // Wave 2B normalizes newly written ISO watermarks to fixed 24-char UTC millisecond format.
+    expect(mem.getHubSyncWatermark(isoStream)).toBe("2026-12-30T11:00:00.000Z");
 
     mem.close();
   });

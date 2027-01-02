@@ -66,8 +66,10 @@ import {
   HUB_BOUND_RETENTION_DAYS_DEFAULT,
   HUB_BOUND_RETENTION_DAYS_MAX,
   HUB_BOUND_RETENTION_DAYS_MIN,
+  resolveEffectiveHubAckStreams,
   STANDALONE_RETENTION_DAYS_DEFAULT,
   validateHubRetentionDays,
+  type RequireHubAckStreams,
 } from "../shared/settings.js";
 import {
   compareIsoTimestamps,
@@ -185,10 +187,24 @@ export function formatLocalDate(dateOrMs: Date | number): string {
 
 export type UsageHubBindingState = "standalone" | "attached" | "detached" | "cross_hub";
 
+export interface AckBlockedSkippedCounts {
+  turnEvents: number;
+  auditEvents: number;
+}
+
 export interface EffectiveRetentionPolicy {
   retentionDays: number;
   hubBindingState: UsageHubBindingState;
   requireHubAckBeforePrune: boolean;
+  /**
+   * Effective per-stream Hub ACK gate after applying `hubBindingState === "attached"`
+   * and falling back unset stream flags to `requireHubAckBeforePrune`.
+   * The 4 non-uploaded auxiliary tables are always exempt (`false`).
+   */
+  requireHubAckStreams: {
+    turnEvents: boolean;
+    auditEvents: boolean;
+  };
   cutoffDate: string;
   cutoffIso: string;
 }
@@ -200,6 +216,7 @@ export interface PruneExpiredRowsOptions {
   hubRetentionDays?: number;
   auditRetentionDays?: number;
   requireHubAckBeforePrune?: boolean;
+  requireHubAckStreams?: RequireHubAckStreams | null;
 }
 
 export interface PruneExpiredRowsResult {
@@ -212,6 +229,7 @@ export interface PruneExpiredRowsResult {
   deletedHandoffAnnotations: number;
   deletedHandoffEvents: number;
   deletedAuditEvents: number;
+  ackBlockedSkipped: AckBlockedSkippedCounts;
 }
 
 const NON_TERMINAL_TURN_OUTCOMES_SQL =
@@ -506,7 +524,49 @@ export interface RecordTurnEndInput {
   hubRetentionDays?: number;
   hubBindingState?: UsageHubBindingState | null;
   requireHubAckBeforePrune?: boolean;
+  requireHubAckStreams?: RequireHubAckStreams | null;
   referenceNowMs?: number;
+}
+
+export interface PendingHubTurnEventRow {
+  id: number;
+  turnKey: string;
+  turnId: string | null;
+  dispatchId: string | null;
+  ownerId: string;
+  workspaceId: string | null;
+  agentId: string;
+  provider: string;
+  model: string | null;
+  outcome: string;
+  stopKind: string;
+  nudgeKind: string | null;
+  asksUser: boolean;
+  durationMs: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  toolCallCount: number;
+  costUsd: number;
+  costSource: string;
+  timestamp: string;
+}
+
+export interface PendingHubAuditEventRow {
+  id: number;
+  auditId: string;
+  category: string;
+  action: string;
+  riskLevel: string;
+  actorSource: string;
+  actorId: string | null;
+  targetOwnerId: string | null;
+  workspaceId: string | null;
+  agentId: string | null;
+  requestId: string | null;
+  isCrossMember: boolean;
+  isPersistent: boolean;
+  timestamp: string;
 }
 
 export interface DispatchTurnUsageRow {
@@ -899,6 +959,7 @@ export interface UsageLedgerOptions {
   getHubRetentionDays?: () => number;
   getAuditRetentionDays?: () => number;
   getRequireHubAckBeforePrune?: () => boolean;
+  getRequireHubAckStreams?: () => RequireHubAckStreams | null | undefined;
   getHubBindingState?: () => UsageHubBindingState | null | undefined;
   getRosterMembers?: () => readonly TeamMemberProfile[];
   estimateTurnCost?: TurnCostEstimator;
@@ -1024,6 +1085,7 @@ export class UsageLedger {
   private readonly getHubRetentionDays: () => number;
   private readonly getAuditRetentionDays: () => number;
   private readonly getRequireHubAckBeforePrune: () => boolean;
+  private readonly getRequireHubAckStreams: () => RequireHubAckStreams | null | undefined;
   private readonly getHubBindingState: () => UsageHubBindingState | null | undefined;
   private readonly getRosterMembers?: () => readonly TeamMemberProfile[];
   private readonly estimateTurnCost?: TurnCostEstimator;
@@ -1057,6 +1119,7 @@ export class UsageLedger {
     this.getAuditRetentionDays =
       options?.getAuditRetentionDays ?? (() => Math.max(180, this.getRetentionDays()));
     this.getRequireHubAckBeforePrune = options?.getRequireHubAckBeforePrune ?? (() => false);
+    this.getRequireHubAckStreams = options?.getRequireHubAckStreams ?? (() => undefined);
     this.getHubBindingState = options?.getHubBindingState ?? (() => "standalone");
     this.getRosterMembers = options?.getRosterMembers;
     this.estimateTurnCost = options?.estimateTurnCost;
@@ -1138,40 +1201,59 @@ export class UsageLedger {
     return Number(res.changes ?? 0);
   }
 
+  private countAckBlockedTurnEvents(cutoffDate: string): number {
+    const row = this.stmt(
+      `SELECT COUNT(*) AS cnt FROM turn_events
+       WHERE date < ?
+         AND LOWER(COALESCE(outcome, '')) NOT IN ${NON_TERMINAL_TURN_OUTCOMES_SQL}
+         AND hub_acked_at IS NULL`,
+    ).get(cutoffDate) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
   private pruneAuditEvents(cutoffDate: string, requireHubAck: boolean): number {
     const ackClause = requireHubAck ? " AND hub_acked_at IS NOT NULL" : "";
     const res = this.stmt(`DELETE FROM audit_events WHERE date < ?${ackClause}`).run(cutoffDate);
     return Number(res.changes ?? 0);
   }
 
+  private countAckBlockedAuditEvents(cutoffDate: string): number {
+    const row = this.stmt(
+      `SELECT COUNT(*) AS cnt FROM audit_events WHERE date < ? AND hub_acked_at IS NULL`,
+    ).get(cutoffDate) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  /**
+   * Prunes the 4 local-only auxiliary retention tables.
+   * Per approved decision D1 (telemetry-offload-phase2), these 4 tables are NOT uploaded to Hub
+   * and are permanently exempt from Hub ACK gating even when `requireHubAckBeforePrune` is true.
+   * `handoff_events` always retains the latest `MAX(seq)` row per workspace.
+   */
   private pruneAuxiliaryRetentionTables(
     cutoffDate: string,
     cutoffIso: string,
-    requireHubAck = false,
   ): {
     deletedBudgetAlerts: number;
     deletedCrossHostTransfers: number;
     deletedHandoffAnnotations: number;
     deletedHandoffEvents: number;
   } {
-    const ackClause = requireHubAck ? " AND hub_acked_at IS NOT NULL" : "";
-    const alertsRes = this.stmt(`DELETE FROM budget_alert_events WHERE date < ?${ackClause}`).run(
-      cutoffDate,
-    );
+    const alertsRes = this.stmt(`DELETE FROM budget_alert_events WHERE date < ?`).run(cutoffDate);
     const transfersRes = this.stmt(
       `DELETE FROM cross_host_transfers
        WHERE updated_at < ?
-         AND LOWER(COALESCE(status, '')) NOT IN ${NON_TERMINAL_TRANSFER_STATUSES_SQL}${ackClause}`,
+         AND LOWER(COALESCE(status, '')) NOT IN ${NON_TERMINAL_TRANSFER_STATUSES_SQL}`,
     ).run(cutoffIso);
     const annRes = this.stmt(
       `DELETE FROM handoff_annotations
-       WHERE status = 'resolved' AND resolved_at IS NOT NULL AND resolved_at < ?${ackClause}`,
+       WHERE status = 'resolved' AND resolved_at IS NOT NULL AND resolved_at < ?`,
     ).run(cutoffIso);
     const handoffRes = this.stmt(
       `
       DELETE FROM handoff_events
       WHERE created_at < ?
-        AND LOWER(COALESCE(status, '')) NOT IN ${NON_TERMINAL_HANDOFF_STATUSES_SQL}${ackClause}
+        AND LOWER(COALESCE(status, '')) NOT IN ${NON_TERMINAL_HANDOFF_STATUSES_SQL}
         AND seq < (
           SELECT MAX(h2.seq) FROM handoff_events h2 WHERE h2.workspace_id = handoff_events.workspace_id
         )
@@ -1638,6 +1720,7 @@ export class UsageLedger {
       retentionDays: input.retentionDays,
       hubRetentionDays: input.hubRetentionDays,
       requireHubAckBeforePrune: input.requireHubAckBeforePrune,
+      requireHubAckStreams: input.requireHubAckStreams,
     });
     const cutoffDate = policy.cutoffDate;
     const receiptCutoffIso = policy.cutoffIso;
@@ -1778,16 +1861,12 @@ export class UsageLedger {
       }
 
       if (shouldPruneTurns) {
-        this.pruneTurnEvents(cutoffDate, policy.requireHubAckBeforePrune);
+        this.pruneTurnEvents(cutoffDate, policy.requireHubAckStreams.turnEvents);
         this.stmt(`DELETE FROM member_read_receipts WHERE updated_at < ?`).run(receiptCutoffIso);
         this.lastTurnPruneCutoffDate = cutoffDate;
         this.turnWritesSincePrune = 1;
         if (shouldPruneAux) {
-          this.pruneAuxiliaryRetentionTables(
-            cutoffDate,
-            receiptCutoffIso,
-            policy.requireHubAckBeforePrune,
-          );
+          this.pruneAuxiliaryRetentionTables(cutoffDate, receiptCutoffIso);
           this.lastAuxPruneCutoffDate = cutoffDate;
         }
       } else {
@@ -3823,6 +3902,7 @@ export class UsageLedger {
     retentionDays?: number;
     hubRetentionDays?: number;
     requireHubAckBeforePrune?: boolean;
+    requireHubAckStreams?: RequireHubAckStreams | null;
   }): EffectiveRetentionPolicy {
     const refMs = overrides?.referenceNowMs ?? Date.now();
     const hubBindingState =
@@ -3837,10 +3917,23 @@ export class UsageLedger {
     const requireHubAckBeforePrune = Boolean(
       overrides?.requireHubAckBeforePrune ?? this.getRequireHubAckBeforePrune(),
     );
+    const streamPrefs =
+      overrides?.requireHubAckStreams !== undefined
+        ? overrides.requireHubAckStreams
+        : this.getRequireHubAckStreams();
+    const resolvedStreams = resolveEffectiveHubAckStreams({
+      requireHubAckBeforePrune,
+      requireHubAckStreams: streamPrefs,
+    });
+    const isAttached = resolved.hubBindingState === "attached";
     return {
       retentionDays: resolved.retentionDays,
       hubBindingState: resolved.hubBindingState,
       requireHubAckBeforePrune,
+      requireHubAckStreams: {
+        turnEvents: isAttached && resolvedStreams.turnEvents,
+        auditEvents: isAttached && resolvedStreams.auditEvents,
+      },
       cutoffDate: computeCutoffDateLocal(refMs, resolved.retentionDays),
       cutoffIso: new Date(refMs - resolved.retentionDays * 86_400_000).toISOString(),
     };
@@ -3900,8 +3993,9 @@ export class UsageLedger {
 
   /**
    * Executes guarded TTL pruning across hot tables while permanently retaining
-   * `daily_rollups`, `cross_host_source_commits`, non-terminal rows, and (when
-   * `requireHubAckBeforePrune` is enabled) rows where `hub_acked_at IS NULL`.
+   * `daily_rollups`, `cross_host_source_commits`, non-terminal rows, latest `handoff_events`
+   * per workspace, and (when `attached` and the per-stream ACK gate is enabled) `turn_events` /
+   * `audit_events` where `hub_acked_at IS NULL`. The 4 auxiliary tables are exempt from ACK gating.
    */
   pruneExpiredRows(options?: PruneExpiredRowsOptions): PruneExpiredRowsResult {
     const refMs = options?.referenceNowMs ?? Date.now();
@@ -3911,6 +4005,7 @@ export class UsageLedger {
       retentionDays: options?.retentionDays,
       hubRetentionDays: options?.hubRetentionDays,
       requireHubAckBeforePrune: options?.requireHubAckBeforePrune,
+      requireHubAckStreams: options?.requireHubAckStreams,
     });
     const auditDays = this.effectiveAuditRetentionDays({
       hubBindingState: policy.hubBindingState,
@@ -3924,25 +4019,34 @@ export class UsageLedger {
     try {
       const deletedTurnEvents = this.pruneTurnEvents(
         policy.cutoffDate,
-        policy.requireHubAckBeforePrune,
+        policy.requireHubAckStreams.turnEvents,
       );
       const receiptsRes = this.stmt(`DELETE FROM member_read_receipts WHERE updated_at < ?`).run(
         policy.cutoffIso,
       );
       const deletedReadReceipts = Number(receiptsRes.changes ?? 0);
-      const aux = this.pruneAuxiliaryRetentionTables(
-        policy.cutoffDate,
-        policy.cutoffIso,
-        policy.requireHubAckBeforePrune,
-      );
+      const aux = this.pruneAuxiliaryRetentionTables(policy.cutoffDate, policy.cutoffIso);
       const deletedAuditEvents = this.pruneAuditEvents(
         auditCutoffDate,
-        policy.requireHubAckBeforePrune,
+        policy.requireHubAckStreams.auditEvents,
       );
+      const ackBlockedSkipped: AckBlockedSkippedCounts = {
+        turnEvents: policy.requireHubAckStreams.turnEvents
+          ? this.countAckBlockedTurnEvents(policy.cutoffDate)
+          : 0,
+        auditEvents: policy.requireHubAckStreams.auditEvents
+          ? this.countAckBlockedAuditEvents(auditCutoffDate)
+          : 0,
+      };
       this.lastTurnPruneCutoffDate = policy.cutoffDate;
       this.lastAuxPruneCutoffDate = policy.cutoffDate;
       this.lastAuditPruneCutoffDate = auditCutoffDate;
       this.db.exec("COMMIT");
+      if (ackBlockedSkipped.turnEvents > 0 || ackBlockedSkipped.auditEvents > 0) {
+        console.warn(
+          `[TeamCollab] Retention prune skipped un-acked rows: turnEvents=${ackBlockedSkipped.turnEvents} (cutoff=${policy.cutoffDate}), auditEvents=${ackBlockedSkipped.auditEvents} (cutoff=${auditCutoffDate})`,
+        );
+      }
       return {
         policy,
         auditCutoffDate,
@@ -3953,6 +4057,7 @@ export class UsageLedger {
         deletedHandoffAnnotations: aux.deletedHandoffAnnotations,
         deletedHandoffEvents: aux.deletedHandoffEvents,
         deletedAuditEvents,
+        ackBlockedSkipped,
       };
     } catch (err) {
       try {
@@ -4085,7 +4190,8 @@ export class UsageLedger {
         detail,
       );
       if (shouldPruneAudit) {
-        this.pruneAuditEvents(cutoffDate, this.getRequireHubAckBeforePrune());
+        const auditPolicy = this.getEffectiveRetentionPolicy({ referenceNowMs: refMs });
+        this.pruneAuditEvents(cutoffDate, auditPolicy.requireHubAckStreams.auditEvents);
         this.lastAuditPruneCutoffDate = cutoffDate;
         this.auditWritesSincePrune = 1;
       } else {
@@ -6289,6 +6395,150 @@ export class UsageLedger {
         startedAt: row.timestamp,
       })),
     };
+  }
+
+  /**
+   * Lists un-acked terminal `turn_events` strictly via integer `id` keyset projection.
+   * Deliberately omits free-text and PII columns (`prompt_preview`, `result_summary`,
+   * `changed_files_json`, `pr_url`, `nudge_quote`, `owner_email`, `owner_name`, `quota_reset_at`).
+   */
+  listPendingHubTurnEvents(options?: {
+    afterId?: number;
+    limit?: number;
+  }): PendingHubTurnEventRow[] {
+    const afterId =
+      typeof options?.afterId === "number" &&
+      Number.isFinite(options.afterId) &&
+      options.afterId > 0
+        ? Math.floor(options.afterId)
+        : 0;
+    const bounded =
+      typeof options?.limit === "number" && Number.isFinite(options.limit)
+        ? Math.max(1, Math.min(500, Math.floor(options.limit)))
+        : 200;
+    const rows = this.stmt(
+      `SELECT
+         id, turn_key, turn_id, dispatch_id, owner_id, workspace_id, agent_id,
+         provider, model, outcome, stop_kind, nudge_kind, asks_user,
+         duration_ms, input_tokens, cached_input_tokens, output_tokens,
+         tool_call_count, cost_usd, cost_source, timestamp
+       FROM turn_events
+       WHERE id > ?
+         AND hub_acked_at IS NULL
+         AND turn_key IS NOT NULL
+         AND turn_key != ''
+         AND LOWER(COALESCE(outcome, '')) NOT IN ${NON_TERMINAL_TURN_OUTCOMES_SQL}
+       ORDER BY id ASC
+       LIMIT ?`,
+    ).all(afterId, bounded) as Array<{
+      id: number;
+      turn_key: string;
+      turn_id: string | null;
+      dispatch_id: string | null;
+      owner_id: string;
+      workspace_id: string | null;
+      agent_id: string;
+      provider: string;
+      model: string | null;
+      outcome: string;
+      stop_kind: string;
+      nudge_kind: string | null;
+      asks_user: number;
+      duration_ms: number;
+      input_tokens: number;
+      cached_input_tokens: number;
+      output_tokens: number;
+      tool_call_count: number;
+      cost_usd: number;
+      cost_source: string;
+      timestamp: string;
+    }>;
+    return rows.map((row) => ({
+      id: Number(row.id),
+      turnKey: row.turn_key,
+      turnId: row.turn_id ?? null,
+      dispatchId: row.dispatch_id ?? null,
+      ownerId: row.owner_id,
+      workspaceId: row.workspace_id ?? null,
+      agentId: row.agent_id,
+      provider: row.provider,
+      model: row.model ?? null,
+      outcome: row.outcome,
+      stopKind: row.stop_kind,
+      nudgeKind: row.nudge_kind ?? null,
+      asksUser: Number(row.asks_user) === 1,
+      durationMs: Number(row.duration_ms) || 0,
+      inputTokens: Number(row.input_tokens) || 0,
+      cachedInputTokens: Number(row.cached_input_tokens) || 0,
+      outputTokens: Number(row.output_tokens) || 0,
+      toolCallCount: Number(row.tool_call_count) || 0,
+      costUsd: Number(row.cost_usd) || 0,
+      costSource: row.cost_source,
+      timestamp: row.timestamp,
+    }));
+  }
+
+  /**
+   * Lists un-acked `audit_events` strictly via integer `id` keyset projection.
+   * Deliberately omits free-text and PII columns (`summary`, `detail`, `actor_name`,
+   * `target_owner_name`, `device_reader_id`).
+   */
+  listPendingHubAuditEvents(options?: {
+    afterId?: number;
+    limit?: number;
+  }): PendingHubAuditEventRow[] {
+    const afterId =
+      typeof options?.afterId === "number" &&
+      Number.isFinite(options.afterId) &&
+      options.afterId > 0
+        ? Math.floor(options.afterId)
+        : 0;
+    const bounded =
+      typeof options?.limit === "number" && Number.isFinite(options.limit)
+        ? Math.max(1, Math.min(500, Math.floor(options.limit)))
+        : 200;
+    const rows = this.stmt(
+      `SELECT
+         id, audit_id, category, action, risk_level, actor_source,
+         actor_id, target_owner_id, workspace_id, agent_id, request_id,
+         is_cross_member, is_persistent, timestamp
+       FROM audit_events
+       WHERE id > ?
+         AND hub_acked_at IS NULL
+       ORDER BY id ASC
+       LIMIT ?`,
+    ).all(afterId, bounded) as Array<{
+      id: number;
+      audit_id: string;
+      category: string;
+      action: string;
+      risk_level: string;
+      actor_source: string;
+      actor_id: string | null;
+      target_owner_id: string | null;
+      workspace_id: string | null;
+      agent_id: string | null;
+      request_id: string | null;
+      is_cross_member: number;
+      is_persistent: number;
+      timestamp: string;
+    }>;
+    return rows.map((row) => ({
+      id: Number(row.id),
+      auditId: row.audit_id,
+      category: row.category,
+      action: row.action,
+      riskLevel: row.risk_level,
+      actorSource: row.actor_source,
+      actorId: row.actor_id ?? null,
+      targetOwnerId: row.target_owner_id ?? null,
+      workspaceId: row.workspace_id ?? null,
+      agentId: row.agent_id ?? null,
+      requestId: row.request_id ?? null,
+      isCrossMember: Number(row.is_cross_member) === 1,
+      isPersistent: Number(row.is_persistent) === 1,
+      timestamp: row.timestamp,
+    }));
   }
 
   forgetAgent(agentId: string): void {

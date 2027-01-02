@@ -834,6 +834,23 @@ export function validateHubRetentionDays(
   return { ok: true, value: parsed.data };
 }
 
+export const RequireHubAckStreamsSchema = z.object({
+  turnEvents: z.boolean().optional().catch(undefined),
+  auditEvents: z.boolean().optional().catch(undefined),
+});
+export type RequireHubAckStreams = z.infer<typeof RequireHubAckStreamsSchema>;
+
+export function resolveEffectiveHubAckStreams(input?: {
+  requireHubAckBeforePrune?: boolean;
+  requireHubAckStreams?: RequireHubAckStreams | null;
+}): { turnEvents: boolean; auditEvents: boolean } {
+  const legacy = Boolean(input?.requireHubAckBeforePrune);
+  return {
+    turnEvents: Boolean(input?.requireHubAckStreams?.turnEvents ?? legacy),
+    auditEvents: Boolean(input?.requireHubAckStreams?.auditEvents ?? legacy),
+  };
+}
+
 export const TeamCollabPoliciesSchema = z.object({
   enforceWorktreeOnCreate: z.boolean().default(true),
   blockUnclaimedGitCommitPush: z.boolean().default(true),
@@ -841,6 +858,8 @@ export const TeamCollabPoliciesSchema = z.object({
   retentionDays: z.number().int().min(7).max(3650).default(STANDALONE_RETENTION_DAYS_DEFAULT),
   hubRetentionDays: HubRetentionDaysSchema.optional(),
   requireHubAckBeforePrune: z.boolean().optional(),
+  requireHubAckStreams: RequireHubAckStreamsSchema.optional(),
+  hubTelemetrySyncEnabled: z.boolean().optional(),
   auditRetentionDays: z.number().int().min(7).max(3650).optional(),
   dailyMemberBudgetUsd: z.number().min(0).max(100000).optional(),
   dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).optional(),
@@ -883,6 +902,8 @@ export const TeamCollabSettingsSchema = z.object({
     HUB_BOUND_RETENTION_DAYS_DEFAULT,
   ),
   requireHubAckBeforePrune: z.boolean().catch(false).default(false),
+  requireHubAckStreams: RequireHubAckStreamsSchema.optional().catch(undefined),
+  hubTelemetrySyncEnabled: z.boolean().optional().catch(false),
   auditRetentionDays: z.number().int().min(7).max(3650).catch(180).default(180),
   dailyMemberBudgetUsd: z.number().min(0).max(100000).catch(0).default(0),
   dailyWorkspaceBudgetUsd: z.number().min(0).max(100000).catch(0).default(0),
