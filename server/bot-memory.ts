@@ -980,13 +980,26 @@ function parseTriggerRunDelivery(raw: unknown): BotTriggerRunDelivery | undefine
 export const BOT_MEMORY_SCHEMA_VERSION = 21;
 
 const ISO_FULL_TIMESTAMP_RE =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})$/;
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:?\d{2})$/;
 
-function sqlSubsecNanosExpr(col: string): string {
-  return `CAST(SUBSTR(CASE WHEN SUBSTR(${col}, 20, 1) = '.' THEN CASE WHEN INSTR(SUBSTR(${col}, 21), 'Z') > 0 THEN SUBSTR(SUBSTR(${col}, 21), 1, INSTR(SUBSTR(${col}, 21), 'Z') - 1) WHEN INSTR(SUBSTR(${col}, 21), '+') > 0 THEN SUBSTR(SUBSTR(${col}, 21), 1, INSTR(SUBSTR(${col}, 21), '+') - 1) WHEN INSTR(SUBSTR(${col}, 21), '-') > 0 THEN SUBSTR(SUBSTR(${col}, 21), 1, INSTR(SUBSTR(${col}, 21), '-') - 1) ELSE SUBSTR(${col}, 21) END ELSE '' END || '000000000', 1, 9) AS INTEGER)`;
+function sqlNormalizedIsoExpr(col: string): string {
+  const u = `UPPER(${col})`;
+  return `CASE WHEN LENGTH(${u}) >= 5 AND SUBSTR(${u}, -5, 1) IN ('+', '-') AND SUBSTR(${u}, -4) GLOB '[0-9][0-9][0-9][0-9]' THEN SUBSTR(${u}, 1, LENGTH(${u}) - 2) || ':' || SUBSTR(${u}, -2) ELSE ${u} END`;
 }
 
-const DISPATCH_CREATED_SEC_SQL = "unixepoch(created_at)";
+function sqlEpochSecExpr(col: string): string {
+  const norm = sqlNormalizedIsoExpr(col);
+  return `CASE WHEN LENGTH(${col}) >= 10 AND date(SUBSTR(${col}, 1, 10)) = SUBSTR(${col}, 1, 10) THEN COALESCE(unixepoch(${norm}), -1) ELSE -1 END`;
+}
+
+function sqlSubsecNanosExpr(col: string): string {
+  const u = `UPPER(${col})`;
+  const norm = sqlNormalizedIsoExpr(col);
+  const frac = `CASE WHEN SUBSTR(${u}, 20, 1) = '.' THEN CASE WHEN INSTR(SUBSTR(${u}, 21), 'Z') > 0 THEN SUBSTR(SUBSTR(${u}, 21), 1, INSTR(SUBSTR(${u}, 21), 'Z') - 1) WHEN INSTR(SUBSTR(${u}, 21), '+') > 0 THEN SUBSTR(SUBSTR(${u}, 21), 1, INSTR(SUBSTR(${u}, 21), '+') - 1) WHEN INSTR(SUBSTR(${u}, 21), '-') > 0 THEN SUBSTR(SUBSTR(${u}, 21), 1, INSTR(SUBSTR(${u}, 21), '-') - 1) ELSE SUBSTR(${u}, 21) END ELSE '' END`;
+  return `CASE WHEN LENGTH(${col}) >= 10 AND date(SUBSTR(${col}, 1, 10)) = SUBSTR(${col}, 1, 10) AND unixepoch(${norm}) IS NOT NULL THEN CAST(SUBSTR(${frac} || '000000000', 1, 9) AS INTEGER) ELSE 0 END`;
+}
+
+const DISPATCH_CREATED_SEC_SQL = sqlEpochSecExpr("created_at");
 const DISPATCH_CREATED_NS_SQL = sqlSubsecNanosExpr("created_at");
 
 function compareOrdered<T extends number | string>(a: T, b: T): number {
@@ -1021,10 +1034,10 @@ function parseCanonicalCursorTimestamp(raw: string): ParsedCursorTimestamp | nul
   ) {
     return null;
   }
-  const fracPadded = (match[7] ?? "").padEnd(9, "0");
+  const fracPadded = (match[7] ?? "").slice(0, 9).padEnd(9, "0");
   const msPart = Number(fracPadded.slice(0, 3));
   const subMsFrac9 = Number(fracPadded.slice(3, 9));
-  let tz = match[8]!;
+  let tz = match[8]!.toUpperCase();
   if (/^[+-]\d{4}$/.test(tz)) {
     tz = `${tz.slice(0, 3)}:${tz.slice(3)}`;
   }
@@ -1038,16 +1051,15 @@ function parseCanonicalCursorTimestamp(raw: string): ParsedCursorTimestamp | nul
 }
 
 /**
- * Formats an ISO-8601 timestamp into a canonical 24-character UTC millisecond string
- * (`YYYY-MM-DDTHH:mm:ss.sssZ`) so ASCII lexicographical order matches chronological order.
- * Returns `null` when the input is missing or not a valid calendar timestamp.
+ * Formats an ISO-8601 timestamp into a canonical UTC string with millisecond precision
+ * (`YYYY-MM-DDTHH:mm:ss.sssZ`). Returns `null` for missing or invalid calendar timestamps.
  */
 export function formatCanonicalSyncTimestamp(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 64) return null;
+  if (!trimmed || trimmed.length > 128) return null;
   const normalizedInput = trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
-  const withTz = /(?:Z|[+-]\d{2}:?\d{2})$/.test(normalizedInput)
+  const withTz = /(?:[Zz]|[+-]\d{2}:?\d{2})$/.test(normalizedInput)
     ? normalizedInput
     : `${normalizedInput}Z`;
   const parsed = parseCanonicalCursorTimestamp(withTz);
@@ -1055,18 +1067,41 @@ export function formatCanonicalSyncTimestamp(raw: string | null | undefined): st
   return new Date(parsed.epochMs).toISOString();
 }
 
+/**
+ * Formats an ISO-8601 timestamp into a lossless canonical UTC string for watermark persistence:
+ * - Whole-millisecond values (`subMsFrac9 === 0`) emit 24-char `YYYY-MM-DDTHH:mm:ss.sssZ`.
+ * - Sub-millisecond values (`subMsFrac9 > 0`) retain 9 fractional digits `YYYY-MM-DDTHH:mm:ss.sssssssssZ`.
+ */
+function formatLosslessCanonicalSyncTimestamp(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) return null;
+  const normalizedInput = trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed;
+  const withTz = /(?:[Zz]|[+-]\d{2}:?\d{2})$/.test(normalizedInput)
+    ? normalizedInput
+    : `${normalizedInput}Z`;
+  const parsed = parseCanonicalCursorTimestamp(withTz);
+  if (!parsed) return null;
+  const baseIso = new Date(parsed.epochMs).toISOString();
+  if (parsed.subMsFrac9 === 0) {
+    return baseIso;
+  }
+  const subMs = String(parsed.subMsFrac9).padStart(6, "0");
+  return `${baseIso.slice(0, -1)}${subMs}Z`;
+}
+
 function normalizeSyncCursorForStorage(cursor: string): string {
   const sep = cursor.indexOf("|");
   if (sep > 0 && sep < cursor.length - 1) {
     const rawTs = cursor.slice(0, sep).trim();
     const id = cursor.slice(sep + 1).trim();
-    const canonicalTs = formatCanonicalSyncTimestamp(rawTs);
+    const canonicalTs = formatLosslessCanonicalSyncTimestamp(rawTs);
     if (canonicalTs) {
       return `${canonicalTs}|${id}`;
     }
     return cursor;
   }
-  const canonicalTs = formatCanonicalSyncTimestamp(cursor);
+  const canonicalTs = formatLosslessCanonicalSyncTimestamp(cursor);
   return canonicalTs ?? cursor;
 }
 
@@ -5634,12 +5669,11 @@ export class BotMemoryStore {
         );
         args.push(cursorSec, cursorSec, cursorNs, cursorNs, options.afterCursor.dispatchId);
       } else {
-        clauses.push(`(created_at ${op} ? OR (created_at = ? AND dispatch_id ${op} ?))`);
-        args.push(
-          options.afterCursor.createdAt,
-          options.afterCursor.createdAt,
-          options.afterCursor.dispatchId,
+        // Invalid timestamps share key (-1, 0, dispatch_id), matching ORDER BY consistently.
+        clauses.push(
+          `(${DISPATCH_CREATED_SEC_SQL} ${op} -1 OR (${DISPATCH_CREATED_SEC_SQL} = -1 AND dispatch_id ${op} ?))`,
         );
+        args.push(options.afterCursor.dispatchId);
       }
     }
     const bounded = Number.isFinite(options?.limit)
@@ -6068,7 +6102,7 @@ export class BotMemoryStore {
       | undefined;
     const prevCursor =
       typeof existingRow?.watermark_cursor === "string" ? existingRow.watermark_cursor : null;
-    if (!this.isCursorStrictlyNewer(cleanCursor, prevCursor)) {
+    if (!this.isCursorStrictlyNewer(normalizedCursor, prevCursor)) {
       return false;
     }
     this.db

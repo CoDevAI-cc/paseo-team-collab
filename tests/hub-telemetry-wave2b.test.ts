@@ -335,9 +335,19 @@ describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset paginati
     ];
     for (const pageSize of [1, 2]) {
       const seen: string[] = [];
-      let afterCursor: { createdAt: string; dispatchId: string } | null = null;
+      let prevWm: string | null = null;
       const streamKey = `test_cursor_stream_${pageSize}`;
       for (let page = 0; page < 15; page += 1) {
+        // Recover afterCursor strictly from persisted hub_sync_state.watermark_cursor.
+        const persisted = memoryStore.getHubSyncWatermark(streamKey);
+        let afterCursor: { createdAt: string; dispatchId: string } | null = null;
+        if (persisted) {
+          const sep = persisted.indexOf("|");
+          afterCursor = {
+            createdAt: persisted.slice(0, sep),
+            dispatchId: persisted.slice(sep + 1),
+          };
+        }
         const batch = memoryStore.listPendingHubReportDispatches(pageSize, {
           includeNonRecipe: true,
           terminalOnly: true,
@@ -349,27 +359,106 @@ describe("Wave 2B: mixed-precision sync cursor ordering & SQLite keyset paginati
           seen.push(item.dispatchId);
         }
         const last = batch[batch.length - 1]!;
-        // Keep raw createdAt in pagination cursor so sub-ms precision never loops on SQLite rounding.
-        afterCursor = {
-          createdAt: last.createdAt,
-          dispatchId: last.dispatchId,
-        };
-        // Pass raw cursor into advanceHubSyncWatermark so comparison keeps sub-ms precision;
-        // storage still normalizes hub_sync_state.watermark_cursor to 24-char UTC.
         expect(
           memoryStore.advanceHubSyncWatermark(streamKey, `${last.createdAt}|${last.dispatchId}`),
         ).toBe(true);
-        expect(memoryStore.getHubSyncWatermark(streamKey)).toMatch(
-          /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\|/,
-        );
+        const nextWm = memoryStore.getHubSyncWatermark(streamKey);
+        expect(nextWm).not.toBeNull();
+        expect(nextWm).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.(?:\d{3}|\d{9})Z\|/);
+        if (prevWm) {
+          expect(compareSyncCursors(nextWm!, prevWm)).toBe(1);
+        }
+        prevWm = nextWm;
       }
       expect(seen).toEqual(expectedOrder);
       expect(memoryStore.getHubSyncWatermark(streamKey)).toBe("2027-01-01T00:00:00.501Z|dsp_501");
     }
 
+    // Verify lossless 9-digit persistence on sub-ms rows and 24-char persistence on whole-ms rows
+    expect(
+      memoryStore.advanceHubSyncWatermark("test_wm_fmt", "2027-01-01T00:00:00.500123Z|dsp_z"),
+    ).toBe(true);
+    expect(memoryStore.getHubSyncWatermark("test_wm_fmt")).toBe(
+      "2027-01-01T00:00:00.500123Z".replace("500123Z", "500123000Z") + "|dsp_z",
+    );
+    expect(
+      memoryStore.advanceHubSyncWatermark("test_wm_fmt", "2027-01-01T00:00:00.500999Z|dsp_a"),
+    ).toBe(true);
+    expect(memoryStore.getHubSyncWatermark("test_wm_fmt")).toBe(
+      "2027-01-01T00:00:00.500999000Z|dsp_a",
+    );
+    // Regression check: earlier sub-ms row must NOT overwrite later sub-ms watermark
+    expect(
+      memoryStore.advanceHubSyncWatermark("test_wm_fmt", "2027-01-01T00:00:00.500123Z|dsp_z"),
+    ).toBe(false);
+    expect(
+      memoryStore.advanceHubSyncWatermark("test_wm_fmt", "2027-01-01T00:00:00.501000Z|dsp_b"),
+    ).toBe(true);
+    expect(memoryStore.getHubSyncWatermark("test_wm_fmt")).toBe("2027-01-01T00:00:00.501Z|dsp_b");
+
     usageLedger.close();
     memoryStore.close();
     void botStore;
+  });
+
+  it("handles ISO-8601 offsets (+0800, +05:30, -04:00), lowercase z, >9 fractional digits, .999999999Z, and invalid dates consistently", () => {
+    const dir = makeTempDir("wave2b-iso-matrix-");
+    const { memoryStore, usageLedger } = setupStores(dir);
+    const db = (memoryStore as unknown as { db: DatabaseSync }).db;
+    const rows = [
+      ["inv_cal", "2027-02-30T00:00:00Z"],
+      ["inv_txt", "not-a-date"],
+      ["dsp_m4", "2026-12-31T20:00:00-04:00"], // 2027-01-01T00:00:00.000Z
+      ["dsp_p800", "2027-01-01T08:00:00+0800"], // 2027-01-01T00:00:00.000Z
+      ["dsp_p530", "2027-01-01T05:30:00.250+05:30"], // 2027-01-01T00:00:00.250Z
+      ["dsp_lower_z", "2027-01-01T00:00:00.500z"], // 2027-01-01T00:00:00.500Z
+      ["dsp_12d", "2027-01-01T00:00:00.500123456789Z"], // truncated to .500123456Z
+      ["dsp_999999", "2027-01-01T00:00:00.999999Z"], // sec=1798761600, ns=999999000
+      ["dsp_999999999", "2027-01-01T00:00:00.999999999Z"], // sec=1798761600, ns=999999999
+      ["dsp_next", "2027-01-01T00:00:01.000Z"], // sec=1798761601, ns=0
+    ] as const;
+    for (const [id, ts] of rows) {
+      db.prepare(
+        `INSERT INTO bot_dispatches (
+           dispatch_id, source_bot_id, target_agent_id, action, status, created_at, updated_at, completed_at
+         ) VALUES (?, 'bot-cto', 'ag_1', 'create', 'completed', ?, ?, ?)`,
+      ).run(id, ts, ts, ts);
+    }
+
+    const expected = [
+      "inv_cal",
+      "inv_txt",
+      "dsp_m4",
+      "dsp_p800",
+      "dsp_p530",
+      "dsp_lower_z",
+      "dsp_12d",
+      "dsp_999999",
+      "dsp_999999999",
+      "dsp_next",
+    ];
+    for (const pageSize of [1, 2]) {
+      const seen: string[] = [];
+      let afterCursor: { createdAt: string; dispatchId: string } | null = null;
+      for (let page = 0; page < 20; page += 1) {
+        const batch = memoryStore.listPendingHubReportDispatches(pageSize, {
+          includeNonRecipe: true,
+          terminalOnly: true,
+          order: "asc",
+          afterCursor,
+        });
+        if (batch.length === 0) break;
+        for (const item of batch) {
+          seen.push(item.dispatchId);
+        }
+        const last = batch[batch.length - 1]!;
+        afterCursor = { createdAt: last.createdAt, dispatchId: last.dispatchId };
+      }
+      expect(seen).toEqual(expected);
+    }
+
+    usageLedger.close();
+    memoryStore.close();
   });
 });
 
@@ -853,6 +942,7 @@ describe("Wave 2B: HubTelemetryReporter (4 streams, sanitization, backoff, legac
       "agent_sk-1234",
       "foo_MEMORY.md",
       "foo_ghp_abcd",
+      "ghp_a-bc",
       "foo_glpat-1234",
       "foo_eyJabcd",
     ]) {

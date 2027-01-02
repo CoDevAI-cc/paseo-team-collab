@@ -94,7 +94,7 @@ const TELEMETRY_SENSITIVE_PATTERNS: readonly RegExp[] = [
   /(?:^|[^A-Za-z0-9])usage\.sqlite(?=$|[^A-Za-z0-9])/i,
   /(?:^|[^A-Za-z0-9])cdah_[A-Za-z0-9_-]*/i,
   /(?:^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{4,}/,
-  /(?:^|[^A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{4,}/,
+  /(?:^|[^A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_-]{4,}/,
   /(?:^|[^A-Za-z0-9])glpat[-_][A-Za-z0-9_-]{4,}/,
   /(?:^|[^A-Za-z0-9])eyJ[A-Za-z0-9_-]{4,}/,
   /(?:^|[^A-Za-z0-9])Bearer(?=$|[^A-Za-z0-9])/i,
