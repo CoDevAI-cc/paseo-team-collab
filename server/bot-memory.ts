@@ -6161,6 +6161,7 @@ export class BotMemoryStore {
    */
   listPendingHubTaskEvents(options?: {
     excludeSyncedStreamKey?: string;
+    excludeToBotIds?: readonly string[];
     afterRowId?: number;
     limit?: number;
   }): Array<{
@@ -6188,6 +6189,17 @@ export class BotMemoryStore {
     if (afterRowId > 0) {
       clauses.push("rowid > ?");
       args.push(afterRowId);
+    }
+    if (options?.excludeToBotIds && options.excludeToBotIds.length > 0) {
+      const cleanExcludes = Array.from(
+        new Set(options.excludeToBotIds.map((id) => id.trim()).filter(Boolean)),
+      ).slice(0, 500);
+      if (cleanExcludes.length > 0) {
+        const placeholders = cleanExcludes.map(() => "?").join(", ");
+        // Guard NULL explicitly because `NULL NOT IN (...)` evaluates to UNKNOWN in SQL.
+        clauses.push(`(to_bot_id IS NULL OR to_bot_id NOT IN (${placeholders}))`);
+        args.push(...cleanExcludes);
+      }
     }
     const streamKey = options?.excludeSyncedStreamKey?.trim();
     if (streamKey) {

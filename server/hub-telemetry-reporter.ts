@@ -65,10 +65,17 @@ const SUPPRESSED_SYNC_STATUSES: readonly HubSyncStateStatus[] = [
   "oversized",
 ];
 
+const MAX_HUB_TURN_KEY_LENGTH = 128;
+const FOLDED_TURN_KEY_SEPARATOR = ":h:";
+const FOLDED_TURN_KEY_HASH_HEX_LEN = 32;
+const FOLDED_TURN_KEY_MAX_PREFIX_LEN =
+  MAX_HUB_TURN_KEY_LENGTH - FOLDED_TURN_KEY_SEPARATOR.length - FOLDED_TURN_KEY_HASH_HEX_LEN;
+
 const TERMINAL_USAGE_OUTCOMES = new Set(["completed", "failed", "aborted", "timeout", "error"]);
 const RESERVED_NON_MEMBER_OWNER_IDS = new Set(["unclaimed", "system-bot", "unknown", "none"]);
 const SAFE_CODE_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 const TOKEN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const UNBOUNDED_TOKEN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const MEMBER_OR_BOT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const TEAM_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/i;
 const SHORT_KIND_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,47}$/;
@@ -323,6 +330,48 @@ function checkSerializedItemForSensitiveContent(serialized: string): boolean {
   return containsSensitiveTelemetryMaterial(serialized);
 }
 
+export function normalizeUsageTurnKeyForHub(
+  raw: string | null | undefined,
+): { ok: true; value: string; folded: boolean } | { ok: false; sensitive: boolean } {
+  if (typeof raw !== "string") return { ok: false, sensitive: false };
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, sensitive: false };
+  // Always screen the raw value before any hashing so sensitive tokens can never be laundered.
+  if (containsSensitiveTelemetryMaterial(trimmed)) {
+    return { ok: false, sensitive: true };
+  }
+  if (trimmed.length <= MAX_HUB_TURN_KEY_LENGTH) {
+    if (!TOKEN_ID_RE.test(trimmed) || !isSafeIdentifierToken(trimmed)) {
+      return { ok: false, sensitive: false };
+    }
+    return { ok: true, value: trimmed, folded: false };
+  }
+  if (!UNBOUNDED_TOKEN_ID_RE.test(trimmed) || !isSafeIdentifierToken(trimmed)) {
+    return { ok: false, sensitive: false };
+  }
+  const hashHex = crypto.createHash("sha256").update(trimmed, "utf8").digest("hex");
+  const folded = `${trimmed.slice(0, FOLDED_TURN_KEY_MAX_PREFIX_LEN)}${FOLDED_TURN_KEY_SEPARATOR}${hashHex.slice(0, FOLDED_TURN_KEY_HASH_HEX_LEN)}`;
+  if (!TOKEN_ID_RE.test(folded) || !isSafeIdentifierToken(folded)) {
+    return { ok: false, sensitive: false };
+  }
+  return { ok: true, value: folded, folded: true };
+}
+
+function collectExcludedHubBotIds(
+  hub: HubCredentials,
+  botById: Map<string, ReturnType<BotStore["listBots"]>[number]>,
+): string[] {
+  const excluded: string[] = [];
+  for (const bot of botById.values()) {
+    if (bot.hubBinding) {
+      if (bot.hubBinding.state === "detached" || !doesHubMatchBinding(hub, bot.hubBinding)) {
+        excluded.push(bot.id);
+      }
+    }
+  }
+  return excluded;
+}
+
 export function buildUsageEventIngestItem(
   row: PendingHubTurnEventRow,
   context?: {
@@ -331,7 +380,9 @@ export function buildUsageEventIngestItem(
     ownerMemberId?: string | null;
   } | null,
 ): BuildTelemetryItemResult<UsageEventIngestItem> {
-  const normalizedOutcome = row.outcome.trim().toLowerCase();
+  const rawOutcome = row.outcome.trim().toLowerCase();
+  // Map local "canceled" to Hub's accepted "aborted" terminal outcome without mutating SQLite.
+  const normalizedOutcome = rawOutcome === "canceled" ? "aborted" : rawOutcome;
   if (!TERMINAL_USAGE_OUTCOMES.has(normalizedOutcome)) {
     return { ok: false, sensitive: false, code: "NON_TERMINAL_OUTCOME" };
   }
@@ -340,13 +391,12 @@ export function buildUsageEventIngestItem(
     return { ok: false, sensitive: false, code: "INVALID_TIMESTAMP" };
   }
 
-  const turnKeyRes = sanitizeOptionalToken(row.turnKey, TOKEN_ID_RE);
-  if (!turnKeyRes.ok || !turnKeyRes.value) {
+  const turnKeyRes = normalizeUsageTurnKeyForHub(row.turnKey);
+  if (!turnKeyRes.ok) {
     return {
       ok: false,
-      sensitive: !turnKeyRes.ok && turnKeyRes.sensitive,
-      code:
-        !turnKeyRes.ok && turnKeyRes.sensitive ? "SENSITIVE_CONTENT_FORBIDDEN" : "INVALID_TURN_KEY",
+      sensitive: turnKeyRes.sensitive,
+      code: turnKeyRes.sensitive ? "SENSITIVE_CONTENT_FORBIDDEN" : "INVALID_TURN_KEY",
     };
   }
   const agentIdRes = sanitizeOptionalToken(row.agentId, TOKEN_ID_RE);
@@ -816,6 +866,7 @@ export interface PackedTelemetryBatch<T> {
   body: string;
   byteLength: number;
   fingerprints: Map<string, string>;
+  entityIdByWireKey: Map<string, string>;
   occurredAtByKey: Map<string, string>;
   sourceUpdatedAtByKey: Map<string, string>;
 }
@@ -823,6 +874,7 @@ export interface PackedTelemetryBatch<T> {
 export function packTelemetryIngestBatches<T>(
   entries: ReadonlyArray<{
     key: string;
+    wireKey?: string;
     item: T;
     occurredAt: string;
     sourceUpdatedAt: string;
@@ -866,6 +918,7 @@ export function packTelemetryIngestBatches<T>(
   let currentJsonParts: string[] = [];
   let currentBytes = envelopeOverhead;
   let currentFingerprints = new Map<string, string>();
+  let currentEntityIdByWireKey = new Map<string, string>();
   let currentOccurredAt = new Map<string, string>();
   let currentSourceUpdatedAt = new Map<string, string>();
 
@@ -878,6 +931,7 @@ export function packTelemetryIngestBatches<T>(
       body,
       byteLength: Buffer.byteLength(body, "utf8"),
       fingerprints: currentFingerprints,
+      entityIdByWireKey: currentEntityIdByWireKey,
       occurredAtByKey: currentOccurredAt,
       sourceUpdatedAtByKey: currentSourceUpdatedAt,
     });
@@ -886,6 +940,7 @@ export function packTelemetryIngestBatches<T>(
     currentJsonParts = [];
     currentBytes = envelopeOverhead;
     currentFingerprints = new Map<string, string>();
+    currentEntityIdByWireKey = new Map<string, string>();
     currentOccurredAt = new Map<string, string>();
     currentSourceUpdatedAt = new Map<string, string>();
   };
@@ -908,11 +963,15 @@ export function packTelemetryIngestBatches<T>(
       flush();
     }
     const nextSep = currentItems.length > 0 ? 1 : 0;
+    const wireKey = entry.wireKey ?? entry.key;
     currentItems.push(entry.item);
     currentKeys.push(entry.key);
     currentJsonParts.push(serialized);
     currentBytes += nextSep + itemBytes;
     currentFingerprints.set(entry.key, fingerprint);
+    if (!currentEntityIdByWireKey.has(wireKey)) {
+      currentEntityIdByWireKey.set(wireKey, entry.key);
+    }
     currentOccurredAt.set(entry.key, entry.occurredAt);
     currentSourceUpdatedAt.set(entry.key, entry.sourceUpdatedAt);
   }
@@ -1328,7 +1387,7 @@ export class HubTelemetryReporter {
     let maxAckedOccurredAt: string | null = null;
 
     for (const itemRes of body.results) {
-      let resolvedKey = itemRes.key;
+      let resolvedKey = batch.entityIdByWireKey.get(itemRes.key) ?? itemRes.key;
       let fp = batch.fingerprints.get(resolvedKey);
       // Only fall back to `itemRes.index` for terminal rejections/conflicts (e.g. Hub key: "(invalid)").
       // Never fall back by index for `inserted`/`duplicate` ACKs.
@@ -1511,12 +1570,14 @@ export class HubTelemetryReporter {
     stats: HubTelemetryStreamStats,
   ): Array<{
     key: string;
+    wireKey: string;
     item: UsageEventIngestItem;
     occurredAt: string;
     sourceUpdatedAt: string;
   }> {
     const entries: Array<{
       key: string;
+      wireKey: string;
       item: UsageEventIngestItem;
       occurredAt: string;
       sourceUpdatedAt: string;
@@ -1581,7 +1642,9 @@ export class HubTelemetryReporter {
           continue;
         }
         entries.push({
-          key: built.item.turnKey,
+          // Preserve raw row.turnKey as local hub_sync_state/ack entity ID; wireKey may be folded.
+          key: row.turnKey,
+          wireKey: built.item.turnKey,
           item: built.item,
           occurredAt: built.item.occurredAt,
           sourceUpdatedAt: built.item.occurredAt,
@@ -1666,6 +1729,8 @@ export class HubTelemetryReporter {
   }
 
   private collectTaskEventEntries(
+    hub: HubCredentials,
+    botById: Map<string, ReturnType<BotStore["listBots"]>[number]>,
     attemptIso: string,
     stats: HubTelemetryStreamStats,
   ): Array<{
@@ -1680,12 +1745,15 @@ export class HubTelemetryReporter {
       occurredAt: string;
       sourceUpdatedAt: string;
     }> = [];
+    const excludeToBotIds = collectExcludedHubBotIds(hub, botById);
+    const excludeToBotIdSet = new Set(excludeToBotIds);
     let afterRowId = 0;
     const maxCollect = this.maxBatchesPerTick * MAX_TELEMETRY_INGEST_BATCH_SIZE;
 
     while (entries.length < maxCollect) {
       const rows = this.memoryStore.listPendingHubTaskEvents({
         excludeSyncedStreamKey: HUB_SYNC_STREAM_TASK_EVENTS,
+        excludeToBotIds,
         afterRowId,
         limit: this.queryLimit,
       });
@@ -1693,6 +1761,9 @@ export class HubTelemetryReporter {
       afterRowId = rows[rows.length - 1]!.rowid;
 
       for (const row of rows) {
+        if (row.toBotId && excludeToBotIdSet.has(row.toBotId)) {
+          continue;
+        }
         const built = buildTaskEventIngestItem(row);
         if (!built.ok) {
           if (built.sensitive) stats.skippedSensitive += 1;
@@ -1745,14 +1816,7 @@ export class HubTelemetryReporter {
       occurredAt: string;
       sourceUpdatedAt: string;
     }> = [];
-    const excludeToBotIds: string[] = [];
-    for (const bot of botById.values()) {
-      if (bot.hubBinding) {
-        if (bot.hubBinding.state === "detached" || !doesHubMatchBinding(hub, bot.hubBinding)) {
-          excludeToBotIds.push(bot.id);
-        }
-      }
-    }
+    const excludeToBotIds = collectExcludedHubBotIds(hub, botById);
     const rows = this.memoryStore.listPendingHubDelegationTransitions({
       excludeSyncedStreamKey: HUB_SYNC_STREAM_DELEGATION_TRANSITIONS,
       excludeToBotIds,
@@ -1878,6 +1942,7 @@ export class HubTelemetryReporter {
         path: string,
         collect: () => Array<{
           key: string;
+          wireKey?: string;
           item: T;
           occurredAt: string;
           sourceUpdatedAt: string;
@@ -1942,7 +2007,13 @@ export class HubTelemetryReporter {
         (await flushStream(
           HUB_SYNC_STREAM_TASK_EVENTS,
           TELEMETRY_AUDIT_INGEST_PATH,
-          () => this.collectTaskEventEntries(attemptIso, streams[HUB_SYNC_STREAM_TASK_EVENTS]),
+          () =>
+            this.collectTaskEventEntries(
+              hub,
+              botById,
+              attemptIso,
+              streams[HUB_SYNC_STREAM_TASK_EVENTS],
+            ),
           () => {
             // Tracked via hub_sync_state only; bots.sqlite task events are not pruned.
           },

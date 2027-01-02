@@ -21,6 +21,7 @@ import {
   HUB_SYNC_STREAM_TASK_EVENTS,
   HUB_SYNC_STREAM_USAGE_EVENTS,
   HubTelemetryReporter,
+  normalizeUsageTurnKeyForHub,
   TELEMETRY_AUDIT_INGEST_PATH,
   TELEMETRY_USAGE_INGEST_PATH,
 } from "../server/hub-telemetry-reporter.js";
@@ -1276,6 +1277,415 @@ describe("Wave 2B: HubTelemetryReporter (4 streams, sanitization, backoff, legac
 
     s2.usageLedger.close();
     s2.memoryStore.close();
+    usageLedger.close();
+    memoryStore.close();
+  });
+
+  it("maps local outcome='canceled' to Hub 'aborted' without mutating SQLite row", async () => {
+    const dir = makeTempDir("wave2b-canceled-outcome-");
+    const { botStore, memoryStore, usageLedger } = setupStores(dir);
+    const dbUsage = (usageLedger as unknown as { db: DatabaseSync }).db;
+
+    const unit = buildUsageEventIngestItem({
+      id: 1,
+      turnKey: "ag_cancel:t_cancel_unit",
+      turnId: "t_cancel_unit",
+      dispatchId: null,
+      ownerId: "alice",
+      ownerKind: "member",
+      workspaceId: "ws_1",
+      agentId: "ag_cancel",
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "canceled",
+      stopKind: "canceled",
+      nudgeKind: null,
+      asksUser: false,
+      durationMs: 120,
+      inputTokens: 10,
+      cachedInputTokens: 0,
+      outputTokens: 5,
+      toolCallCount: 1,
+      costUsd: 0.01,
+      costSource: "reported",
+      timestamp: "2027-01-02T01:00:00Z",
+    });
+    expect(unit.ok).toBe(true);
+    if (unit.ok) {
+      expect(unit.item.outcome).toBe("aborted");
+    }
+
+    usageLedger.recordTurnEnd({
+      agentId: "ag_cancel",
+      turnId: "t_cancel_e2e",
+      finishedAt: "2027-01-02T01:00:00.000Z",
+      owner: makeOwner(),
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "canceled",
+    });
+
+    const sentItems: Array<Record<string, unknown>> = [];
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+        items: Array<Record<string, unknown>>;
+      };
+      sentItems.push(...parsed.items);
+      return jsonResponse(makeOkIngestResponse(parsed.items.map((it) => String(it.turnKey))));
+    });
+
+    const reporter = new HubTelemetryReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getEnabled: () => true,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      warn: vi.fn(),
+    });
+
+    const res = await reporter.flush(Date.parse("2027-01-02T02:00:00.000Z"));
+    expect(res.status).toBe("ok");
+    if (res.status === "ok") {
+      expect(res.acked).toBe(1);
+    }
+    expect(sentItems).toHaveLength(1);
+    expect(sentItems[0]?.outcome).toBe("aborted");
+
+    const localRow = dbUsage
+      .prepare("SELECT outcome, hub_acked_at FROM turn_events WHERE turn_id = 't_cancel_e2e'")
+      .get() as { outcome: string; hub_acked_at: string | null };
+    expect(localRow.outcome).toBe("canceled");
+    expect(localRow.hub_acked_at).not.toBeNull();
+
+    usageLedger.close();
+    memoryStore.close();
+  });
+
+  it("deterministically folds >128 char turn_key values while preserving raw hub_sync_state entity_id", async () => {
+    const tokenRe = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+    const longKeyA =
+      "11111111-1111-4111-8111-111111111111:acp:22222222-2222-4222-8222-222222222222:permission:permission:33333333-3333-4333-8333-333333333333:call_12345678901234567890";
+    const longKeyB = `${longKeyA.slice(0, -1)}1`;
+    expect(longKeyA.length).toBe(162);
+
+    const exact128 = `k${"a".repeat(127)}`;
+    expect(normalizeUsageTurnKeyForHub(exact128)).toEqual({
+      ok: true,
+      value: exact128,
+      folded: false,
+    });
+    expect(normalizeUsageTurnKeyForHub("ag_short:t_1")).toEqual({
+      ok: true,
+      value: "ag_short:t_1",
+      folded: false,
+    });
+
+    const foldA1 = normalizeUsageTurnKeyForHub(longKeyA);
+    const foldA2 = normalizeUsageTurnKeyForHub(longKeyA);
+    const foldB = normalizeUsageTurnKeyForHub(longKeyB);
+    expect(foldA1.ok).toBe(true);
+    expect(foldA2.ok).toBe(true);
+    expect(foldB.ok).toBe(true);
+    if (!foldA1.ok || !foldA2.ok || !foldB.ok) throw new Error("expected folded keys");
+    expect(foldA1.folded).toBe(true);
+    expect(foldA1.value.length).toBeLessThanOrEqual(128);
+    expect(tokenRe.test(foldA1.value)).toBe(true);
+    expect(foldA1.value).toBe(foldA2.value);
+    expect(foldA1.value).not.toBe(foldB.value);
+
+    // Sensitive long strings must never be hashed into a valid token.
+    for (const bad of [
+      `/Users/alice/${"x".repeat(150)}`,
+      `prefix:${"a".repeat(100)}:sk-secret1234567890:${"b".repeat(40)}`,
+      `prefix:${"a".repeat(100)}:%2FUsers%2Falice:${"b".repeat(40)}`,
+    ]) {
+      expect(normalizeUsageTurnKeyForHub(bad)).toEqual({ ok: false, sensitive: true });
+      const built = buildUsageEventIngestItem({
+        id: 1,
+        turnKey: bad,
+        turnId: "t1",
+        dispatchId: null,
+        ownerId: "alice",
+        ownerKind: "member",
+        workspaceId: "ws_1",
+        agentId: "ag_1",
+        provider: "anthropic",
+        model: "claude-sonnet-4",
+        outcome: "completed",
+        stopKind: "completed",
+        nudgeKind: null,
+        asksUser: false,
+        durationMs: 10,
+        inputTokens: 1,
+        cachedInputTokens: 0,
+        outputTokens: 1,
+        toolCallCount: 0,
+        costUsd: 0,
+        costSource: "none",
+        timestamp: "2027-01-02T01:00:00Z",
+      });
+      expect(built).toEqual({ ok: false, sensitive: true, code: "SENSITIVE_CONTENT_FORBIDDEN" });
+    }
+    expect(normalizeUsageTurnKeyForHub(`a${"b".repeat(130)}..tail`)).toEqual({
+      ok: false,
+      sensitive: false,
+    });
+
+    // End-to-end flush verifies raw entity_id in hub_sync_state and zero re-upload on next tick.
+    const dir = makeTempDir("wave2b-long-turnkey-");
+    const { botStore, memoryStore, usageLedger } = setupStores(dir);
+    const dbUsage = (usageLedger as unknown as { db: DatabaseSync }).db;
+    const rawTurnId = longKeyA.slice(longKeyA.indexOf(":") + 1);
+    const rawAgentId = longKeyA.slice(0, longKeyA.indexOf(":"));
+
+    usageLedger.recordTurnEnd({
+      agentId: rawAgentId,
+      turnId: rawTurnId,
+      finishedAt: "2027-01-02T01:00:00.000Z",
+      owner: makeOwner(),
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "completed",
+    });
+
+    const sentKeys: string[] = [];
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+        items: Array<{ turnKey: string }>;
+      };
+      const keys = parsed.items.map((it) => it.turnKey);
+      sentKeys.push(...keys);
+      return jsonResponse(makeOkIngestResponse(keys));
+    });
+
+    const reporter = new HubTelemetryReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getEnabled: () => true,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      warn: vi.fn(),
+    });
+
+    const r1 = await reporter.flush(Date.parse("2027-01-02T02:00:00.000Z"));
+    expect(r1.status).toBe("ok");
+    if (r1.status === "ok") {
+      expect(r1.acked).toBe(1);
+    }
+    expect(sentKeys).toEqual([foldA1.value]);
+    expect(sentKeys[0]!.length).toBeLessThanOrEqual(128);
+
+    expect(memoryStore.getHubSyncState(HUB_SYNC_STREAM_USAGE_EVENTS, longKeyA)?.status).toBe(
+      "acked",
+    );
+    expect(memoryStore.getHubSyncState(HUB_SYNC_STREAM_USAGE_EVENTS, foldA1.value)).toBeNull();
+    const rowAfterAck = dbUsage
+      .prepare("SELECT turn_key, hub_acked_at FROM turn_events WHERE turn_key = ?")
+      .get(longKeyA) as { turn_key: string; hub_acked_at: string | null };
+    expect(rowAfterAck.hub_acked_at).not.toBeNull();
+
+    // Second tick must not re-send.
+    const r2 = await reporter.flush(Date.parse("2027-01-02T02:01:00.000Z"));
+    expect(r2.status).toBe("idle");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    // Even if hub_acked_at is cleared, hub_sync_state keyed by raw turnKey still suppresses re-send.
+    dbUsage.prepare("UPDATE turn_events SET hub_acked_at = NULL WHERE turn_key = ?").run(longKeyA);
+    const r3 = await reporter.flush(Date.parse("2027-01-02T02:02:00.000Z"));
+    expect(r3.status).toBe("idle");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    // Also verify rejected index-fallback writes raw turnKey to hub_sync_state.
+    const rawAgentIdB = longKeyB.slice(0, longKeyB.indexOf(":"));
+    const rawTurnIdB = longKeyB.slice(longKeyB.indexOf(":") + 1);
+    usageLedger.recordTurnEnd({
+      agentId: rawAgentIdB,
+      turnId: rawTurnIdB,
+      finishedAt: "2027-01-02T01:05:00.000Z",
+      owner: makeOwner(),
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      outcome: "completed",
+    });
+    const fetchReject = vi.fn(async () =>
+      jsonResponse({
+        ok: true,
+        envId: TEST_HUB.envId!,
+        envSlug: TEST_HUB.envSlug!,
+        summary: { total: 1, inserted: 0, duplicate: 0, conflict: 0, rejected: 1 },
+        results: [{ index: 0, key: "(invalid)", status: "rejected", code: "BAD_ITEM" }],
+      }),
+    );
+    const repReject = new HubTelemetryReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getEnabled: () => true,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchReject as unknown as typeof fetch,
+      warn: vi.fn(),
+    });
+    const r4 = await repReject.flush(Date.parse("2027-01-02T02:03:00.000Z"));
+    expect(r4.status).toBe("ok");
+    if (r4.status === "ok") {
+      expect(r4.rejected).toBe(1);
+    }
+    expect(memoryStore.getHubSyncState(HUB_SYNC_STREAM_USAGE_EVENTS, longKeyB)?.status).toBe(
+      "rejected",
+    );
+    expect(memoryStore.getHubSyncState(HUB_SYNC_STREAM_USAGE_EVENTS, foldB.value)).toBeNull();
+
+    usageLedger.close();
+    memoryStore.close();
+  });
+
+  it("excludes detached and mismatched Hub binding bots from task_events while preserving NULL and unbound rows without starving pagination", async () => {
+    const dir = makeTempDir("wave2b-task-events-detached-");
+    const { botStore, memoryStore, usageLedger } = setupStores(dir);
+
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot-detached",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "core",
+        hubBinding: {
+          hubUrl: TEST_HUB.hubUrl,
+          envId: TEST_HUB.envId!,
+          envSlug: TEST_HUB.envSlug!,
+          blueprintId: "bp-det",
+          state: "detached",
+          lastSyncedDigest: null,
+          lastSyncedDetailDigest: null,
+          lastSyncedAt: null,
+          lastSeenDigest: null,
+          lastSeenAt: null,
+        },
+      }),
+    );
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot-other-hub",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "core",
+        hubBinding: {
+          hubUrl: "https://other-hub.example.test",
+          envId: 99,
+          envSlug: "other-env",
+          blueprintId: "bp-other",
+          state: "attached",
+          lastSyncedDigest: null,
+          lastSyncedDetailDigest: null,
+          lastSyncedAt: null,
+          lastSeenDigest: null,
+          lastSeenAt: null,
+        },
+      }),
+    );
+    botStore.upsertBot(
+      makeBotDefinition({
+        id: "bot-local-only",
+        scope: "team",
+        ownerMemberId: "alice",
+        teamSlug: "core",
+      }),
+    );
+
+    const dbMem = (memoryStore as unknown as { db: DatabaseSync }).db;
+    const insertEvt = dbMem.prepare(
+      `INSERT INTO bot_task_events (
+         event_id, task_id, event_kind, actor_kind, actor_id,
+         from_status, to_status, from_bot_id, to_bot_id, summary, detail_json, created_at
+       ) VALUES (?, 'tsk_1', 'status_changed', 'bot', 'bot-cto', 'pending', 'in_progress', ?, ?, 's', NULL, ?)`,
+    );
+
+    dbMem.exec("BEGIN IMMEDIATE");
+    for (let i = 0; i < 505; i += 1) {
+      const ts = new Date(Date.parse("2027-01-01T00:00:00.000Z") + i * 1000).toISOString();
+      insertEvt.run(`tev_det_${i}`, "bot-detached", "bot-detached", ts);
+    }
+    insertEvt.run("tev_other_hub", "bot-other-hub", "bot-other-hub", "2027-01-02T01:00:00.000Z");
+    insertEvt.run("tev_attached", "bot-detached", "bot-cto", "2027-01-02T01:01:00.000Z");
+    insertEvt.run("tev_unbound", null, "bot-local-only", "2027-01-02T01:02:00.000Z");
+    insertEvt.run("tev_null_to", "bot-cto", null, "2027-01-02T01:03:00.000Z");
+    dbMem.exec("COMMIT");
+
+    // Verify SQL NULL handling directly.
+    const sqlPending = memoryStore.listPendingHubTaskEvents({
+      excludeSyncedStreamKey: HUB_SYNC_STREAM_TASK_EVENTS,
+      excludeToBotIds: ["bot-detached", "bot-other-hub"],
+      limit: 500,
+    });
+    expect(sqlPending.map((r) => r.eventId)).toEqual([
+      "tev_attached",
+      "tev_unbound",
+      "tev_null_to",
+    ]);
+
+    const sentIds: string[] = [];
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+        items: Array<{ sourceEventId: string }>;
+      };
+      const keys = parsed.items.map((it) => it.sourceEventId);
+      sentIds.push(...keys);
+      return jsonResponse(makeOkIngestResponse(keys));
+    });
+
+    const reporter = new HubTelemetryReporter({
+      botStore,
+      memoryStore,
+      usageLedger,
+      getEnabled: () => true,
+      loadCredentials: () => ({ ok: true, hub: TEST_HUB }),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      warn: vi.fn(),
+    });
+    const res = await reporter.flush(Date.parse("2027-01-02T02:00:00.000Z"));
+    expect(res.status).toBe("ok");
+    expect(sentIds).toEqual(["tev_attached", "tev_unbound", "tev_null_to"]);
+
+    // Subsequent tick must terminate immediately (idle) with zero excluded rows sent.
+    const res2 = await reporter.flush(Date.parse("2027-01-02T02:01:00.000Z"));
+    expect(res2.status).toBe("idle");
+
+    // Verify secondary in-memory guard catches excluded rows even if SQL omits them.
+    const listSpy = vi.spyOn(memoryStore, "listPendingHubTaskEvents").mockImplementationOnce(() => [
+      {
+        rowid: 9998,
+        eventId: "tev_mem_blocked",
+        taskId: "tsk_1",
+        eventKind: "status_changed",
+        actorKind: "bot",
+        actorId: "bot-other-hub",
+        fromStatus: "pending",
+        toStatus: "in_progress",
+        fromBotId: "bot-other-hub",
+        toBotId: "bot-other-hub",
+        createdAt: "2027-01-02T01:10:00.000Z",
+      },
+      {
+        rowid: 9999,
+        eventId: "tev_mem_allowed",
+        taskId: "tsk_1",
+        eventKind: "status_changed",
+        actorKind: "bot",
+        actorId: "bot-cto",
+        fromStatus: "pending",
+        toStatus: "in_progress",
+        fromBotId: "bot-detached",
+        toBotId: "bot-cto",
+        createdAt: "2027-01-02T01:11:00.000Z",
+      },
+    ]);
+    const res3 = await reporter.flush(Date.parse("2027-01-02T02:02:00.000Z"));
+    expect(res3.status).toBe("ok");
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(sentIds).toEqual(["tev_attached", "tev_unbound", "tev_null_to", "tev_mem_allowed"]);
+
     usageLedger.close();
     memoryStore.close();
   });
