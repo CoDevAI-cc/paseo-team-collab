@@ -1249,8 +1249,13 @@ describe("PR-D: canvas anti-overlap, edge preview, zoom/pan, anomalies-only, aut
       findByTestId(tree.root, "bot-live-anomalies-toggle").props.onPress?.();
     });
     const findNodeWrapperOpacity = (testID: string): number | undefined => {
-      const node = findByTestId(tree.root, testID);
-      return StyleSheet.flatten(node.parent?.props.style)?.opacity;
+      let cursor: ReactTestInstance | null = findByTestId(tree.root, testID).parent;
+      while (cursor) {
+        const op = StyleSheet.flatten(cursor.props?.style)?.opacity;
+        if (typeof op === "number") return op;
+        cursor = cursor.parent;
+      }
+      return undefined;
     };
     expect(findNodeWrapperOpacity("graph-node-bot:acme-curator")).toBe(0.24);
     expect(findNodeWrapperOpacity("graph-node-bot:acme-ops")).toBe(1);

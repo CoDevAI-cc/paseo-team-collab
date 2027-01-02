@@ -285,6 +285,28 @@ export interface BotDispatchRecord {
   completedAt: string | null;
 }
 
+export interface BotRecentDispatchSummaryRow {
+  dispatchId: string;
+  sourceBotId: string;
+  targetAgentId: string;
+  action: "send" | "create";
+  status: BotDispatchStatus;
+  workspaceId: string | null;
+  taskId: string | null;
+  recipeId: string | null;
+  modelTier: string | null;
+  createdAt: string;
+  completedAt: string | null;
+  totalForBot: number;
+  runningForBot: number;
+}
+
+export interface BotRecentDispatchesPerBotEntry {
+  items: BotRecentDispatchSummaryRow[];
+  total: number;
+  runningCount: number;
+}
+
 export interface RecordDispatchScoreInput {
   recipeId?: string | null;
   recipeVersion?: string | null;
@@ -12301,6 +12323,112 @@ export class BotMemoryStore {
       )
       .all(...unique, sinceIso, bounded) as Record<string, unknown>[];
     return rows.map((r) => this.mapBotDispatchRow(r));
+  }
+
+  /**
+   * Per-bot recent direct dispatches fetched via a single SQLite window-function query
+   * so high-volume bots never starve quieter bots under the global topology limit.
+   * Excludes large prompt/result text columns.
+   */
+  listRecentDispatchesPerBot(
+    botIds: readonly string[],
+    limitPerBot = 10,
+  ): Map<string, BotRecentDispatchesPerBotEntry> {
+    const result = new Map<string, BotRecentDispatchesPerBotEntry>();
+    if (this.closed || botIds.length === 0) return result;
+    const unique = Array.from(new Set(botIds.map((id) => id.trim()).filter(Boolean)));
+    if (unique.length === 0) return result;
+    const bounded = Math.max(1, Math.min(50, Math.floor(limitPerBot)));
+    const placeholders = unique.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `WITH ranked AS (
+           SELECT
+             dispatch_id,
+             source_bot_id,
+             target_agent_id,
+             action,
+             status,
+             workspace_id,
+             task_id,
+             recipe_id,
+             model_tier,
+             created_at,
+             completed_at,
+             ROW_NUMBER() OVER (
+               PARTITION BY source_bot_id
+               ORDER BY
+                 CASE WHEN status = 'running' THEN 0 ELSE 1 END ASC,
+                 created_at DESC,
+                 rowid DESC
+             ) AS rn,
+             COUNT(*) OVER (PARTITION BY source_bot_id) AS total_for_bot,
+             SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) OVER (PARTITION BY source_bot_id) AS running_for_bot
+           FROM bot_dispatches
+           WHERE source_bot_id IN (${placeholders})
+         )
+         SELECT
+           dispatch_id,
+           source_bot_id,
+           target_agent_id,
+           action,
+           status,
+           workspace_id,
+           task_id,
+           recipe_id,
+           model_tier,
+           created_at,
+           completed_at,
+           total_for_bot,
+           running_for_bot
+         FROM ranked
+         WHERE rn <= ?
+         ORDER BY source_bot_id ASC, rn ASC`,
+      )
+      .all(...unique, bounded) as Array<Record<string, unknown>>;
+
+    for (const row of rows) {
+      const sourceBotId = String(row.source_bot_id ?? "");
+      if (!sourceBotId) continue;
+      const rawStatus = String(row.status ?? "closed");
+      let status: BotDispatchStatus = "closed";
+      if (
+        rawStatus === "running" ||
+        rawStatus === "completed" ||
+        rawStatus === "failed" ||
+        rawStatus === "aborted" ||
+        rawStatus === "closed"
+      ) {
+        status = rawStatus;
+      }
+      const action: "send" | "create" = row.action === "create" ? "create" : "send";
+      const totalForBot = Number(row.total_for_bot ?? 0);
+      const runningForBot = Number(row.running_for_bot ?? 0);
+      const item: BotRecentDispatchSummaryRow = {
+        dispatchId: String(row.dispatch_id ?? ""),
+        sourceBotId,
+        targetAgentId: String(row.target_agent_id ?? ""),
+        action,
+        status,
+        workspaceId:
+          typeof row.workspace_id === "string" && row.workspace_id ? row.workspace_id : null,
+        taskId: typeof row.task_id === "string" && row.task_id ? row.task_id : null,
+        recipeId: typeof row.recipe_id === "string" && row.recipe_id ? row.recipe_id : null,
+        modelTier: typeof row.model_tier === "string" && row.model_tier ? row.model_tier : null,
+        createdAt: String(row.created_at ?? ""),
+        completedAt:
+          typeof row.completed_at === "string" && row.completed_at ? row.completed_at : null,
+        totalForBot,
+        runningForBot,
+      };
+      let bucket = result.get(sourceBotId);
+      if (!bucket) {
+        bucket = { items: [], total: totalForBot, runningCount: runningForBot };
+        result.set(sourceBotId, bucket);
+      }
+      bucket.items.push(item);
+    }
+    return result;
   }
 
   countRecentDispatchesForBots(

@@ -4,6 +4,7 @@ import { HostSnapshotService, toLiveAgentMeta } from "./host-snapshot-service.js
 import { checkWorkspaceEditAuthorization } from "./workspace-agent-cancel.js";
 import {
   BOT_GRAPH_BOT_THREAD_SUMMARY_LIMIT,
+  BOT_GRAPH_RECENT_DISPATCHES_LIMIT,
   BOT_GRAPH_HISTORY_WINDOW_DAYS,
   BOT_GRAPH_TASK_FLOW_MAX_NODES,
   BOT_GRAPH_TASK_FLOW_MAX_ROOTS,
@@ -46,6 +47,7 @@ import {
   type BotGraphHostStatus,
   type BotGraphOutgoingSummary,
   type BotGraphPendingPermissionEntry,
+  type BotGraphRecentDispatch,
   type BotGraphRootTaskChoice,
   type BotGraphSemanticEdgeSignal,
   type BotGraphSeverity,
@@ -95,6 +97,7 @@ import { sanitizeTextPreview, truncateCodePoints } from "../shared/turn-classifi
 import {
   BotMemoryStore,
   type BotDispatchRecord,
+  type BotRecentDispatchesPerBotEntry,
   type BotTaskDbRow,
   type WorkspaceTaskSummaryRow,
 } from "./bot-memory.js";
@@ -1489,6 +1492,13 @@ export class BotGraphService {
       since30dIso,
       TOPOLOGY_DISPATCHES_LIMIT + 1,
     );
+    const recentDispatchesByBot: Map<string, BotRecentDispatchesPerBotEntry> =
+      typeof this.memoryStore.listRecentDispatchesPerBot === "function"
+        ? this.memoryStore.listRecentDispatchesPerBot(
+            visibleBotIds,
+            BOT_GRAPH_RECENT_DISPATCHES_LIMIT,
+          )
+        : new Map<string, BotRecentDispatchesPerBotEntry>();
     const dispatchesTruncated = rawDispatches.length > TOPOLOGY_DISPATCHES_LIMIT;
     const boundedDispatches = dispatchesTruncated
       ? rawDispatches.slice(0, TOPOLOGY_DISPATCHES_LIMIT)
@@ -1968,6 +1978,18 @@ export class BotGraphService {
       return def.shortName?.trim() || def.name.trim() || def.id;
     };
 
+    const recentDispatchTaskIds: string[] = [];
+    for (const entry of recentDispatchesByBot.values()) {
+      for (const d of entry.items) {
+        if (d.taskId && !hydratedTaskById.has(d.taskId)) {
+          recentDispatchTaskIds.push(d.taskId);
+        }
+      }
+    }
+    if (recentDispatchTaskIds.length > 0) {
+      prefetchTaskVisibility(recentDispatchTaskIds);
+    }
+
     for (const bot of visibleBots) {
       const threads = threadsByVisibleBot.get(bot.id) ?? [];
       const readerKey = resolveBotReaderKey(bot, params.actorMemberId);
@@ -2247,6 +2269,35 @@ export class BotGraphService {
         });
       }
 
+      const perBotDispatches = recentDispatchesByBot.get(bot.id);
+      // Keep running and recent terminal direct dispatches regardless of mode="live".
+      const recentDispatches: BotGraphRecentDispatch[] = perBotDispatches
+        ? perBotDispatches.items.map((d) => {
+            const visibleTaskTitle = d.taskId
+              ? truncateWorkspaceTaskTitle(
+                  hydratedTaskById.get(d.taskId)?.title ?? getVisibleTaskRow(d.taskId)?.title,
+                )
+              : null;
+            const liveAgentTitle = d.targetAgentId
+              ? truncateWorkspaceTaskTitle(liveMap?.get(d.targetAgentId)?.title)
+              : null;
+            return {
+              dispatchId: d.dispatchId,
+              targetAgentId: d.targetAgentId,
+              action: d.action,
+              status: d.status,
+              workspaceId: d.workspaceId,
+              taskId: d.taskId,
+              ...(visibleTaskTitle ? { taskTitle: visibleTaskTitle } : {}),
+              ...(liveAgentTitle ? { agentTitle: liveAgentTitle } : {}),
+              ...(d.recipeId ? { recipeId: d.recipeId } : {}),
+              ...(d.modelTier ? { modelTier: d.modelTier } : {}),
+              createdAt: d.createdAt,
+              ...(d.completedAt ? { completedAt: d.completedAt } : {}),
+            };
+          })
+        : [];
+
       botNodes.push({
         nodeKey: `bot:${bot.id}`,
         botId: bot.id,
@@ -2289,6 +2340,9 @@ export class BotGraphService {
         ...(bot.officeRoom ? { officeRoom: bot.officeRoom } : {}),
         ...(bot.roleLabel ? { roleLabel: bot.roleLabel } : {}),
         upcomingSchedules: buildBotUpcomingSchedules(bot, this.memoryStore, nowMs),
+        recentDispatches,
+        recentDispatchesTotal: perBotDispatches?.total ?? 0,
+        runningDispatchCount: perBotDispatches?.runningCount ?? 0,
         canEdit: canMemberEditBot(bot, params.actorMemberId),
         updatedAt: bot.updatedAt,
       });

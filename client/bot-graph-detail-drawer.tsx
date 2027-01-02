@@ -14,6 +14,7 @@ import {
   sanitizeRelatedPrUrl,
   SYSTEM_BOT_DEFAULT_EMAIL,
   type BotGraphPendingPermissionEntry,
+  type BotGraphRecentDispatch,
   type BotGraphTaskFlowNode,
   type BotGraphTaskFlowPayload,
   type BotGraphTopologyAgentSummary,
@@ -63,6 +64,7 @@ import {
   formatLiveElapsedDuration,
   formatScheduleClockBadge,
   formatTriggerFallbackReasonLabel,
+  getBotDirectDispatchCounts,
   getWorkspaceHostStatusLabelKey,
   getWorkspacePrStateLabelKey,
   sanitizeLiveText,
@@ -2596,118 +2598,349 @@ export function BotGraphDetailDrawer({
   };
 
   const renderBotWorkspacesContent = (b: BotGraphTopologyBotNode) => {
+    const dispatchCounts = getBotDirectDispatchCounts(b);
+    const recentDispatches = dispatchCounts.items;
+    const workspaceNameById = new Map<string, string>();
+    (topology?.workspaceGroups ?? []).forEach((wg) => {
+      if (wg.workspaceId) {
+        workspaceNameById.set(wg.workspaceId, formatWorkspaceLabel(wg));
+      }
+    });
     const relatedWorkspaces = (topology?.workspaceGroups ?? []).filter(
       (wg) =>
         wg.ownerId === `bot:${b.botId}` || wg.activeAgents.some((ag) => ag.ownerBotId === b.botId),
     );
+    const getDispatchStatusInfo = (status: BotGraphRecentDispatch["status"]) => {
+      if (status === "running") {
+        return {
+          label: t("botGraph.dispatchStatusRunning"),
+          color: ensureContrastColor(theme.colors.statusSuccess, theme.colors.surface0, 4.5),
+          bg: withColorAlpha(theme.colors.statusSuccess, 0.12),
+        };
+      }
+      if (status === "failed") {
+        return {
+          label: t("botGraph.dispatchStatusFailed"),
+          color: ensureContrastColor(theme.colors.statusDanger, theme.colors.surface0, 4.5),
+          bg: withColorAlpha(theme.colors.statusDanger, 0.12),
+        };
+      }
+      if (status === "aborted") {
+        return {
+          label: t("botGraph.dispatchStatusAborted"),
+          color: ensureContrastColor(theme.colors.statusDanger, theme.colors.surface0, 4.5),
+          bg: withColorAlpha(theme.colors.statusDanger, 0.1),
+        };
+      }
+      if (status === "completed") {
+        return {
+          label: t("botGraph.dispatchStatusCompleted"),
+          color: theme.colors.foregroundMuted,
+          bg: theme.colors.surface2,
+        };
+      }
+      return {
+        label: t("botGraph.dispatchStatusClosed"),
+        color: theme.colors.foregroundMuted,
+        bg: theme.colors.surface2,
+      };
+    };
+
     return (
       <View testID={`bot-graph-workspaces-drawer-${b.botId}`} style={styles.bodyStack}>
-        {relatedWorkspaces.length === 0 ? (
-          <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
-            {t("botGraph.drawerWorkspacesEmpty")}
-          </Text>
-        ) : (
-          relatedWorkspaces.map((wg) => {
-            const botAgents = wg.activeAgents.filter(
-              (ag) => ag.ownerBotId === b.botId || wg.ownerId === `bot:${b.botId}`,
-            );
-            const runningCount = botAgents.filter(
-              (ag) => ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing",
-            ).length;
-            return (
+        {/* Pinned Top Section: Directly Dispatched Agents (includes running + recent terminal even in mode="live") */}
+        <View testID={`bot-graph-direct-dispatches-${b.botId}`} style={{ gap: 8 }}>
+          <View style={styles.rowBetween}>
+            <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+              {t("botGraph.drawerDirectDispatchesTitle")}
+            </Text>
+            <View
+              testID={`bot-graph-direct-dispatches-count-${b.botId}`}
+              style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
+            >
+              {dispatchCounts.running > 0 ? (
+                <View
+                  style={{
+                    borderRadius: 999,
+                    paddingHorizontal: 8,
+                    paddingVertical: 2,
+                    backgroundColor: withColorAlpha(theme.colors.statusSuccess, 0.14),
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 10,
+                      fontWeight: "600",
+                      color: ensureContrastColor(
+                        theme.colors.statusSuccess,
+                        theme.colors.surface1,
+                        4.5,
+                      ),
+                      fontVariant: ["tabular-nums"],
+                    }}
+                  >
+                    {t("botGraph.drawerDirectDispatchesRunning", {
+                      count: dispatchCounts.running,
+                    })}
+                  </Text>
+                </View>
+              ) : null}
               <View
-                key={wg.nodeKey}
-                testID={`bot-graph-drawer-ws-item-${wg.workspaceId ?? wg.nodeKey}`}
-                style={[
-                  styles.itemCard,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
+                style={{
+                  borderRadius: 999,
+                  paddingHorizontal: 8,
+                  paddingVertical: 2,
+                  backgroundColor: theme.colors.surface2,
+                }}
               >
-                <View style={styles.rowBetween}>
+                <Text
+                  style={{
+                    fontSize: 10,
+                    fontWeight: "500",
+                    color: theme.colors.foregroundMuted,
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {t("botGraph.drawerDirectDispatchesTotal", { count: dispatchCounts.total })}
+                </Text>
+              </View>
+            </View>
+          </View>
+
+          {recentDispatches.length === 0 ? (
+            <View
+              testID={`bot-graph-direct-dispatches-empty-${b.botId}`}
+              style={[
+                styles.itemCard,
+                { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+              ]}
+            >
+              <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+                {t("botGraph.drawerDirectDispatchesEmpty")}
+              </Text>
+            </View>
+          ) : (
+            recentDispatches.map((d) => {
+              const statusInfo = getDispatchStatusInfo(d.status);
+              const title =
+                sanitizeLiveText(d.taskTitle) || sanitizeLiveText(d.agentTitle) || d.targetAgentId;
+              const wsLabel = d.workspaceId
+                ? (workspaceNameById.get(d.workspaceId) ?? d.workspaceId)
+                : null;
+              const actionLabel =
+                d.action === "create"
+                  ? t("botGraph.dispatchActionCreate")
+                  : t("botGraph.dispatchActionSend");
+              const timeLabel = formatShortTime(d.completedAt ?? d.createdAt);
+              const metaParts: string[] = [actionLabel];
+              if (d.modelTier) metaParts.push(d.modelTier);
+              if (wsLabel) metaParts.push(wsLabel);
+              if (timeLabel) metaParts.push(timeLabel);
+              return (
+                <View
+                  key={d.dispatchId}
+                  testID={`bot-graph-direct-dispatch-item-${d.dispatchId}`}
+                  style={[
+                    styles.itemCard,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <View style={styles.rowBetween}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                        flex: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      <View style={[styles.statusDot, { backgroundColor: statusInfo.color }]} />
+                      <Text
+                        numberOfLines={2}
+                        style={{
+                          fontSize: 12,
+                          fontWeight: "500",
+                          color: theme.colors.foreground,
+                          flex: 1,
+                        }}
+                      >
+                        {title}
+                      </Text>
+                    </View>
+                    <View
+                      style={{
+                        borderRadius: 999,
+                        paddingHorizontal: 8,
+                        paddingVertical: 2,
+                        backgroundColor: statusInfo.bg,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Text style={{ fontSize: 10, fontWeight: "600", color: statusInfo.color }}>
+                        {statusInfo.label}
+                      </Text>
+                    </View>
+                  </View>
                   <Text
                     numberOfLines={1}
                     style={{
-                      fontSize: 12,
-                      fontWeight: "600",
-                      color: theme.colors.foreground,
-                      flex: 1,
+                      fontSize: 10,
+                      color: theme.colors.foregroundMuted,
+                      fontVariant: ["tabular-nums"],
                     }}
                   >
-                    {formatWorkspaceLabel(wg)}
+                    {metaParts.join(" · ")}
                   </Text>
-                  {runningCount > 0 ? (
+                </View>
+              );
+            })
+          )}
+        </View>
+
+        {/* Clear divider separating direct dispatches from workspace ownership */}
+        <View
+          style={{
+            height: 1,
+            backgroundColor: theme.colors.border,
+            marginVertical: 4,
+          }}
+        />
+
+        <View testID={`bot-graph-ws-ownership-section-${b.botId}`} style={{ gap: 8 }}>
+          <View style={styles.rowBetween}>
+            <Text style={[styles.sectionTitle, { color: theme.colors.foreground }]}>
+              {t("botGraph.drawerWorkspacesSectionTitle")}
+            </Text>
+            <View
+              style={{
+                borderRadius: 999,
+                paddingHorizontal: 8,
+                paddingVertical: 2,
+                backgroundColor: theme.colors.surface2,
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 10,
+                  fontWeight: "500",
+                  color: theme.colors.foregroundMuted,
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {relatedWorkspaces.length}
+              </Text>
+            </View>
+          </View>
+          {relatedWorkspaces.length === 0 ? (
+            <Text style={{ fontSize: 12, color: theme.colors.foregroundMuted }}>
+              {t("botGraph.drawerWorkspacesEmpty")}
+            </Text>
+          ) : (
+            relatedWorkspaces.map((wg) => {
+              const botAgents = wg.activeAgents.filter(
+                (ag) => ag.ownerBotId === b.botId || wg.ownerId === `bot:${b.botId}`,
+              );
+              const runningCount = botAgents.filter(
+                (ag) => ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing",
+              ).length;
+              return (
+                <View
+                  key={wg.nodeKey}
+                  testID={`bot-graph-drawer-ws-item-${wg.workspaceId ?? wg.nodeKey}`}
+                  style={[
+                    styles.itemCard,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
+                  ]}
+                >
+                  <View style={styles.rowBetween}>
                     <Text
+                      numberOfLines={1}
                       style={{
-                        fontSize: 10,
+                        fontSize: 12,
                         fontWeight: "600",
-                        color: theme.colors.statusSuccess,
-                        fontVariant: ["tabular-nums"],
+                        color: theme.colors.foreground,
+                        flex: 1,
                       }}
                     >
-                      {t("botGraph.drawerWorkspacesRunningCount", { count: runningCount })}
+                      {formatWorkspaceLabel(wg)}
                     </Text>
+                    {runningCount > 0 ? (
+                      <Text
+                        style={{
+                          fontSize: 10,
+                          fontWeight: "600",
+                          color: theme.colors.statusSuccess,
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {t("botGraph.drawerWorkspacesRunningCount", { count: runningCount })}
+                      </Text>
+                    ) : null}
+                  </View>
+                  {renderWorkspaceMetaSummary(wg)}
+                  {botAgents.map((ag) => {
+                    const isRunning =
+                      ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing";
+                    const isFailed = ag.runtimeStatus === "failed";
+                    let agColor = theme.colors.foregroundMuted;
+                    if (isFailed) agColor = theme.colors.statusDanger;
+                    else if (isRunning) agColor = theme.colors.statusSuccess;
+                    return (
+                      <View key={ag.agentId} style={styles.rowBetween}>
+                        <View
+                          style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}
+                        >
+                          <View style={[styles.statusDot, { backgroundColor: agColor }]} />
+                          <Text
+                            numberOfLines={1}
+                            style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}
+                          >
+                            {ag.title}
+                          </Text>
+                        </View>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          <Text style={{ fontSize: 10, color: agColor }}>
+                            {t(getAgentRuntimeStatusLabelKey(ag.runtimeStatus))}
+                          </Text>
+                          {renderWorkspaceAgentCancelControl(wg, ag)}
+                        </View>
+                      </View>
+                    );
+                  })}
+                  {wg.workspaceId && navigation?.openWorkspace ? (
+                    <View style={styles.actionRow}>
+                      <Pressable
+                        accessibilityRole="button"
+                        hitSlop={4}
+                        onPress={() =>
+                          openWorkspaceWithHistory(navigation, {
+                            workspaceId: wg.workspaceId!,
+                            serverId: hostId,
+                            ...(wg.name?.trim() ? { label: wg.name.trim() } : {}),
+                          })
+                        }
+                        style={[
+                          styles.smallBtn,
+                          !wideDesktop && styles.compactTouchBtn,
+                          {
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface1,
+                          },
+                        ]}
+                      >
+                        <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
+                        <Text style={{ fontSize: 11, color: theme.colors.accent }}>
+                          {t("botGraph.openWorkspaceAction")}
+                        </Text>
+                      </Pressable>
+                    </View>
                   ) : null}
                 </View>
-                {renderWorkspaceMetaSummary(wg)}
-                {botAgents.map((ag) => {
-                  const isRunning =
-                    ag.runtimeStatus === "running" || ag.runtimeStatus === "initializing";
-                  const isFailed = ag.runtimeStatus === "failed";
-                  let agColor = theme.colors.foregroundMuted;
-                  if (isFailed) agColor = theme.colors.statusDanger;
-                  else if (isRunning) agColor = theme.colors.statusSuccess;
-                  return (
-                    <View key={ag.agentId} style={styles.rowBetween}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-                        <View style={[styles.statusDot, { backgroundColor: agColor }]} />
-                        <Text
-                          numberOfLines={1}
-                          style={{ fontSize: 11, color: theme.colors.foreground, flex: 1 }}
-                        >
-                          {ag.title}
-                        </Text>
-                      </View>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        <Text style={{ fontSize: 10, color: agColor }}>
-                          {t(getAgentRuntimeStatusLabelKey(ag.runtimeStatus))}
-                        </Text>
-                        {renderWorkspaceAgentCancelControl(wg, ag)}
-                      </View>
-                    </View>
-                  );
-                })}
-                {wg.workspaceId && navigation?.openWorkspace ? (
-                  <View style={styles.actionRow}>
-                    <Pressable
-                      accessibilityRole="button"
-                      hitSlop={4}
-                      onPress={() =>
-                        openWorkspaceWithHistory(navigation, {
-                          workspaceId: wg.workspaceId!,
-                          serverId: hostId,
-                          ...(wg.name?.trim() ? { label: wg.name.trim() } : {}),
-                        })
-                      }
-                      style={[
-                        styles.smallBtn,
-                        !wideDesktop && styles.compactTouchBtn,
-                        {
-                          borderColor: theme.colors.border,
-                          backgroundColor: theme.colors.surface1,
-                        },
-                      ]}
-                    >
-                      <Icon name="ExternalLink" size={11} color={theme.colors.accent} />
-                      <Text style={{ fontSize: 11, color: theme.colors.accent }}>
-                        {t("botGraph.openWorkspaceAction")}
-                      </Text>
-                    </Pressable>
-                  </View>
-                ) : null}
-              </View>
-            );
-          })
-        )}
+              );
+            })
+          )}
+        </View>
       </View>
     );
   };
@@ -2948,7 +3181,10 @@ export function BotGraphDetailDrawer({
         key: "workspaces",
         label: t("botGraph.drawerTabWorkspaces"),
         badge: relatedWorkspacesForTab.length,
-        dotColor: runningAgentCount > 0 ? theme.colors.statusSuccess : null,
+        dotColor:
+          runningAgentCount > 0 || (b.runningDispatchCount ?? 0) > 0
+            ? theme.colors.statusSuccess
+            : null,
       },
       {
         key: "stats",
